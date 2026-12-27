@@ -2,7 +2,7 @@
 //! reserved `escurel-` skill-id prefix (#857), and system skills out of default
 //! search (#845). Real gateway, real HTTP.
 
-use escurel_test_support::{AuthMode, EscurelProcess, FixtureBuilder, Opts, Role};
+use escurel_test_support::{AuthMode, ConfigOverrides, EscurelProcess, FixtureBuilder, Opts, Role};
 use serde_json::{Value, json};
 
 const TENANT: &str = "acme";
@@ -10,8 +10,11 @@ const TENANT: &str = "acme";
 async fn start() -> EscurelProcess {
     EscurelProcess::spawn(Opts {
         auth: AuthMode::TestIssuer,
+        config_overrides: ConfigOverrides {
+            fts_refresh: Some(std::time::Duration::from_secs(30)),
+            ..Default::default()
+        },
         fixtures: Some(FixtureBuilder::new().tenant(TENANT).done()),
-        ..Default::default()
     })
     .await
 }

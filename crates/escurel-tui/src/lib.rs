@@ -14,8 +14,8 @@ mod data;
 
 pub use app::{App, Screen};
 pub use data::{
-    BacklinkRow, DataRequest, DataSource, EntityView, EventRow, InstanceRow, LinkRow, ScreenData,
-    SearchRow, SkillRow,
+    BacklinkRow, ConflictRow, DataRequest, DataSource, EntityView, EventRow, HealthSnapshot,
+    InstanceRow, LinkRow, ScreenData, SearchRow, SkillRow, WorkspaceTarget,
 };
 
 use std::io::{self, Stdout};
@@ -59,6 +59,7 @@ impl Drop for TerminalGuard {
 pub async fn run(endpoint: &str, token: SecretString) -> anyhow::Result<()> {
     let source = DataSource::connect(endpoint, token).await?;
     let mut app = App::new();
+    app.set_health(source.health().await);
 
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
@@ -88,11 +89,13 @@ pub async fn run(endpoint: &str, token: SecretString) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Fetch `req` and store it (or surface the error in the status line).
+/// Fetch `req` and store it (or surface the error in the status line), keeping
+/// the live health/status bar up to date.
 async fn load(source: &DataSource, app: &mut App, req: DataRequest) {
     match source.fetch(&req).await {
         Ok(data) => {
             app.set_data(data);
+            app.set_health(source.health().await);
             app.set_status("");
         }
         Err(e) => app.set_status(format!("error: {e}")),

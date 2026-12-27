@@ -30,10 +30,18 @@ use serde_json::Value;
 /// The longest `summary` a record keeps, in characters.
 pub const SUMMARY_MAX_CHARS: usize = 200;
 
+/// The longest full redacted `text` a record keeps when the entry exceeds
+/// [`SUMMARY_MAX_CHARS`], in characters.
+pub const TEXT_MAX_CHARS: usize = 4000;
+
 /// The most records one run keeps; past it the transcript says how many it
 /// dropped (bounded by the gateway's size cap: a record is a few hundred
 /// bytes).
 pub const MAX_RECORDS_PER_RUN: usize = 4000;
+
+/// The byte ceiling `to_jsonl` enforces so an uploaded transcript stays within
+/// the gateway's `put_run_transcript` cap (2 MiB).
+pub const MAX_TRANSCRIPT_BYTES: usize = 2 * 1024 * 1024;
 
 /// What a record describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +123,11 @@ pub struct TranscriptRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args_digest: Option<String>,
     pub summary: String,
+    /// Full redacted multi-line text when longer than [`SUMMARY_MAX_CHARS`]
+    /// (capped at [`TEXT_MAX_CHARS`]). Omitted when `summary` already carries
+    /// the whole text, and never populated from tool-call arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 /// One attempt's records. Cheap to clone (shared); the runner keeps one
@@ -137,6 +150,11 @@ impl TranscriptSink {
     /// Normalise `entry` into a record, scrubbing `secrets` (the run's own
     /// bearer) along with every credential shape.
     pub fn record(&self, entry: TranscriptEntry, secrets: &[&str]) {
+        let scrubbed_text = escurel_types::redact::scrub(&entry.text, secrets);
+        let trimmed = scrubbed_text.trim();
+        let summary = cut(trimmed, SUMMARY_MAX_CHARS);
+        let text =
+            (trimmed.chars().count() > SUMMARY_MAX_CHARS).then(|| cut(trimmed, TEXT_MAX_CHARS));
         let record = TranscriptRecord {
             ts: rfc3339(entry.at.unwrap_or_else(SystemTime::now)),
             attempt: self.attempt,
@@ -148,10 +166,8 @@ impl TranscriptSink {
                 )
             }),
             args_digest: entry.args.as_ref().map(args_digest),
-            summary: cut(
-                &escurel_types::redact::scrub(&entry.text, secrets),
-                SUMMARY_MAX_CHARS,
-            ),
+            summary,
+            text,
         };
         if let Ok(mut records) = self.records.lock() {
             records.push(record);
@@ -193,14 +209,70 @@ pub fn to_jsonl(records: &[TranscriptRecord]) -> Option<(String, usize)> {
             name: None,
             args_digest: None,
             summary: format!("transcript truncated: {dropped} records dropped past the cap"),
+            text: None,
         });
     }
-    let mut out = String::new();
-    for r in &kept {
-        out.push_str(&serde_json::to_string(r).ok()?);
+    let mut lines: Vec<String> = kept
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let mut total_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+    if total_bytes > MAX_TRANSCRIPT_BYTES {
+        // Shed full `text` fields (keeping `summary`) from oldest records first
+        // so every record remains visible and the newest records keep full text.
+        for (rec, line) in kept.iter_mut().zip(lines.iter_mut()) {
+            if total_bytes <= MAX_TRANSCRIPT_BYTES {
+                break;
+            }
+            if rec.text.take().is_some() {
+                let shrunk = serde_json::to_string(rec).ok()?;
+                total_bytes = total_bytes + shrunk.len() - line.len();
+                *line = shrunk;
+            }
+        }
+    }
+    if total_bytes > MAX_TRANSCRIPT_BYTES {
+        // Even summary-only exceeded the 2 MiB cap (e.g. thousands of multi-byte
+        // UTF-8 records): keep as many prefix records as fit plus a truncation note.
+        let last = kept.last().expect("non-empty").clone();
+        let mut out = String::new();
+        let mut kept_n = 0usize;
+        let marker = |n: usize| {
+            serde_json::to_string(&TranscriptRecord {
+                ts: last.ts.clone(),
+                attempt: last.attempt,
+                kind: TranscriptKind::Error,
+                name: None,
+                args_digest: None,
+                summary: format!("transcript truncated: {n} records dropped past the byte cap"),
+                text: None,
+            })
+        };
+        let worst_marker_bytes = marker(kept.len()).ok()?.len() + 1;
+        let budget = MAX_TRANSCRIPT_BYTES.saturating_sub(worst_marker_bytes);
+        for line in &lines {
+            if out.len() + line.len() + 1 > budget {
+                break;
+            }
+            out.push_str(line);
+            out.push('\n');
+            kept_n += 1;
+        }
+        let dropped_bytes = kept.len().saturating_sub(kept_n);
+        if dropped_bytes > 0 {
+            out.push_str(&marker(dropped_bytes).ok()?);
+            out.push('\n');
+            kept_n += 1;
+        }
+        return Some((out, kept_n));
+    }
+    let mut out = String::with_capacity(total_bytes);
+    for line in &lines {
+        out.push_str(line);
         out.push('\n');
     }
-    Some((out, kept.len()))
+    Some((out, lines.len()))
 }
 
 /// `sha256:<hex>` over the canonical JSON of `args`: object keys sorted at
@@ -345,5 +417,84 @@ mod tests {
             last.summary
         );
         assert_eq!(to_jsonl(&[]), None);
+    }
+
+    #[test]
+    fn long_entries_preserve_scrubbed_full_text_alongside_bounded_summary() {
+        let sink = TranscriptSink::new(1);
+        let token = "run-bearer-secret-9999";
+        let long_body = format!(
+            "Line 1: checked customer renewal.\nLine 2: saw Bearer {token} and sk-ant-api03-SECRETSECRETSECRETSECRET.\nLine 3: {}",
+            "detailed analysis ".repeat(30)
+        );
+        sink.record(
+            TranscriptEntry::new(TranscriptKind::Message, &long_body),
+            &[token],
+        );
+        sink.record(
+            TranscriptEntry::new(TranscriptKind::Message, "short note"),
+            &[token],
+        );
+        sink.record(
+            TranscriptEntry::tool_call("update_page", json!({"secret": "RAW_ARG_SECRET"})),
+            &[token],
+        );
+
+        let records = sink.take();
+        assert_eq!(records.len(), 3);
+
+        let long_json = serde_json::to_value(&records[0]).unwrap();
+        assert!(
+            records[0].summary.chars().count() <= SUMMARY_MAX_CHARS,
+            "{}",
+            records[0].summary
+        );
+        let full = long_json["text"]
+            .as_str()
+            .expect("long entry must preserve full scrubbed text in `text` field");
+        assert!(full.contains("Line 1: checked customer renewal."), "{full}");
+        assert!(
+            full.contains("\nLine 2: saw Bearer [redacted] and [redacted].\n"),
+            "{full}"
+        );
+        assert!(full.contains("Line 3: detailed analysis"), "{full}");
+        assert!(full.chars().count() > SUMMARY_MAX_CHARS, "{full}");
+        for leaked in [token, "SECRETSECRET"] {
+            assert!(
+                !full.contains(leaked),
+                "`{leaked}` leaked into text: {full}"
+            );
+            assert!(
+                !records[0].summary.contains(leaked),
+                "`{leaked}` leaked into summary"
+            );
+        }
+
+        let short_json = serde_json::to_value(&records[1]).unwrap();
+        assert!(
+            short_json.get("text").is_none(),
+            "short entries omit `text`: {short_json}"
+        );
+
+        let call_json = serde_json::to_value(&records[2]).unwrap();
+        assert!(call_json.get("text").is_none(), "tool calls omit `text`");
+        assert!(!call_json.to_string().contains("RAW_ARG_SECRET"));
+    }
+
+    #[test]
+    fn to_jsonl_enforces_byte_budget_under_gateway_cap() {
+        let sink = TranscriptSink::new(1);
+        let body = "a".repeat(3500);
+        for _ in 0..800 {
+            sink.record(TranscriptEntry::new(TranscriptKind::Message, &body), &[]);
+        }
+        let records = sink.take();
+        let (jsonl, count) = to_jsonl(&records).expect("jsonl");
+        assert!(
+            jsonl.len() <= 2 * 1024 * 1024,
+            "serialized jsonl ({} bytes) exceeded 2 MiB gateway cap",
+            jsonl.len()
+        );
+        assert_eq!(count, 800, "all summaries preserved within byte budget");
     }
 }

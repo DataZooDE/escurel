@@ -103,7 +103,7 @@ global config is the *default* used when no per-tenant value is set.
 
 | operation | what happens | preconditions |
 |---|---|---|
-| **Create** | `mkdir` tenant dir, write manifest, initialise empty `escurel.duckdb` with the `vss` and `fts` extensions loaded and schema applied, drop in the `escurel` meta-skill page. ~50 ms. | id is unique; admin role |
+| **Create** | `mkdir` tenant dir, write manifest, initialise empty `escurel.duckdb` with the `duckir` and `fts` extensions loaded and schema applied, drop in the `escurel` meta-skill page. ~50 ms. | id is unique; admin role |
 | **List** | enumerate manifests under `${ESCUREL_SERVER_DATA_DIR}/tenants/` | admin role |
 | **Get** | parse manifest plus runtime status (open sessions, current usage) | admin role |
 | **Update** | rewrite manifest fields under per-tenant write lock; quotas take effect on next request | admin role |
@@ -158,7 +158,7 @@ pub struct TenantHandle {
 - **Read path** (search/resolve/expand/neighbours/list_skills/
   list_instances/query_instance): no lock; a DuckDB read
   connection is pulled from `duck` and serves all queries
-  (relational, vector via `vss`, full-text via `fts`) under
+  (relational, vector via `duckir`, full-text via `fts`) under
   DuckDB's MVCC.
 - **Write path** (update_page / apply_op / close_session(commit=true)):
   acquire `lock.write()`. Background jobs (audit/rebuild/compact)

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use duckdb::Connection;
-use escurel_embed::{Embedder, ZeroEmbedder};
+use escurel_embed::{Embedder, HashEmbedder};
 use escurel_index::{Direction, Indexer, Migrator, OrderDir};
 use escurel_storage::{FsStore, Key, LaneStore};
 use tempfile::TempDir;
@@ -58,7 +58,7 @@ fn fresh_harness() -> Harness {
     let db_dir = TempDir::new().unwrap();
     let duckdb_path = db_dir.path().join("escurel.duckdb");
     let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
-    let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+    let embedder: Arc<dyn Embedder> = Arc::new(HashEmbedder::default());
     let conn = Connection::open(&duckdb_path).unwrap();
     Migrator::up(&conn).unwrap();
     let indexer = Indexer::new(Arc::clone(&store), embedder, conn, TENANT).unwrap();
@@ -79,6 +79,7 @@ async fn seed(h: &Harness, pages: &[(&str, &'static str)]) {
             .unwrap();
         h.indexer.update_page(path, body).await.unwrap();
     }
+    h.indexer.refresh_fts().await.unwrap();
 }
 
 async fn seed_all(h: &Harness) {
@@ -216,9 +217,8 @@ async fn search_as_of_excludes_later_blocks() {
     let h = fresh_harness();
     seed_all(&h).await;
 
-    // The ZeroEmbedder's vector half ties across all blocks, so we
-    // assert on *membership* rather than exact counts: the `as_of`
-    // filter must drop the late doc's block from both search halves.
+    // Both the vector and FTS arms must respect the `as_of` filter so
+    // unborn blocks stay hidden before `CUT_MID`.
     let all = h
         .indexer
         .search("zeppelin", 10, None, None, None, None)

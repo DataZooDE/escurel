@@ -497,3 +497,179 @@ async fn an_unknown_root_returns_an_empty_tree_not_an_error() {
     let r = call(&p, &agent, "list_lineage", json!({})).await;
     assert_eq!(r["error"]["code"], -32602, "root_event_id is required: {r}");
 }
+
+#[tokio::test]
+async fn plan_approval_attaches_to_plan_lineage_strips_forged_flags_and_enforces_acl() {
+    let p = start_with(EventAclMode::Enforce).await;
+    let admin = p.mint_token(TENANT, Role::Admin);
+    let alice = p.mint_token_with_sub(TENANT, Role::Agent, "alice");
+    let bob = p.mint_token_with_sub(TENANT, Role::Agent, "bob");
+
+    // Alice creates a root event on PAGE (private to alice under Enforce).
+    let root_ev = call(
+        &p,
+        &alice,
+        "capture_event",
+        json!({
+            "source": "workbench", "mime": "text/plain", "label_skill": "note",
+            "instance_page_id": PAGE,
+            "title": "Plan me", "body": "original body",
+            "provenance": { "manual": { "mode": "plan" } }
+        }),
+    )
+    .await;
+    let plan_root = result(&root_ev)["event_id"].as_str().unwrap().to_owned();
+    let plan_run = "01PLANRUN1";
+
+    // Runner records run-started + run-finished (planned).
+    call(
+        &p,
+        &admin,
+        "capture_event",
+        json!({
+            "event_id": format!("run:{plan_run}:started"),
+            "kind": "system", "source": "escurel-runner", "mime": "application/json",
+            "label_skill": "escurel:run", "instance_page_id": PAGE,
+            "title": "run-started", "body": "{}",
+            "provenance": { "runner": {
+                "event_id": plan_root, "root_event_id": plan_root, "run_id": plan_run,
+                "depth": 0, "harness": "claude",
+                "trace_id": "0123456789abcdef0123456789abcdef",
+                "manual": { "mode": "plan", "requested_by": "alice" }
+            }}
+        }),
+    )
+    .await;
+    call(
+        &p,
+        &admin,
+        "capture_event",
+        json!({
+            "event_id": format!("run:{plan_run}:finished"),
+            "kind": "system", "source": "escurel-runner", "mime": "application/json",
+            "label_skill": "escurel:run", "instance_page_id": PAGE,
+            "title": "run-finished",
+            "body": json!({ "status": "planned", "summary": "Step 1" }).to_string(),
+            "provenance": { "runner": {
+                "event_id": plan_root, "root_event_id": plan_root, "run_id": plan_run, "depth": 0
+            }}
+        }),
+    )
+    .await;
+
+    // Alice approves: even if she attempts to spoof verified flags, server stamps real values.
+    let approval = call(
+        &p,
+        &alice,
+        "capture_event",
+        json!({
+            "source": "workbench", "mime": "text/plain", "label_skill": "note",
+            "title": "Approve: Plan me", "body": "original body",
+            "provenance": { "manual": {
+                "mode": "run",
+                "approved_plan_run_id": plan_run,
+                "approved_plan_lineage_verified": false,
+                "approved_plan_root_event_id": "SPOOF"
+            }}
+        }),
+    )
+    .await;
+    let appr_ev = result(&approval);
+    let appr_id = appr_ev["event_id"].as_str().unwrap().to_owned();
+    assert_eq!(appr_ev["root_event_id"], plan_root, "{appr_ev}");
+    assert_eq!(
+        appr_ev["provenance"]["manual"]["approved_plan_lineage_verified"], true,
+        "{appr_ev}"
+    );
+    assert_eq!(
+        appr_ev["provenance"]["manual"]["approved_plan_root_event_id"], plan_root,
+        "{appr_ev}"
+    );
+    assert_eq!(
+        appr_ev["provenance"]["runner"]["parent_run_id"], plan_run,
+        "{appr_ev}"
+    );
+    assert_eq!(appr_ev["provenance"]["runner"]["depth"], 0, "{appr_ev}");
+
+    // Lineage under plan_root includes root -> plan_run -> appr_id with manual metadata.
+    let lin = call(
+        &p,
+        &alice,
+        "list_lineage",
+        json!({ "root_event_id": plan_root }),
+    )
+    .await;
+    let nodes = result(&lin)["nodes"].as_array().unwrap();
+    let run_node = nodes
+        .iter()
+        .find(|n| n["id"] == plan_run)
+        .expect("plan run");
+    assert_eq!(run_node["manual_mode"], "plan", "{run_node}");
+    let appr_node = nodes
+        .iter()
+        .find(|n| n["id"] == appr_id)
+        .expect("approval event");
+    assert_eq!(appr_node["parent"], plan_run, "{appr_node}");
+    assert_eq!(appr_node["approved_plan_run_id"], plan_run, "{appr_node}");
+
+    // Bob cannot attach to Alice's PRIVATE (unassigned) plan root; forged flag is stripped.
+    let priv_root_ev = call(
+        &p,
+        &alice,
+        "capture_event",
+        json!({
+            "source": "workbench", "mime": "text/plain", "label_skill": "note",
+            "title": "Alice private plan", "body": "secret",
+            "provenance": { "manual": { "mode": "plan" } }
+        }),
+    )
+    .await;
+    let priv_root = result(&priv_root_ev)["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let priv_plan_run = "01PRIVPLAN";
+    call(
+        &p,
+        &admin,
+        "capture_event",
+        json!({
+            "event_id": format!("run:{priv_plan_run}:started"),
+            "kind": "system", "source": "escurel-runner", "mime": "application/json",
+            "label_skill": "escurel:run", "title": "run-started", "body": "{}",
+            "provenance": { "runner": {
+                "event_id": priv_root, "root_event_id": priv_root, "run_id": priv_plan_run,
+                "depth": 0, "harness": "claude",
+                "manual": { "mode": "plan", "requested_by": "alice" }
+            }}
+        }),
+    )
+    .await;
+    let bob_appr = call(
+        &p,
+        &bob,
+        "capture_event",
+        json!({
+            "source": "workbench", "mime": "text/plain", "label_skill": "note",
+            "title": "Hijack", "body": "nope",
+            "provenance": { "manual": {
+                "mode": "run",
+                "approved_plan_run_id": priv_plan_run,
+                "approved_plan_lineage_verified": true,
+                "approved_plan_root_event_id": priv_root
+            }}
+        }),
+    )
+    .await;
+    let bob_ev = result(&bob_appr);
+    assert!(
+        bob_ev["provenance"]["manual"]
+            .get("approved_plan_lineage_verified")
+            .is_none(),
+        "forged flag must be stripped: {bob_ev}"
+    );
+    assert!(
+        bob_ev["root_event_id"].is_null() || bob_ev["root_event_id"] != priv_root,
+        "bob must not attach to alice's private root: {bob_ev}"
+    );
+}

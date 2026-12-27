@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use duckdb::{Connection, Transaction, params};
+use duckdb::{Connection, OptionalExt as _, Transaction, params};
 use escurel_embed::Embedder;
 use escurel_storage::LaneStore;
 
@@ -526,6 +526,7 @@ pub async fn publish_lake_with(
         }
     }
 
+    Migrator::ensure_embedding_space(&conn)?;
     let tx = conn.transaction()?;
     for table in PUBLISH_TABLES {
         tx.execute_batch(&format!(
@@ -538,6 +539,19 @@ pub async fn publish_lake_with(
         "CREATE OR REPLACE TABLE {LAKE_ALIAS}.blocks \
          AS SELECT * REPLACE (dense_vec::FLOAT[] AS dense_vec) FROM blocks;"
     ))?;
+    // When the writer is running degraded (`ZeroEmbedder`) over vectors
+    // reconciled from an earlier real model, prefer the durable
+    // `embedding_space.model_id` so the manifest stays accurate for readers.
+    let manifest_model_id = if !ix.embedder.is_semantic() {
+        tx.query_row("SELECT model_id FROM embedding_space LIMIT 1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| ix.embedder.model_id())
+    } else {
+        ix.embedder.model_id()
+    };
     // Single-row manifest: CREATE OR REPLACE inside the same transaction
     // is the upsert (same snapshot as the data it describes). Pins the
     // embedding space (model_id + dim) and schema version so an adopting
@@ -553,7 +567,7 @@ pub async fn publish_lake_with(
         ),
         params![
             i64::from(Migrator::SCHEMA_VERSION),
-            ix.embedder.model_id(),
+            manifest_model_id,
             BLOCKS_DENSE_VEC_DIM as i64,
             env!("CARGO_PKG_VERSION"),
             i64::try_from(epoch).map_err(|_| {
@@ -1177,18 +1191,7 @@ pub async fn adopt_lake(
     // `enable_hnsw_persistence` beyond the one `up` itself sets
     // (harmless no-op in-memory), the reader never persists HNSW.
     Migrator::up(&conn)?;
-    Migrator::ensure_group_members(&conn)?;
-    Migrator::ensure_external_credentials(&conn)?;
-    Migrator::ensure_external_endpoints(&conn)?;
-    Migrator::ensure_sql_view_search_text(&conn)?;
-    Migrator::ensure_pack_subscriptions(&conn)?;
-    Migrator::ensure_block_context(&conn)?;
-    Migrator::ensure_write_attribution(&conn)?;
-    Migrator::ensure_events_lineage(&conn)?;
-    Migrator::ensure_events_seq(&conn)?;
-    Migrator::ensure_run_tool_calls(&conn)?;
-    Migrator::ensure_run_transcripts(&conn)?;
-    Migrator::ensure_provenance_graph(&conn)?;
+    Migrator::ensure_reopen_tables(&conn)?;
 
     // `contextualize` is not mirrored: it is an INGEST-side knob and the
     // adopted indexer never ingests; the default mode is correct here.
@@ -1779,5 +1782,59 @@ mod tests {
         // Belt-and-braces: the copy list must never grow the credential
         // registry (secrets never leave the writer).
         assert!(!PUBLISH_TABLES.contains(&"external_credentials"));
+    }
+
+    #[tokio::test]
+    async fn adopt_creates_embedding_space_table() {
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let lake_dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(lake_dir.path().join("data")).unwrap();
+
+        let store: Arc<dyn LaneStore> = Arc::new(escurel_storage::FsStore::new(
+            store_dir.path().to_path_buf(),
+        ));
+        let embedder: Arc<dyn Embedder> = Arc::new(escurel_embed::HashEmbedder::default());
+        let conn = Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
+        Migrator::up(&conn).unwrap();
+        let writer = Arc::new(Indexer::new(Arc::clone(&store), embedder, conn, "acme").unwrap());
+        writer
+            .update_page(
+                "markdown/skills/note.md",
+                "---\nkind: skill\nid: note\ndescription: Note.\n---\n# note\n",
+            )
+            .await
+            .unwrap();
+
+        let cfg = LakeConfig {
+            catalog_dsn: lake_dir
+                .path()
+                .join("catalog.ducklake")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            data_path: lake_dir.path().join("data").to_str().unwrap().to_owned(),
+            object_store: ObjectStoreSecret::None,
+        };
+        publish_lake(&writer, &cfg, None).await.unwrap();
+
+        let reader_embedder: Arc<dyn Embedder> = Arc::new(escurel_embed::HashEmbedder::default());
+        let adopted = adopt_lake(&cfg, store, reader_embedder, "acme", None)
+            .await
+            .unwrap()
+            .expect("adopted");
+
+        let conn = adopted.indexer.conn.lock().await;
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM information_schema.tables WHERE table_name = 'embedding_space'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "adopt_lake must ensure embedding_space table exists"
+        );
     }
 }

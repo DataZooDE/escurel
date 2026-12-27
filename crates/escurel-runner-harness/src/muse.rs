@@ -51,7 +51,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use escurel_runner_core::TaskContext;
+use escurel_runner_core::{TaskContext, TranscriptEntry, TranscriptKind};
 
 use crate::harness::{Harness, HarnessError, HarnessOutcome, HarnessStatus};
 
@@ -285,6 +285,8 @@ impl Harness for MuseHarness {
         )?;
         let prompt_path = prompt.path().to_string_lossy().into_owned();
 
+        let lines = crate::harness::LineLog::new();
+        let stderr_lines = crate::harness::LineLog::new();
         let output = crate::harness::run_capture(crate::harness::Spawn {
             harness: NAME,
             bin: &self.bin_path,
@@ -293,15 +295,78 @@ impl Harness for MuseHarness {
             // muse takes its prompt as a FILE PATH in argv, so stdin stays
             // closed rather than piped-and-unwritten.
             stdin: None,
-            stdout_lines: None,
+            stdout_lines: Some(lines.sender()),
+            stderr_lines: Some(stderr_lines.sender()),
             turns: None,
+            secret: task.token_str(),
             timeout: self.timeout,
             cancel: task.cancel.as_ref(),
         })
-        .await?;
+        .await;
+        lines.transcribe(task, transcript_entries);
+        stderr_lines.transcribe_stderr(task);
 
-        parse_outcome(&output.stdout)
+        parse_outcome(&output?.stdout)
     }
+}
+
+/// One `muse exec --json` JSONL line as transcript entries.
+pub(crate) fn transcript_entries(line: &str) -> Vec<TranscriptEntry> {
+    if !line.trim_start().starts_with('{') {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Vec::new();
+    };
+    let payload_type = v
+        .get("payload_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let payload = &v["payload"];
+    if payload_type == "tool.result" {
+        let name = payload["tool"]
+            .as_str()
+            .or_else(|| payload["name"].as_str())
+            .filter(|s| !s.is_empty());
+        let text = payload["text"]
+            .as_str()
+            .or_else(|| payload["output"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| payload.to_string());
+        let mut entry = TranscriptEntry::new(TranscriptKind::ToolResult, text);
+        if let Some(n) = name {
+            entry = entry.named(n);
+        }
+        return vec![entry];
+    }
+    if payload_type == "task.lifecycle.failed" {
+        let reason = payload["event"]["reason"]
+            .as_str()
+            .or_else(|| payload["reason"].as_str())
+            .unwrap_or("muse task failed");
+        return vec![TranscriptEntry::new(TranscriptKind::Error, reason)];
+    }
+    if payload_type.starts_with("run.terminal.") {
+        let outcome = payload["terminal"].as_str().unwrap_or("");
+        if outcome == "completed" {
+            let text = payload["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("muse run {outcome}"));
+            return vec![TranscriptEntry::new(TranscriptKind::Message, text).named("result")];
+        }
+        let reason = payload["reason"]
+            .as_str()
+            .or_else(|| payload["text"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("muse run {outcome}"));
+        return vec![TranscriptEntry::new(TranscriptKind::Error, reason)];
+    }
+    Vec::new()
 }
 
 /// Parse `muse exec --json`'s JSONL event stream into a [`HarnessOutcome`].

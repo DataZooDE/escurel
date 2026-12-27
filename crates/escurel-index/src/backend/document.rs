@@ -292,6 +292,88 @@ pub trait Extractor: Send + Sync {
 #[derive(Debug, Default)]
 pub struct PlainTextExtractor;
 
+/// Decode text bytes safely for born-digital text formats.
+///
+/// Rejects NUL bytes unconditionally. Valid UTF-8 is accepted as-is with a
+/// single leading UTF-8 BOM stripped (Notepad / PowerShell defaults). When
+/// `strict_utf8` is false, valid Windows-1252 (common for German ANSI `.txt` /
+/// `.md` / `.csv` files) is decoded cleanly while binary/control streams and
+/// undefined CP1252 byte slots fail loudly.
+fn decode_text_bytes(bytes: &[u8], strict_utf8: bool) -> Result<String, ExtractError> {
+    if let Some(&b) = bytes
+        .iter()
+        .find(|&&b| b < 0x09 || (0x0E..=0x1F).contains(&b))
+    {
+        return Err(ExtractError::ExtractionFailed(format!(
+            "text byte stream contains control byte 0x{b:02x}; binary content cannot be extracted as text"
+        )));
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s.strip_prefix('\u{FEFF}').unwrap_or(s).to_owned()),
+        Err(e) if strict_utf8 => Err(ExtractError::ExtractionFailed(format!(
+            "not valid UTF-8: {e}"
+        ))),
+        Err(_) => decode_windows_1252(bytes),
+    }
+}
+
+const CP1252_80_9F: [Option<char>; 32] = [
+    Some('\u{20AC}'), // 0x80 €
+    None,             // 0x81
+    Some('\u{201A}'), // 0x82 ‚
+    Some('\u{0192}'), // 0x83 ƒ
+    Some('\u{201E}'), // 0x84 „
+    Some('\u{2026}'), // 0x85 …
+    Some('\u{2020}'), // 0x86 †
+    Some('\u{2021}'), // 0x87 ‡
+    Some('\u{02C6}'), // 0x88 ˆ
+    Some('\u{2030}'), // 0x89 ‰
+    Some('\u{0160}'), // 0x8A Š
+    Some('\u{2039}'), // 0x8B ‹
+    Some('\u{0152}'), // 0x8C Œ
+    None,             // 0x8D
+    Some('\u{017D}'), // 0x8E Ž
+    None,             // 0x8F
+    None,             // 0x90
+    Some('\u{2018}'), // 0x91 ‘
+    Some('\u{2019}'), // 0x92 ’
+    Some('\u{201C}'), // 0x93 “
+    Some('\u{201D}'), // 0x94 ”
+    Some('\u{2022}'), // 0x95 •
+    Some('\u{2013}'), // 0x96 –
+    Some('\u{2014}'), // 0x97 —
+    Some('\u{02DC}'), // 0x98 ˜
+    Some('\u{2122}'), // 0x99 ™
+    Some('\u{0161}'), // 0x9A š
+    Some('\u{203A}'), // 0x9B ›
+    Some('\u{0153}'), // 0x9C œ
+    None,             // 0x9D
+    Some('\u{017E}'), // 0x9E ž
+    Some('\u{0178}'), // 0x9F Ÿ
+];
+
+fn decode_windows_1252(bytes: &[u8]) -> Result<String, ExtractError> {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b < 0x09 || (0x0E..=0x1F).contains(&b) {
+            return Err(ExtractError::ExtractionFailed(format!(
+                "not valid UTF-8 or Windows-1252 text (control byte 0x{b:02x})"
+            )));
+        }
+        let ch = if (0x80..=0x9F).contains(&b) {
+            CP1252_80_9F[usize::from(b - 0x80)].ok_or_else(|| {
+                ExtractError::ExtractionFailed(format!(
+                    "not valid UTF-8 or Windows-1252 text (undefined byte 0x{b:02x})"
+                ))
+            })?
+        } else {
+            char::from(b)
+        };
+        out.push(ch);
+    }
+    Ok(out)
+}
+
 #[async_trait]
 impl Extractor for PlainTextExtractor {
     fn name(&self) -> &str {
@@ -313,14 +395,8 @@ impl Extractor for PlainTextExtractor {
         mime: &str,
         cfg: &ExtractConfig,
     ) -> Result<ExtractionResult, ExtractError> {
-        if matches!(mime, "text/xml" | "application/xml") && bytes.contains(&0) {
-            return Err(ExtractError::ExtractionFailed(
-                "XML byte stream contains NUL; only UTF-8 XML text can be extracted".to_owned(),
-            ));
-        }
-        let content = std::str::from_utf8(bytes)
-            .map_err(|e| ExtractError::ExtractionFailed(format!("not valid UTF-8: {e}")))?
-            .to_owned();
+        let strict_utf8 = matches!(mime, "application/json" | "text/xml" | "application/xml");
+        let content = decode_text_bytes(bytes, strict_utf8)?;
         if mime == "application/json" {
             serde_json::from_str::<serde_json::Value>(&content)
                 .map_err(|e| ExtractError::ExtractionFailed(format!("invalid JSON: {e}")))?;
@@ -1200,6 +1276,46 @@ mod tests {
             matches!(err, ExtractError::ExtractionFailed(_)),
             "got {err:?}"
         );
+        for bad in [&[0x81u8, 0x90][..], &[0x8d, 0x8f], &[0x01, 0x02]] {
+            let err = ex
+                .extract(bad, "text/plain", &ExtractConfig::default())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ExtractError::ExtractionFailed(_)),
+                "expected failure for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_text_strips_utf8_bom_and_decodes_windows_1252_umlauts() {
+        let ex = PlainTextExtractor;
+        let bom_doc = "\u{FEFF}# Prüfbericht Übermaß\nWerk Schwärzweg".as_bytes();
+        let extracted_bom = ex
+            .extract(bom_doc, "text/markdown", &ExtractConfig::default())
+            .await
+            .unwrap();
+        assert!(extracted_bom.content.starts_with("# Prüfbericht Übermaß"));
+        assert!(!extracted_bom.content.starts_with('\u{FEFF}'));
+
+        let cp1252_bytes = b"Pr\xfcfbericht \xdcberma\xdf: 12,50 \x80";
+        let extracted_cp1252 = ex
+            .extract(cp1252_bytes, "text/plain", &ExtractConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(extracted_cp1252.content, "Prüfbericht Übermaß: 12,50 €");
+
+        // Structured formats stay strictly UTF-8.
+        let strict_err = ex
+            .extract(
+                b"{\"t\":\"\xfc\"}",
+                "application/json",
+                &ExtractConfig::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(strict_err, ExtractError::ExtractionFailed(_)));
     }
 
     #[tokio::test]

@@ -32,7 +32,10 @@ export function registerHelperCredential(
     }),
   );
   return createHelperCredentialBroker({
-    authRequired: async () => readConfig().auth.issuer.trim() !== '' || (await hasBearer()),
+    authRequired: async () =>
+      readConfig().auth.issuer.trim() !== '' ||
+      readConfig().auth.localTokenFile.trim() !== '' ||
+      (await hasBearer()),
     mint,
     // `inspect().globalValue`: only the user's own setting counts; a workspace file cannot add an extension.
     allowlist: () =>

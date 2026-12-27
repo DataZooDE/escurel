@@ -544,6 +544,14 @@ pub struct Skill {
     /// runner honours it within its allow-list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
+    /// `model:` — the model id the skill asks to run on (advisory; the runner
+    /// honours it within `ESCUREL_RUNNER_MODEL_ALLOW`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// `thinking:` — canonical thinking level (`low` | `medium` | `high` | `max`)
+    /// the skill asks to run with. Absent when undeclared or unrecognised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<crate::runtime::ThinkingLevel>,
     /// `schedule:` — when the runner fires this skill on its own (#819): a
     /// 5- or 6-field cron expression, optionally `CRON_TZ=<zone> `-prefixed
     /// (UTC otherwise), as written. Absent = event-driven only.

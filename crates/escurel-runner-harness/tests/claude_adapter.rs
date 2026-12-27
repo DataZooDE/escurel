@@ -186,6 +186,38 @@ async fn claude_adapter_builds_invocation_and_parses_real_stub_output() {
     );
 }
 
+#[tokio::test]
+async fn claude_adapter_surfaces_stdout_error_when_stderr_is_empty() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stub = dir.path().join("claude-auth-fail.sh");
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+IFS= read -r _ || true
+printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"result":"Not logged in · Please run /login"}'
+exit 1
+"#;
+    std::fs::write(&stub, script).expect("write stub");
+    let mut perms = std::fs::metadata(&stub).expect("stat stub").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&stub, perms).expect("chmod stub");
+
+    let task = TaskContext::for_test(
+        "SKILLBODY".to_owned(),
+        "INPUT".to_owned(),
+        MCP_ENDPOINT.to_owned(),
+        vec!["list_inbox".to_owned()],
+        SecretString::from(TOKEN.to_owned()),
+    );
+    let harness = ClaudeHarness::new(stub.to_string_lossy().into_owned())
+        .with_timeout(Duration::from_secs(10));
+    let err = harness.run(&task).await.expect_err("stub exits 1");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Not logged in"),
+        "expected stdout error message in NonZeroExit, got: {msg}"
+    );
+}
+
 /// #820: a message injected into a live claude run is written into the
 /// session as one more stream-json user turn, stdin stays open until that
 /// turn's `result` too, and the outcome is the last turn's.

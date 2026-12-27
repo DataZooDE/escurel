@@ -86,31 +86,259 @@ fn auth_failure(message: impl Into<String>) -> axum::response::Response {
         .into_response()
 }
 
-/// Run the auth gate when a verifier is configured.
+/// Explicit, non-optional identity of an authenticated caller.
 ///
-/// `Ok(None)` means no verifier is wired — dev / on-host mode, where the
-/// gateway is open. `Err` is a ready-to-return error response.
-///
-/// `/mcp` and `/ingest` each open with this exact block. They diverge
-/// immediately afterwards (JSON-RPC error envelopes vs plain HTTP JSON, and
-/// different quota dimensions), which is why only the block itself is shared
-/// — folding the divergent halves together would mean inventing a common
-/// error shape neither route wants. R5 of
-/// `docs/notes/complexity-reduction-plan.md`.
-pub(crate) async fn authenticate(
-    state: &crate::server::AppState,
-    headers: &HeaderMap,
-) -> Result<Option<AuthContext>, axum::response::Response> {
-    match state.verifier.as_ref() {
-        Some(verifier) => {
-            let served = state.served_tenant.as_deref();
-            enforce_auth(verifier, headers, served).await.map(Some)
+/// Replaces `Option<AuthContext>` so missing or companion authentication can
+/// NEVER silently map to `is_admin = true` or `operator = true`.
+#[derive(Debug, Clone)]
+pub(crate) enum Principal {
+    /// Local host owner authenticated via the `0600` local bearer token file, or
+    /// open dev mode when no verifier, local token, or companion store is configured.
+    LocalOwner { authenticated: bool },
+    /// Paired companion device authenticated via a scoped, expiring companion token.
+    /// Never admin, never operator, always scoped to one explicit workspace.
+    CompanionDevice {
+        device_id: String,
+        #[allow(dead_code)]
+        label: String,
+        workspace: String,
+        #[allow(dead_code)]
+        role: escurel_local::CompanionRole,
+        expires_at_unix: u64,
+    },
+    /// Caller authenticated via OIDC / local JWT verifier.
+    GatewayUser(Box<AuthContext>),
+    /// Explicitly unauthenticated caller (never admin, never operator).
+    #[allow(dead_code)]
+    Anonymous,
+}
+
+impl Principal {
+    /// Only `LocalOwner` or a `GatewayUser` with `Role::Admin` holds admin privilege.
+    #[must_use]
+    pub(crate) fn is_admin(&self) -> bool {
+        match self {
+            Self::LocalOwner { .. } => true,
+            Self::GatewayUser(ctx) => matches!(ctx.role, escurel_auth::Role::Admin),
+            Self::CompanionDevice { .. } | Self::Anonymous => false,
         }
-        None => Ok(None),
+    }
+
+    /// Only `LocalOwner` or a `GatewayUser` with `operator == true` holds operator privilege.
+    #[must_use]
+    pub(crate) fn is_operator(&self) -> bool {
+        match self {
+            Self::LocalOwner { .. } => true,
+            Self::GatewayUser(ctx) => ctx.operator,
+            Self::CompanionDevice { .. } | Self::Anonymous => false,
+        }
+    }
+
+    /// Whether this principal is blocked while the tenant is suspended.
+    #[must_use]
+    pub(crate) fn is_suspended_blocked(&self) -> bool {
+        match self {
+            Self::GatewayUser(ctx) => matches!(ctx.role, escurel_auth::Role::Agent),
+            Self::CompanionDevice { .. } | Self::Anonymous => true,
+            Self::LocalOwner { .. } => false,
+        }
+    }
+
+    /// Borrow the underlying OIDC [`AuthContext`] when this is a [`Self::GatewayUser`].
+    #[must_use]
+    pub(crate) fn auth_context(&self) -> Option<&AuthContext> {
+        match self {
+            Self::GatewayUser(ctx) => Some(ctx),
+            Self::LocalOwner { .. } | Self::CompanionDevice { .. } | Self::Anonymous => None,
+        }
+    }
+
+    /// Effective RBAC role for tool listing and dispatch.
+    /// `CompanionDevice` and `Anonymous` always map to `Role::Agent` (non-admin).
+    #[must_use]
+    pub(crate) fn role(&self) -> Option<escurel_auth::Role> {
+        match self {
+            Self::LocalOwner { .. } => Some(escurel_auth::Role::Admin),
+            Self::GatewayUser(ctx) => Some(ctx.role),
+            Self::CompanionDevice { .. } | Self::Anonymous => Some(escurel_auth::Role::Agent),
+        }
+    }
+
+    /// Audit/ACL subject identifier.
+    /// Open unauthenticated dev mode retains `"anonymous"` for existing structured log contracts.
+    #[must_use]
+    pub(crate) fn subject(&self) -> String {
+        match self {
+            Self::LocalOwner {
+                authenticated: true,
+            } => "owner".to_owned(),
+            Self::LocalOwner {
+                authenticated: false,
+            }
+            | Self::Anonymous => "anonymous".to_owned(),
+            Self::CompanionDevice { device_id, .. } => format!("companion:{device_id}"),
+            Self::GatewayUser(ctx) => ctx.subject.clone(),
+        }
+    }
+
+    /// Tenant / workspace identifier associated with this principal.
+    #[must_use]
+    pub(crate) fn tenant_id(&self) -> &str {
+        match self {
+            Self::CompanionDevice { workspace, .. } => workspace.as_str(),
+            Self::GatewayUser(ctx) => ctx.tenant_id.as_str(),
+            Self::LocalOwner { .. } | Self::Anonymous => "default",
+        }
+    }
+
+    /// `true` strictly for unauthenticated open dev mode (never for companion devices).
+    #[must_use]
+    pub(crate) fn is_unauthenticated_dev(&self) -> bool {
+        matches!(
+            self,
+            Self::LocalOwner {
+                authenticated: false
+            }
+        )
+    }
+
+    /// `true` for the single local host owner (authenticated via the `0600` local
+    /// token OR open dev mode), so single-owner SoD exemptions apply while
+    /// `CompanionDevice`, `GatewayUser`, and `Anonymous` remain subject to SoD.
+    #[must_use]
+    pub(crate) fn is_single_owner(&self) -> bool {
+        matches!(self, Self::LocalOwner { .. })
+    }
+
+    /// `true` when this principal is a paired companion device.
+    #[must_use]
+    pub(crate) fn is_companion(&self) -> bool {
+        matches!(self, Self::CompanionDevice { .. })
+    }
+
+    /// Return `(device_id, expires_at_unix)` when this principal is a companion device.
+    #[must_use]
+    pub(crate) fn companion_info(&self) -> Option<(&str, u64)> {
+        match self {
+            Self::CompanionDevice {
+                device_id,
+                expires_at_unix,
+                ..
+            } => Some((device_id.as_str(), *expires_at_unix)),
+            _ => None,
+        }
+    }
+
+    /// Effective event ACL mode for this principal: always `Enforce` for
+    /// companion devices regardless of the global rollout setting.
+    #[must_use]
+    pub(crate) fn effective_event_acl(
+        &self,
+        configured: crate::server::EventAclMode,
+    ) -> crate::server::EventAclMode {
+        if self.is_companion() {
+            crate::server::EventAclMode::Enforce
+        } else {
+            configured
+        }
+    }
+
+    /// Require admin privilege on local-only HTTP admin endpoints (`/shutdown`, `/sync/trigger`).
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn require_local_admin_http(
+        &self,
+        action: &str,
+    ) -> Result<(), axum::response::Response> {
+        if self.is_admin() {
+            Ok(())
+        } else {
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "admin_required",
+                    "message": format!("admin role required for {action}"),
+                })),
+            )
+                .into_response())
+        }
     }
 }
 
-/// RBAC group names from a verified token, with the configured admin role
+/// Run the auth gate and return an explicit non-optional [`Principal`].
+///
+/// `/mcp`, `/ingest`, `/blob`, `/ws`, and local admin endpoints share this gate
+/// so HTTP, SSE, and WebSocket auth cannot drift apart.
+pub(crate) async fn authenticate(
+    state: &crate::server::AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, axum::response::Response> {
+    match state.verifier.as_ref() {
+        Some(verifier) => {
+            let served = state.served_tenant.as_deref();
+            enforce_auth(verifier, headers, served)
+                .await
+                .map(|ctx| Principal::GatewayUser(Box::new(ctx)))
+        }
+        None => {
+            if state.local_token.is_none() && state.companion_tokens.is_none() {
+                return Ok(Principal::LocalOwner {
+                    authenticated: false,
+                });
+            }
+            let Some(token) = bearer_token(headers) else {
+                return Err(auth_failure("missing Authorization: Bearer header"));
+            };
+            if state
+                .local_token
+                .as_ref()
+                .is_some_and(|local_token| local_token.verify(&token))
+            {
+                return Ok(Principal::LocalOwner {
+                    authenticated: true,
+                });
+            }
+            if let Some(companion_tokens) = state.companion_tokens.as_ref() {
+                match companion_tokens.verify_status(&token) {
+                    escurel_local::TokenCheck::Valid(record) => {
+                        let Some(served) = state.served_tenant.as_deref() else {
+                            return Err((
+                                StatusCode::FORBIDDEN,
+                                Json(json!({
+                                    "error": "forbidden",
+                                    "message": "companion token requires an explicitly configured workspace scope",
+                                })),
+                            )
+                                .into_response());
+                        };
+                        if !record.allows_workspace(served) {
+                            return Err(forbidden_tenant(&record.workspace, served));
+                        }
+                        return Ok(Principal::CompanionDevice {
+                            device_id: record.id,
+                            label: record.label,
+                            workspace: record.workspace,
+                            role: record.role,
+                            expires_at_unix: record.expires_at_unix,
+                        });
+                    }
+                    escurel_local::TokenCheck::Expired => {
+                        return Err(auth_failure("companion token expired"));
+                    }
+                    escurel_local::TokenCheck::Invalid => {}
+                }
+            }
+            if let Some(local_verifier) = state.local_verifier.as_ref() {
+                let served = state.served_tenant.as_deref();
+                return enforce_auth(local_verifier, headers, served)
+                    .await
+                    .map(|ctx| Principal::GatewayUser(Box::new(ctx)));
+            }
+            Err(auth_failure("invalid local bearer token"))
+        }
+    }
+}
+
+/// RBAC group names from a verified principal, with the configured admin role
 /// value removed.
 ///
 /// The stripping is a security boundary, not tidying: `admin_role_value`
@@ -120,14 +348,8 @@ pub(crate) async fn authenticate(
 /// verified [`Role`](escurel_auth::Role) — never from a group name.
 /// `escurel-index` strips reserved names (public/owner/admin) again as
 /// defence in depth.
-///
-/// `/mcp` and `/ingest` computed this identically, the second with a comment
-/// reading "mirroring `mcp_inner`". A security check maintained by mirroring
-/// is one edit away from being two different checks.
-pub(crate) fn rbac_groups(
-    state: &crate::server::AppState,
-    auth_ctx: Option<&AuthContext>,
-) -> Vec<String> {
+pub(crate) fn rbac_groups(state: &crate::server::AppState, principal: &Principal) -> Vec<String> {
+    let auth_ctx = principal.auth_context();
     let cfg = state.verifier.as_ref().map(|v| v.config());
     let groups = strip_admin_value(
         auth_ctx.map(|c| c.groups.as_slice()).unwrap_or(&[]),
@@ -210,5 +432,144 @@ mod tests {
     #[test]
     fn an_absent_auth_context_yields_no_groups() {
         assert!(strip_admin_value(&[], Some("escurel:admin")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn companion_token_authenticates_respects_workspace_and_revokes_live() {
+        use std::sync::Arc;
+
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use escurel_local::{
+            CompanionTokenStore, CompanionTokenVerifier, LocalBearerToken, create_dir_0700,
+            default_companion_tokens_path,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        create_dir_0700(&data_dir).unwrap();
+        let local_tok =
+            Arc::new(LocalBearerToken::load_or_generate(None, &data_dir.join("token")).unwrap());
+        let companion_path = default_companion_tokens_path(&data_dir);
+        let store = CompanionTokenStore::new(&companion_path);
+        let verifier = Arc::new(CompanionTokenVerifier::new(&companion_path));
+
+        let cfg = crate::local_mode::test_server_config("personal");
+        let mut state = crate::server::build_app_state(&cfg, Arc::new(escurel_obs::Metrics::new()))
+            .await
+            .unwrap();
+        state.local_token = Some(local_tok);
+        state.companion_tokens = Some(verifier);
+
+        // Issue a workspace-scoped companion token and verify it maps to non-admin CompanionDevice.
+        let (rec, plain) = store.issue("iPhone", "personal").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {plain}")).unwrap(),
+        );
+        let principal = super::authenticate(&state, &headers).await.unwrap();
+        assert!(matches!(
+            principal,
+            super::Principal::CompanionDevice { ref device_id, ref workspace, .. }
+            if device_id == &rec.id && workspace == "personal"
+        ));
+        assert!(!principal.is_admin());
+        assert!(!principal.is_operator());
+        assert!(
+            principal
+                .require_local_admin_http("POST /shutdown")
+                .is_err()
+        );
+
+        // Local owner bearer maps to authenticated LocalOwner (is_admin = true).
+        let local_plain = state.local_token.as_ref().unwrap().expose().to_owned();
+        let mut owner_headers = HeaderMap::new();
+        owner_headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {local_plain}")).unwrap(),
+        );
+        let owner = super::authenticate(&state, &owner_headers).await.unwrap();
+        assert!(matches!(
+            owner,
+            super::Principal::LocalOwner {
+                authenticated: true
+            }
+        ));
+        assert!(owner.is_admin());
+        assert!(owner.is_operator());
+
+        // Same token rejected with 403 on a different workspace.
+        let mut other_ws_state = state.clone();
+        other_ws_state.served_tenant = Some("work".to_owned());
+        let err = super::authenticate(&other_ws_state, &headers)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        // Companion token rejected with 403 when served_tenant is unset.
+        let mut unset_ws_state = state.clone();
+        unset_ws_state.served_tenant = None;
+        let err = super::authenticate(&unset_ws_state, &headers)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        // Companion token must NEVER allow wildcard workspace grants.
+        assert!(store.issue("iPad", "*").is_err());
+        assert!(store.issue("iPad", "").is_err());
+
+        // Tampered on-disk wildcard token must still be rejected with 403.
+        let tampered_plain = "b".repeat(64);
+        let tampered_json = serde_json::json!({
+            "version": 1,
+            "tokens": [{
+                "id": "tampered1",
+                "label": "Tampered",
+                "token_sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(tampered_plain.as_bytes())),
+                "workspace": "*",
+                "created_at_rfc3339": "2026-01-01T00:00:00Z",
+                "expires_at_unix": 4_102_444_800u64,
+                "role": "device"
+            }]
+        });
+        let tampered_path = companion_path.clone();
+        escurel_local::write_secret_0600(
+            &tampered_path,
+            &serde_json::to_string_pretty(&tampered_json).unwrap(),
+        )
+        .unwrap();
+        let mut tampered_headers = HeaderMap::new();
+        tampered_headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {tampered_plain}")).unwrap(),
+        );
+        let err = super::authenticate(&state, &tampered_headers)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        // Restore store with rec & test expired token returns 401.
+        let (_exp_rec, exp_plain) = store
+            .issue_with_ttl_at("Expired", "personal", 10, 1_000)
+            .unwrap();
+        let mut exp_headers = HeaderMap::new();
+        exp_headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {exp_plain}")).unwrap(),
+        );
+        let err = super::authenticate(&state, &exp_headers).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+
+        // Re-issue live token and revoke without recreating AppState -> immediate 401.
+        let (rec2, plain2) = store.issue("iPhone", "personal").unwrap();
+        let mut headers2 = HeaderMap::new();
+        headers2.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {plain2}")).unwrap(),
+        );
+        assert!(super::authenticate(&state, &headers2).await.is_ok());
+        assert!(store.revoke(&rec2.id).unwrap());
+        let err = super::authenticate(&state, &headers2).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
     }
 }

@@ -28,9 +28,11 @@ mod cascade_produced;
 mod cascade_trace;
 mod chat_turn;
 mod claude_live;
+mod cli_args;
 mod codex_live;
 mod concurrent_admission;
 mod confirm_unflagged;
+mod control_endpoints;
 mod delegate_a2a;
 mod dispatch_policy;
 mod distributed_runtimes;
@@ -82,6 +84,7 @@ mod token_file_rotation;
 mod trigger;
 mod usage_on_run_finished;
 mod workflow_end_to_end;
+mod ws_push_wake;
 
 /// A successful local Gemini turn has provider usage, as the real adapter requires.
 fn gemini_response(parts: serde_json::Value) -> axum::Json<serde_json::Value> {

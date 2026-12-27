@@ -4,7 +4,7 @@ import { newNonce } from '../editors/nonce';
 /**
  * The shell every Escurel webview loads: one bundle from `dist/webview/`, a nonce-gated
  * script and nothing else the CSP allows — no network, no inline script, styles only from
- * the webview's own origin. The webview never gets a token or a URL to fetch; it talks to
+ * the webview's own origin or the one nonced block here. The webview never gets a token or a URL to fetch; it talks to
  * the host over typed postMessage (SPEC §5).
  */
 export function webviewHtml(
@@ -20,8 +20,8 @@ export function webviewHtml(
   );
   const nonce = newNonce();
   return `<!doctype html><html${shell.htmlAttrs ?? ''}><head><meta charset="utf-8" />${shell.titleTag ?? ''}
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; ${shell.fontSrc ?? ''}script-src 'nonce-${nonce}';" />
-<style>${shell.fontCss ?? ''}${extraHead}html,body{margin:0;height:100%}</style></head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; ${shell.fontSrc ?? ''}script-src 'nonce-${nonce}';" />
+<style nonce="${nonce}">${shell.fontCss ?? ''}${extraHead}html,body{margin:0;height:100%}</style></head>
 <body><${tag}></${tag}><script type="module" nonce="${nonce}" src="${script}"></script></body></html>`;
 }
 

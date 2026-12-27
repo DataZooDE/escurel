@@ -9,16 +9,17 @@
 //! it, never its content.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
 
+use crate::remote::device_oauth::{DeviceOAuthTokenProvider, TokenCache, read_secret_file_checked};
 use crate::{SecretString, StoreError};
 
 /// The app registration the client signs in as.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GraphCredentials {
     /// Directory (tenant) id. Also the middle part of every editor identity
     /// (`<namespace>:<tenant id>:<object id>`).
@@ -78,19 +79,22 @@ struct TokenReply {
     error: Option<String>,
 }
 
-struct Cached {
-    token: SecretString,
-    refresh_at: Instant,
-}
-
-/// The access token for the configured scope, cached until shortly before it
-/// expires. One refresh at a time; concurrent callers wait for it.
-pub(super) struct TokenSource {
+pub(super) struct ClientCredentialsSource {
     http: reqwest::Client,
     token_url: String,
     scope: String,
     creds: GraphCredentials,
-    cached: Mutex<Option<Cached>>,
+    cached: TokenCache,
+}
+
+/// The access token for the configured scope, cached until shortly before it
+/// expires. One refresh at a time; concurrent callers wait for it.
+pub(super) enum TokenSource {
+    ClientCredentials(Box<ClientCredentialsSource>),
+    DeviceOAuth {
+        provider: Arc<DeviceOAuthTokenProvider>,
+        tenant_id: String,
+    },
 }
 
 impl TokenSource {
@@ -100,39 +104,60 @@ impl TokenSource {
         scope: String,
         creds: GraphCredentials,
     ) -> Self {
-        Self {
+        Self::ClientCredentials(Box::new(ClientCredentialsSource {
             http,
             token_url,
             scope,
             creds,
-            cached: Mutex::new(None),
+            cached: TokenCache::default(),
+        }))
+    }
+
+    pub(super) fn from_device_oauth(
+        provider: Arc<DeviceOAuthTokenProvider>,
+        tenant_id: String,
+    ) -> Self {
+        Self::DeviceOAuth {
+            provider,
+            tenant_id,
         }
     }
 
-    pub(super) fn credentials(&self) -> &GraphCredentials {
-        &self.creds
+    pub(super) fn tenant_id(&self) -> &str {
+        match self {
+            Self::ClientCredentials(s) => s.creds.tenant_id.trim(),
+            Self::DeviceOAuth { tenant_id, .. } => tenant_id.trim(),
+        }
     }
 
     /// A valid access token, refreshed when needed.
     pub(super) async fn token(&self) -> crate::Result<SecretString> {
-        let mut slot = self.cached.lock().await;
-        if let Some(c) = slot.as_ref()
-            && Instant::now() < c.refresh_at
-        {
-            return Ok(c.token.clone());
+        match self {
+            Self::ClientCredentials(s) => s.token().await,
+            Self::DeviceOAuth { provider, .. } => provider.access_token().await,
         }
-        let (token, lifetime) = self.fetch().await?;
-        let refresh_in = lifetime.checked_sub(REFRESH_MARGIN).unwrap_or(lifetime / 2);
-        *slot = Some(Cached {
-            token: token.clone(),
-            refresh_at: Instant::now() + refresh_in,
-        });
-        Ok(token)
     }
 
     /// Drop the cached token (the API answered 401 with it).
     pub(super) async fn invalidate(&self) {
-        *self.cached.lock().await = None;
+        match self {
+            Self::ClientCredentials(s) => s.invalidate().await,
+            Self::DeviceOAuth { provider, .. } => provider.invalidate().await,
+        }
+    }
+}
+
+impl ClientCredentialsSource {
+    /// A valid access token, refreshed when needed.
+    async fn token(&self) -> crate::Result<SecretString> {
+        self.cached
+            .get_or_fetch(REFRESH_MARGIN, || self.fetch())
+            .await
+    }
+
+    /// Drop the cached token (the API answered 401 with it).
+    async fn invalidate(&self) {
+        self.cached.invalidate().await;
     }
 
     async fn fetch(&self) -> crate::Result<(SecretString, Duration)> {
@@ -194,8 +219,13 @@ impl TokenSource {
 
     /// The client secret from its file (mode 600), trimmed.
     async fn secret(&self, file: &std::path::Path) -> crate::Result<SecretString> {
-        crate::remote::check_secret_mode(file)?;
-        let raw = read_file(file, "client secret").await?;
+        let path = file.to_path_buf();
+        let raw =
+            tokio::task::spawn_blocking(move || read_secret_file_checked(&path, "graph sign-in"))
+                .await
+                .map_err(|e| {
+                    StoreError::Io(std::io::Error::other(format!("graph sign-in: {e}")))
+                })??;
         let text = String::from_utf8(raw).map_err(|_| bad_file(file, "is not UTF-8 text"))?;
         let secret = text.trim();
         if secret.is_empty() {
@@ -207,11 +237,20 @@ impl TokenSource {
     /// The signed client assertion, from the key and certificate files.
     async fn assertion(&self) -> crate::Result<SecretString> {
         let cert_raw = read_file(&self.creds.certificate_file, "certificate").await?;
-        crate::remote::check_secret_mode(&self.creds.private_key_file)?;
         let key_raw = if self.creds.private_key_file == self.creds.certificate_file {
-            cert_raw.clone()
+            let path = self.creds.private_key_file.clone();
+            tokio::task::spawn_blocking(move || read_secret_file_checked(&path, "graph sign-in"))
+                .await
+                .map_err(|e| {
+                    StoreError::Io(std::io::Error::other(format!("graph sign-in: {e}")))
+                })??
         } else {
-            read_file(&self.creds.private_key_file, "private key").await?
+            let path = self.creds.private_key_file.clone();
+            tokio::task::spawn_blocking(move || read_secret_file_checked(&path, "graph sign-in"))
+                .await
+                .map_err(|e| {
+                    StoreError::Io(std::io::Error::other(format!("graph sign-in: {e}")))
+                })??
         };
         let cert_der = pem::parse_many(&cert_raw)
             .ok()

@@ -892,6 +892,9 @@ fn roundtrip_events() {
         next_cursor: None,
         has_more: false,
         events: vec![Event::default()],
+        checked_at: None,
+        drafts: None,
+        summary: None,
     });
     rt(AssignEventResponse {
         event_id: "e".into(),

@@ -1,5 +1,7 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import * as vscode from 'vscode';
 import { EscurelClient, EscurelError } from '../../src/client';
+import { EscurelFileSystem, uriForPage } from '../../src/fs/provider';
 import { pageIdFromPath, pathForPage, readPageMarkdown } from '../../src/fs/read';
 import { writeSkill } from '../../src/fs/write';
 import { fixture, startMockGateway, type MockGateway } from './mockGateway';
@@ -136,5 +138,102 @@ describe('readPageMarkdown on a row instance', () => {
     );
     expect(r?.text).toBe(stored);
     expect(r?.sha256).toBe('abc');
+  });
+});
+
+describe('EscurelFileSystem CAS & workspace-switch isolation', () => {
+  it('clears baseSha/degraded on workspace switch and refuses blind overwrite of unread Workspace B page', async () => {
+    let epoch = 1;
+    let activeWs = 'ws-a';
+    const onDidChange = new vscode.EventEmitter<void>();
+    const updateCalls: Array<{ ws: string; base_sha256?: string }> = [];
+
+    const clientStub = () =>
+      ({
+        expand: async () => ({
+          page: {
+            page_id: 'markdown/skills/customer.md',
+            skill: 'customer',
+            page_kind: 'skill',
+          },
+          frontmatter: { id: 'customer' },
+          body: '# customer',
+          content:
+            activeWs === 'ws-a'
+              ? '---\nkind: skill\nid: customer\n---\n# A\n'
+              : '---\nkind: skill\nid: customer\n---\n# B\n',
+          content_sha256: activeWs === 'ws-a' ? 'sha-ws-a' : 'sha-ws-b',
+        }),
+        updatePage: async (args: { base_sha256?: string }) => {
+          updateCalls.push({ ws: activeWs, base_sha256: args.base_sha256 });
+          return { page_id: 'markdown/skills/customer.md', new_version: 'v2' };
+        },
+      }) as unknown as EscurelClient;
+
+    const fs = new EscurelFileSystem(clientStub, undefined, undefined, {
+      epoch: () => epoch,
+      onDidChange: onDidChange.event,
+    });
+    const uri = uriForPage('markdown/skills/customer.md');
+
+    // Read in Workspace A -> captures sha-ws-a
+    const bytesA = await fs.readFile(uri);
+    expect(Buffer.from(bytesA).toString('utf8')).toContain('# A');
+
+    // Switch to Workspace B -> clears baseSha/degraded
+    activeWs = 'ws-b';
+    epoch = 2;
+    onDidChange.fire();
+
+    // Saving the stale Workspace A tab without re-reading in Workspace B must be refused!
+    await expect(
+      fs.writeFile(uri, Buffer.from('---\nkind: skill\nid: customer\n---\n# Edited A\n')),
+    ).rejects.toThrow(/reload|workspace|read/i);
+    expect(updateCalls).toEqual([]);
+
+    // Re-reading in Workspace B establishes sha-ws-b, allowing CAS-guarded save.
+    const bytesB = await fs.readFile(uri);
+    expect(Buffer.from(bytesB).toString('utf8')).toContain('# B');
+    await fs.writeFile(uri, Buffer.from('---\nkind: skill\nid: customer\n---\n# Edited B\n'));
+    expect(updateCalls).toEqual([{ ws: 'ws-b', base_sha256: 'sha-ws-b' }]);
+  });
+
+  it('retains previous baseSha when post-save refresh fails so CAS is never silently disabled', async () => {
+    let failSecondExpand = false;
+    const sentBaseShas: Array<string | undefined> = [];
+    const clientStub = {
+      expand: vi.fn(async () => {
+        if (failSecondExpand) {
+          throw new Error('transient network drop');
+        }
+        return {
+          page: {
+            page_id: 'markdown/skills/customer.md',
+            skill: 'customer',
+            page_kind: 'skill',
+          },
+          frontmatter: { id: 'customer' },
+          body: '# customer',
+          content: '---\nkind: skill\nid: customer\n---\n# customer\n',
+          content_sha256: 'sha-initial-111',
+        };
+      }),
+      updatePage: vi.fn(async (args: { base_sha256?: string }) => {
+        sentBaseShas.push(args.base_sha256);
+        return { page_id: 'markdown/skills/customer.md', new_version: 'v2' };
+      }),
+    } as unknown as EscurelClient;
+
+    const fs = new EscurelFileSystem(() => clientStub);
+    const uri = uriForPage('markdown/skills/customer.md');
+    await fs.readFile(uri);
+
+    // Next save triggers post-save re-read, which fails.
+    failSecondExpand = true;
+    await fs.writeFile(uri, Buffer.from('updated 1'));
+
+    // Next save MUST still pass a base_sha256 (retained sha-initial-111), NEVER undefined!
+    await fs.writeFile(uri, Buffer.from('updated 2'));
+    expect(sentBaseShas).toEqual(['sha-initial-111', 'sha-initial-111']);
   });
 });

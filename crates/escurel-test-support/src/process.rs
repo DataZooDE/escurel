@@ -145,6 +145,8 @@ pub struct ConfigOverrides {
     pub demo_dir: Option<std::path::PathBuf>,
     /// Request-body limit of `POST /mcp` in bytes; `None` keeps the 16 MiB default.
     pub mcp_max_body_bytes: Option<usize>,
+    /// Default MCP tool profile (`ESCUREL_MCP_TOOL_PROFILE`); `None` keeps `Full`.
+    pub mcp_tool_profile: Option<escurel_server::ToolProfile>,
     /// Request-body limit of `POST /ingest/upload` in bytes; `None` keeps the 16 MiB default.
     pub ingest_max_body_bytes: Option<usize>,
     /// Outbound capture webhook URL. `Some` exercises the
@@ -221,6 +223,8 @@ pub struct ConfigOverrides {
     /// since `state.lake` is a separate field the ingest/write-tool
     /// handlers read directly, not derived from the indexer.
     pub lake: Option<escurel_index::snapshot::LakeConfig>,
+    /// Optional DuckDB VFS / URI artifact-ingestion policy override.
+    pub vfs_ingest: Option<escurel_server::vfs_ingest::VfsIngestConfig>,
     /// Baked DuckDB extensions to `LOAD` on the default indexer connection —
     /// absolute `.duckdb_extension` paths, the harness equivalent of production
     /// `ESCUREL_INDEX_EXTENSIONS`. When non-empty the default connection is
@@ -604,9 +608,11 @@ impl EscurelProcess {
             mcp_max_body_bytes: overrides
                 .mcp_max_body_bytes
                 .unwrap_or(escurel_server::DEFAULT_MAX_BODY_BYTES),
+            mcp_tool_profile: overrides.mcp_tool_profile.unwrap_or_default(),
             ingest_max_body_bytes: overrides
                 .ingest_max_body_bytes
                 .unwrap_or(escurel_server::DEFAULT_MAX_BODY_BYTES),
+            vfs_ingest: overrides.vfs_ingest.clone().unwrap_or_default(),
             webhook_url: overrides.webhook_url.clone(),
             webhook_secret: overrides.webhook_secret.clone(),
             schedule_webhook_secret: overrides.schedule_webhook_secret.clone(),

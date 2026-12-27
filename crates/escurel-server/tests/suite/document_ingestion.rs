@@ -477,6 +477,45 @@ async fn update_page_on_document_instance_rejected() {
 }
 
 #[tokio::test]
+async fn delete_page_on_document_instance_succeeds_and_removes_from_index() {
+    let s = setup().await;
+    let token = s.process.mint_token(TENANT, Role::Admin);
+    let blob = s
+        .store
+        .put_inbox_blob(TENANT, Bytes::from_static(b"deletable memo text"), None)
+        .await
+        .unwrap();
+    let resp = post_ingest(&s.process, &token, blob.as_str(), "text/plain").await;
+    let page_id = resp["page_id"].as_str().unwrap().to_owned();
+
+    let del = call(
+        &s.process,
+        &token,
+        "delete_page",
+        json!({ "page_id": page_id }),
+    )
+    .await;
+    let r = &del["result"]["structuredContent"];
+    assert_eq!(r["ok"], true, "delete_page on document must succeed: {del}");
+
+    let list = call(
+        &s.process,
+        &token,
+        "list_instances",
+        json!({ "skill_id": "memo" }),
+    )
+    .await;
+    let instances = list["result"]["structuredContent"]["instances"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !instances.iter().any(|i| i["page_id"] == page_id),
+        "deleted document must leave list_instances: {list}"
+    );
+    s.process.shutdown().await;
+}
+
+#[tokio::test]
 async fn ingest_is_idempotent_on_content_hash() {
     // Same bytes → same BlobId → same instance id → re-ingest overwrites.
     let s = setup().await;

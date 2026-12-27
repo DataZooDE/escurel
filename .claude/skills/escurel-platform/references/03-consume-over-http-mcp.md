@@ -36,10 +36,21 @@ summary for text-only clients. A refusal answers `isError: true` with `structure
 
 - **Discovery:** `tools/list` is **role-scoped**. Every entry carries a
   `scope: "agent" | "admin"` label; an agent-role token receives only
-  the `scope: "agent"` subset (52 tools — the ones it can actually
+  the `scope: "agent"` subset (53 tools — the ones it can actually
   call), while an admin token sees the whole surface (the total is pinned
   in references/02). Calling an
   admin tool without the role is still refused at dispatch (`-32001`).
+- **Tool profiles (`ESCUREL_MCP_TOOL_PROFILE`, `?profile=`, `X-Escurel-Profile`):**
+  Set `ESCUREL_MCP_TOOL_PROFILE` (`full` \| `agent` \| `knowledge` \| `personal`,
+  default `full`) or pass `POST /mcp?profile=<name>` / `X-Escurel-Profile: <name>`
+  to narrow the advertised and callable tool surface (`personal` = 10 core tools
+  with compact descriptions in < 8 KB; `knowledge` = 15; `agent` = all
+  `scope: "agent"` tools). Per-request overrides may only **narrow**, never
+  widen, the server baseline or caller role; out-of-profile `tools/call`
+  requests fail closed with `-32001` (`profile_restricted`). Note that `?profile=`
+  (and `X-Escurel-Profile`) scopes only the `/mcp` JSON-RPC tool surface, whereas
+  REST endpoints (`/ingest`, `/ingest/upload`, `/blob/{page_id}`, `/openapi.json`)
+  are governed by bearer auth and per-instance ACLs.
 - **Errors:** JSON-RPC error envelope
   (`error: {code, message, data?}`). Branch on `error.data.code`
   (stable strings: `admin_required`, `unknown_session`,

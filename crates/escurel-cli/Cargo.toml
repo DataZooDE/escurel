@@ -15,7 +15,11 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+tar = "0.4"
+walkdir = "2"
 # Single typed gateway abstraction. The CLI is pure presentation on top
 # of it — no hand-rolled transport, just the typed escurel-client.
 escurel-client = { path = "../escurel-client" }
@@ -25,6 +29,8 @@ escurel-tui = { path = "../escurel-tui" }
 # `admin pack verify` is purely local: it re-uses the shared pack
 # signing/verification primitives (escurel_types::pack) — the CLI must
 # NOT depend on escurel-server for this.
+escurel-local = { path = "../escurel-local" }
+escurel-storage = { path = "../escurel-storage", features = ["graph-store", "drive-store"] }
 escurel-types = { path = "../escurel-types", features = ["tarball"] }
 # `admin migrate-kind-files` reuses the engine's own text edits for the type: -> kind: rewrite, so a
 # repository of page files migrates exactly the way a tenant does.
@@ -38,6 +44,11 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 ulid = "1"
 # `run transcript` decodes the JSONL transcript `fetch_blob{run_id}` returns.
 base64 = "0.22"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tempfile = "3"
 # Draining server-streams (rebuild / compact / export) + building the
 # import input stream for the admin streaming commands.
 
@@ -45,10 +56,6 @@ base64 = "0.22"
 assert_cmd = "2"
 # Decode the base64 blob `page blob` returns, in the ingest e2e.
 base64 = "0.22"
-# The layer/shadow e2e seeds base pages through a test-owned Indexer
-# (`seed_from_dir` — the pack-import path); fixtures can't create
-# `layer: base@…` pages because they replay through `update_page`.
-duckdb = { version = "1", default-features = false }
 # Admin e2e spawns a gateway with a real TenantStore + quota wired.
 escurel-admin = { path = "../escurel-admin" }
 escurel-embed = { path = "../escurel-embed" }
@@ -59,8 +66,16 @@ escurel-test-support = { path = "../escurel-test-support" }
 # The parity guard reads the live `tools/list` off the running gateway.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde_json = "1"
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# The layer/shadow e2e seeds base pages through a test-owned Indexer
+# (`seed_from_dir` — the pack-import path); fixtures can't create
+# `layer: base@…` pages because they replay through `update_page`.
+[target.'cfg(not(windows))'.dev-dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true

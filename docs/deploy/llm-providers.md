@@ -93,7 +93,9 @@ long-model slot.
 
 | provider | endpoint default | model default | key | notes |
 |---|---|---|---|---|
-| `gemini` | Generative Language API | `gemini-embedding-001` | `ESCUREL_GEMINI_API_KEY` | no key: zero vectors (semantic search off) |
+| `gemini` | Generative Language API | `gemini-embedding-001` | `ESCUREL_GEMINI_API_KEY` / `GEMINI_API_KEY` | no key: zero vectors (semantic search off) |
+| `openai` | `https://api.openai.com/v1` (override via `ESCUREL_EMBEDDING_OPENAI_BASE_URL`) | `text-embedding-3-small` | `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` (precedence) or `ESCUREL_OPENAI_API_KEY` / `OPENAI_API_KEY` | 16 per request; `dimensions = 768` sent |
+| `openrouter` | `https://openrouter.ai/api/v1` (override via `ESCUREL_EMBEDDING_OPENAI_BASE_URL`) | `openai/text-embedding-3-small` | `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` (precedence) or `ESCUREL_OPENROUTER_API_KEY` / `OPENROUTER_API_KEY` | 16 per request; `dimensions = 768` sent |
 | `alibaba` | `https://dashscope.aliyuncs.com/compatible-mode/v1` (set the workspace URL via `ESCUREL_EMBEDDING_OPENAI_BASE_URL`) | `text-embedding-v4` | `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` | 10 texts per request; `dimensions` sent |
 | `openai-compatible` | none — set `ESCUREL_EMBEDDING_OPENAI_BASE_URL` | none — set `ESCUREL_EMBEDDING_MODEL` | `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` | 16 per request (`ESCUREL_EMBEDDING_OPENAI_BATCH`); `ESCUREL_EMBEDDING_OPENAI_SEND_DIMENSIONS=false` for a model that rejects `dimensions` |
 | `embeddinggemma` | local (candle) | `BAAI/bge-base-en-v1.5` | none | air-gapped; feature build only |

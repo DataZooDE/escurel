@@ -148,6 +148,7 @@ async fn packages_skill_body_as_instructions_with_event_and_instance() {
         skill: contract,
         harness: "echo".into(),
         model: Some("test-model".into()),
+        thinking: None,
         agent: None,
     };
     assert!(

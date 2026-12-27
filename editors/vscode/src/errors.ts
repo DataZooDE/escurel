@@ -9,6 +9,13 @@ export function describeError(e: unknown): string {
   if (e instanceof EscurelError) {
     switch (e.kind) {
       case 'unauthorized':
+        if (
+          typeof e.data === 'object' &&
+          e.data !== null &&
+          (e.data as { code?: unknown }).code === 'local_token_error'
+        ) {
+          return oneLine(e.message);
+        }
         return 'not signed in, or the token expired — run "Escurel: Sign in"';
       case 'transport':
         return `cannot reach the gateway (${oneLine(e.message, 160)})`;

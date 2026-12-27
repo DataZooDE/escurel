@@ -89,11 +89,17 @@ export class InboxTree implements vscode.TreeDataProvider<Node> {
         if (n.pageId) {
           item.resourceUri = uriForPage(n.pageId);
         }
-        item.command = {
-          command: 'escurel.openThread',
-          title: 'Open thread',
-          arguments: [n.event.root_event_id ?? n.event.event_id],
-        };
+        item.command = !n.pageId
+          ? {
+              command: 'escurel.openInbox',
+              title: 'Triage in Inbox',
+              arguments: [n.event.event_id],
+            }
+          : {
+              command: 'escurel.openThread',
+              title: 'Open thread',
+              arguments: [n.event.root_event_id ?? n.event.event_id],
+            };
         return item;
       }
       case 'error': {

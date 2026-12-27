@@ -241,9 +241,16 @@ pub(crate) struct Spawn<'a, 'b> {
     /// still accumulated into [`std::process::Output::stdout`] for the
     /// post-exit parsers.
     pub stdout_lines: Option<tokio::sync::mpsc::UnboundedSender<StdoutLine>>,
+    /// Every stderr line as it arrives (without its newline) and when, for
+    /// preserving diagnostic stderr in the run transcript on BOTH successful
+    /// and failed runs. Still accumulated into [`std::process::Output::stderr`].
+    pub stderr_lines: Option<tokio::sync::mpsc::UnboundedSender<StdoutLine>>,
     /// Keep stdin open after `stdin` for further user turns. `None` keeps
     /// the write-then-close default above.
     pub turns: Option<Turns<'a, 'b>>,
+    /// The run's bearer: taken out of the stderr an error carries, which goes
+    /// to the log and into the run's `run-finished` event.
+    pub secret: &'a str,
     pub timeout: std::time::Duration,
     /// The run's cancel handle (workbench backend P2-3a). On cancel the
     /// child gets SIGTERM, [`escurel_runner_core::Cancel::grace`], then
@@ -274,26 +281,62 @@ impl LineLog {
         self.tx.clone()
     }
 
-    /// Normalise every line read so far with the adapter's `entries` and
-    /// record them on the task's transcript. An entry without its own
-    /// time is stamped with when its line was read.
-    pub(crate) fn transcribe(
+    /// Drain every line read so far, record them on the task's transcript (if
+    /// enabled), and return the parsed entries so callers can surface stdout
+    /// diagnostics when a harness exits non-zero with empty stderr.
+    pub(crate) fn transcribe_and_collect(
         mut self,
         task: &TaskContext,
-        entries: fn(&str) -> Vec<escurel_runner_core::TranscriptEntry>,
-    ) {
-        if task.transcript.is_none() {
-            return;
-        }
+        mut entries: impl FnMut(&str) -> Vec<escurel_runner_core::TranscriptEntry>,
+    ) -> Vec<escurel_runner_core::TranscriptEntry> {
+        let mut collected = Vec::new();
         while let Ok((at, line)) = self.rx.try_recv() {
             for entry in entries(&line) {
                 let entry = match entry.at {
                     Some(_) => entry,
                     None => entry.at(at),
                 };
-                task.transcribe(entry);
+                if task.transcript.is_some() {
+                    task.transcribe(entry.clone());
+                }
+                collected.push(entry);
             }
         }
+        collected
+    }
+
+    /// Normalise every line read so far with the adapter's `entries` and
+    /// record them on the task's transcript. An entry without its own
+    /// time is stamped with when its line was read.
+    pub(crate) fn transcribe(
+        self,
+        task: &TaskContext,
+        entries: impl FnMut(&str) -> Vec<escurel_runner_core::TranscriptEntry>,
+    ) {
+        if task.transcript.is_none() {
+            return;
+        }
+        let _ = self.transcribe_and_collect(task, entries);
+    }
+
+    /// Record every non-empty stderr line onto the task's transcript as an
+    /// `error` entry named `"stderr"`. Scrubbing happens inside
+    /// [`TaskContext::transcribe`], so credentials in stderr are redacted.
+    pub(crate) fn transcribe_stderr(self, task: &TaskContext) {
+        self.transcribe(task, |line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    escurel_runner_core::TranscriptEntry::new(
+                        escurel_runner_core::TranscriptKind::Error,
+                        trimmed,
+                    )
+                    .named("stderr"),
+                ]
+            }
+        });
     }
 }
 
@@ -328,6 +371,8 @@ pub(crate) async fn run_capture(
     let harness = spawn.harness;
     let mut cmd = tokio::process::Command::new(spawn.bin);
     cmd.args(spawn.args);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     for (k, v) in &spawn.envs {
         cmd.env(k, v);
     }
@@ -384,12 +429,9 @@ pub(crate) async fn run_capture(
         let sink = spawn.stdout_lines.clone();
         tokio::spawn(stream_stdout(h, sink, turn_ended, ended_tx))
     });
-    let stderr = child.stderr.take().map(|mut h| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut h, &mut buf).await;
-            buf
-        })
+    let stderr = child.stderr.take().map(|h| {
+        let sink = spawn.stderr_lines.clone();
+        tokio::spawn(stream_stderr(h, sink))
     });
     let cancelled = async {
         match spawn.cancel {
@@ -475,7 +517,11 @@ pub(crate) async fn run_capture(
         return Err(HarnessError::NonZeroExit {
             harness,
             code: output.status.code(),
-            stderr: stderr.chars().take(2000).collect(),
+            // Scrubbed whole, then cut: a cut could leave half a credential.
+            stderr: escurel_types::redact::scrub(&stderr, &[spawn.secret])
+                .chars()
+                .take(2000)
+                .collect(),
         });
     }
     Ok(output)
@@ -520,9 +566,34 @@ async fn stream_stdout(
     all
 }
 
+/// Read stderr line by line: accumulate every byte for `output.stderr` while
+/// streaming each line to `sink` so diagnostics survive exit 0, failure,
+/// timeout, and cancellation alike.
+async fn stream_stderr(
+    pipe: tokio::process::ChildStderr,
+    sink: Option<tokio::sync::mpsc::UnboundedSender<StdoutLine>>,
+) -> Vec<u8> {
+    let mut reader = tokio::io::BufReader::new(pipe);
+    let mut all = Vec::new();
+    loop {
+        let start = all.len();
+        match tokio::io::AsyncBufReadExt::read_until(&mut reader, b'\n', &mut all).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if let Some(sink) = &sink {
+            let line = String::from_utf8_lossy(&all[start..]);
+            let line = line.trim_end_matches(['\n', '\r']);
+            let _ = sink.send((std::time::SystemTime::now(), line.to_owned()));
+        }
+    }
+    all
+}
+
 /// Stop a cancelled child: SIGTERM so a harness that cleans up (a CLI
 /// flushing its session, an MCP client closing) may, wait `grace`, then
 /// SIGKILL. A child that ignores SIGTERM is still gone after the grace.
+#[cfg(unix)]
 async fn stop_child(child: &mut tokio::process::Child, grace: std::time::Duration) {
     if let Some(pid) = child.id() {
         // Through the `kill` utility rather than `libc::kill`: the workspace
@@ -541,6 +612,39 @@ async fn stop_child(child: &mut tokio::process::Child, grace: std::time::Duratio
     if tokio::time::timeout(grace, child.wait()).await.is_err() {
         let _ = child.kill().await;
     }
+}
+
+/// Stop a cancelled child on Windows: ask `taskkill /PID <pid> /T` for a
+/// graceful tree close first; if that succeeds, wait up to `grace` before
+/// force-killing the tree. Console processes without a window typically return
+/// non-zero from non-forced `taskkill`, so force-kill immediately instead of
+/// burning the whole grace window.
+#[cfg(windows)]
+async fn stop_child(child: &mut tokio::process::Child, grace: std::time::Duration) {
+    if let Some(pid) = child.id() {
+        let pid_str = pid.to_string();
+        let graceful_ok = tokio::process::Command::new("taskkill")
+            .args(["/PID", &pid_str, "/T"])
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+        if graceful_ok && tokio::time::timeout(grace, child.wait()).await.is_ok() {
+            return;
+        }
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/PID", &pid_str, "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
 }
 
 /// Symlink every entry of `from` into `into`, skipping names in `skip`.
@@ -566,9 +670,68 @@ pub(crate) fn link_entries(
         if target.exists() {
             continue;
         }
-        std::os::unix::fs::symlink(entry.path(), target)?;
+        link_or_copy_entry(&entry.path(), &target)?;
     }
     Ok(())
+}
+
+fn link_or_copy_entry(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        let meta = std::fs::symlink_metadata(src)?;
+        let res = if meta.is_dir() {
+            std::os::windows::fs::symlink_dir(src, dst)
+        } else {
+            std::os::windows::fs::symlink_file(src, dst)
+        };
+        match res {
+            Ok(()) => Ok(()),
+            // On Windows without Developer Mode or elevation, symlinks fail
+            // with ERROR_PRIVILEGE_NOT_HELD (1314) / PermissionDenied. Fall
+            // back to a bounded copy (skipping nested symlinks).
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(1314) =>
+            {
+                copy_entry_bounded(src, dst, 32)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        copy_entry_bounded(src, dst, 32)
+    }
+}
+
+#[cfg(not(unix))]
+fn copy_entry_bounded(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    depth: usize,
+) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        if depth == 0 {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_entry_bounded(&child_src, &child_dst, depth - 1)?;
+        }
+        return Ok(());
+    }
+    std::fs::copy(src, dst).map(|_| ())
 }
 
 /// Shared fixed boundary for in-process text evaluations. Input bytes conservatively
@@ -618,202 +781,392 @@ where
 #[cfg(test)]
 mod cancel_tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
-    fn sh(script: &str) -> Vec<String> {
-        vec!["-c".to_owned(), script.to_owned()]
+    #[cfg(unix)]
+    mod unix_tests {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        fn sh(script: &str) -> Vec<String> {
+            vec!["-c".to_owned(), script.to_owned()]
+        }
+
+        #[tokio::test]
+        async fn a_failing_childs_stderr_carries_no_credential() {
+            let bearer = "run-bearer-0123456789";
+            let args = sh(&format!(
+                "echo 'request failed: Authorization: Bearer {bearer}; {bearer}; api_key=abcdefgh1234; exit 7' >&2; exit 7"
+            ));
+            let err = run_capture(Spawn {
+                harness: "test",
+                bin: "sh",
+                args: &args,
+                envs: Vec::new(),
+                stdin: None,
+                stdout_lines: None,
+                stderr_lines: None,
+                turns: None,
+                secret: bearer,
+                timeout: Duration::from_secs(10),
+                cancel: None,
+            })
+            .await
+            .expect_err("exits 7");
+            let text = format!("{err} {err:?}");
+            assert!(
+                !text.contains(bearer) && !text.contains("abcdefgh1234"),
+                "{text}"
+            );
+            assert!(
+                text.contains("request failed"),
+                "still says what happened: {text}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_child_is_stopped_and_the_run_reports_cancelled() {
+            let cancel = escurel_runner_core::Cancel::new(Duration::from_secs(2));
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                c.cancel();
+            });
+            let started = Instant::now();
+            let args = sh("sleep 30");
+            let result = run_capture(Spawn {
+                harness: "test",
+                bin: "sh",
+                args: &args,
+                envs: Vec::new(),
+                stdin: None,
+                stdout_lines: None,
+                stderr_lines: None,
+                turns: None,
+                secret: "",
+                timeout: Duration::from_secs(60),
+                cancel: Some(&cancel),
+            })
+            .await;
+            assert!(
+                matches!(result, Err(HarnessError::Cancelled { harness: "test" })),
+                "{result:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "stopped, not waited out"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_child_that_ignores_sigterm_is_killed_after_the_grace() {
+            let cancel = escurel_runner_core::Cancel::new(Duration::from_millis(300));
+            let c = cancel.clone();
+            // After the shell has installed its trap; a SIGTERM before that
+            // would simply end it.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                c.cancel();
+            });
+            let started = Instant::now();
+            let args = sh("trap '' TERM; sleep 30");
+            let result = run_capture(Spawn {
+                harness: "test",
+                bin: "sh",
+                args: &args,
+                envs: Vec::new(),
+                stdin: None,
+                stdout_lines: None,
+                stderr_lines: None,
+                turns: None,
+                secret: "",
+                timeout: Duration::from_secs(60),
+                cancel: Some(&cancel),
+            })
+            .await;
+            assert!(
+                matches!(result, Err(HarnessError::Cancelled { .. })),
+                "{result:?}"
+            );
+            let took = started.elapsed();
+            assert!(
+                took >= Duration::from_millis(650) && took < Duration::from_secs(5),
+                "{took:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_uncancelled_run_still_completes_normally() {
+            let args = sh("printf hello");
+            let output = run_capture(Spawn {
+                harness: "test",
+                bin: "sh",
+                args: &args,
+                envs: Vec::new(),
+                stdin: None,
+                stdout_lines: None,
+                stderr_lines: None,
+                turns: None,
+                secret: "",
+                timeout: Duration::from_secs(10),
+                cancel: None,
+            })
+            .await
+            .expect("runs");
+            assert_eq!(output.stdout, b"hello");
+        }
+
+        #[tokio::test]
+        async fn stdout_lines_reach_the_transcript_and_are_still_captured() {
+            let log = LineLog::new();
+            let args = sh("printf 'one\\ntwo\\nthree'");
+            let output = run_capture(Spawn {
+                harness: "test",
+                bin: "sh",
+                args: &args,
+                envs: Vec::new(),
+                stdin: None,
+                stdout_lines: Some(log.sender()),
+                stderr_lines: None,
+                turns: None,
+                secret: "",
+                timeout: Duration::from_secs(10),
+                cancel: None,
+            })
+            .await
+            .expect("runs");
+            assert_eq!(output.stdout, b"one\ntwo\nthree");
+            let mut task = TaskContext::for_test(
+                String::new(),
+                String::new(),
+                String::new(),
+                Vec::new(),
+                escurel_runner_core::SecretString::from("t".to_owned()),
+            );
+            let sink = escurel_runner_core::TranscriptSink::new(1);
+            task.transcript = Some(sink.clone());
+            log.transcribe(&task, |l| {
+                vec![escurel_runner_core::TranscriptEntry::new(
+                    escurel_runner_core::TranscriptKind::Message,
+                    l,
+                )]
+            });
+            let summaries: Vec<String> = sink.take().into_iter().map(|r| r.summary).collect();
+            assert_eq!(summaries, ["one", "two", "three"]);
+        }
+
+        fn line(text: &str) -> Vec<u8> {
+            format!("{text}\n").into_bytes()
+        }
+
+        /// The shape of a stream-json session: the child answers each stdin
+        /// line with a `done` line and only exits at EOF. A queued turn is
+        /// written, and stdin closes once both turns have ended.
+        #[tokio::test]
+        async fn a_conversation_keeps_stdin_open_until_every_turn_has_ended() {
+            let (tx, inbox) = escurel_runner_core::InjectInbox::channel();
+            assert!(tx.send("steer"));
+            let mut rx = inbox.open_session().await;
+            let args = sh("while read -r l; do echo \"got $l\"; echo done; done; echo eof");
+            let output = run_capture(Spawn {
+                harness: "test",
+                bin: "sh",
+                args: &args,
+                envs: Vec::new(),
+                stdin: Some(b"first\n"),
+                stdout_lines: None,
+                stderr_lines: None,
+                turns: Some(Turns {
+                    inbox: Some(&mut rx),
+                    encode: line,
+                    turn_ended: |l| l == "done",
+                }),
+                secret: "",
+                timeout: Duration::from_secs(10),
+                cancel: None,
+            })
+            .await
+            .expect("the child saw EOF and exited");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "got first\ndone\ngot steer\ndone\neof\n"
+            );
+            assert!(!tx.send("late"), "the session closed with its last turn");
+        }
+
+        /// A harness that never marks a turn ended keeps stdin until it exits;
+        /// turns injected while it runs reach it.
+        #[tokio::test]
+        async fn turns_injected_mid_run_reach_a_harness_that_reads_until_it_is_done() {
+            let (tx, inbox) = escurel_runner_core::InjectInbox::channel();
+            let mut rx = inbox.open_session().await;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = tx.send("mid-run");
+                // Held: the harness, not the sender, decides when it is done.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+            let args = sh("read -r a; read -r b; echo \"$a+$b\"");
+            let output = run_capture(Spawn {
+                harness: "test",
+                bin: "sh",
+                args: &args,
+                envs: Vec::new(),
+                stdin: Some(b"task\n"),
+                stdout_lines: None,
+                stderr_lines: None,
+                turns: Some(Turns {
+                    inbox: Some(&mut rx),
+                    encode: line,
+                    turn_ended: |_| false,
+                }),
+                secret: "",
+                timeout: Duration::from_secs(10),
+                cancel: None,
+            })
+            .await
+            .expect("runs");
+            assert_eq!(output.stdout, b"task+mid-run\n");
+        }
     }
 
-    #[tokio::test]
-    async fn a_cancelled_child_is_stopped_and_the_run_reports_cancelled() {
-        let cancel = escurel_runner_core::Cancel::new(Duration::from_secs(2));
-        let c = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            c.cancel();
-        });
-        let started = Instant::now();
-        let args = sh("sleep 30");
-        let result = run_capture(Spawn {
-            harness: "test",
-            bin: "sh",
-            args: &args,
-            envs: Vec::new(),
-            stdin: None,
-            stdout_lines: None,
-            turns: None,
-            timeout: Duration::from_secs(60),
-            cancel: Some(&cancel),
-        })
-        .await;
-        assert!(
-            matches!(result, Err(HarnessError::Cancelled { harness: "test" })),
-            "{result:?}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "stopped, not waited out"
-        );
+    #[cfg(windows)]
+    mod windows_tests {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        fn cmd(script: &str) -> Vec<String> {
+            vec!["/C".to_owned(), script.to_owned()]
+        }
+
+        #[tokio::test]
+        async fn windows_failing_child_stderr_carries_no_credential() {
+            let bearer = "run-bearer-0123456789";
+            let args = cmd(&format!(
+                "echo request failed: Authorization: Bearer {bearer}; api_key=abcdefgh1234 1>&2 & exit /b 7"
+            ));
+            let err = run_capture(Spawn {
+                harness: "test",
+                bin: "cmd.exe",
+                args: &args,
+                envs: Vec::new(),
+                stdin: None,
+                stdout_lines: None,
+                stderr_lines: None,
+                turns: None,
+                secret: bearer,
+                timeout: Duration::from_secs(10),
+                cancel: None,
+            })
+            .await
+            .expect_err("exits 7");
+            let text = format!("{err} {err:?}");
+            assert!(
+                !text.contains(bearer) && !text.contains("abcdefgh1234"),
+                "{text}"
+            );
+            assert!(
+                text.contains("request failed"),
+                "still says what happened: {text}"
+            );
+        }
+
+        #[tokio::test]
+        async fn windows_uncancelled_run_and_stdout_lines_capture() {
+            let log = LineLog::new();
+            let args = cmd("(echo one& echo two& echo three)");
+            let output = run_capture(Spawn {
+                harness: "test",
+                bin: "cmd.exe",
+                args: &args,
+                envs: Vec::new(),
+                stdin: None,
+                stdout_lines: Some(log.sender()),
+                stderr_lines: None,
+                turns: None,
+                secret: "",
+                timeout: Duration::from_secs(10),
+                cancel: None,
+            })
+            .await
+            .expect("runs");
+            let mut task = TaskContext::for_test(
+                String::new(),
+                String::new(),
+                String::new(),
+                Vec::new(),
+                escurel_runner_core::SecretString::from("t".to_owned()),
+            );
+            let sink = escurel_runner_core::TranscriptSink::new(1);
+            task.transcript = Some(sink.clone());
+            log.transcribe(&task, |l| {
+                vec![escurel_runner_core::TranscriptEntry::new(
+                    escurel_runner_core::TranscriptKind::Message,
+                    l,
+                )]
+            });
+            let summaries: Vec<String> = sink.take().into_iter().map(|r| r.summary).collect();
+            assert_eq!(summaries, ["one", "two", "three"]);
+            let normalized = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+            assert_eq!(normalized, "one\ntwo\nthree\n");
+        }
+
+        #[tokio::test]
+        async fn windows_cancelled_child_is_stopped_and_reports_cancelled() {
+            let cancel = escurel_runner_core::Cancel::new(Duration::from_secs(2));
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                c.cancel();
+            });
+            let started = Instant::now();
+            let args = cmd("ping -n 30 127.0.0.1 >nul");
+            let result = run_capture(Spawn {
+                harness: "test",
+                bin: "cmd.exe",
+                args: &args,
+                envs: Vec::new(),
+                stdin: None,
+                stdout_lines: None,
+                stderr_lines: None,
+                turns: None,
+                secret: "",
+                timeout: Duration::from_secs(60),
+                cancel: Some(&cancel),
+            })
+            .await;
+            assert!(
+                matches!(result, Err(HarnessError::Cancelled { harness: "test" })),
+                "{result:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "stopped, not waited out"
+            );
+        }
     }
 
-    #[tokio::test]
-    async fn a_child_that_ignores_sigterm_is_killed_after_the_grace() {
-        let cancel = escurel_runner_core::Cancel::new(Duration::from_millis(300));
-        let c = cancel.clone();
-        // After the shell has installed its trap; a SIGTERM before that
-        // would simply end it.
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            c.cancel();
-        });
-        let started = Instant::now();
-        let args = sh("trap '' TERM; sleep 30");
-        let result = run_capture(Spawn {
-            harness: "test",
-            bin: "sh",
-            args: &args,
-            envs: Vec::new(),
-            stdin: None,
-            stdout_lines: None,
-            turns: None,
-            timeout: Duration::from_secs(60),
-            cancel: Some(&cancel),
-        })
-        .await;
-        assert!(
-            matches!(result, Err(HarnessError::Cancelled { .. })),
-            "{result:?}"
-        );
-        let took = started.elapsed();
-        assert!(
-            took >= Duration::from_millis(650) && took < Duration::from_secs(5),
-            "{took:?}"
-        );
-    }
+    #[test]
+    fn link_entries_mirrors_files_and_dirs_skipping_excluded() {
+        let from = tempfile::tempdir().unwrap();
+        let into = tempfile::tempdir().unwrap();
+        std::fs::write(from.path().join("keep.txt"), "hello").unwrap();
+        std::fs::write(from.path().join("skip.txt"), "ignored").unwrap();
+        std::fs::create_dir(from.path().join("sub")).unwrap();
+        std::fs::write(from.path().join("sub/nested.txt"), "world").unwrap();
+        std::fs::create_dir(from.path().join("skip-dir")).unwrap();
+        std::fs::write(from.path().join("skip-dir/x.txt"), "no").unwrap();
 
-    #[tokio::test]
-    async fn an_uncancelled_run_still_completes_normally() {
-        let args = sh("printf hello");
-        let output = run_capture(Spawn {
-            harness: "test",
-            bin: "sh",
-            args: &args,
-            envs: Vec::new(),
-            stdin: None,
-            stdout_lines: None,
-            turns: None,
-            timeout: Duration::from_secs(10),
-            cancel: None,
-        })
-        .await
-        .expect("runs");
-        assert_eq!(output.stdout, b"hello");
-    }
+        link_entries(from.path(), into.path(), &["skip.txt", "skip-dir"]).unwrap();
 
-    #[tokio::test]
-    async fn stdout_lines_reach_the_transcript_and_are_still_captured() {
-        let log = LineLog::new();
-        let args = sh("printf 'one\\ntwo\\nthree'");
-        let output = run_capture(Spawn {
-            harness: "test",
-            bin: "sh",
-            args: &args,
-            envs: Vec::new(),
-            stdin: None,
-            stdout_lines: Some(log.sender()),
-            turns: None,
-            timeout: Duration::from_secs(10),
-            cancel: None,
-        })
-        .await
-        .expect("runs");
-        assert_eq!(output.stdout, b"one\ntwo\nthree");
-        let mut task = TaskContext::for_test(
-            String::new(),
-            String::new(),
-            String::new(),
-            Vec::new(),
-            escurel_runner_core::SecretString::from("t".to_owned()),
-        );
-        let sink = escurel_runner_core::TranscriptSink::new(1);
-        task.transcript = Some(sink.clone());
-        log.transcribe(&task, |l| {
-            vec![escurel_runner_core::TranscriptEntry::new(
-                escurel_runner_core::TranscriptKind::Message,
-                l,
-            )]
-        });
-        let summaries: Vec<String> = sink.take().into_iter().map(|r| r.summary).collect();
-        assert_eq!(summaries, ["one", "two", "three"]);
-    }
-
-    fn line(text: &str) -> Vec<u8> {
-        format!("{text}\n").into_bytes()
-    }
-
-    /// The shape of a stream-json session: the child answers each stdin
-    /// line with a `done` line and only exits at EOF. A queued turn is
-    /// written, and stdin closes once both turns have ended.
-    #[tokio::test]
-    async fn a_conversation_keeps_stdin_open_until_every_turn_has_ended() {
-        let (tx, inbox) = escurel_runner_core::InjectInbox::channel();
-        assert!(tx.send("steer"));
-        let mut rx = inbox.open_session().await;
-        let args = sh("while read -r l; do echo \"got $l\"; echo done; done; echo eof");
-        let output = run_capture(Spawn {
-            harness: "test",
-            bin: "sh",
-            args: &args,
-            envs: Vec::new(),
-            stdin: Some(b"first\n"),
-            stdout_lines: None,
-            turns: Some(Turns {
-                inbox: Some(&mut rx),
-                encode: line,
-                turn_ended: |l| l == "done",
-            }),
-            timeout: Duration::from_secs(10),
-            cancel: None,
-        })
-        .await
-        .expect("the child saw EOF and exited");
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "got first\ndone\ngot steer\ndone\neof\n"
+            std::fs::read_to_string(into.path().join("keep.txt")).unwrap(),
+            "hello"
         );
-        assert!(!tx.send("late"), "the session closed with its last turn");
-    }
-
-    /// A harness that never marks a turn ended keeps stdin until it exits;
-    /// turns injected while it runs reach it.
-    #[tokio::test]
-    async fn turns_injected_mid_run_reach_a_harness_that_reads_until_it_is_done() {
-        let (tx, inbox) = escurel_runner_core::InjectInbox::channel();
-        let mut rx = inbox.open_session().await;
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = tx.send("mid-run");
-            // Held: the harness, not the sender, decides when it is done.
-            tokio::time::sleep(Duration::from_secs(30)).await;
-        });
-        let args = sh("read -r a; read -r b; echo \"$a+$b\"");
-        let output = run_capture(Spawn {
-            harness: "test",
-            bin: "sh",
-            args: &args,
-            envs: Vec::new(),
-            stdin: Some(b"task\n"),
-            stdout_lines: None,
-            turns: Some(Turns {
-                inbox: Some(&mut rx),
-                encode: line,
-                turn_ended: |_| false,
-            }),
-            timeout: Duration::from_secs(10),
-            cancel: None,
-        })
-        .await
-        .expect("runs");
-        assert_eq!(output.stdout, b"task+mid-run\n");
+        assert_eq!(
+            std::fs::read_to_string(into.path().join("sub/nested.txt")).unwrap(),
+            "world"
+        );
+        assert!(!into.path().join("skip.txt").exists());
+        assert!(!into.path().join("skip-dir").exists());
     }
 }

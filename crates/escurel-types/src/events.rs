@@ -110,6 +110,24 @@ pub struct ListInboxRequest {
     pub cursor: String,
     /// Also list `kind: system` rows (hidden by default).
     pub include_system: bool,
+    /// Optional RFC 3339 lower bound (`at_ts >= since`, UTC).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub since: String,
+    /// Optional exact `label_skill` filter.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label_skill: String,
+    /// Optional exact `source` filter.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Return oldest events first (FIFO draining).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub oldest_first: bool,
+    /// Include ACL-filtered open drafts (`drafts`) and `summary`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_drafts: bool,
+    /// Include `summary` counts (`inbox_count`, `draft_count`, `total_pending`, `checked_at`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_summary: bool,
 }
 
 /// Derived admission evidence; never a durable workflow status.
@@ -151,6 +169,15 @@ pub struct ListInboxResponse {
     /// wants to know without the extra empty call.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub has_more: bool,
+    /// Server timestamp when this listing was checked (RFC 3339).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    /// Open drafts when `include_drafts: true` was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drafts: Option<Vec<serde_json::Value>>,
+    /// Pending counts summary when `include_drafts` or `include_summary` was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

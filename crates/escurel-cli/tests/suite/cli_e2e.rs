@@ -409,6 +409,78 @@ async fn page_expand_emits_body_and_wikilinks() {
             .iter()
             .any(|w| w["id"] == "initech")
     );
+    let sha = val["content_sha256"].as_str().unwrap_or_else(|| {
+        panic!("page expand must emit content_sha256 for CAS / draft create: {val}")
+    });
+    assert_eq!(sha.len(), 64, "content_sha256 must be 64 hex chars: {sha}");
+    assert!(
+        sha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "content_sha256 must be hex: {sha}"
+    );
+    h.process.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn draft_list_json_preserves_full_content_and_table_shows_preview() {
+    let h = start().await;
+    let page_id = acme_page_id(&h).await;
+    let expanded = json(&run_args(&h, v(&["page", "expand", &page_id])).await);
+    let base_sha = expanded["content_sha256"]
+        .as_str()
+        .unwrap_or_else(|| panic!("page expand missing content_sha256: {expanded}"));
+
+    let proposed = concat!(
+        "---\n",
+        "kind: instance\n",
+        "skill: customer\n",
+        "id: acme\n",
+        "name: Acme Corp\n",
+        "title: Acme Revised Proposal\n",
+        "---\n\n",
+        "Updated account summary for Acme Corp.\n",
+    );
+    let created = json(
+        &run_stdin(
+            &h,
+            v(&[
+                "draft",
+                "create",
+                "--target",
+                &page_id,
+                "--base-sha256",
+                base_sha,
+            ]),
+            proposed,
+        )
+        .await,
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    let draft_id = created["draft"]["draft_id"].as_str().unwrap();
+
+    let listed = json(&run_args(&h, v(&["draft", "list"])).await);
+    let entry = listed["drafts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["draft_id"] == draft_id)
+        .unwrap_or_else(|| panic!("created draft missing from list: {listed}"));
+    let content = entry["content"].as_str().unwrap();
+    assert_ne!(
+        content, "---",
+        "draft list JSON must not truncate content to ---: {entry}"
+    );
+    assert!(
+        content.contains("Updated account summary for Acme Corp."),
+        "draft list JSON must preserve full proposed content: {entry}"
+    );
+
+    let table_out = run_args(&h, v(&["draft", "list", "--format", "table"])).await;
+    let table_str = String::from_utf8_lossy(&table_out.stdout);
+    assert!(
+        table_str.contains("Acme Revised Proposal"),
+        "draft list table should show readable title/preview:\n{table_str}"
+    );
+
     h.process.shutdown().await;
 }
 

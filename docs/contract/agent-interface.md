@@ -92,8 +92,9 @@ real-LLM run did via `agent_tools.py`).
 ### Admin (exposed over MCP, gated by `escurel-admin` role)
 
 Four tools, used by operator UIs (the
-[`escurel-explore`](../../apps/escurel-explore/) editor's Dev
-Inspector drawer in particular) and by tenant migration tooling.
+[`escurel-desktop`](../../apps/escurel-desktop/) app and shared
+[`escurel-ui`](../../packages/escurel-ui/) surfaces in particular) and by
+tenant migration tooling.
 Distinct from the four CLI ops tools above because:
 
 - They are MCP-served, not CLI-only. An operator can drive them

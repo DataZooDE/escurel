@@ -8,8 +8,8 @@
 # person: whoami → create a conversation → append the turn → capture the
 # `chat` event → poll list_messages for the assistant's answer.
 #
-# Called by scripts/verify-demo.sh; runs on its own too (needs cargo — or
-# ESCUREL_BIN_DIR with prebuilt binaries — curl, jq).
+# Runs standalone (needs cargo — or ESCUREL_BIN_DIR with prebuilt
+# binaries — curl, jq).
 # Exit 0 = the run answered. Logs stay in the printed directory on failure.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

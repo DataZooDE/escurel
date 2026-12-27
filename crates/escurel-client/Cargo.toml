@@ -32,7 +32,6 @@ tracing = "0.1"
 # gateway and to give `live_session` a CRDT doc to attach to. These are
 # dev-only — the shipped `escurel-client` stays a leaf crate (see the
 # crate docs): it does not depend on the server/indexer/storage tree.
-duckdb = { version = "1", default-features = false }
 escurel-admin = { path = "../escurel-admin" }
 escurel-crdt = { path = "../escurel-crdt" }
 escurel-embed = { path = "../escurel-embed" }
@@ -50,6 +49,12 @@ tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["registry"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 tracing = "0.1"
+
+[target.'cfg(not(windows))'.dev-dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true

@@ -72,6 +72,7 @@ pub struct JwksCache {
     jwks_uri: String,
     ttl: Duration,
     min_refresh_interval: Duration,
+    static_only: bool,
     state: Arc<RwLock<CacheState>>,
     /// Held for the duration of a fetch: concurrent misses queue here and
     /// then read the outcome instead of fetching again.
@@ -127,6 +128,7 @@ impl JwksCache {
             jwks_uri: jwks_uri.into(),
             ttl,
             min_refresh_interval: MIN_REFRESH_INTERVAL,
+            static_only: false,
             state: Arc::new(RwLock::new(CacheState::default())),
             in_flight: Arc::new(Mutex::new(())),
             client: reqwest::Client::builder()
@@ -135,6 +137,41 @@ impl JwksCache {
                 .build()
                 .unwrap_or_default(),
         }
+    }
+
+    /// Build an in-memory cache pre-seeded with a single static JWK.
+    ///
+    /// Never performs HTTP requests; unknown kids always return
+    /// [`JwksCacheError::UnknownKid`]. Used by `ServerMode::Local` to verify
+    /// run tokens signed by the server's own local key.
+    ///
+    /// # Errors
+    /// Returns an error if `jwk` cannot be converted into a decoding key.
+    pub fn from_static_jwk(jwk: &JwkRaw) -> Result<Self, JwksCacheError> {
+        let key = decoding_key_from_jwk(jwk)?;
+        let mut keys = HashMap::new();
+        keys.insert(
+            jwk.kid.clone(),
+            CachedKey {
+                key,
+                endorsements: jwk.endorsements.clone(),
+            },
+        );
+        Ok(Self {
+            jwks_uri: String::new(),
+            ttl: Duration::MAX,
+            min_refresh_interval: Duration::MAX,
+            static_only: true,
+            state: Arc::new(RwLock::new(CacheState {
+                keys,
+                fetched_at: Some(Instant::now()),
+                attempts: 1,
+                attempted_at: Some(Instant::now()),
+                last_error: None,
+            })),
+            in_flight: Arc::new(Mutex::new(())),
+            client: reqwest::Client::new(),
+        })
     }
 
     /// Fetch with the caller's `client` (its timeout, its address policy)
@@ -184,6 +221,11 @@ impl JwksCache {
                 .get(kid)
                 .map(|k| (k.key.clone(), k.endorsements.clone()))
         };
+        // Fast path: static-only cache never performs HTTP fetches.
+        if self.static_only {
+            let state = self.state.read().await;
+            return found(&state).ok_or_else(|| JwksCacheError::UnknownKid(kid.to_owned()));
+        }
         // Fast path: TTL-fresh cached lookup.
         {
             let state = self.state.read().await;
@@ -219,6 +261,9 @@ impl JwksCache {
 
     /// Force a refresh of the JWKS, replacing the cached set.
     pub async fn refresh(&self) -> Result<(), JwksCacheError> {
+        if self.static_only {
+            return Ok(());
+        }
         let _flight = self.in_flight.lock().await;
         self.fetch().await
     }

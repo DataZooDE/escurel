@@ -1,1 +1,1 @@
-export * from '../shared/skill-button';
+export * from '@escurel/ui/components/page-as-ui/split-button';

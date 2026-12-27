@@ -249,6 +249,8 @@ pub enum SqlConnector {
     JsonDir,
     /// `read_parquet` over a directory glob (core DuckDB, no extension).
     ParquetDir,
+    /// `read_csv_auto` over a directory glob or single CSV file (core DuckDB, no extension).
+    CsvDir,
 }
 
 /// The connector values the gateway refuses outright (case-insensitive): see [`SqlConnector::from_wire`].
@@ -270,6 +272,7 @@ impl SqlConnector {
             "erpl" => Self::Erpl,
             "json_dir" => Self::JsonDir,
             "parquet_dir" => Self::ParquetDir,
+            "csv_dir" => Self::CsvDir,
             _ => return None,
         })
     }
@@ -283,6 +286,7 @@ impl SqlConnector {
             Self::Erpl => "erpl",
             Self::JsonDir => "json_dir",
             Self::ParquetDir => "parquet_dir",
+            Self::CsvDir => "csv_dir",
         }
     }
 
@@ -292,7 +296,7 @@ impl SqlConnector {
     /// dereference an admin-registered credential (REQ-SQL-05).
     #[must_use]
     pub fn is_directory(self) -> bool {
-        matches!(self, Self::JsonDir | Self::ParquetDir)
+        matches!(self, Self::JsonDir | Self::ParquetDir | Self::CsvDir)
     }
 }
 
@@ -1072,5 +1076,13 @@ mod tests {
         let both = vec!["audio/*".to_owned(), "audio/mpeg".to_owned()];
         assert_eq!(mime_claim(&both, "audio/mpeg"), Some(MimeClaim::Exact));
         assert_eq!(mime_claim(&both, "audio/ogg"), Some(MimeClaim::Wildcard));
+    }
+
+    #[test]
+    fn csv_dir_connector_parses_and_is_directory() {
+        let c = SqlConnector::from_wire("csv_dir").expect("csv_dir");
+        assert_eq!(c, SqlConnector::CsvDir);
+        assert_eq!(c.as_str(), "csv_dir");
+        assert!(c.is_directory());
     }
 }

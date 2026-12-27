@@ -96,6 +96,8 @@ pub enum TokenSource {
         bearer: Box<TokenSource>,
         /// When the gateway last answered it cannot mint (Unix seconds).
         unsupported: std::sync::atomic::AtomicU64,
+        /// Whether that has been logged: it is asked again every few minutes.
+        warned: std::sync::atomic::AtomicBool,
     },
     /// Minted here, and re-minted before it lapses.
     Minted {
@@ -331,6 +333,15 @@ impl TokenSource {
         matches!(self, Self::Minted { .. })
     }
 
+    /// Whether nothing can give this runner's runs a token of their own, so
+    /// its chat runs are certain to fail. A supplied bearer is not such a
+    /// case: the gateway mints for it, until it says it cannot
+    /// ([`Self::mint_run`] reports that).
+    #[must_use]
+    pub fn runs_without_own_token(&self) -> bool {
+        !self.can_mint() && !self.mints_at_gateway()
+    }
+
     /// The subject this source authenticates AS — the identity the gateway
     /// stamps as `provenance.captured_by` on events this runner captures. The
     /// runner uses it to recognise its OWN emitted events (whose lineage it may
@@ -356,6 +367,7 @@ impl TokenSource {
         Self::Gateway {
             bearer: Box::new(bearer),
             unsupported: std::sync::atomic::AtomicU64::new(0),
+            warned: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -380,7 +392,12 @@ impl TokenSource {
         client: &escurel_client::Client,
         req: escurel_client::MintRunTokenRequest,
     ) -> Result<Option<String>, AuthError> {
-        let Self::Gateway { unsupported, .. } = self else {
+        let Self::Gateway {
+            unsupported,
+            warned,
+            ..
+        } = self
+        else {
             return Ok(None);
         };
         if recently(unsupported.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -390,12 +407,15 @@ impl TokenSource {
             Ok(minted) => Ok(Some(minted.token)),
             Err(e) if gateway_cannot_mint(&e) => {
                 unsupported.store(now_secs(), std::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(
-                    target: "escurel_runner",
-                    error = %e,
-                    "the gateway cannot mint run tokens (no signing key, or an older image): runs \
-                     use this runner's own credential, as a static bearer always has"
-                );
+                if !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        target: "escurel_runner",
+                        error = %e,
+                        "the gateway cannot mint run tokens (no signing key, or an older image): \
+                         runs use this runner's own credential, as a static bearer always has, \
+                         and chat runs will fail with chat_requires_run_tokens"
+                    );
+                }
                 Ok(None)
             }
             Err(e) => Err(AuthError::Gateway(e.to_string())),
@@ -476,6 +496,13 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_static_token_the_gateway_mints_for_is_no_reason_to_warn() {
+        let supplied = || TokenSource::Static("bearer".to_owned());
+        assert!(supplied().runs_without_own_token());
+        assert!(!TokenSource::via_gateway(supplied()).runs_without_own_token());
+    }
     use escurel_auth::{DELEGATION_PURPOSE, PURPOSE_CLAIM};
     use rsa::RsaPrivateKey;
 

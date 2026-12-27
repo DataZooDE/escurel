@@ -133,10 +133,22 @@ impl RoleTools {
 /// it rather than serve it with its narrowing dropped.
 pub(crate) fn surface_refusal(
     state: &crate::server::AppState,
-    ctx: Option<&escurel_auth::AuthContext>,
+    principal: &crate::auth_gate::Principal,
     surface: &str,
 ) -> Option<axum::response::Response> {
-    let ctx = ctx?;
+    if matches!(principal, crate::auth_gate::Principal::Anonymous) {
+        return Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "unauthorized",
+                    "message": format!("authentication required for `{surface}`"),
+                })),
+            )
+                .into_response(),
+        );
+    }
+    let ctx = principal.auth_context()?;
     // A chat bridge's token relays a turn over `/mcp` and uses none of these
     // surfaces (crew security F2).
     if ctx.bridge_turn {

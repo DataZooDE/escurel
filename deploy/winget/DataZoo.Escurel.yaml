@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: DataZoo.Escurel
+PackageVersion: 2026.12.19
+PackageLocale: en-US
+Publisher: DataZoo
+PublisherUrl: https://escurel.io
+PackageName: Escurel
+PackageUrl: https://github.com/DataZooDE/escurel
+License: BUSL-1.1
+LicenseUrl: https://github.com/DataZooDE/escurel/blob/main/LICENSE
+ShortDescription: Local-first Markdown + DuckDB knowledge base and MCP gateway
+Description: >-
+  Escurel stores your knowledge base as plain Markdown and blobs under
+  ~/Escurel/personal/, indexed locally with embedded DuckDB for fast offline
+  BM25 search and MCP integration with Claude, Codex, and VS Code.
+ReleaseNotesUrl: https://github.com/DataZooDE/escurel/releases/tag/v2026.12.19
+InstallationNotes: >-
+  Initialize your Solo workspace (~/Escurel/personal/) with
+  `escurel init --pack personal-kb`, start the daemon with `escurel up`, and
+  verify readiness with `escurel doctor --format table`.
+Installers:
+  - Architecture: x64
+    InstallerType: msi
+    InstallerUrl: https://github.com/DataZooDE/escurel/releases/download/v2026.12.19/escurel-2026.12.19-windows-amd64.msi
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    Scope: user
+ManifestType: singleton
+ManifestVersion: 1.6.0

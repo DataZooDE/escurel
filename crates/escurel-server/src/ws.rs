@@ -48,7 +48,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use escurel_auth::Role;
+use escurel_auth::ServiceRole;
 use escurel_crdt::Op;
 use escurel_index::{AclCaller, IndexerHandle};
 use escurel_md::PageKind;
@@ -70,30 +70,24 @@ pub async fn ws_upgrade(
     // Auth gate — only enforced when a verifier is configured.
     // Unconfigured (dev) gateways skip auth and quota entirely;
     // production deployments always wire both.
-    let auth_ctx = match crate::auth_gate::authenticate(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let principal = match crate::auth_gate::authenticate(&state, &headers).await {
+        Ok(p) => p,
         Err(resp) => return resp,
     };
-    if let Some(refused) = crate::role_gate::surface_refusal(&state, auth_ctx.as_ref(), "/ws") {
+    if let Some(refused) = crate::role_gate::surface_refusal(&state, &principal, "/ws") {
         return refused;
     }
 
     // #247 suspend gate — the same rule `POST /mcp` applies, at the same
     // place (BEFORE the upgrade, so the client gets a real status code):
-    // a suspended tenant rejects non-admin callers, while an admin still
-    // connects (to `resume`). Only bites when a verifier is wired; dev /
-    // on-host mode (no auth context) is unaffected, exactly as on HTTP.
+    // a suspended tenant rejects non-admin callers (including companion
+    // devices), while an admin/local owner still connects (to `resume`).
     if state
         .tenant_suspended
         .load(std::sync::atomic::Ordering::Relaxed)
-        && auth_ctx
-            .as_ref()
-            .is_some_and(|c| matches!(c.role, Role::Agent))
+        && principal.is_suspended_blocked()
     {
-        let tenant = auth_ctx
-            .as_ref()
-            .map(|c| c.tenant_id.as_str())
-            .unwrap_or("");
+        let tenant = principal.tenant_id();
         return (
             StatusCode::FORBIDDEN,
             axum::Json(json!({
@@ -114,77 +108,120 @@ pub async fn ws_upgrade(
         return resp;
     }
 
-    // Quota gate — debit a session slot. The guard is moved into
-    // the upgraded socket task and released on drop.
-    let session_guard = match (state.quota.as_ref(), auth_ctx.as_ref()) {
-        (Some(q), Some(ctx)) => match q.try_acquire_session(&ctx.tenant_id) {
-            Some(g) => Some(g),
-            None => return session_cap_response(),
-        },
+    // Quota gate — debit a session slot for any tenant-scoped principal (incl. companions).
+    let session_guard = match state.quota.as_ref() {
+        Some(q) if !principal.is_unauthenticated_dev() => {
+            match q.try_acquire_session(principal.tenant_id()) {
+                Some(g) => Some(g),
+                None => return session_cap_response(),
+            }
+        }
         _ => None,
     };
 
-    // Tenant id is needed for the per-op `Writes` quota debit in
-    // session mode. Falls back to the same `"default"` sentinel
-    // the HTTP `mcp.rs` path uses when no verifier is wired.
-    let tenant_id = auth_ctx
-        .as_ref()
-        .map(|c| c.tenant_id.clone())
-        .unwrap_or_else(|| "default".to_owned());
-
-    // The verified principal, carried into the socket task so the session
-    // attach can be ACL-gated (#352). Previously only `tenant_id` survived
-    // the upgrade, which is why `ws.rs` had no way to make an ACL decision
-    // even in principle.
-    let caller = WsCaller {
-        subject: auth_ctx
-            .as_ref()
-            .map(|c| c.subject.clone())
-            .unwrap_or_default(),
-        groups: crate::auth_gate::rbac_groups(&state, auth_ctx.as_ref()),
-        // No verifier (dev / on-host mode) → admin bypass, matching the
-        // HTTP and ingest gates exactly.
-        is_admin: auth_ctx
-            .as_ref()
-            .is_none_or(|c| matches!(c.role, Role::Admin)),
-        tenant_id,
-    };
+    let caller = WsCaller::from_principal(&state, &principal);
 
     ws.on_upgrade(move |socket| handle_socket(socket, state, session_guard, caller))
 }
 
-/// The verified principal behind a WebSocket connection.
+/// The verified principal behind a WebSocket or SSE connection.
 pub(crate) struct WsCaller {
     pub tenant_id: String,
     subject: String,
     groups: Vec<String>,
     is_admin: bool,
+    is_suspended_blocked: bool,
+    companion_device_id: Option<String>,
+    companion_expires_at_unix: Option<u64>,
+    service: Option<ServiceRole>,
+    actor: Option<String>,
+    run_id: Option<String>,
+    root_event_id: Option<String>,
+    agent_skill: Option<String>,
+    same_person: Option<Vec<String>>,
+    unauthenticated: bool,
 }
 
 impl WsCaller {
+    /// Build a [`WsCaller`] from an explicit non-optional [`Principal`].
+    /// `CompanionDevice` and `Anonymous` always get `is_admin = false`.
+    pub(crate) fn from_principal(
+        state: &AppState,
+        principal: &crate::auth_gate::Principal,
+    ) -> Self {
+        let auth_ctx = principal.auth_context();
+        let (companion_device_id, companion_expires_at_unix) = match principal.companion_info() {
+            Some((id, exp)) => (Some(id.to_owned()), Some(exp)),
+            None => (None, None),
+        };
+        Self {
+            subject: principal.subject(),
+            groups: crate::auth_gate::rbac_groups(state, principal),
+            is_admin: principal.is_admin(),
+            is_suspended_blocked: principal.is_suspended_blocked(),
+            companion_device_id,
+            companion_expires_at_unix,
+            service: auth_ctx.and_then(|c| c.service),
+            actor: auth_ctx.and_then(|c| c.actor.clone()),
+            run_id: auth_ctx.and_then(|c| c.run.as_ref().map(|r| r.run_id.clone())),
+            root_event_id: auth_ctx
+                .and_then(|c| c.run.as_ref().and_then(|r| r.root_event_id.clone())),
+            agent_skill: auth_ctx.and_then(|c| c.agent_skill.clone()),
+            same_person: auth_ctx.and_then(|c| c.same_person.clone()),
+            unauthenticated: principal.is_unauthenticated_dev(),
+            tenant_id: principal.tenant_id().to_owned(),
+        }
+    }
+
+    /// Re-check tenant suspension, companion expiry, and live revocation for an
+    /// already-open WebSocket or SSE stream.
+    pub(crate) fn stream_auth_ok(&self, state: &AppState) -> bool {
+        if self.is_suspended_blocked
+            && state
+                .tenant_suspended
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        if let Some(dev_id) = self.companion_device_id.as_deref() {
+            let now = escurel_local::current_unix_secs();
+            if self
+                .companion_expires_at_unix
+                .is_none_or(|exp| exp == 0 || now >= exp)
+            {
+                return false;
+            }
+            let Some(verifier) = state.companion_tokens.as_ref() else {
+                return false;
+            };
+            if !verifier.is_device_active(dev_id, now) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The verified subject behind this connection; empty on a gateway with
     /// no verifier wired (dev / on-host mode).
     pub(crate) fn subject(&self) -> &str {
         &self.subject
     }
 
-    fn acl(&self) -> AclCaller<'_> {
+    pub(crate) fn acl(&self) -> AclCaller<'_> {
         AclCaller {
             subject: &self.subject,
             is_admin: self.is_admin,
             token_groups: &self.groups,
-            // The WS surface carries no delegated run (#510): a session is
-            // opened by whoever presented the bearer.
-            actor: None,
-            run_id: None,
-            root_event_id: None,
-            agent_skill: None,
-            // Agent tokens never reach `/ws` (`role_gate::surface_refusal`).
+            actor: self.actor.as_deref(),
+            run_id: self.run_id.as_deref(),
+            root_event_id: self.root_event_id.as_deref(),
+            agent_skill: self.agent_skill.as_deref(),
+            // Agent-profile tokens never reach `/ws` (`role_gate::surface_refusal`).
             agent: None,
-            service: None,
-            same_person: None,
+            service: self.service,
+            same_person: self.same_person.as_deref(),
             verified_identities: None,
-            unauthenticated: false,
+            unauthenticated: self.unauthenticated,
         }
     }
 }
@@ -213,14 +250,42 @@ async fn handle_socket(
     _session_guard: Option<SessionGuard>,
     caller: WsCaller,
 ) {
-    // Wait for the client's hello. Spec: the very first frame
-    // after upgrade is `{ "type": "hello", ... }`. We tolerate
-    // pings and arbitrary control frames before it (the underlying
-    // axum WS handler answers pings transparently).
-    let hello = match next_json(&mut socket).await {
-        Ok(v) => v,
-        Err(stop) => {
+    // Wait for the client's hello under a hard deadline while re-checking live
+    // revocation, expiry, and suspension (P1 #6).
+    let hello = match tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut auth_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+        auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        auth_tick.tick().await;
+        loop {
+            if !caller.stream_auth_ok(&state) {
+                return Err(NextStop::ProtocolError(
+                    "stream authorization revoked or expired".to_owned(),
+                ));
+            }
+            tokio::select! {
+                _ = auth_tick.tick() => continue,
+                frame = next_json(&mut socket) => return frame,
+            }
+        }
+    })
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(stop)) => {
             close_with(&mut socket, stop).await;
+            return;
+        }
+        Err(_) => {
+            let _ = send_json(
+                &mut socket,
+                json!({
+                    "type": "error",
+                    "code": "hello_timeout",
+                    "message": "timed out waiting for hello frame",
+                }),
+            )
+            .await;
+            close(&mut socket).await;
             return;
         }
     };
@@ -280,11 +345,33 @@ async fn handle_socket(
     let mut search_epoch: u64 = 0;
     let mut search_tick = tokio::time::interval(std::time::Duration::from_millis(500));
     search_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut auth_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    auth_tick.tick().await;
 
     loop {
+        if !caller.stream_auth_ok(&state) {
+            let _ = send_json(
+                socket,
+                json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+            )
+            .await;
+            close(socket).await;
+            break;
+        }
         let frame = tokio::select! {
+            _ = auth_tick.tick() => continue,
             incoming = next_json(&mut stream) => incoming,
             _ = search_tick.tick(), if search_sub.is_some() => {
+                if !caller.stream_auth_ok(&state) {
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+                    )
+                    .await;
+                    close(socket).await;
+                    break;
+                }
                 let Some(handle) = state.indexer.as_ref() else { continue };
                 let indexer = handle.current();
                 let epoch = indexer.mutation_epoch();
@@ -292,9 +379,18 @@ async fn handle_socket(
                     continue;
                 }
                 search_epoch = epoch;
+                if let Some(q) = state.quota.as_ref()
+                    && !caller.unauthenticated
+                    && q.try_consume(&caller.tenant_id, Dimension::Queries).is_err()
+                {
+                    continue;
+                }
                 let (sub_id, args) = search_sub.as_ref().expect("arm gated");
-                match crate::mcp::ws_search(&indexer, caller.acl(), args.clone()).await {
+                match crate::mcp::ws_search(&state, &indexer, caller.acl(), args.clone()).await {
                     Ok(result) => {
+                        if close_if_auth_revoked(socket, &state, &caller).await {
+                            break;
+                        }
                         let mut frame = json!({
                             "type": "search_event",
                             "subscription_id": sub_id,
@@ -326,6 +422,9 @@ async fn handle_socket(
                         if event_filter.matches(&event)
                             && event_push_allowed(&state, &caller, &event).await
                         {
+                            if close_if_auth_revoked(socket, &state, &caller).await {
+                                break;
+                            }
                             let frame = json!({
                                 "type": "event_assigned",
                                 "subscription_id": event_sub_id,
@@ -362,6 +461,9 @@ async fn handle_socket(
                         if event_filter.matches(&event)
                             && event_push_allowed(&state, &caller, &event).await
                         {
+                            if close_if_auth_revoked(socket, &state, &caller).await {
+                                break;
+                            }
                             let frame = json!({
                                 "type": "event",
                                 "subscription_id": event_sub_id,
@@ -377,6 +479,9 @@ async fn handle_socket(
                     // dropping events — a consumer polling as fallback
                     // needs to know its push stream has gaps.
                     Err(RecvError::Lagged(skipped)) => {
+                        if close_if_auth_revoked(socket, &state, &caller).await {
+                            break;
+                        }
                         let notice = json!({
                             "type": "event_lagged",
                             "subscription_id": event_sub_id,
@@ -411,6 +516,9 @@ async fn handle_socket(
                         if event_filter.chat_group_id.as_deref() == Some(msg.chat_group_id.as_str())
                             && chat_subscribe_allowed(&state, &caller, &msg.chat_group_id).await
                         {
+                            if close_if_auth_revoked(socket, &state, &caller).await {
+                                break;
+                            }
                             let frame = json!({
                                 "type": "chat_message",
                                 "subscription_id": event_sub_id,
@@ -424,6 +532,9 @@ async fn handle_socket(
                         continue;
                     }
                     Err(RecvError::Lagged(skipped)) => {
+                        if close_if_auth_revoked(socket, &state, &caller).await {
+                            break;
+                        }
                         let notice = json!({
                             "type": "event_lagged",
                             "subscription_id": event_sub_id,
@@ -443,6 +554,16 @@ async fn handle_socket(
                 }
             }
         };
+        // Re-check revocation/expiry/suspension immediately after waking from select! in presence loop.
+        if !caller.stream_auth_ok(&state) {
+            let _ = send_json(
+                socket,
+                json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+            )
+            .await;
+            close(socket).await;
+            break;
+        }
         let frame = match frame {
             Ok(v) => v,
             Err(NextStop::ClientClosed | NextStop::StreamEnded) => break,
@@ -480,7 +601,7 @@ async fn handle_socket(
                 // Filters (workbench backend P1): the fan-out predicate runs
                 // server-side, before the per-event ACL. A malformed one
                 // refuses the subscription outright and subscribes nothing.
-                let filter = match EventSubFilter::parse(frame.get("filters")) {
+                let filter = match EventSubFilter::parse(&frame) {
                     Ok(f) => f,
                     Err(message) => {
                         // "Subscribes nothing" includes what was subscribed
@@ -588,7 +709,7 @@ async fn handle_socket(
                                 &escurel_index::EventListFilter {
                                     root_event_id: event_filter.root_event_id.clone(),
                                     run_id: event_filter.run_id.clone(),
-                                    include_system: true,
+                                    include_system: event_filter.include_system.unwrap_or(true),
                                     ..Default::default()
                                 },
                                 true,
@@ -621,6 +742,9 @@ async fn handle_socket(
                                 .filter(|e| event_filter.matches(e))
                             {
                                 if event_push_allowed(&state, &caller, &e).await {
+                                    if close_if_auth_revoked(socket, &state, &caller).await {
+                                        return;
+                                    }
                                     let frame = json!({
                                         "type": "event",
                                         "subscription_id": event_sub_id,
@@ -693,8 +817,15 @@ async fn handle_socket(
                     continue;
                 };
                 let indexer = handle.current();
+                if let Some(q) = state.quota.as_ref()
+                    && !caller.unauthenticated
+                    && let Err(err) = q.try_consume(&caller.tenant_id, Dimension::Queries)
+                {
+                    let _ = send_json(socket, quota_error_frame(&sub_id.to_string(), &err)).await;
+                    continue;
+                }
                 search_epoch = indexer.mutation_epoch();
-                match crate::mcp::ws_search(&indexer, caller.acl(), args.clone()).await {
+                match crate::mcp::ws_search(&state, &indexer, caller.acl(), args.clone()).await {
                     Ok(result) => {
                         let mut ack = json!({
                             "type": "search_event",
@@ -759,6 +890,10 @@ struct EventSubFilter {
     label_skill: Option<String>,
     kind: Option<escurel_index::EventKind>,
     instance_page_id: Option<String>,
+    /// Whether `kind: system` events (`escurel:run`, `escurel:review`,
+    /// `escurel:run-control`, …) are included. `None` defaults to `true`
+    /// (preserving backwards compatibility with unfiltered subscriptions).
+    include_system: Option<bool>,
     /// A chat subscription (FR-G1): pushes this group's appended messages
     /// as `chat_message` frames. Exclusive — it cannot be combined with the
     /// event filters above.
@@ -766,39 +901,70 @@ struct EventSubFilter {
 }
 
 impl EventSubFilter {
-    /// Parse `frame.filters`. A malformed filter is refused rather than
-    /// ignored: a subscriber that silently got everything would be worse
-    /// than one told no.
-    fn parse(filters: Option<&Value>) -> Result<Self, String> {
-        let Some(v) = filters else {
-            return Ok(Self::default());
-        };
-        let obj = v
-            .as_object()
-            .ok_or_else(|| "filters must be an object".to_owned())?;
+    /// Parse `frame.include_system` and `frame.filters`. A malformed filter is
+    /// refused rather than ignored: a subscriber that silently got everything
+    /// would be worse than one told no.
+    fn parse(frame: &Value) -> Result<Self, String> {
         let mut out = Self::default();
-        for (key, value) in obj {
-            let text = match value {
-                Value::Null => None,
-                Value::String(s) if s.is_empty() => None,
-                Value::String(s) => Some(s.clone()),
-                other => return Err(format!("filters.{key} must be a string, got {other}")),
-            };
-            match key.as_str() {
-                "root_event_id" => out.root_event_id = text,
-                "run_id" => out.run_id = text,
-                "label_skill" => out.label_skill = text,
-                "instance_page_id" => out.instance_page_id = text,
-                "chat_group_id" => out.chat_group_id = text,
-                "kind" => {
-                    out.kind = match text {
-                        None => None,
-                        Some(k) => Some(escurel_index::EventKind::parse(&k).ok_or_else(|| {
-                            format!("filters.kind must be user | system, got `{k}`")
-                        })?),
+        if let Some(top_inc) = frame.get("include_system") {
+            match top_inc {
+                Value::Null => {}
+                Value::Bool(b) => out.include_system = Some(*b),
+                other => return Err(format!("include_system must be a boolean, got {other}")),
+            }
+        }
+        if let Some(v) = frame.get("filters")
+            && !v.is_null()
+        {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| "filters must be an object".to_owned())?;
+            for (key, value) in obj {
+                if key == "include_system" {
+                    match value {
+                        Value::Null => {}
+                        Value::Bool(b) => {
+                            if let Some(prev) = out.include_system
+                                && prev != *b
+                            {
+                                return Err(
+                                    "include_system and filters.include_system disagree".to_owned()
+                                );
+                            }
+                            out.include_system = Some(*b);
+                        }
+                        other => {
+                            return Err(format!(
+                                "filters.include_system must be a boolean, got {other}"
+                            ));
+                        }
                     }
+                    continue;
                 }
-                other => return Err(format!("unknown filter `{other}`")),
+                let text = match value {
+                    Value::Null => None,
+                    Value::String(s) if s.is_empty() => None,
+                    Value::String(s) => Some(s.clone()),
+                    other => return Err(format!("filters.{key} must be a string, got {other}")),
+                };
+                match key.as_str() {
+                    "root_event_id" => out.root_event_id = text,
+                    "run_id" => out.run_id = text,
+                    "label_skill" => out.label_skill = text,
+                    "instance_page_id" => out.instance_page_id = text,
+                    "chat_group_id" => out.chat_group_id = text,
+                    "kind" => {
+                        out.kind = match text {
+                            None => None,
+                            Some(k) => {
+                                Some(escurel_index::EventKind::parse(&k).ok_or_else(|| {
+                                    format!("filters.kind must be user | system, got `{k}`")
+                                })?)
+                            }
+                        }
+                    }
+                    other => return Err(format!("unknown filter `{other}`")),
+                }
             }
         }
         if out.chat_group_id.is_some()
@@ -806,9 +972,13 @@ impl EventSubFilter {
                 || out.run_id.is_some()
                 || out.label_skill.is_some()
                 || out.kind.is_some()
-                || out.instance_page_id.is_some())
+                || out.instance_page_id.is_some()
+                || out.include_system.is_some())
         {
             return Err("filters.chat_group_id cannot be combined with event filters".to_owned());
+        }
+        if out.include_system == Some(false) && out.kind == Some(escurel_index::EventKind::System) {
+            return Err("include_system: false conflicts with filters.kind: system".to_owned());
         }
         Ok(out)
     }
@@ -820,9 +990,11 @@ impl EventSubFilter {
     }
 
     fn matches(&self, e: &escurel_index::EventInfo) -> bool {
-        self.root_event_id
-            .as_deref()
-            .is_none_or(|r| e.event_id == r || e.root_event_id.as_deref() == Some(r))
+        (self.include_system.unwrap_or(true) || e.kind != escurel_index::EventKind::System)
+            && self
+                .root_event_id
+                .as_deref()
+                .is_none_or(|r| e.event_id == r || e.root_event_id.as_deref() == Some(r))
             && self
                 .run_id
                 .as_deref()
@@ -865,7 +1037,7 @@ async fn chat_subscribe_allowed(state: &AppState, caller: &WsCaller, group: &str
     allowed
 }
 
-async fn event_push_allowed(
+pub(crate) async fn event_push_allowed(
     state: &AppState,
     caller: &WsCaller,
     event: &escurel_index::EventInfo,
@@ -877,14 +1049,19 @@ async fn event_push_allowed(
         .requires_private_event_acl(event)
         .await
         .unwrap_or(true);
-    if state.event_acl == crate::server::EventAclMode::Off && !private {
+    let effective_mode = if caller.companion_device_id.is_some() {
+        crate::server::EventAclMode::Enforce
+    } else {
+        state.event_acl
+    };
+    if effective_mode == crate::server::EventAclMode::Off && !private {
         return true;
     }
     let allowed = indexer
         .may_read_event(&caller.acl(), event)
         .await
         .unwrap_or(false);
-    if !allowed && state.event_acl == crate::server::EventAclMode::Log && !private {
+    if !allowed && effective_mode == crate::server::EventAclMode::Log && !private {
         tracing::warn!(
             subject = %caller.subject(), event_id = %event.event_id,
             "event-ACL would withhold this push (log mode) — delivering"
@@ -1036,11 +1213,27 @@ async fn session_loop(
     // the arm would complete instantly forever and starve the socket read.
     let mut peers_open = true;
     let socket = &mut sink;
+    let mut auth_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    auth_tick.tick().await;
 
     loop {
+        if !caller.stream_auth_ok(state) {
+            let _ = send_json(
+                socket,
+                json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+            )
+            .await;
+            close(socket).await;
+            break;
+        }
         let frame = tokio::select! {
+            _ = auth_tick.tick() => continue,
             incoming = next_json(&mut stream) => incoming,
             peer = peers.recv(me), if peers_open => {
+                if close_if_auth_revoked(socket, state, caller).await {
+                    break;
+                }
                 match peer {
                     PeerRecv::Frame(f) => {
                         if send_json(socket, (*f).clone()).await.is_err() {
@@ -1101,6 +1294,32 @@ async fn session_loop(
         let frame_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
         match frame_type {
             "op" => {
+                if !caller.stream_auth_ok(state) {
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+                    )
+                    .await;
+                    close(socket).await;
+                    break;
+                }
+                if !may_write_session(state, caller, &page_id).await {
+                    if send_json(
+                        socket,
+                        json!({
+                            "type": "error",
+                            "code": "forbidden",
+                            "message": "not permitted to edit this session",
+                            "session": session_id,
+                        }),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 if handle_op(socket, state, caller, &session_id, &frame, me)
                     .await
                     .is_err()
@@ -1135,7 +1354,33 @@ async fn session_loop(
                 }
             }
             "close" => {
+                if !caller.stream_auth_ok(state) {
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+                    )
+                    .await;
+                    close(socket).await;
+                    break;
+                }
                 let commit = frame.get("commit").and_then(Value::as_bool).unwrap_or(true);
+                if !may_write_session(state, caller, &page_id).await {
+                    let _ = send_json(
+                        socket,
+                        json!({
+                            "type": "error",
+                            "code": "forbidden",
+                            "message": if commit {
+                                "not permitted to close this session"
+                            } else {
+                                "not permitted to discard this session"
+                            },
+                            "session": session_id,
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
                 match state.sessions.close(&session_id, commit).await {
                     Ok(v) => {
                         let _ = send_json(
@@ -1183,6 +1428,42 @@ async fn session_loop(
 /// and returns `Ok(())` so the connection stays open — the
 /// client can retry. `Err` signals a transport write failure
 /// (the socket is dead).
+async fn may_write_session(state: &AppState, caller: &WsCaller, page_id: &str) -> bool {
+    if caller.is_admin {
+        return true;
+    }
+    let Some(indexer) = state.indexer.as_ref().map(IndexerHandle::current) else {
+        // Session-only gateway (indexer = None) has no page corpus / ACL to enforce.
+        return true;
+    };
+    if let Some(draft_id) = crate::session::draft_id_of_key(page_id) {
+        return matches!(
+            indexer.get_draft(draft_id).await,
+            Ok(Some(d)) if d.author == caller.subject()
+        );
+    }
+    let acl_caller = caller.acl();
+    let mode = if caller.companion_device_id.is_some() {
+        crate::server::WriteAclMode::Enforce
+    } else {
+        state.write_acl_for(&acl_caller).for_page(page_id, "")
+    };
+    if mode == crate::server::WriteAclMode::Off {
+        return true;
+    }
+    // Reuse HTTP's `session_write_allowed` (judges stored page markdown, never
+    // transient mid-edit CRDT text) so WS and HTTP write-ACL parity is exact.
+    let allowed = crate::mcp::session_write_allowed_bool(&indexer, &acl_caller, page_id).await;
+    if !allowed && mode == crate::server::WriteAclMode::Log {
+        tracing::warn!(
+            subject = %caller.subject(), page_id,
+            "write-ACL would deny WS session write/close (log mode) — allowing"
+        );
+        return true;
+    }
+    allowed
+}
+
 async fn handle_op<S>(
     socket: &mut S,
     state: &AppState,
@@ -1379,6 +1660,26 @@ where
 {
     use futures_util::SinkExt as _;
     socket.send(Message::Text(value.to_string().into())).await
+}
+
+async fn close_if_auth_revoked<S>(socket: &mut S, state: &AppState, caller: &WsCaller) -> bool
+where
+    S: futures_util::Sink<Message, Error = axum::Error> + Unpin,
+{
+    if caller.stream_auth_ok(state) {
+        return false;
+    }
+    let _ = send_json(
+        socket,
+        json!({
+            "type": "error",
+            "code": "unauthorized",
+            "message": "stream authorization revoked or expired",
+        }),
+    )
+    .await;
+    close(socket).await;
+    true
 }
 
 async fn close<S>(socket: &mut S)

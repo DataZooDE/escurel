@@ -29,6 +29,8 @@ pub const RUN_EVENT_LABEL: &str = "escurel:run";
 pub struct RunEventCtx {
     /// Stable identity of the existing private ledger retaining this run policy.
     pub runner_ledger_id: Option<String>,
+    /// Runner id (`ESCUREL_RUNNER_ID`) executing this run.
+    pub runner_id: Option<String>,
     pub skill_revision: Option<crate::SkillRevision>,
     pub predecessor_run_id: Option<String>,
     pub run_id: String,
@@ -51,6 +53,7 @@ pub struct RunEventCtx {
     pub trace_id: Option<String>,
     pub harness: String,
     pub model: Option<String>,
+    pub thinking: Option<escurel_types::runtime::ThinkingLevel>,
     pub max_attempts: u32,
     /// The page the run is folding into — where the events attach. `None`
     /// for an unassigned trigger; the events then stay unassigned too.
@@ -136,10 +139,12 @@ impl RunEventCtx {
         }
         let runner = RunnerProvenance {
             run_id: Some(self.run_id.clone()),
+            runner_id: self.runner_id.clone(),
             root_event_id: Some(self.root_event_id.clone()),
             skill: self.skill.clone(),
             agent: self.agent.clone(),
             model: self.model.clone(),
+            thinking: self.thinking,
             target_page_id: self.target_page_id.clone(),
             parent_run_id: self.parent_run_id.clone(),
             rest,
@@ -315,5 +320,44 @@ impl RunEventCtx {
             .and_then(|e| serde_json::from_str::<Value>(&e.body).ok())
             .map(|b| b["plan"].clone())
             .unwrap_or(Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use escurel_types::runtime::ThinkingLevel;
+
+    #[test]
+    fn run_event_provenance_records_runner_id_and_thinking() {
+        let ctx = RunEventCtx {
+            runner_ledger_id: None,
+            runner_id: Some("macbook-air".into()),
+            skill_revision: None,
+            predecessor_run_id: None,
+            run_id: "run-1".into(),
+            root_event_id: "ev-1".into(),
+            trigger_event_id: "ev-1".into(),
+            skill: Some("note".into()),
+            agent: None,
+            parent_run_id: None,
+            depth: 0,
+            lineage_path: vec!["ev-1".into()],
+            instance_path: vec![],
+            trace_id: None,
+            harness: "claude".into(),
+            model: Some("opus".into()),
+            thinking: Some(ThinkingLevel::High),
+            max_attempts: 3,
+            target_page_id: None,
+            manual: None,
+        };
+        let prov = ctx.provenance(json!({ "attempt": 1 }));
+        assert_eq!(prov["runner"]["runner_id"], "macbook-air");
+        assert_eq!(prov["runner"]["model"], "opus");
+        assert_eq!(prov["runner"]["thinking"], "high");
+        let parsed = RunnerProvenance::of(&prov);
+        assert_eq!(parsed.runner_id.as_deref(), Some("macbook-air"));
+        assert_eq!(parsed.thinking, Some(ThinkingLevel::High));
     }
 }

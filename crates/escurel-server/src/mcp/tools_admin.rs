@@ -2431,6 +2431,34 @@ pub(super) async fn tool_embedding_reload(state: &AppState) -> Result<Value, Jso
     let (embedder, model_revision) = factory()
         .await
         .map_err(|e| JsonRpcError::internal(format!("embedding_reload: model load failed: {e}")))?;
+    // A model that loads may still be refused by its provider. Asked before
+    // anything changes: with nothing to re-embed, the swap itself would not
+    // notice, and every later write would fail.
+    let model = embedder.model_id();
+    let provider = if model.starts_with("gemini") {
+        "gemini"
+    } else {
+        model.split(':').next().unwrap_or(&model)
+    };
+    if let Err(d) = crate::embedding_probe::probe(provider, embedder.as_ref()).await {
+        tracing::warn!(
+            code = d.code,
+            provider = %d.provider,
+            http_status = d.http_status,
+            "embedding_reload refused; the previous embedder stays active"
+        );
+        return Ok(json!({
+            "ok": false,
+            "issues": [{
+                "severity": "error",
+                "code": d.code,
+                "location": "embedding",
+                "message": "the new embedder failed its probe; the previous one stays active",
+                "suggestion": d.hint(),
+            }],
+            "embedding_diagnostic": d,
+        }));
+    }
     // A reload may change the model. The index is brought into the NEW
     // model's space BEFORE the new model serves queries: re-embedded through
     // a staging table under the write lock, then activated in the same

@@ -7,12 +7,14 @@
 //! address only.
 
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
 
-use crate::{Result, StoreError};
+use crate::remote::device_oauth::{DeviceOAuthTokenProvider, TokenCache, read_secret_file_checked};
+use crate::{Result, SecretString, StoreError};
 
 /// The token endpoint used when the key file names none.
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
@@ -51,13 +53,44 @@ struct TokenReply {
     expires_in: Option<u64>,
 }
 
+/// Authentication mechanism for [`super::DriveStore`].
+pub(crate) enum DriveAuth {
+    ServiceAccount(ServiceAccount),
+    DeviceOAuth(Arc<DeviceOAuthTokenProvider>),
+}
+
+impl std::fmt::Debug for DriveAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ServiceAccount(sa) => sa.fmt(f),
+            Self::DeviceOAuth(p) => p.fmt(f),
+        }
+    }
+}
+
+impl DriveAuth {
+    pub(crate) async fn token(&self, http: &reqwest::Client) -> Result<SecretString> {
+        match self {
+            Self::ServiceAccount(sa) => sa.token(http).await,
+            Self::DeviceOAuth(p) => p.access_token().await,
+        }
+    }
+
+    pub(crate) async fn invalidate(&self) {
+        match self {
+            Self::ServiceAccount(sa) => sa.invalidate().await,
+            Self::DeviceOAuth(p) => p.invalidate().await,
+        }
+    }
+}
+
 /// A service account and its cached access token.
 pub(crate) struct ServiceAccount {
     email: String,
     key: EncodingKey,
     key_id: Option<String>,
     token_uri: String,
-    cached: tokio::sync::Mutex<Option<(String, Instant)>>,
+    cached: TokenCache,
 }
 
 impl std::fmt::Debug for ServiceAccount {
@@ -85,13 +118,7 @@ impl ServiceAccount {
     /// not an RSA private key in PEM form. The message never quotes the
     /// file's content.
     pub(crate) fn from_key_file(path: &Path) -> Result<Self> {
-        let raw = std::fs::read(path).map_err(|e| {
-            StoreError::Io(std::io::Error::new(
-                e.kind(),
-                format!("service account key file {}: {e}", path.display()),
-            ))
-        })?;
-        crate::remote::check_secret_mode(path)?;
+        let raw = read_secret_file_checked(path, "service account key file")?;
         let file: KeyFile = serde_json::from_slice(&raw).map_err(|_| {
             config_error("not a service account key (JSON with client_email and private_key)")
         })?;
@@ -113,7 +140,7 @@ impl ServiceAccount {
                     .map_err(|_| config_error("token_uri must be https (or http to loopback)"))?;
                 uri
             },
-            cached: tokio::sync::Mutex::new(None),
+            cached: TokenCache::default(),
         })
     }
 
@@ -129,24 +156,18 @@ impl ServiceAccount {
     /// [`StoreError::Unavailable`] when the token endpoint cannot be reached
     /// or fails; [`StoreError::Io`] (`PermissionDenied`) when it refuses the
     /// account (a revoked or wrong key).
-    pub(crate) async fn token(&self, http: &reqwest::Client) -> Result<String> {
-        let mut cached = self.cached.lock().await;
-        if let Some((token, until)) = cached.as_ref()
-            && Instant::now() + RENEW_BEFORE < *until
-        {
-            return Ok(token.clone());
-        }
-        let (token, lifetime) = self.sign_in(http).await?;
-        *cached = Some((token.clone(), Instant::now() + lifetime));
-        Ok(token)
+    pub(crate) async fn token(&self, http: &reqwest::Client) -> Result<SecretString> {
+        self.cached
+            .get_or_fetch(RENEW_BEFORE, || self.sign_in(http))
+            .await
     }
 
     /// Drop the cached token (the store answered 401 with it).
     pub(crate) async fn invalidate(&self) {
-        *self.cached.lock().await = None;
+        self.cached.invalidate().await;
     }
 
-    async fn sign_in(&self, http: &reqwest::Client) -> Result<(String, Duration)> {
+    async fn sign_in(&self, http: &reqwest::Client) -> Result<(SecretString, Duration)> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -181,7 +202,7 @@ impl ServiceAccount {
                 StoreError::Unavailable("service account sign-in: unreadable reply".to_owned())
             })?;
             let lifetime = Duration::from_secs(body.expires_in.unwrap_or(3600).max(60));
-            return Ok((body.access_token, lifetime));
+            return Ok((SecretString::new(body.access_token), lifetime));
         }
         if status.is_server_error() || status.as_u16() == 429 {
             return Err(StoreError::Unavailable(format!(

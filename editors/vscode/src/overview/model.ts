@@ -98,7 +98,9 @@ export function buildOverview(input: OverviewInputs): Overview {
         { label: shown.label, detail: shown.description, tone: 'attention' },
         row.kind === 'plan'
           ? { command: 'escurel.openRun', args: [{ runId: row.runId }] }
-          : { command: 'escurel.openReview', args: [row] },
+          : row.kind === 'sync_conflict'
+            ? { command: 'escurel.openConflict', args: [row.conflict] }
+            : { command: 'escurel.openReview', args: [row] },
       );
     }),
     more: waiting.more,
@@ -207,20 +209,42 @@ export function buildOverview(input: OverviewInputs): Overview {
 
   return {
     view: {
-      tiles: [decisions, agents, attention, openTile, ...(input.delayed ?? []).map((d) => {
-        const id = `declared:${d.skill}` as const;
-        return tile({
-          id,
-          title: cleanText(d.title, 60),
-          headline: d.count === 0 ? 'None delayed' : `${d.count}${d.truncated ? '+' : ''} delayed`,
-          tone: d.count === 0 ? 'ok' : 'attention',
-          items: d.instances.slice(0, 3).map((r, i) => line(id, i,
-            { label: cleanText(r.title, 160), detail: r.sort && cleanText(r.sort, 80), tone: 'attention' },
-            { command: 'escurel.openInstance', args: [r.pageId] })),
-          more: d.count > d.instances.slice(0, 3).length ? d.count - d.instances.slice(0, 3).length : undefined,
-          empty: 'No delayed records.',
-        });
-      }), recent],
+      tiles: [
+        decisions,
+        agents,
+        attention,
+        openTile,
+        ...(input.delayed ?? []).map((d) => {
+          const id = `declared:${d.skill}` as const;
+          return tile({
+            id,
+            title: cleanText(d.title, 60),
+            headline:
+              d.count === 0 ? 'None delayed' : `${d.count}${d.truncated ? '+' : ''} delayed`,
+            tone: d.count === 0 ? 'ok' : 'attention',
+            items: d.instances
+              .slice(0, 3)
+              .map((r, i) =>
+                line(
+                  id,
+                  i,
+                  {
+                    label: cleanText(r.title, 160),
+                    detail: r.sort && cleanText(r.sort, 80),
+                    tone: 'attention',
+                  },
+                  { command: 'escurel.openInstance', args: [r.pageId] },
+                ),
+              ),
+            more:
+              d.count > d.instances.slice(0, 3).length
+                ? d.count - d.instances.slice(0, 3).length
+                : undefined,
+            empty: 'No delayed records.',
+          });
+        }),
+        recent,
+      ],
       focusOn: input.focusOn,
       updatedAt: new Date(input.nowMs).toISOString(),
     },

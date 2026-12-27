@@ -1,16 +1,14 @@
 # apps/
 
-Top-level home for Flutter / web companion apps that live alongside
-the escurel server. Each subdirectory is one independent application
-with its own `pubspec.yaml`, `Dockerfile`, and CI workflow.
+Top-level home for companion apps that live alongside the escurel server
+and CLI. Each subdirectory is one independent application with its own
+manifest and build configuration.
 
-**Rule:** apps may depend on escurel's HTTP API; they do **not**
-depend on the Rust crates directly. If an app needs server behaviour
-that doesn't exist yet, the right place to put it is the server, not
-inlined into the app's Dart code.
+**Rule:** apps talk to escurel through its documented CLI/HTTP/MCP
+boundaries rather than coupling directly to server internals.
 
 ## Inhabitants
 
 | dir | what it is |
 |---|---|
-| [`escurel-explore/`](escurel-explore/) | General Flutter editor on top of escurel — tracks every backend capability as it lands. Deployed tailnet-only as `dz-escurel-explore` on the substrate. |
+| [`escurel-desktop/`](escurel-desktop/) | Tauri 2 desktop tray companion app for managing local Escurel workspaces, keys, diagnostics, and embedded UI views. |

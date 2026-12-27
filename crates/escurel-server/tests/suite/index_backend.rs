@@ -96,6 +96,7 @@ async fn single_file_backend_boots_and_serves_unchanged() {
         fixtures: None,
         config_overrides: ConfigOverrides {
             indexer: Some(Arc::clone(&opened.indexer)),
+            fts_refresh: Some(std::time::Duration::from_secs(30)),
             ..Default::default()
         },
     })
@@ -145,6 +146,7 @@ async fn single_file_backend_boots_and_serves_unchanged() {
         fixtures: None,
         config_overrides: ConfigOverrides {
             indexer: Some(Arc::clone(&reopened.indexer)),
+            fts_refresh: Some(std::time::Duration::from_secs(30)),
             ..Default::default()
         },
     })

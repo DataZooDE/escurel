@@ -208,6 +208,9 @@ pub struct Indexer {
     /// server installs it. `None` (a bare indexer, most tests) uses the stored value as it is.
     pub(crate) credential_resolver:
         std::sync::RwLock<Option<crate::credential_resolver::SharedResolver>>,
+    /// Per-workspace `data/` directory used to resolve relative `data/...` directory-connector
+    /// relations (e.g. `csv_dir` with `relation: data/suppliers.csv`) in Local mode.
+    pub(crate) workspace_data_root: std::sync::RwLock<Option<std::path::PathBuf>>,
     /// Who may write a skill page (`ESCUREL_SKILL_ADMIN_GROUPS`); the server installs it.
     pub(crate) skill_write_policy: std::sync::RwLock<crate::skill_pages::SkillWritePolicy>,
 }
@@ -419,6 +422,8 @@ pub enum IndexerError {
         existing: String,
         requested: String,
     },
+    #[error("event `{event_id}` cannot be dismissed: {reason}")]
+    EventDismissRefused { event_id: String, reason: String },
 }
 
 /// What a DuckDB→DuckDB merge does on a `page_id` already in the target.
@@ -527,6 +532,9 @@ impl Indexer {
                 got: embedder.dim(),
             });
         }
+        // A connection opened without the migrator's session setup too.
+        crate::schema::Migrator::ensure_utc_session(&conn)
+            .map_err(|crate::schema::MigrationError::Duckdb(e)| IndexerError::Duckdb(e))?;
         Ok(Self {
             store,
             embedder,
@@ -558,6 +566,7 @@ impl Indexer {
             rows_query_timeout: crate::backend::rows::ROWS_QUERY_TIMEOUT,
             sql_connect_timeout: crate::backend::SQL_CONNECT_TIMEOUT,
             credential_resolver: std::sync::RwLock::new(None),
+            workspace_data_root: std::sync::RwLock::new(None),
             skill_write_policy: std::sync::RwLock::new(Default::default()),
         })
     }
@@ -926,6 +935,22 @@ impl Indexer {
             .clone()
     }
 
+    /// Configure the per-workspace `data/` root used to resolve relative `data/...`
+    /// directory-connector relations (e.g. `data/suppliers.csv`) cleanly across OSes.
+    pub fn set_workspace_data_root(&self, root: std::path::PathBuf) {
+        *self
+            .workspace_data_root
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root);
+    }
+
+    pub(crate) fn workspace_data_root(&self) -> Option<std::path::PathBuf> {
+        self.workspace_data_root
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Bound one `instances: rows` source query (default [`crate::backend::rows::ROWS_QUERY_TIMEOUT`]).
     #[must_use]
     pub fn with_rows_query_timeout(mut self, timeout: std::time::Duration) -> Self {
@@ -1042,6 +1067,22 @@ impl Indexer {
     ///
     /// Records no principal. Use [`Self::update_page_as`] from any path that
     /// knows the verified caller — every gateway write does.
+    /// Return `true` when `page_id` is already indexed in DuckDB with the exact
+    /// same `body_hash` as `content` (used by the local folder watcher to skip
+    /// redundant self-writes after an MCP or CLI `page update`).
+    pub async fn page_content_matches_index(&self, page_id: &str, content: &str) -> bool {
+        let expected = hash_body(content);
+        let conn = self.conn.lock().await;
+        conn.query_row(
+            "SELECT body_hash FROM pages WHERE page_id = ?",
+            params![page_id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .as_deref()
+            == Some(expected.as_str())
+    }
+
     pub async fn update_page(&self, page_id: &str, content: &str) -> Result<(), IndexerError> {
         self.update_page_as(page_id, content, None).await
     }
@@ -1394,29 +1435,10 @@ impl Indexer {
 
         // links: full refresh for this src page.
         tx.execute("DELETE FROM links WHERE src_page = ?", params![page_id])?;
-        for wl in wikilinks {
-            let link_skill = wl.skill.as_deref().unwrap_or("");
-            let dst_page = wl.id.as_deref().unwrap_or("");
-            if dst_page.is_empty() {
-                continue;
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO links \
-                 (src_page, src_anchor, src_field, dst_page, dst_anchor, link_skill, link_version) \
-                 VALUES (?, '', NULL, ?, ?, ?, ?)",
-                params![
-                    page_id,
-                    dst_page,
-                    wl.anchor.as_deref().unwrap_or(""),
-                    link_skill,
-                    wl.version.as_deref(),
-                ],
-            )?;
-        }
         // Frontmatter-sourced links carry the originating field in
-        // `src_field` (e.g. `frontmatter.about`). `INSERT OR IGNORE`
-        // lets a body link for the same edge win the (PK) row; the edge
-        // is reachable from `neighbours` either way.
+        // `src_field` (e.g. `frontmatter.motivated_by`). Insert them BEFORE
+        // body links so `INSERT OR IGNORE` lets the typed provenance relation
+        // win the PK row when the body also mentions the same target.
         for (field, wl) in fm_wikilinks {
             let link_skill = wl.skill.as_deref().unwrap_or("");
             let dst_page = wl.id.as_deref().unwrap_or("");
@@ -1431,6 +1453,27 @@ impl Indexer {
                 params![
                     page_id,
                     src_field,
+                    dst_page,
+                    wl.anchor.as_deref().unwrap_or(""),
+                    link_skill,
+                    wl.version.as_deref(),
+                ],
+            )?;
+        }
+        // Body wikilinks are untyped mentions (`src_field = NULL`). Any edge
+        // already inserted from frontmatter keeps its typed relation.
+        for wl in wikilinks {
+            let link_skill = wl.skill.as_deref().unwrap_or("");
+            let dst_page = wl.id.as_deref().unwrap_or("");
+            if dst_page.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO links \
+                 (src_page, src_anchor, src_field, dst_page, dst_anchor, link_skill, link_version) \
+                 VALUES (?, '', NULL, ?, ?, ?, ?)",
+                params![
+                    page_id,
                     dst_page,
                     wl.anchor.as_deref().unwrap_or(""),
                     link_skill,
@@ -1520,7 +1563,11 @@ impl Indexer {
         let key = Key::new(self.tenant.as_str(), page_id.to_owned())?;
         let existing = match self.store.read(&key).await {
             Ok(bytes) => bytes,
-            Err(escurel_storage::StoreError::NotFound(_)) => return Ok(false),
+            // The file is already gone (deleted outside this process): its text
+            // must not stay searchable, so the rows go all the same.
+            Err(escurel_storage::StoreError::NotFound(_)) => {
+                return self.retract_index_rows(page_id).await;
+            }
             Err(e) => return Err(e.into()),
         };
         let content = std::str::from_utf8(&existing).map_err(|_| IndexerError::NotUtf8 {
@@ -1532,8 +1579,35 @@ impl Indexer {
         let archived = escurel_md::set_frontmatter_bool(content, "archived", true)?;
         self.store.write(&key, Bytes::from(archived)).await?;
 
-        // Drop the derived-index rows in one transaction.
-        {
+        self.retract_index_rows(page_id).await?;
+        Ok(true)
+    }
+
+    /// Retract the index rows of a page whose canonical markdown is gone from
+    /// the lane. A page the lane (still, or again) holds is left alone: the
+    /// check runs under the write lock. Returns whether anything was retracted.
+    ///
+    /// # Errors
+    ///
+    /// When the lane cannot be read, the index transaction fails, or `page_id`
+    /// is the mandatory meta-skill.
+    pub async fn retract_missing_page(&self, page_id: &str) -> Result<bool, IndexerError> {
+        let _write = self.write_lock.lock().await;
+        if crate::meta_skill::is_meta_skill_page(page_id) {
+            return Err(IndexerError::MetaSkillProtected {
+                reason: "the mandatory `escurel` meta-skill cannot be deleted".to_owned(),
+            });
+        }
+        if self.read_page_markdown(page_id).await?.is_some() {
+            return Ok(false);
+        }
+        self.retract_index_rows(page_id).await
+    }
+
+    /// Drop `page_id`'s derived rows in one transaction; returns whether the
+    /// page was indexed. The caller holds `write_lock`.
+    async fn retract_index_rows(&self, page_id: &str) -> Result<bool, IndexerError> {
+        let removed = {
             let mut conn = self.conn.lock().await;
             let tx = conn.transaction()?;
             // A retracted sql_view instance's search projection goes with it: the
@@ -1544,13 +1618,14 @@ impl Indexer {
                    WHERE page_id = ? AND json_extract_string(frontmatter, '$.backend_ref.kind') = 'sql_view')",
                 params![page_id],
             )?;
-            tx.execute("DELETE FROM pages WHERE page_id = ?", params![page_id])?;
+            let removed = tx.execute("DELETE FROM pages WHERE page_id = ?", params![page_id])?;
             tx.execute("DELETE FROM blocks WHERE page_id = ?", params![page_id])?;
             tx.execute("DELETE FROM links WHERE src_page = ?", params![page_id])?;
             tx.commit()?;
-        }
+            removed > 0
+        };
         self.bump_mutation_epoch();
-        Ok(true)
+        Ok(removed)
     }
 
     /// Permanently remove an **already-archived** page from the lane.
@@ -1866,17 +1941,14 @@ impl Indexer {
         Ok(())
     }
 
-    /// Bring the HNSW vector indexes in line with `ESCUREL_INDEX_HNSW` —
-    /// rebuilding them when it is set, dropping them when it is not.
+    /// Bring the DuckIR vector indexes in line with `ESCUREL_INDEX_VECTOR` —
+    /// creating them by default, or dropping them when set to `none`.
     ///
-    /// Vector search stays *correct* either way: `search_with` ranks by
-    /// `array_cosine_distance`, which the index only ever accelerated. Since
-    /// #431 it does not even do that measurably (every search carries a
-    /// filter), while it does hang the writer after ~192 page writes — so the
-    /// default is no index at all. See [`Migrator::ensure_vector_index`].
+    /// See [`Migrator::ensure_vector_index`].
     pub async fn reindex_vectors(&self) -> Result<(), IndexerError> {
         let conn = self.conn.lock().await;
-        conn.execute_batch(Migrator::vector_index_ddl())?;
+        Migrator::ensure_vector_index(&conn)
+            .map_err(|crate::schema::MigrationError::Duckdb(e)| IndexerError::Duckdb(e))?;
         Ok(())
     }
 
@@ -1952,8 +2024,8 @@ impl Indexer {
             )));
         }
 
-        // Per-row HNSW maintenance is slow; drop the index, bulk-insert, rebuild.
-        conn.execute_batch("DROP INDEX IF EXISTS hnsw_blocks_vec;")?;
+        // Per-row vector-index maintenance is slow during bulk loads; drop, insert, rebuild.
+        conn.execute_batch("DROP INDEX IF EXISTS duckir_blocks_vec;")?;
         let tx = conn.transaction()?;
         match on_collision {
             OnCollision::Replace => {
@@ -1990,11 +2062,12 @@ impl Indexer {
 
         // Rebuild the vector index if this deployment asks for one (#431: by
         // default it does not), then drop the lock before refreshing FTS
-        // (which re-locks the connection).
+        // (which re-locks the connection). Bump mutation_epoch BEFORE
+        // refresh_fts so FTS records the post-merge epoch and is not stale.
         conn.execute_batch(Migrator::vector_index_ddl())?;
         drop(conn);
-        self.refresh_fts().await?;
         self.bump_mutation_epoch();
+        self.refresh_fts().await?;
 
         Ok(MergeReport {
             source_pages: source_pages as usize,
@@ -2032,8 +2105,8 @@ impl Indexer {
         }
         let snapshot_id: i64 = {
             let mut conn = self.conn.lock().await;
-            // Per-row HNSW maintenance is slow; drop, bulk-insert, rebuild.
-            conn.execute_batch("DROP INDEX IF EXISTS hnsw_blocks_vec;")?;
+            // Per-row vector-index maintenance is slow during bulk loads; drop, insert, rebuild.
+            conn.execute_batch("DROP INDEX IF EXISTS duckir_blocks_vec;")?;
             let tx = conn.transaction()?;
             // Read the snapshot id INSIDE the copy transaction: DuckLake
             // gives snapshot-consistent reads per transaction, so this id
@@ -2293,16 +2366,7 @@ impl Indexer {
             Ok(()) | Err(escurel_storage::StoreError::NotFound(_)) => {}
             Err(e) => return Err(e.into()),
         }
-        let page_id = key.path();
-        {
-            let mut conn = self.conn.lock().await;
-            let tx = conn.transaction()?;
-            tx.execute("DELETE FROM pages WHERE page_id = ?", params![page_id])?;
-            tx.execute("DELETE FROM blocks WHERE page_id = ?", params![page_id])?;
-            tx.execute("DELETE FROM links WHERE src_page = ?", params![page_id])?;
-            tx.commit()?;
-        }
-        self.bump_mutation_epoch();
+        self.retract_index_rows(key.path()).await?;
         Ok(())
     }
 
@@ -2559,6 +2623,7 @@ impl Indexer {
         // the counter is monotone, only equality vs. last-published
         // matters, so over-counting is harmless).
         self.bump_mutation_epoch();
+        self.refresh_fts().await?;
         self.rebuild_incomplete
             .store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -3067,5 +3132,68 @@ mod kind_scan_tests {
             "the removed key is not a skill"
         );
         assert!(!is_skill("---\nkind: instance\nskill: a\nid: b\n---\n"));
+    }
+}
+
+#[cfg(test)]
+mod link_precedence_tests {
+    use std::sync::Arc;
+
+    use duckdb::Connection;
+    use escurel_embed::{Embedder, ZeroEmbedder};
+    use escurel_storage::{FsStore, LaneStore};
+
+    use super::Indexer;
+    use crate::Migrator;
+
+    #[tokio::test]
+    async fn frontmatter_relation_wins_over_body_mention_of_same_target() {
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let conn = Connection::open_in_memory().unwrap();
+        Migrator::up(&conn).unwrap();
+        let indexer = Indexer::new(store, embedder, conn, "t").unwrap();
+
+        indexer
+            .update_page(
+                "markdown/skills/expectation.md",
+                "---\nkind: skill\nid: expectation\ndescription: exp\n---\n# expectation\n",
+            )
+            .await
+            .unwrap();
+        indexer
+            .update_page(
+                "markdown/skills/decision.md",
+                "---\nkind: skill\nid: decision\ndescription: dec\n---\n# decision\n",
+            )
+            .await
+            .unwrap();
+        indexer
+            .update_page(
+                "markdown/instances/expectation/e1.md",
+                "---\nkind: instance\nskill: expectation\nid: e1\nat: \"2026-01-01T00:00:00Z\"\n---\n# e1\n",
+            )
+            .await
+            .unwrap();
+        indexer
+            .update_page(
+                "markdown/instances/decision/d1.md",
+                "---\nkind: instance\nskill: decision\nid: d1\nat: \"2026-02-01T00:00:00Z\"\nmotivated_by: \"[[expectation::e1]]\"\n---\nBody also mentions [[expectation::e1]].\n",
+            )
+            .await
+            .unwrap();
+
+        let conn = indexer.conn.lock().await;
+        let relation: Option<String> = conn
+            .query_row(
+                "SELECT relation FROM resolved_links \
+                 WHERE src_page_id = 'markdown/instances/decision/d1.md' \
+                   AND dst_page_id = 'markdown/instances/expectation/e1.md'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(relation.as_deref(), Some("motivated_by"));
     }
 }

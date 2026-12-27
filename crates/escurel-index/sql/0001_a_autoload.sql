@@ -1,18 +1,12 @@
 -- Stage 1 of the v1 schema migration: enable auto-install for
--- known DuckDB extensions and force-install + force-load
--- `vss` + `fts`.
+-- known DuckDB extensions and force-install + force-load `fts`.
+-- (`duckir` lives in `0001_a_duckir.sql` and is loaded only when
+-- `ESCUREL_INDEX_VECTOR` enables vector indexes.)
 --
 -- Why explicit INSTALL + LOAD if autoload + autoinstall are on?
 --
--- - `autoload_known_extensions` triggers on function/type
---   references in queries, but `CREATE INDEX ... USING HNSW` is a
---   DDL token, not a function call — the loader is never invoked
---   and the binder reports "Unknown index type: HNSW".
--- - `autoinstall_known_extensions` does not fire on `LOAD`
---   alone — `LOAD vss` against a host that has never installed
---   vss errors with "Extension not found. Install it first using
---   INSTALL vss." (caught on the first CI run; see
---   discovered/2026-05-24-duckdb-load-needs-install.md).
+-- - `autoinstall_known_extensions` does not fire on `LOAD` alone
+--   against a host that has never installed the extension.
 --
 -- INSTALL is idempotent (no-op if already present), so this works
 -- on both fresh CI runners and laptops with a populated extension
@@ -22,17 +16,5 @@
 SET autoinstall_known_extensions = true;
 SET autoload_known_extensions    = true;
 
-INSTALL vss;
-LOAD vss;
-
 INSTALL fts;
 LOAD fts;
-
--- NOTE: the experimental-HNSW-persistence flag
--- (`SET hnsw_enable_experimental_persistence = true;`) deliberately
--- does NOT live here any more. It is per-connection session state
--- that only PERSISTENT (single-file) databases need; snapshot-style
--- backends must be able to load vss/fts without also opting into
--- experimental HNSW persistence. It is applied explicitly by
--- `Migrator::enable_hnsw_persistence` (and by `Migrator::up`, whose
--- HNSW `CREATE INDEX` requires it on a file-backed DB).

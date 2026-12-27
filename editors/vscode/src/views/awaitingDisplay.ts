@@ -56,5 +56,11 @@ export function awaitingDisplay(row: AwaitingRow, nowMs: number): AwaitingDispla
         kind: 'A plan the agent wrote and stopped at. Nothing runs until you approve it',
       };
     }
+    case 'sync_conflict':
+      return {
+        label: `${row.label} — Sync conflict`,
+        description: join(row.description, ago),
+        kind: 'A file sync conflict copy that needs your review',
+      };
   }
 }

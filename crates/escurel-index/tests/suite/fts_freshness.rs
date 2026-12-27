@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use duckdb::Connection;
-use escurel_embed::{Embedder, ZeroEmbedder};
+use escurel_embed::{Embedder, HashEmbedder, ZeroEmbedder};
 use escurel_index::{Indexer, Migrator};
 use escurel_storage::{FsStore, LaneStore};
 use tempfile::TempDir;
@@ -18,11 +18,10 @@ use tempfile::TempDir;
 /// A token no embedder relates to anything: only BM25 can find it.
 const TOKEN: &str = "zyxquorbit";
 
-fn harness() -> (Indexer, TempDir, TempDir) {
+fn harness(embedder: Arc<dyn Embedder>) -> (Indexer, TempDir, TempDir) {
     let store_dir = TempDir::new().unwrap();
     let db_dir = TempDir::new().unwrap();
     let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
-    let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
     let conn = Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
     Migrator::up(&conn).unwrap();
     let idx = Indexer::new(store, embedder, conn, "acme").unwrap();
@@ -46,7 +45,7 @@ const ONE_ARM: f64 = 1.0 / 61.0 + 1e-9;
 
 #[tokio::test]
 async fn a_page_written_after_the_last_build_is_lexically_found_after_a_stale_refresh() {
-    let (idx, _s, _d) = harness();
+    let (idx, _s, _d) = harness(Arc::new(HashEmbedder::default()));
     idx.update_page(
         "markdown/skills/note.md",
         "---\nkind: skill\nid: note\ndescription: A note.\n---\n# note\n",
@@ -87,5 +86,36 @@ async fn a_page_written_after_the_last_build_is_lexically_found_after_a_stale_re
     assert!(
         !idx.refresh_fts_if_stale().await.unwrap(),
         "and an idle tick does no work"
+    );
+}
+
+#[tokio::test]
+async fn stale_refresh_makes_fresh_page_visible_in_fts_only_mode() {
+    let (idx, _s, _d) = harness(Arc::new(ZeroEmbedder::default()));
+    idx.update_page(
+        "markdown/skills/note.md",
+        "---\nkind: skill\nid: note\ndescription: A note.\n---\n# note\n",
+    )
+    .await
+    .unwrap();
+    idx.refresh_fts().await.unwrap();
+
+    idx.update_page(
+        "markdown/instances/note/fresh.md",
+        &format!(
+            "---\nkind: instance\nskill: note\nid: fresh\n---\n# fresh\nThe {TOKEN} shipment.\n"
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fresh_score(&idx).await,
+        0.0,
+        "in FTS-only mode, an unrefreshed write is absent before refresh_fts_if_stale"
+    );
+    assert!(idx.refresh_fts_if_stale().await.unwrap());
+    assert!(
+        fresh_score(&idx).await > 0.0,
+        "after refresh_fts_if_stale, FTS-only mode finds the fresh page"
     );
 }

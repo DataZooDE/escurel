@@ -421,6 +421,54 @@ async fn search_returns_hits_for_query() {
 }
 
 #[tokio::test]
+async fn search_reports_retrieval_mode_fts_only_vs_hybrid() {
+    // 1. Default test process uses ZeroEmbedder -> retrieval_mode = "fts_only".
+    let p = start_with_seeded_indexer().await;
+    let fts_res = call_tool(&p, "search", json!({ "q": "Acme", "k": 5 })).await;
+    assert_eq!(
+        fts_res["retrieval_mode"], "fts_only",
+        "ZeroEmbedder MCP search must surface retrieval_mode='fts_only': {fts_res}"
+    );
+    p.shutdown().await;
+
+    // 2. HashEmbedder -> retrieval_mode = "hybrid".
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let db_dir = tempfile::TempDir::new().unwrap();
+    let store: std::sync::Arc<dyn escurel_storage::LaneStore> = std::sync::Arc::new(
+        escurel_storage::FsStore::new(store_dir.path().to_path_buf()),
+    );
+    let embedder: std::sync::Arc<dyn escurel_embed::Embedder> =
+        std::sync::Arc::new(escurel_embed::HashEmbedder::default());
+    let conn = duckdb::Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
+    escurel_index::Migrator::up(&conn).unwrap();
+    let idx =
+        std::sync::Arc::new(escurel_index::Indexer::new(store, embedder, conn, "acme").unwrap());
+    idx.update_page("markdown/skills/customer.md", SKILL_CUSTOMER_BODY)
+        .await
+        .unwrap();
+    idx.update_page(INSTANCE_ACME_PATH, INSTANCE_ACME_BODY)
+        .await
+        .unwrap();
+    idx.refresh_fts().await.unwrap();
+
+    let p_hybrid = EscurelProcess::spawn(Opts {
+        auth: AuthMode::Disabled,
+        fixtures: None,
+        config_overrides: escurel_test_support::ConfigOverrides {
+            indexer: Some(idx),
+            ..Default::default()
+        },
+    })
+    .await;
+    let hybrid_res = call_tool(&p_hybrid, "search", json!({ "q": "Acme", "k": 5 })).await;
+    assert_eq!(
+        hybrid_res["retrieval_mode"], "hybrid",
+        "real embedder MCP search must surface retrieval_mode='hybrid': {hybrid_res}"
+    );
+    p_hybrid.shutdown().await;
+}
+
+#[tokio::test]
 async fn search_page_granularity_and_filter_over_mcp() {
     let p = start_with_seeded_indexer().await;
     // Page granularity: response echoes "page", hits drop the anchor

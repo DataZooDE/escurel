@@ -430,7 +430,9 @@ test('a SQL-view page previews the rows the source holds, read-only, under its f
   await (await knowledgeRow(page, /^all/)).click();
   const wv = await webviewWith(page, 'escurel-source-preview');
   const preview = wv.locator('escurel-page-as-ui escurel-source-preview');
-  await expect(preview.locator('.badge')).toContainText('read-only (source)');
+  await expect(
+    wv.locator('escurel-page-as-ui h2', { hasText: 'Source data' }),
+  ).toContainText('read-only');
   // The tab says what the page is, not the URI's last segment (`all.md`).
   await expect(page.locator('.tab.active .label-name')).toContainText('order-lines · all');
   // The rows come from the real gateway's `expand` (the sql_view over the JSON extract).
@@ -761,7 +763,9 @@ test('a document is chunked and previewed, and its original is saved as plain te
   await openRow(page, 'supplier-document', /frame agreement/i);
   const wv = await webviewWith(page, 'escurel-page-as-ui', 'Frame agreement');
   const preview = wv.locator('escurel-source-preview');
-  await expect(preview).toContainText('read-only (source)');
+  await expect(
+    wv.locator('escurel-page-as-ui h2', { hasText: 'Source data' }),
+  ).toContainText('read-only');
   // The extracted text, chunk by chunk, as the source holds it.
   await expect(preview.locator('.chunk').first()).toBeVisible();
   await expect(preview).toContainText(/delivery terms|7 days/i);

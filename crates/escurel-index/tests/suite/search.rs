@@ -9,10 +9,11 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use duckdb::Connection;
-use escurel_embed::{Embedder, HashEmbedder};
-use escurel_index::{Granularity, Indexer, Migrator};
+use escurel_embed::{EmbedError, Embedder, HashEmbedder};
+use escurel_index::{Granularity, Indexer, Migrator, RetrievalMode};
 use escurel_md::PageKind;
 use escurel_storage::{FsStore, Key, LaneStore};
 use tempfile::TempDir;
@@ -419,4 +420,75 @@ async fn german_fts_stems_inflections_and_keeps_umlauts() {
             hits.iter().map(|x| x.page_id.clone()).collect::<Vec<_>>()
         );
     }
+}
+
+struct FailingQueryEmbedder;
+
+#[async_trait]
+impl Embedder for FailingQueryEmbedder {
+    fn dim(&self) -> usize {
+        768
+    }
+
+    fn model_id(&self) -> String {
+        "failing-query-test".to_owned()
+    }
+
+    async fn embed(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        Err(EmbedError::Backend("upstream 503 unavailable".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn search_degrades_to_fts_only_when_query_embed_fails() {
+    let store_dir = TempDir::new().unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let db_path = db_dir.path().join("escurel.duckdb");
+    let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        Migrator::up(&conn).unwrap();
+        let ix = Indexer::new(
+            Arc::clone(&store),
+            Arc::new(HashEmbedder::default()),
+            conn,
+            TENANT,
+        )
+        .unwrap();
+        for (path, body) in [SKILL_CUSTOMER, FOERDER, ACME] {
+            let key = Key::new(TENANT, path.to_owned()).unwrap();
+            store
+                .write(&key, Bytes::from_static(body.as_bytes()))
+                .await
+                .unwrap();
+            ix.update_page(path, body).await.unwrap();
+        }
+        ix.refresh_fts().await.unwrap();
+    }
+
+    let conn = Connection::open(&db_path).unwrap();
+    Migrator::load_extensions(&conn).unwrap();
+    let ix = Indexer::new(store, Arc::new(FailingQueryEmbedder), conn, TENANT).unwrap();
+
+    let res = ix
+        .search_with_mode(
+            "Wärmewende",
+            5,
+            None,
+            None,
+            None,
+            None,
+            Granularity::Block,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("query embed failure must degrade to FTS-only rather than aborting search");
+    assert_eq!(res.retrieval_mode, RetrievalMode::FtsOnly);
+    assert_eq!(
+        res.hits.first().map(|h| h.page_id.as_str()),
+        Some(FOERDER.0)
+    );
 }

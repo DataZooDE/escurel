@@ -10,12 +10,12 @@ members = [
     "crates/escurel-auth",
     "crates/escurel-quota",
     "crates/escurel-types",
+    "crates/escurel-local",
     "crates/escurel-admin",
     "crates/escurel-server",
     "crates/escurel-cli",
     "crates/escurel-client",
     "crates/escurel-tui",
-    "crates/escurel-explore-bff",
     "crates/escurel-crdt",
     "crates/escurel-test-support",
     "crates/escurel-runner-core",
@@ -25,8 +25,11 @@ members = [
     "crates/escurel-chat-bridge",
     "crates/escurel-loader",
     "crates/escurel-eval",
+    "crates/escurel-offline-drop",
+    "crates/escurel-link-adapter",
     "examples/echo-app",
 ]
+exclude = ["third_party/datazoo-link-rs"]
 
 [workspace.package]
 edition = "2024"

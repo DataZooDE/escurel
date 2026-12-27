@@ -150,7 +150,7 @@ async fn seed_deal(
         .unwrap();
     keep.push(dir);
 
-    // Overwrite the overlay with the owner set, keeping the backend_ref.view.
+    // Overwrite the overlay with the owner set, keeping backend_ref (view + binding_hash).
     let content = format!(
         "---\n\
          kind: instance\n\
@@ -160,9 +160,10 @@ async fn seed_deal(
          backend_ref:\n\
         \x20 kind: sql_view\n\
         \x20 view: {}\n\
+        \x20 binding_hash: {}\n\
          ---\n\
          # deal overlay\n",
-        m.view
+        m.view, m.binding_hash
     );
     indexer
         .update_page(&format!("markdown/instances/deal/{id}.md"), &content)

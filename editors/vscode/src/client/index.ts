@@ -65,6 +65,7 @@ export type { ErrorKind } from './errors';
 
 export interface EscurelClientOptions {
   gatewayUrl: string;
+  workspace?: string;
   tokens: TokenSource;
 }
 
@@ -85,7 +86,9 @@ export class EscurelClient {
     this.connecting ??= (async () => {
       const client = new Client({ name: 'escurel-vscode', version: '0.1.0' });
       try {
-        await client.connect(createTransport(this.opts.gatewayUrl, this.opts.tokens));
+        await client.connect(
+          createTransport(this.opts.gatewayUrl, this.opts.tokens, this.opts.workspace),
+        );
       } catch (e) {
         throw this.mapError('initialize', e);
       }
@@ -148,7 +151,7 @@ export class EscurelClient {
     let cursor: string | undefined;
     try {
       do {
-        const res = await send(mcpUrl(this.opts.gatewayUrl), {
+        const res = await send(mcpUrl(this.opts.gatewayUrl, this.opts.workspace), {
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
           body: JSON.stringify({
@@ -159,7 +162,16 @@ export class EscurelClient {
           }),
         });
         const body = (await res.json()) as {
-          result?: { tools?: { name: string; scope?: unknown }[]; nextCursor?: string };
+          result?: {
+            tools?: {
+              name: string;
+              scope?: unknown;
+              description?: unknown;
+              annotations?: unknown;
+              _meta?: unknown;
+            }[];
+            nextCursor?: string;
+          };
           error?: { code: number; message: string; data?: unknown };
         };
         if (body.error)
@@ -170,9 +182,16 @@ export class EscurelClient {
             body.error.data,
           );
         for (const t of body.result?.tools ?? []) {
-          tools.push(
-            typeof t.scope === 'string' ? { name: t.name, scope: t.scope } : { name: t.name },
-          );
+          const info: ToolInfo = { name: t.name };
+          if (typeof t.scope === 'string') info.scope = t.scope;
+          if (typeof t.description === 'string') info.description = t.description;
+          if (t.annotations && typeof t.annotations === 'object') {
+            info.annotations = t.annotations as ToolInfo['annotations'];
+          }
+          if (t._meta && typeof t._meta === 'object') {
+            info._meta = t._meta as ToolInfo['_meta'];
+          }
+          tools.push(info);
         }
         cursor = body.result?.nextCursor;
       } while (cursor);
@@ -259,9 +278,13 @@ export class EscurelClient {
     } catch (error) {
       // Pre-diagnostics gateways reject unknown keys. Retry only that exact
       // optional-key refusal, never auth/transport errors or unrelated invalid input.
-      if (req.include_diagnostics && error instanceof EscurelError && error.issues?.some(
-        (issue) => issue.code === 'invalid_argument' && issue.location === 'include_diagnostics',
-      )) {
+      if (
+        req.include_diagnostics &&
+        error instanceof EscurelError &&
+        error.issues?.some(
+          (issue) => issue.code === 'invalid_argument' && issue.location === 'include_diagnostics',
+        )
+      ) {
         const legacy = { ...req };
         delete legacy.include_diagnostics;
         return this.call('list_inbox', legacy);

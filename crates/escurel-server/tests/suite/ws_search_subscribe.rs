@@ -28,7 +28,10 @@ type Sock =
 async fn start() -> EscurelProcess {
     EscurelProcess::spawn(Opts {
         auth: AuthMode::TestIssuer,
-        config_overrides: ConfigOverrides::default(),
+        config_overrides: ConfigOverrides {
+            fts_refresh: Some(Duration::from_secs(30)),
+            ..Default::default()
+        },
         fixtures: Some(
             FixtureBuilder::new()
                 .tenant(TENANT)
@@ -255,7 +258,10 @@ const BOB: &str = "whatsapp:222";
 async fn start_with_a_private_page() -> EscurelProcess {
     EscurelProcess::spawn(Opts {
         auth: AuthMode::TestIssuer,
-        config_overrides: ConfigOverrides::default(),
+        config_overrides: ConfigOverrides {
+            fts_refresh: Some(Duration::from_secs(30)),
+            ..Default::default()
+        },
         fixtures: Some(
             FixtureBuilder::new()
                 .tenant(TENANT)

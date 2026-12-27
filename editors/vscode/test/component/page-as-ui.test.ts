@@ -19,7 +19,7 @@ describe('<escurel-page-as-ui>', () => {
   it('renders the header, the skill row and the Page | Markdown toggle', async () => {
     const el = await render();
     expect(text(q(el, 'h1'))).to.equal(orderPage.title);
-    expect(text(q(el, '.skill-row'))).to.contain('customer-order');
+    expect(text(q(el, '.meta-bar'))).to.contain('customer-order');
     expect(qa(el, '.toggle button').map(text)).to.deep.equal(['Page', 'Markdown']);
   });
 
@@ -102,14 +102,13 @@ describe('<escurel-page-as-ui>', () => {
     const el = await render();
     expect(text(q(el, '.summary'))).to.contain('Delivery at risk');
     expect(text(q(el, '.body'))).to.contain('Body text');
-    expect(text(q(el, '.gate'))).to.contain('need your approval');
+    expect(text(q(el, '.gate'))).to.equal('Approval required');
+    expect(q(el, '.gate')!.getAttribute('title')).to.contain('you decide');
     // The setting's raw word is the tooltip, not the label.
     expect(text(q(el, '.gate'))).not.to.contain('human gate');
-    // The note must tell a reader what to DO. It used to say editing 'arrives with backend PR-1':
-    // a ticket number nobody reading a form can act on, about work that has since shipped.
-    const note = text(q(el, '.readonly-note'));
-    expect(note).to.contain('Markdown');
-    expect(note).to.not.match(/PR-\d/);
+    // Non-editable pages rely on the header Page | Markdown toggle rather than a readonly note.
+    expect(q(el, '.readonly-note')).to.equal(null);
+    expect(qa(el, '.toggle button').map(text)).to.include('Markdown');
     expect(
       qa(el, 'input, textarea, select').every((i) => (i as HTMLInputElement).disabled),
     ).to.equal(true);
@@ -167,7 +166,7 @@ describe('<escurel-page-as-ui>', () => {
       sent.push((e as CustomEvent<WebviewToHost>).detail),
     );
     (q(el, '.field[data-name="customer"] .instance-button .primary') as HTMLButtonElement).click();
-    (q(el, '.skill-row .skill-link') as HTMLButtonElement).click();
+    (q(el, '.meta-bar .skill-link') as HTMLButtonElement).click();
     (qa(el, '.toggle button')[1] as HTMLButtonElement).click();
     (q(el, '.actions .skill-button .primary') as HTMLButtonElement).click();
     expect(sent).to.deep.equal([
@@ -350,7 +349,11 @@ describe('<escurel-page-as-ui> thread strip', () => {
     await el.updateComplete;
     const preview = q(el, 'escurel-source-preview')!;
     expect(preview !== null).to.equal(true);
-    expect(text(preview.shadowRoot!.querySelector('.badge'))).to.contain('read-only (source)');
+    const sourceHeading = qa(el, 'section h2')
+      .map(text)
+      .find((h) => h.includes('Source data'));
+    expect(sourceHeading).to.contain('read-only');
+    expect(text(preview.shadowRoot!.querySelector('.source'))).to.contain('vw_order_lines_all');
     // A markdown page has no such section.
     const plain = await render();
     expect(q(plain, 'escurel-source-preview') === null).to.equal(true);

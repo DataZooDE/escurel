@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "escurel",
+  "version": "2026.12.19",
+  "description": "Self-bootstrapping Escurel knowledge base plugin for Codex: verified launcher, 6 plugin skills, 6 slash commands, and a <8 KB 10-tool personal MCP server.",
+  "author": {
+    "name": "DataZoo GmbH",
+    "url": "https://github.com/DataZooDE"
+  },
+  "homepage": "https://github.com/DataZooDE/escurel",
+  "repository": "https://github.com/DataZooDE/escurel",
+  "license": "BUSL-1.1",
+  "skills": "../plugins/escurel/skills/",
+  "mcpServers": "../plugins/escurel/.mcp.json",
+  "extensions": {
+    "com.openai": {
+      "hooks": "../plugins/escurel/hooks/hooks.json"
+    }
+  }
+}

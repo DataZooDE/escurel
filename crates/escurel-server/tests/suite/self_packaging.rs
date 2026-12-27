@@ -58,6 +58,9 @@ async fn pack_then_run_seeds_and_serves_the_bundled_corpus() {
     //    OIDC, ephemeral ports) and serve it.
     let data = work.path().join("data");
     let mut child = Command::new(&bundled)
+        .env_remove("ESCUREL_CONFIG")
+        .env_remove("ESCUREL_GEMINI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .env("ESCUREL_SERVER_DATA_DIR", &data)
         .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
         .env("ESCUREL_OBSERVABILITY_METRICS_LISTEN", "127.0.0.1:0")

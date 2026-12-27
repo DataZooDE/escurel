@@ -107,7 +107,10 @@ export class PageAsUiEditor implements vscode.CustomReadonlyEditorProvider {
             message: { type: 'error', message: `not an escurel page: ${doc.uri.toString()}` },
           };
         const c = this.client();
-        const [e, skills] = await Promise.all([c.expand({ page_id: pageId }), c.listSkills()]);
+        const [e, skills] = await Promise.all([
+          c.expand({ page_id: pageId, render_viz: true }),
+          c.listSkills(),
+        ]);
         if (!e.page)
           return {
             message: {
@@ -344,8 +347,8 @@ export class PageAsUiEditor implements vscode.CustomReadonlyEditorProvider {
     );
     const nonce = newNonce();
     return `<!doctype html><html><head><meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; img-src data:; script-src 'nonce-${nonce}';" />
-<style>body{margin:0}</style></head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; img-src data:; script-src 'nonce-${nonce}';" />
+<style nonce="${nonce}">body{margin:0}</style></head>
 <body><escurel-page-as-ui></escurel-page-as-ui><script type="module" nonce="${nonce}" src="${script}"></script></body></html>`;
   }
 }

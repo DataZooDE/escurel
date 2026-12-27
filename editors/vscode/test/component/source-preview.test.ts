@@ -18,7 +18,7 @@ const qa = (el: Element, sel: string) => [...el.shadowRoot!.querySelectorAll(sel
 const text = (n: Element | null | undefined) => (n?.textContent ?? '').replace(/\s+/g, ' ').trim();
 
 describe('<escurel-source-preview>', () => {
-  it('shows rows as a real table under a read-only (source) badge, with the source named', async () => {
+  it('shows rows as a real table with the source named', async () => {
     const el = await render({
       kind: 'rows',
       readOnly: true,
@@ -30,7 +30,6 @@ describe('<escurel-source-preview>', () => {
       ],
       truncated: true,
     });
-    expect(text(q(el, '.badge'))).to.contain('read-only (source)');
     expect(text(q(el, '.source'))).to.contain('vw_order_lines_all');
     expect(qa(el, 'thead th').map(text)).to.deep.equal(['vbeln', 'netwr']);
     expect(qa(el, 'tbody tr')).to.have.length(2);

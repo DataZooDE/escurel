@@ -122,9 +122,10 @@ A PR cycle:
    (`cargo clippy … >/dev/null 2>clippy.log; echo $?`):
    `scripts/check.sh` runs the first three in this order (plus clippy
    over the shipped `s3,gcs` features) and is the pre-push hook — run
-   `scripts/install-hooks.sh` once per clone. The hook adds the Flutter
-   (`explore`) and VS Code (`vscode`) checks when a push touches those
-   trees; `scripts/check.sh release` is the fourth. CI calls the same
+   `scripts/install-hooks.sh` once per clone. The hook adds the shared UI kit
+   (`ui`, `packages/escurel-ui`) and VS Code (`vscode`, `editors/vscode`)
+   checks when a push touches those trees; `scripts/check.sh release` is
+   the fourth. CI calls the same
    steps. `git push --no-verify` skips the hook, not CI.
    - `cargo fmt --check`
    - `cargo clippy --workspace --all-targets -- -D warnings`
@@ -350,34 +351,27 @@ nothing worth having.
 
 See [`docs/notes/discovered/2026-08-02-cargo-target-disk-blowup.md`](docs/notes/discovered/2026-08-02-cargo-target-disk-blowup.md).
 
-## Demo app + browser verification (rodney)
+## UI packages + browser verification
 
-The demo/companion app is `apps/escurel-explore` (Flutter web). It
-**tracks every backend capability** as it lands — when you add a tool
-or surface to the server, wire it into escurel-explore in the same
-sequence. The `escurel-server` binary can serve the built bundle at
-`/` (set `ESCUREL_SERVE_DEMO_DIR=apps/escurel-explore/build/web`), so
-the whole demo runs as one process alongside `/mcp`, `/ws`, `/metrics`.
+The companion UI stack consists of:
 
-Browser verification uses **[rodney](https://github.com/simonw/rodney)**
-— a Go Chrome-automation CLI. Build it once
-(`git clone https://github.com/simonw/rodney && cd rodney &&
-go build -o ~/.local/bin/rodney .`; needs Go ≥ 1.21 + Chrome, both
-present here as `google-chrome-stable` / `chromium`).
+- [`packages/escurel-ui`](packages/escurel-ui/) — shared Lit Web
+  Components and the Nidorel Light theme, built with esbuild into
+  `dist/esm`, `dist/desktop`, and `dist/mcp-apps/*.html`.
+- [`apps/escurel-desktop`](apps/escurel-desktop/) — Tauri 2 desktop tray
+  companion app embedding the UI views.
+- [`editors/vscode`](editors/vscode/) — VS Code extension consuming
+  `packages/escurel-ui`.
 
-**Critical:** Flutter web renders to a CanvasKit `<canvas>` — there is
-**no CSS-selectable DOM** for the app's widgets, so rodney's
-`click "#id"` / `text "h1"` selector commands do **not** reach them.
-Drive the app through Flutter's **semantics (accessibility) tree**
-instead, via rodney's `ax-find --role <r> --name <label>` and
-`ax-node` commands (proven working here: `ax-find --role button`
-returns the node). For this to work the demo build force-enables
-semantics at startup (`SemanticsBinding.instance.ensureSemantics()`)
-and every interactive widget carries a **stable `Semantics(label: …)`**
-— those labels are the selector contract; don't rename them casually.
-The canonical end-to-end check is `scripts/verify-demo.sh` (builds the
-web bundle, starts the gateway serving it, drives each panel with
-rodney, exit-code gated).
+When you add or change a server surface used by these clients, keep the
+shared kit and affected host in sync in the same sequence. The
+`escurel-server` binary can also serve a built static bundle at `/` via
+`ESCUREL_SERVE_DEMO_DIR=<dir>` alongside `/mcp`, `/ws`, and `/metrics`.
+
+Verification uses `scripts/check.sh ui` (shared Lit kit tests + builds)
+and `scripts/check.sh vscode` (extension checks), plus Playwright for
+real DOM/visual verification and the headless E2E probes
+`scripts/verify-chat.sh` and `scripts/verify-tui.sh`.
 
 ## Reading order
 

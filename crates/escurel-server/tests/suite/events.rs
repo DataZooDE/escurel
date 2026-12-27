@@ -109,3 +109,101 @@ async fn capture_inbox_assign_events_round_trip() {
     assert_eq!(after.events[0].status, "processed");
     p.shutdown().await;
 }
+
+#[tokio::test]
+async fn dismiss_event_removes_from_inbox_is_idempotent_and_refuses_system() {
+    let p = start().await;
+    let c = p.client_for(TENANT, Role::Admin).await;
+    let token = p.mint_token(TENANT, Role::Admin);
+    let http = reqwest::Client::new();
+    let call_mcp = |name: &'static str, args: serde_json::Value| {
+        let http = http.clone();
+        let url = p.mcp_url();
+        let token = token.clone();
+        async move {
+            http.post(url)
+                .bearer_auth(token)
+                .header("Accept", "application/json, text/event-stream")
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                }))
+                .send()
+                .await
+                .expect("send mcp")
+                .json::<serde_json::Value>()
+                .await
+                .expect("parse mcp json")
+        }
+    };
+
+    let e = c
+        .capture_event(CaptureEventRequest {
+            source: "gmail".to_owned(),
+            mime: "text/plain".to_owned(),
+            label_skill: "email".to_owned(),
+            title: "noise".to_owned(),
+            body: "ignore me".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("capture user event");
+
+    let dismissed = call_mcp(
+        "dismiss_event",
+        serde_json::json!({ "event_id": e.event_id }),
+    )
+    .await;
+    assert_eq!(
+        dismissed["result"]["structuredContent"]["status"], "dismissed",
+        "dismiss_event response: {dismissed}"
+    );
+
+    // Idempotent on repeat call.
+    let retry = call_mcp(
+        "dismiss_event",
+        serde_json::json!({ "event_id": e.event_id }),
+    )
+    .await;
+    assert_eq!(
+        retry["result"]["structuredContent"]["status"], "dismissed",
+        "retry response: {retry}"
+    );
+
+    // Gone from inbox.
+    let inbox = c
+        .list_inbox(ListInboxRequest {
+            limit: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("list_inbox after dismiss");
+    assert!(!inbox.events.iter().any(|x| x.event_id == e.event_id));
+
+    // System events must be refused.
+    let sys = c
+        .capture_event(CaptureEventRequest {
+            source: "runner".to_owned(),
+            mime: "application/json".to_owned(),
+            label_skill: "escurel:run".to_owned(),
+            kind: "system".to_owned(),
+            title: "run-started".to_owned(),
+            body: "{}".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("capture system event");
+    let refused = call_mcp(
+        "dismiss_event",
+        serde_json::json!({ "event_id": sys.event_id }),
+    )
+    .await;
+    assert!(
+        refused.get("error").is_some() || refused["result"]["isError"] == true,
+        "system event must not be dismissable: {refused}"
+    );
+
+    p.shutdown().await;
+}

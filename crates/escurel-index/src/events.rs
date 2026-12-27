@@ -146,7 +146,7 @@ fn select_cols(table: &str) -> String {
     // `kind` is COALESCEd: rows written before `0016_events_lineage.sql`
     // carry NULL and are user events by definition.
     format!(
-        "SELECT event_id, strftime(at_ts, '%Y-%m-%dT%H:%M:%SZ'), \
+        "SELECT event_id, strftime(timezone('UTC', CAST(at_ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), \
          source, mime, label_skill, instance_page_id, status, title, body, provenance::VARCHAR, \
          COALESCE(kind, 'user'), root_event_id, run_id \
          FROM {table}"
@@ -485,6 +485,8 @@ pub struct EventListFilter {
     /// Every event under one label — the runner's subscribers tail a
     /// system label this way (`escurel:review`, `escurel:run-control`).
     pub label_skill: Option<String>,
+    /// Only rows with `source = ?`.
+    pub source: Option<String>,
     pub kind: Option<EventKind>,
     pub include_system: bool,
     /// `inbox` | `processed`; `None` = any status.
@@ -507,6 +509,14 @@ pub fn parse_rfc3339_utc(raw: &str, field: &str) -> Result<EventTs, String> {
     chrono::DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&chrono::Utc))
         .map_err(|e| format!("{field} must be RFC 3339 (e.g. 2026-10-01T00:00:00Z): {e}"))
+}
+
+/// A caller's timestamp as every `TIMESTAMP` column stores it: an RFC 3339
+/// value becomes its UTC instant. DuckDB's cast to `TIMESTAMP` drops the offset
+/// instead, so `02:30+05:00` would be kept as 02:30 UTC. Anything else (a plain
+/// date, a value that is no timestamp) is passed on for the cast to judge.
+pub(crate) fn utc_param(raw: &str) -> String {
+    parse_rfc3339_utc(raw, "").map_or_else(|_| raw.to_owned(), |dt| store_ts(&dt))
 }
 
 /// The space-separated microsecond form `at_ts` compares against on every
@@ -584,9 +594,10 @@ impl Indexer {
 
     async fn capture_event_with_revision(
         &self,
-        input: NewEvent,
+        mut input: NewEvent,
         revision_sha256: Option<&str>,
     ) -> Result<EventInfo, IndexerError> {
+        input.at = input.at.as_deref().map(utc_param);
         let event_id = input
             .event_id
             .clone()
@@ -869,6 +880,95 @@ impl Indexer {
         self.hydrate_events(&sql, None, tenant.as_deref()).await
     }
 
+    /// Unprocessed `user` inbox events with durable monotonic `seq > after_seq`,
+    /// ordered strictly by `seq ASC` so uploads (`at: None`), same-second bursts,
+    /// and backdated events are never skipped by delta sync.
+    pub async fn list_inbox_since_seq(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, EventInfo)>, IndexerError> {
+        let cap = limit.clamp(1, EVENTS_MAX_LIMIT);
+        let table = self.events_table();
+        let tenant = self.events_tenant_scope().map(str::to_owned);
+        let mut where_clauses = vec![
+            "status = 'inbox'".to_owned(),
+            HIDE_SYSTEM.to_owned(),
+            "COALESCE(seq, 0) > ?".to_owned(),
+        ];
+        if tenant.is_some() {
+            where_clauses.push("tenant = ?".to_owned());
+        }
+        let sql = format!(
+            "SELECT event_id, strftime(timezone('UTC', CAST(at_ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), \
+             source, mime, label_skill, instance_page_id, status, title, body, provenance::VARCHAR, \
+             COALESCE(kind, 'user'), root_event_id, run_id, COALESCE(seq, 0) \
+             FROM {table} WHERE {} ORDER BY COALESCE(seq, 0) ASC LIMIT {}",
+            where_clauses.join(" AND "),
+            cap,
+        );
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows: Vec<(EventRow, i64)> = if let Some(t) = tenant.as_deref() {
+            stmt.query_map(duckdb::params![after_seq, t], |row| {
+                Ok((event_row_from_row(row)?, row.get(13)?))
+            })?
+            .collect::<duckdb::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map([after_seq], |row| {
+                Ok((event_row_from_row(row)?, row.get(13)?))
+            })?
+            .collect::<duckdb::Result<Vec<_>>>()?
+        };
+        drop(stmt);
+        drop(conn);
+        let mut out = Vec::with_capacity(rows.len());
+        for (er, seq) in rows {
+            out.push((seq, event_from_row(er)?));
+        }
+        Ok(out)
+    }
+
+    /// Non-inbox `user` events (`status != 'inbox'`), bounded by `limit`, so
+    /// delta-sync callers can ACL-filter candidates via `event_push_allowed`
+    /// before exposing `removed_event_ids` to companions.
+    pub async fn list_non_inbox_events(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<EventInfo>, IndexerError> {
+        let cap = limit.clamp(1, EVENTS_MAX_LIMIT);
+        let table = self.events_table();
+        let tenant = self.events_tenant_scope().map(str::to_owned);
+        let mut where_clauses = vec!["status != 'inbox'".to_owned(), HIDE_SYSTEM.to_owned()];
+        if tenant.is_some() {
+            where_clauses.push("tenant = ?".to_owned());
+        }
+        let sql = format!(
+            "SELECT event_id, strftime(timezone('UTC', CAST(at_ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), \
+             source, mime, label_skill, instance_page_id, status, title, body, provenance::VARCHAR, \
+             COALESCE(kind, 'user'), root_event_id, run_id \
+             FROM {table} WHERE {} ORDER BY COALESCE(seq, 0) DESC LIMIT {}",
+            where_clauses.join(" AND "),
+            cap,
+        );
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows: Vec<EventRow> = if let Some(t) = tenant.as_deref() {
+            stmt.query_map([t], event_row_from_row)?
+                .collect::<duckdb::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map([], event_row_from_row)?
+                .collect::<duckdb::Result<Vec<_>>>()?
+        };
+        drop(stmt);
+        drop(conn);
+        let mut out = Vec::with_capacity(rows.len());
+        for er in rows {
+            out.push(event_from_row(er)?);
+        }
+        Ok(out)
+    }
+
     /// An instance's processed `user` event history, oldest first (the
     /// event sequence whose projection is the instance's state). System
     /// rows are hidden; [`Self::list_events_page`] can include them.
@@ -915,12 +1015,34 @@ impl Indexer {
         cursor: Option<&str>,
         include_system: bool,
     ) -> Result<EventPage, IndexerError> {
+        self.list_inbox_filtered_page(limit, cursor, include_system, None, None, None, false)
+            .await
+    }
+
+    /// [`Self::list_inbox_page`] with optional scheduled-triage filters:
+    /// `since` (`at_ts >= since`, UTC), `label_skill` equality, `source`
+    /// equality, and `oldest_first` (`asc: true`) for FIFO draining.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_inbox_filtered_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+        include_system: bool,
+        since: Option<EventTs>,
+        label_skill: Option<&str>,
+        source: Option<&str>,
+        oldest_first: bool,
+    ) -> Result<EventPage, IndexerError> {
         let filter = EventListFilter {
             status: Some("inbox".to_owned()),
             include_system,
+            since,
+            label_skill: label_skill.map(str::to_owned),
+            source: source.map(str::to_owned),
             ..Default::default()
         };
-        self.paged_events(&filter, false, limit, cursor).await
+        self.paged_events(&filter, oldest_first, limit, cursor)
+            .await
     }
 
     /// [`Self::list_events`] with a resume cursor (oldest first). This
@@ -1016,6 +1138,10 @@ impl Indexer {
             if let Some(label) = &filter.label_skill {
                 where_clauses.push("label_skill = ?".to_owned());
                 bindings.push(Bind::Str(label.clone()));
+            }
+            if let Some(source) = &filter.source {
+                where_clauses.push("source = ?".to_owned());
+                bindings.push(Bind::Str(source.clone()));
             }
             if let Some(status) = &filter.status {
                 where_clauses.push("status = ?".to_owned());
@@ -1120,7 +1246,7 @@ impl Indexer {
                 limit + 1
             );
             Some(format!(
-                "SELECT event_id, strftime(at_ts, '%Y-%m-%dT%H:%M:%SZ'), source, mime, label_skill, \
+                "SELECT event_id, strftime(timezone('UTC', CAST(at_ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), source, mime, label_skill, \
                  instance_page_id, status, title, body, provenance::VARCHAR, kind, root_event_id, run_id, \
                  strftime(at_ts, '%Y-%m-%d %H:%M:%S.%f'), seq \
                  FROM postgres_query('{alias}', {}) ORDER BY {order}",
@@ -1396,7 +1522,7 @@ impl Indexer {
                 } else {
                     "at_ts < TRY_CAST(? AS TIMESTAMP)".to_owned()
                 });
-                binds.push(Bind::Str(before.clone()));
+                binds.push(Bind::Str(utc_param(before)));
             }
             if let Some(n) = spec.keep_latest {
                 clauses.push(format!(
@@ -1828,7 +1954,7 @@ impl Indexer {
             "INSERT INTO {t} (tenant, event_id, at_ts, source, mime, label_skill, status, title, \
                               body, provenance, created_at, kind, seq) \
              VALUES ({lt}, {lid}, CAST({lat} AS timestamp), 'escurel-runner', 'application/json', \
-                     {llabel}, 'inbox', {ltitle}, {lbody}, {lprov}, now(), 'system', \
+                     {llabel}, 'inbox', {ltitle}, {lbody}, {lprov}, now() AT TIME ZONE 'utc', 'system', \
                      (SELECT COALESCE(max(seq), 0) + 1 FROM {t} WHERE tenant = {lt})) \
              ON CONFLICT (tenant, event_id) DO UPDATE SET at_ts = EXCLUDED.at_ts, \
                  title = EXCLUDED.title, body = EXCLUDED.body, provenance = EXCLUDED.provenance"
@@ -2091,6 +2217,84 @@ impl Indexer {
         }
     }
 
+    /// Dismiss a single non-system inbox event (`status = 'dismissed'`).
+    /// Idempotent when the event is already dismissed; refuses system events,
+    /// protected `write-back:` events, and events already assigned (`processed`).
+    pub async fn dismiss_event(&self, event_id: &str) -> Result<(), IndexerError> {
+        if event_id.starts_with("write-back:") {
+            return Err(IndexerError::EventDismissRefused {
+                event_id: event_id.to_owned(),
+                reason: "write-back witness events cannot be dismissed".to_owned(),
+            });
+        }
+        let conn = self.conn.lock().await;
+        let table = self.events_table();
+        let updated = match self.events_tenant_scope() {
+            None => conn.execute(
+                &format!(
+                    "UPDATE {table} SET status = 'dismissed' \
+                     WHERE event_id = ? AND status = 'inbox' AND kind != 'system'"
+                ),
+                params![event_id],
+            )?,
+            Some(tenant) => conn.execute(
+                &format!(
+                    "UPDATE {table} SET status = 'dismissed' \
+                     WHERE event_id = ? AND tenant = ? AND status = 'inbox' AND kind != 'system'"
+                ),
+                params![event_id, tenant],
+            )?,
+        };
+        if updated > 0 {
+            return Ok(());
+        }
+
+        let row = match self.events_tenant_scope() {
+            None => conn.query_row(
+                &format!("SELECT status, kind, instance_page_id FROM {table} WHERE event_id = ?"),
+                params![event_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            ),
+            Some(tenant) => conn.query_row(
+                &format!(
+                    "SELECT status, kind, instance_page_id FROM {table} \
+                     WHERE event_id = ? AND tenant = ?"
+                ),
+                params![event_id, tenant],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            ),
+        };
+
+        match row {
+            Err(duckdb::Error::QueryReturnedNoRows) => Err(IndexerError::EventNotFound {
+                event_id: event_id.to_owned(),
+            }),
+            Err(e) => Err(e.into()),
+            Ok((_, kind, _)) if kind == "system" => Err(IndexerError::EventDismissRefused {
+                event_id: event_id.to_owned(),
+                reason: "system events cannot be dismissed".to_owned(),
+            }),
+            Ok((status, _, _)) if status == "dismissed" => Ok(()),
+            Ok((_, _, instance)) => Err(IndexerError::EventAlreadyAssigned {
+                event_id: event_id.to_owned(),
+                existing: instance.unwrap_or_else(|| "<none>".to_owned()),
+                requested: "<dismissed>".to_owned(),
+            }),
+        }
+    }
+
     /// Run a `select_cols`-shaped query, filtered by an optional
     /// `instance_page_id` bind (placeholder order: `instance_page_id`
     /// first, then `tenant`, matching [`Self::list_inbox`]'s /
@@ -2240,3 +2444,176 @@ fn parse_status_time(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 #[cfg(test)]
 #[path = "events_read_lock_tests.rs"]
 mod read_lock_tests;
+
+#[cfg(test)]
+mod inbox_filter_tests {
+    use std::sync::Arc;
+
+    use escurel_embed::{Embedder, ZeroEmbedder};
+    use escurel_storage::{FsStore, LaneStore};
+
+    use super::*;
+    use crate::Migrator;
+
+    async fn test_indexer() -> (Indexer, Vec<tempfile::TempDir>) {
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let conn = duckdb::Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
+        Migrator::up(&conn).unwrap();
+        let idx = Indexer::new(store, embedder, conn, "acme").unwrap();
+        (idx, vec![store_dir, db_dir])
+    }
+
+    #[tokio::test]
+    async fn list_inbox_filtered_page_supports_since_label_source_and_fifo() {
+        let (idx, _dirs) = test_indexer().await;
+
+        let e1 = idx
+            .capture_event(NewEvent {
+                event_id: Some("ev-1".to_owned()),
+                at: Some("2026-10-01T10:00:00Z".to_owned()),
+                source: "gmail".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "note".to_owned(),
+                title: "first".to_owned(),
+                body: "one".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let e2 = idx
+            .capture_event(NewEvent {
+                event_id: Some("ev-2".to_owned()),
+                at: Some("2026-10-01T11:00:00Z".to_owned()),
+                source: "desktop".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "note".to_owned(),
+                title: "second".to_owned(),
+                body: "two".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let e3 = idx
+            .capture_event(NewEvent {
+                event_id: Some("ev-3".to_owned()),
+                at: Some("2026-10-01T12:00:00Z".to_owned()),
+                source: "gmail".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "document".to_owned(),
+                title: "third".to_owned(),
+                body: "three".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Undated event must be excluded when `since` is bounded.
+        idx.capture_event(NewEvent {
+            event_id: Some("ev-undated".to_owned()),
+            at: None,
+            source: "gmail".to_owned(),
+            mime: "text/plain".to_owned(),
+            label_skill: "note".to_owned(),
+            title: "undated".to_owned(),
+            body: "none".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Default list_inbox_page delegates cleanly (newest first, undated last).
+        let default_page = idx.list_inbox_page(10, None, false).await.unwrap();
+        let ids: Vec<&str> = default_page
+            .events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                e3.event_id.as_str(),
+                e2.event_id.as_str(),
+                e1.event_id.as_str(),
+                "ev-undated"
+            ]
+        );
+
+        // `oldest_first` drains FIFO (undated last).
+        let fifo = idx
+            .list_inbox_filtered_page(10, None, false, None, None, None, true)
+            .await
+            .unwrap();
+        let fifo_ids: Vec<&str> = fifo.events.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(
+            fifo_ids,
+            vec![
+                e1.event_id.as_str(),
+                e2.event_id.as_str(),
+                e3.event_id.as_str(),
+                "ev-undated"
+            ]
+        );
+
+        // `since` filters `at_ts >= since` and excludes undated rows.
+        let since = parse_rfc3339_utc("2026-10-01T11:00:00Z", "since").unwrap();
+        let since_page = idx
+            .list_inbox_filtered_page(10, None, false, Some(since), None, None, true)
+            .await
+            .unwrap();
+        let since_ids: Vec<&str> = since_page
+            .events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect();
+        assert_eq!(since_ids, vec![e2.event_id.as_str(), e3.event_id.as_str()]);
+
+        // `label_skill` equality.
+        let label_page = idx
+            .list_inbox_filtered_page(10, None, false, None, Some("note"), None, true)
+            .await
+            .unwrap();
+        let label_ids: Vec<&str> = label_page
+            .events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect();
+        assert_eq!(
+            label_ids,
+            vec![e1.event_id.as_str(), e2.event_id.as_str(), "ev-undated"]
+        );
+
+        // `source` equality.
+        let source_page = idx
+            .list_inbox_filtered_page(10, None, false, Some(since), None, Some("gmail"), false)
+            .await
+            .unwrap();
+        let source_ids: Vec<&str> = source_page
+            .events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect();
+        assert_eq!(source_ids, vec![e3.event_id.as_str()]);
+
+        // Combined `since` + `label_skill` + `source` + `oldest_first`.
+        let combined = idx
+            .list_inbox_filtered_page(
+                10,
+                None,
+                false,
+                Some(parse_rfc3339_utc("2026-10-01T10:00:00Z", "since").unwrap()),
+                Some("note"),
+                Some("desktop"),
+                true,
+            )
+            .await
+            .unwrap();
+        let combined_ids: Vec<&str> = combined
+            .events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect();
+        assert_eq!(combined_ids, vec![e2.event_id.as_str()]);
+    }
+}

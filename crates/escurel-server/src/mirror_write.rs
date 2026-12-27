@@ -49,27 +49,38 @@ const SUPERSEDED: &str = "superseded: the file changed again in the remote store
 /// different page) falls back to a full `update_page_as`. `state` is the
 /// running gateway (for the review events' broadcast and the lint mode);
 /// `None` at boot, where recovery runs before anything is served.
-pub(crate) struct IndexerWorkingCopy<'a> {
+pub struct IndexerWorkingCopy<'a> {
     indexer: &'a Indexer,
     prepared: std::sync::Mutex<Option<PreparedPage>>,
     state: Option<&'a crate::server::AppState>,
     /// Announcing a decision failed (the mirror keeps the entry for
     /// recovery); the online write answers `announced: false`.
     announce_failed: AtomicBool,
+    /// When `true` (used by `PeerMirror`), applying `archived: true` markdown
+    /// delegates to `Indexer::delete_page` so the page is retracted from search/index
+    /// while retaining the `archived: true` audit husk in the lane.
+    retract_on_archived: bool,
 }
 
 impl<'a> IndexerWorkingCopy<'a> {
-    pub(crate) fn new(indexer: &'a Indexer, prepared: Option<PreparedPage>) -> Self {
+    pub fn new(indexer: &'a Indexer, prepared: Option<PreparedPage>) -> Self {
         Self {
             indexer,
             prepared: std::sync::Mutex::new(prepared),
             state: None,
             announce_failed: AtomicBool::new(false),
+            retract_on_archived: false,
         }
     }
 
     pub(crate) fn with_state(mut self, state: &'a crate::server::AppState) -> Self {
         self.state = Some(state);
+        self
+    }
+
+    #[must_use]
+    pub fn with_retract_on_archived(mut self, retract: bool) -> Self {
+        self.retract_on_archived = retract;
         self
     }
 
@@ -205,6 +216,13 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .filter(|p| p.page_id() == page_id && p.content() == content);
+        if prepared.is_none()
+            && self.retract_on_archived
+            && escurel_index::drafts::content_is_archived(content)
+        {
+            let _ = self.indexer.delete_page(page_id).await?;
+            return Ok(());
+        }
         match prepared {
             Some(p) => self.indexer.apply_prepared(&p, principal).await?,
             None => {
@@ -572,6 +590,60 @@ pub(crate) async fn write_page<'g>(
     draft: Option<DraftDecision<'_>>,
 ) -> (MutexGuard<'g, ()>, Result<Written, IndexerError>) {
     let Some(mirror) = mirror_for(state, page_id) else {
+        if let Some(peer) = state
+            .peer_mirror
+            .as_ref()
+            .filter(|p| p.scope().is_mirrored(page_id))
+        {
+            let prepared = match indexer.prepare_page(page_id, content).await {
+                Ok(p) => p,
+                Err(e) => return (guard, Err(e)),
+            };
+            let wc = IndexerWorkingCopy::new(indexer, Some(prepared))
+                .with_state(state)
+                .with_retract_on_archived(true);
+            drop(guard);
+            let push_res = peer.push_page(&wc, page_id, content, principal).await;
+            let guard = state.update_page_gate.lock().await;
+            match push_res {
+                Ok(_) => {
+                    crate::local_mode::refresh_peer_sync_status(
+                        state.peer_sync_status.as_ref(),
+                        peer,
+                        page_id,
+                        None,
+                    )
+                    .await;
+                    return (guard, Ok(Written { announced: true }));
+                }
+                Err(MirrorError::Store(StoreError::Unavailable(why))) => {
+                    tracing::warn!(
+                        page_id,
+                        error = %why,
+                        "peer mirror offline during update_page; saving locally for later reconciliation"
+                    );
+                    crate::local_mode::refresh_peer_sync_status(
+                        state.peer_sync_status.as_ref(),
+                        peer,
+                        page_id,
+                        Some(why),
+                    )
+                    .await;
+                    let written = indexer.update_page_as(page_id, content, principal).await;
+                    return (guard, written.map(|()| Written { announced: true }));
+                }
+                Err(e) => {
+                    crate::local_mode::refresh_peer_sync_status(
+                        state.peer_sync_status.as_ref(),
+                        peer,
+                        page_id,
+                        Some(e.to_string()),
+                    )
+                    .await;
+                    return (guard, Err(mirror_error(e)));
+                }
+            }
+        }
         let written = indexer.update_page_as(page_id, content, principal).await;
         return (guard, written.map(|()| Written { announced: true }));
     };
@@ -628,6 +700,52 @@ pub(crate) async fn write_page<'g>(
         guard,
         written.map(|_| Written { announced }).map_err(mirror_error),
     )
+}
+
+/// Soft-delete `page_id` in the local indexer and propagate deletion to
+/// `state.peer_mirror` when active for `page_id`.
+pub(crate) async fn delete_page(
+    state: &crate::server::AppState,
+    indexer: &Indexer,
+    page_id: &str,
+) -> Result<bool, IndexerError> {
+    let deleted = indexer.delete_page(page_id).await?;
+    if deleted
+        && let Some(peer) = state
+            .peer_mirror
+            .as_ref()
+            .filter(|p| p.scope().is_mirrored(page_id))
+    {
+        let wc = IndexerWorkingCopy::new(indexer, None)
+            .with_state(state)
+            .with_retract_on_archived(true);
+        match peer.push_delete(&wc, page_id).await {
+            Ok(_) => {
+                crate::local_mode::refresh_peer_sync_status(
+                    state.peer_sync_status.as_ref(),
+                    peer,
+                    page_id,
+                    None,
+                )
+                .await;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    page_id,
+                    error = %e,
+                    "peer mirror push_delete failed; local soft-archive kept"
+                );
+                crate::local_mode::refresh_peer_sync_status(
+                    state.peer_sync_status.as_ref(),
+                    peer,
+                    page_id,
+                    Some(e.to_string()),
+                )
+                .await;
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 /// Reject the store proposal `draft` of a mirrored page: write the accepted

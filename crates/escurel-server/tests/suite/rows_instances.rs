@@ -119,6 +119,7 @@ impl Rows {
             auth: AuthMode::Disabled,
             config_overrides: ConfigOverrides {
                 indexer: Some(indexer),
+                fts_refresh: Some(std::time::Duration::from_secs(30)),
                 ..Default::default()
             },
             ..Default::default()

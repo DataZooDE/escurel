@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="Escurel">
+  <rect x="2" y="2" width="13" height="13" rx="3" fill="#003a42"/>
+  <rect x="17" y="2" width="13" height="13" rx="3" fill="#0a5c63"/>
+  <rect x="2" y="17" width="13" height="13" rx="3" fill="#1b8a86"/>
+  <rect x="17" y="17" width="13" height="13" rx="3" fill="#003a42"/>
+  <path d="M12.5 8.5h7M8.5 12.5v7M23.5 12.5v7M12.5 23.5h7" stroke="#bfe9ee" stroke-width="1.6" stroke-linecap="round"/>
+  <circle cx="23.5" cy="23.5" r="3" fill="#8fe3d8"/>
+</svg>

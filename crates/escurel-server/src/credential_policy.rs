@@ -124,10 +124,20 @@ impl ServerCredentialPolicy {
         let mut in_pattern = false;
         for c in path.components() {
             match c {
-                Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
+                Component::ParentDir | Component::CurDir => {
                     return Err(refuse());
                 }
-                Component::RootDir => base.push("/"),
+                Component::Prefix(p) => {
+                    if matches!(
+                        p.kind(),
+                        std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                    ) {
+                        base.push(c.as_os_str());
+                    } else {
+                        return Err(refuse());
+                    }
+                }
+                Component::RootDir => base.push(std::path::MAIN_SEPARATOR_STR),
                 Component::Normal(n) => {
                     let n = n.to_string_lossy();
                     if in_pattern || is_meta(&n) {
@@ -143,6 +153,10 @@ impl ServerCredentialPolicy {
         let base = base.canonicalize().map_err(|_| refuse())?;
         if !allowed.iter().any(|d| base.starts_with(d)) {
             return Err(refuse());
+        }
+        // A literal file (no wildcard) is already canonicalised and verified inside `allowed`.
+        if rest == 0 && base.is_file() {
+            return Ok(());
         }
         // The last component is the file pattern; the directories above it are what a symlink could
         // redirect. `**` can reach any depth: bound it.
@@ -578,5 +592,28 @@ mod tests {
             assert!(err.contains("ESCUREL_SQL_OBJECT_PREFIXES"), "{bad}: {err}");
             assert!(!err.contains(bad), "{err}");
         }
+    }
+
+    #[test]
+    fn local_csv_file_and_glob_accepted_and_traversal_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let d = root.path().join("data");
+        std::fs::create_dir_all(&d).unwrap();
+        let csv = d.join("suppliers.csv");
+        std::fs::write(&csv, "supplier_id,name\nSUP-01,Fasteners\n").unwrap();
+        let p = policy(|p| p.sql_file_dirs = vec![d.clone()]);
+        assert!(
+            p.check_directory("csv_dir", &csv.to_string_lossy().replace('\\', "/"))
+                .is_ok()
+        );
+        assert!(
+            p.check_directory("csv_dir", &format!("{}/../*.csv", d.display()))
+                .is_err()
+        );
+        let outside = tempfile::tempdir().unwrap();
+        assert!(
+            p.check_directory("csv_dir", &format!("{}/a.csv", outside.path().display()))
+                .is_err()
+        );
     }
 }

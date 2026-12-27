@@ -207,6 +207,20 @@ async fn a_plan_mode_run_reports_its_plan_lands_nothing_and_an_approval_runs_it(
         body.contains(first_step),
         "the approved plan reached the harness: {page}"
     );
+
+    // Lineage under e1 connects plan -> approval -> executing run -> produced_instance.
+    let lin = call(&gw, &alice, "list_lineage", json!({ "root_event_id": e1 })).await;
+    let nodes = lin["nodes"].as_array().expect("nodes");
+    let n_run1 = nodes.iter().find(|n| n["id"] == run1).expect("run1");
+    let n_e2 = nodes.iter().find(|n| n["id"] == e2).expect("e2");
+    let n_run2 = nodes.iter().find(|n| n["id"] == run2).expect("run2");
+    assert_eq!(n_run1["state"], "planned", "{lin}");
+    assert_eq!(n_run1["manual_mode"], "plan", "{lin}");
+    assert_eq!(n_e2["parent"], run1, "{lin}");
+    assert_eq!(n_e2["approved_plan_run_id"], run1, "{lin}");
+    assert_eq!(n_run2["parent"], e2, "{lin}");
+    assert_eq!(n_run2["state"], "processed", "{lin}");
+    assert_eq!(n_run2["approved_plan_run_id"], run1, "{lin}");
 }
 
 #[tokio::test]

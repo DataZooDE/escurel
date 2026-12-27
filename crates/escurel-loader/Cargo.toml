@@ -25,7 +25,6 @@ path = "src/main.rs"
 escurel-index = { path = "../escurel-index" }
 escurel-storage = { path = "../escurel-storage" }
 escurel-embed = { path = "../escurel-embed" }
-duckdb = { version = "1", default-features = false }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros"] }
 serde = { version = "1", features = ["derive"] }
 # Page frontmatter keeps the order it was written in, however this crate is built.
@@ -38,6 +37,12 @@ anyhow = "1"
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(not(windows))'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true

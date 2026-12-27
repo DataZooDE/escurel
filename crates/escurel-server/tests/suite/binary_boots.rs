@@ -254,6 +254,9 @@ async fn binary_boots_and_serves_healthz() {
     let data_dir = TempDir::new().unwrap();
 
     let mut child = cargo_bin("escurel-server")
+        .env_remove("ESCUREL_CONFIG")
+        .env_remove("ESCUREL_GEMINI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .env("ESCUREL_SERVER_DATA_DIR", data_dir.path())
         // Random loopback port; the binary prints the resolved addr.
         .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")

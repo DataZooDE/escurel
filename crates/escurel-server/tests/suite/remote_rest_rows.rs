@@ -48,6 +48,8 @@ struct Crm {
     list_fail_next: Arc<std::sync::atomic::AtomicUsize>,
     /// Answer 400 to every list request (a caller mistake no retry can cure).
     list_bad: Arc<std::sync::atomic::AtomicBool>,
+    /// Answer 503 to every single-row read request (simulates an outage without freeing the port).
+    read_fail: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn list(
@@ -111,6 +113,9 @@ async fn list(
 }
 
 async fn one(State(c): State<Crm>, Path(id): Path<String>) -> Response {
+    if c.read_fail.load(std::sync::atomic::Ordering::SeqCst) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "down").into_response();
+    }
     match c.rows.get(&id) {
         Some(v) => Json(v.clone()).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -134,17 +139,12 @@ fn crm_with(n: usize) -> Crm {
     }
 }
 
-async fn start_stoppable(crm: Crm) -> (String, tokio::task::JoinHandle<()>) {
+async fn start(crm: Crm) -> String {
     let app = Router::new()
         .route("/customers", get(list))
         .route("/customers/{id}", get(one))
         .with_state(crm);
-    serve(app).await
-}
-
-async fn start(crm: Crm) -> String {
-    // The server handle is dropped, not aborted: it keeps serving as long as the test process runs.
-    start_stoppable(crm).await.0
+    serve(app).await.0
 }
 
 async fn gateway_over(
@@ -495,7 +495,9 @@ async fn a_row_whose_source_is_down_still_opens_as_a_page_that_says_so() {
 
 #[tokio::test]
 async fn notes_written_before_an_outage_are_still_there_when_the_source_goes_down() {
-    let (base, server) = start_stoppable(crm_with(3)).await;
+    let crm = crm_with(3);
+    let read_fail = Arc::clone(&crm.read_fail);
+    let base = start(crm).await;
     let (p, _dirs) = gateway_over(&base).await;
     let page_id = "markdown/instances/customer/c-0001.md";
     let ok = call_as(
@@ -508,9 +510,9 @@ async fn notes_written_before_an_outage_are_still_there_when_the_source_goes_dow
     .await;
     assert_eq!(ok["result"]["structuredContent"]["ok"], true, "{ok}");
 
-    // The CRM goes away: the listener is closed, so new connections are refused.
-    server.abort();
-    let _ = server.await;
+    // The CRM suffers an outage while keeping its port reserved so no parallel test can
+    // hijack the ephemeral port and answer 404 (same class of flake as `dead_base`, #733 CI).
+    read_fail.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let page = admin(&p, "expand", json!({ "page_id": page_id })).await;
     assert!(

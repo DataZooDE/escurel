@@ -173,3 +173,188 @@ fn misconfiguration_is_refused() {
     assert!(OpenAiEmbedder::new("x", "https://embed.example/v1?key=1", KEY, "m", 8).is_err());
     assert!(OpenAiEmbedder::new("x", "https://embed.example/v1", KEY, "m", 8).is_ok());
 }
+
+/// Spawn a minimal real TCP HTTP/1.1 `/v1/embeddings` server (no mock framework)
+/// to exercise realistic German+English batches, dimension checks, and 429 retries.
+async fn spawn_real_http_embeddings_listener(
+    expected_key: &str,
+    expected_path: &str,
+    dim: usize,
+    fail_429_count: usize,
+) -> (
+    String,
+    std::sync::Arc<tokio::sync::Mutex<Vec<Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let recorded_bg = Arc::clone(&recorded);
+    let expected_auth = format!("authorization: bearer {expected_key}");
+    let expected_path = expected_path.to_owned();
+    let attempts = Arc::new(AtomicUsize::new(0));
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let recorded_bg = Arc::clone(&recorded_bg);
+            let expected_auth = expected_auth.clone();
+            let expected_path = expected_path.clone();
+            let attempts = Arc::clone(&attempts);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body_bytes = &buf[header_end..header_end + content_len];
+                let req_line = head.lines().next().unwrap_or("");
+                let authed = head
+                    .lines()
+                    .any(|l| l.trim().eq_ignore_ascii_case(&expected_auth));
+                let (status, resp_body) =
+                    if !req_line.starts_with(&format!("POST {expected_path} ")) {
+                        (
+                            "404 Not Found",
+                            json!({ "error": "wrong path" }).to_string(),
+                        )
+                    } else if !authed {
+                        (
+                            "401 Unauthorized",
+                            json!({ "error": "unauthorized" }).to_string(),
+                        )
+                    } else {
+                        let body: Value = serde_json::from_slice(body_bytes).unwrap();
+                        recorded_bg.lock().await.push(body.clone());
+                        let n_attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                        if n_attempt < fail_429_count {
+                            (
+                                "429 Too Many Requests",
+                                json!({ "error": { "message": "rate limited" } }).to_string(),
+                            )
+                        } else {
+                            let inputs = body["input"].as_array().cloned().unwrap_or_default();
+                            let data: Vec<Value> = inputs
+                                .iter()
+                                .enumerate()
+                                .map(|(i, _)| {
+                                    json!({
+                                        "object": "embedding",
+                                        "index": i,
+                                        "embedding": vector(dim, (i + 1) as f32)
+                                    })
+                                })
+                                .collect();
+                            (
+                                "200 OK",
+                                json!({
+                                    "object": "list",
+                                    "model": body["model"],
+                                    "data": data,
+                                })
+                                .to_string(),
+                            )
+                        }
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), recorded, handle)
+}
+
+#[tokio::test]
+async fn openai_and_openrouter_presets_embed_german_english_and_validate_dims() {
+    let openai = OpenAiEmbedder::openai(KEY).expect("openai preset builds");
+    assert_eq!(openai.base_url(), "https://api.openai.com/v1");
+    assert_eq!(openai.model_id(), "openai:text-embedding-3-small");
+    assert_eq!(openai.dim(), 768);
+
+    let openrouter = OpenAiEmbedder::openrouter(KEY).expect("openrouter preset builds");
+    assert_eq!(openrouter.base_url(), "https://openrouter.ai/api/v1");
+    assert_eq!(
+        openrouter.model_id(),
+        "openrouter:openai/text-embedding-3-small"
+    );
+    assert_eq!(openrouter.dim(), 768);
+
+    // Real TCP listener speaking /v1/embeddings with 429 retry + German/English texts.
+    let (base, recorded, srv) =
+        spawn_real_http_embeddings_listener(KEY, "/v1/embeddings", 768, 1).await;
+    let live_openai = openai
+        .with_base_url(&format!("{base}/v1"))
+        .expect("loopback override allowed")
+        .with_retry_backoff(Duration::from_millis(5));
+    let batch = [
+        "Quartalsbericht: Umsatzwachstum in München und Zürich um 18 %.",
+        "Quarterly architecture review: local DuckDB index with hosted embeddings.",
+    ];
+    let out = live_openai
+        .embed(&batch)
+        .await
+        .expect("429 retries and succeeds");
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].len(), 768);
+    assert_eq!(out[1].len(), 768);
+    let reqs = recorded.lock().await.clone();
+    assert_eq!(reqs.len(), 2, "1 initial 429 + 1 retry");
+    assert_eq!(reqs[0]["model"], "text-embedding-3-small");
+    assert_eq!(reqs[0]["dimensions"], 768);
+    srv.abort();
+
+    // Dimension mismatch from OpenRouter preset fails explicitly.
+    let (bad_base, _rec2, srv2) =
+        spawn_real_http_embeddings_listener(KEY, "/api/v1/embeddings", 384, 0).await;
+    let live_or = openrouter
+        .with_base_url(&format!("{bad_base}/api/v1"))
+        .expect("loopback override allowed");
+    let err = live_or
+        .embed(&["Bilinguales Wissensmanagement"])
+        .await
+        .expect_err("wrong dim must fail");
+    assert!(
+        matches!(
+            err,
+            EmbedError::DimensionMismatch {
+                expected: 768,
+                got: 384
+            }
+        ),
+        "{err:?}"
+    );
+    srv2.abort();
+}

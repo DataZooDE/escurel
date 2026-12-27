@@ -381,7 +381,7 @@ impl Indexer {
             None => {
                 bindings.push(Box::new(input.chat_group_id.to_owned()));
                 bindings.push(Box::new(msg_id.clone()));
-                bindings.push(Box::new(input.ts.map(str::to_owned)));
+                bindings.push(Box::new(input.ts.map(crate::events::utc_param)));
                 bindings.push(Box::new(input.role.to_owned()));
                 bindings.push(Box::new(input.author.map(str::to_owned)));
                 bindings.push(Box::new(input.content.to_owned()));
@@ -393,7 +393,7 @@ impl Indexer {
                      VALUES (?, ?, \
                              COALESCE(TRY_CAST(? AS TIMESTAMP), CURRENT_TIMESTAMP), \
                              ?, ?, ?, ?::JSON, {vec_expr}, ?) \
-                     RETURNING strftime(ts, '%Y-%m-%dT%H:%M:%SZ')"
+                     RETURNING strftime(timezone('UTC', CAST(ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ')"
                 )
             }
             Some(tenant) => {
@@ -409,7 +409,7 @@ impl Indexer {
                 let resolved_ts: String = conn.query_row(
                     "SELECT strftime(COALESCE(TRY_CAST(? AS TIMESTAMP), CURRENT_TIMESTAMP), \
                      '%Y-%m-%dT%H:%M:%SZ')",
-                    [input.ts],
+                    [input.ts.map(crate::events::utc_param)],
                     |row| row.get(0),
                 )?;
                 already_resolved_ts = Some(resolved_ts.clone());
@@ -550,7 +550,7 @@ impl Indexer {
         let table = self.chat_table();
         let sql = format!(
             "SELECT chat_group_id, msg_id, \
-                    strftime(ts, '%Y-%m-%dT%H:%M:%SZ'), \
+                    strftime(timezone('UTC', CAST(ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), \
                     role, author, content, metadata::VARCHAR, embedded \
              FROM {table} \
              WHERE {} \
@@ -626,11 +626,11 @@ impl Indexer {
 
         if let Some(since) = input.since {
             where_clauses.push("ts >= TRY_CAST(? AS TIMESTAMP)".to_owned());
-            bindings.push(Box::new(since.to_owned()));
+            bindings.push(Box::new(crate::events::utc_param(since)));
         }
         if let Some(until) = input.until {
             where_clauses.push("ts <  TRY_CAST(? AS TIMESTAMP)".to_owned());
-            bindings.push(Box::new(until.to_owned()));
+            bindings.push(Box::new(crate::events::utc_param(until)));
         }
         if let Some(c) = &cursor {
             where_clauses.push(format!(
@@ -650,7 +650,7 @@ impl Indexer {
         // forever. Same fix pattern as the event/instance cursors.
         let sql = format!(
             "SELECT chat_group_id, msg_id, \
-                    strftime(ts, '%Y-%m-%dT%H:%M:%SZ'), \
+                    strftime(timezone('UTC', CAST(ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), \
                     role, author, content, metadata::VARCHAR, embedded, \
                     strftime(ts, '%Y-%m-%d %H:%M:%S.%f') \
              FROM {table} \
@@ -765,7 +765,7 @@ impl Indexer {
         }
         if let Some(ts) = before_ts {
             where_clauses.push("ts < TRY_CAST(? AS TIMESTAMP)");
-            bindings.push(Box::new(ts.to_owned()));
+            bindings.push(Box::new(crate::events::utc_param(ts)));
         }
 
         let table = self.chat_table();
@@ -844,7 +844,7 @@ impl Indexer {
         let table = self.chat_table();
         let sql = format!(
             "SELECT chat_group_id, msg_id, \
-                    strftime(ts, '%Y-%m-%dT%H:%M:%SZ'), \
+                    strftime(timezone('UTC', CAST(ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), \
                     role, author, content, metadata::VARCHAR, embedded \
              FROM {table} \
              WHERE {where_clause} \

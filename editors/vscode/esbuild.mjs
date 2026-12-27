@@ -1,8 +1,17 @@
 // Two bundles: the extension host (CommonJS, `vscode` external) and one ESM
 // bundle per webview under webview/<name>/main.ts → dist/webview/<name>.js.
 import * as esbuild from 'esbuild';
-import { readdirSync, existsSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, readdirSync, existsSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+
+const litAlias = {
+  lit: resolve('node_modules/lit'),
+  'lit/decorators.js': resolve('node_modules/lit/decorators.js'),
+  'lit/directive.js': resolve('node_modules/lit/directive.js'),
+  'lit/directives/unsafe-html.js': resolve('node_modules/lit/directives/unsafe-html.js'),
+  'lit/directives/style-map.js': resolve('node_modules/lit/directives/style-map.js'),
+  'lit/directives/class-map.js': resolve('node_modules/lit/directives/class-map.js'),
+};
 
 const production = process.argv.includes('--production');
 const watch = process.argv.includes('--watch');
@@ -18,6 +27,30 @@ const webviews = readdirSync('webview', { withFileTypes: true })
   .filter((d) => d.isDirectory() && existsSync(join('webview', d.name, 'main.ts')))
   .map((d) => d.name);
 
+// `loro-crdt` cannot be bundled: its Node build reads a `.wasm` file next to itself. It ships as a copy
+// inside `dist/`, so the extension loads whether or not `vsce package` keeps `node_modules`.
+const LORO = 'vendor/loro-crdt';
+function vendorLoro() {
+  const from = 'node_modules/loro-crdt';
+  const to = join('dist', LORO);
+  cpSync(join(from, 'package.json'), join(to, 'package.json'));
+  cpSync(join(from, 'nodejs'), join(to, 'nodejs'), {
+    recursive: true,
+    filter: (src) => !/\.(d\.ts|map)$/.test(src),
+  });
+}
+
+/** @type {import('esbuild').Plugin} */
+const vendoredLoro = {
+  name: 'vendored-loro',
+  setup(build) {
+    build.onResolve({ filter: /^loro-crdt$/ }, () => ({
+      path: `./${LORO}/nodejs/index.js`,
+      external: true,
+    }));
+  },
+};
+
 /** @type {import('esbuild').BuildOptions} */
 const host = {
   entryPoints: ['src/extension.ts'],
@@ -25,7 +58,8 @@ const host = {
   platform: 'node',
   format: 'cjs',
   target: 'node22',
-  external: ['vscode', 'loro-crdt'],
+  external: ['vscode'],
+  plugins: [vendoredLoro],
   outfile: 'dist/extension.js',
   sourcemap: !production,
   minify: production,
@@ -41,6 +75,7 @@ const webview = {
   target: 'es2022',
   outdir: 'dist/webview',
   tsconfig: 'tsconfig.webview.json',
+  alias: litAlias,
   sourcemap: !production,
   minify: production,
   logLevel: 'info',
@@ -66,7 +101,7 @@ const integration = {
   platform: 'node',
   format: 'cjs',
   target: 'node22',
-  // `loro-crdt` is external here for the same reason as in the host bundle: its
+  // `loro-crdt` is external here because its
   // Node build `require`s a `.wasm` file next to itself, which a bundle cannot
   // carry. Bundling it makes the integration suite fail at load, not at use.
   external: ['vscode', 'mocha', '@vscode/test-electron', 'loro-crdt'],
@@ -92,8 +127,11 @@ const harness = {
   target: 'es2022',
   outdir: 'dist/test/visual',
   tsconfig: 'tsconfig.webview.json',
+  alias: litAlias,
   logLevel: 'info',
 };
+
+vendorLoro();
 
 const configs = [
   host,

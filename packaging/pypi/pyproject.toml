@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "escurel"
+version = "2026.12.19"
+description = "Thin zero-dependency launcher for the Escurel CLI (downloads and SHA-256 verifies release binaries)"
+readme = "README.md"
+license = { text = "BUSL-1.1" }
+requires-python = ">=3.9"
+authors = [{ name = "DataZoo" }]
+keywords = ["escurel", "markdown", "duckdb", "mcp", "knowledge-base"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://escurel.io"
+Repository = "https://github.com/DataZooDE/escurel"
+Releases = "https://github.com/DataZooDE/escurel/releases"
+
+[project.scripts]
+escurel = "escurel_launcher.__main__:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

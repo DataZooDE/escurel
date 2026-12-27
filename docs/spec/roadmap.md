@@ -162,7 +162,8 @@ ships with its spec/contract/ADR update):
   cascade, so it described a shape the runner had already replaced. Read
   `escurel-runner` for what runs.
 
-The reference consumer is the `escurel-explore` event/instance workspace;
+The reference consumers are the shared Lit UI kit
+(`packages/escurel-ui`), `apps/escurel-desktop`, and `editors/vscode`;
 the processor is the `escurel-runner` crate.
 
 ### M8 — Project-memory: the provenance graph (post-v1)

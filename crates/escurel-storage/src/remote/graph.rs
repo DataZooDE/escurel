@@ -74,8 +74,10 @@
 //! same behaviour, for tests.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use super::device_oauth::DeviceOAuthTokenProvider;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -119,7 +121,10 @@ pub struct GraphStoreConfig {
     pub login_url: String,
     /// The app and its certificate.
     pub credentials: GraphCredentials,
-    /// The drive (document library) id.
+    /// Optional OAuth 2.0 Device Code token provider (personal OneDrive or
+    /// delegated M365 sync). When set, `credentials` is ignored.
+    pub device_oauth: Option<Arc<DeviceOAuthTokenProvider>>,
+    /// The drive (document library) id, or `"me"` for personal OneDrive.
     pub drive_id: String,
     /// The folder in the drive that holds the mirrored files, `/`-separated,
     /// without leading or trailing `/`. Empty: the drive's root.
@@ -146,6 +151,7 @@ impl GraphStoreConfig {
             graph_url: DEFAULT_GRAPH_URL.to_owned(),
             login_url: DEFAULT_LOGIN_URL.to_owned(),
             credentials,
+            device_oauth: None,
             drive_id,
             folder,
             identity_namespace: None,
@@ -154,6 +160,29 @@ impl GraphStoreConfig {
             request_timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(10),
         }
+    }
+
+    /// Configure a Graph store authenticated via a [`DeviceOAuthTokenProvider`].
+    #[must_use]
+    pub fn with_device_oauth(
+        provider: Arc<DeviceOAuthTokenProvider>,
+        drive_id: impl Into<String>,
+        folder: impl Into<String>,
+    ) -> Self {
+        Self {
+            device_oauth: Some(provider),
+            ..Self::new(GraphCredentials::default(), drive_id.into(), folder.into())
+        }
+    }
+
+    /// Configure a personal / consumer OneDrive store (`/me/drive`)
+    /// authenticated via a [`DeviceOAuthTokenProvider`].
+    #[must_use]
+    pub fn personal_onedrive(
+        provider: Arc<DeviceOAuthTokenProvider>,
+        folder: impl Into<String>,
+    ) -> Self {
+        Self::with_device_oauth(provider, "me", folder)
     }
 
     /// Short enough to answer within the mirror's 10 s per call.
@@ -384,46 +413,64 @@ impl GraphStore {
     ///
     /// The HTTP client cannot be built, or a setting is empty.
     pub fn new(cfg: GraphStoreConfig) -> Result<Self> {
-        let c = &cfg.credentials;
-        if c.tenant_id.trim().is_empty()
-            || c.client_id.trim().is_empty()
-            || cfg.drive_id.trim().is_empty()
-        {
-            return Err(other(
-                "graph: tenant id, client id and drive id are required".to_owned(),
-            ));
+        let drive_id_trimmed = cfg.drive_id.trim();
+        if drive_id_trimmed.is_empty() {
+            return Err(other("graph: drive id is required".to_owned()));
         }
-        if !c.one_way_to_sign_in() {
-            return Err(other(
-                "graph: configure exactly one way to sign in: a certificate and its key, or a \
-                 client secret file"
-                    .to_owned(),
-            ));
-        }
+        let graph_url = cfg.graph_url.trim_end_matches('/').to_owned();
+        super::secure_url(&graph_url)
+            .map_err(|why| other(format!("graph: the Graph URL: {why}")))?;
+        let graph_origin = url::Url::parse(&graph_url)
+            .map(|u| u.origin().ascii_serialization())
+            .map_err(|e| other(format!("graph: bad Graph URL: {e}")))?;
         let http = reqwest::Client::builder()
             .timeout(cfg.request_timeout)
             .connect_timeout(cfg.connect_timeout)
             .build()
             .map_err(|e| other(format!("graph: HTTP client: {e}")))?;
-        let graph_url = cfg.graph_url.trim_end_matches('/').to_owned();
-        for (what, url) in [
-            ("Graph URL", graph_url.as_str()),
-            ("login URL", cfg.login_url.as_str()),
-        ] {
-            super::secure_url(url).map_err(|why| other(format!("graph: the {what}: {why}")))?;
-        }
-        let graph_origin = url::Url::parse(&graph_url)
-            .map(|u| u.origin().ascii_serialization())
-            .map_err(|e| other(format!("graph: bad Graph URL: {e}")))?;
-        let token_url = format!(
-            "{}/{}/oauth2/v2.0/token",
-            cfg.login_url.trim_end_matches('/'),
-            enc(c.tenant_id.trim())
-        );
-        let scope = format!("{graph_origin}/.default");
+
+        let auth = match cfg.device_oauth {
+            Some(provider) => {
+                auth::TokenSource::from_device_oauth(provider, cfg.credentials.tenant_id)
+            }
+            None => {
+                let c = &cfg.credentials;
+                if c.tenant_id.trim().is_empty() || c.client_id.trim().is_empty() {
+                    return Err(other(
+                        "graph: tenant id, client id and drive id are required".to_owned(),
+                    ));
+                }
+                if !c.one_way_to_sign_in() {
+                    return Err(other(
+                        "graph: configure exactly one way to sign in: a certificate and its key, \
+                         or a client secret file"
+                            .to_owned(),
+                    ));
+                }
+                super::secure_url(&cfg.login_url)
+                    .map_err(|why| other(format!("graph: the login URL: {why}")))?;
+                let token_url = format!(
+                    "{}/{}/oauth2/v2.0/token",
+                    cfg.login_url.trim_end_matches('/'),
+                    enc(c.tenant_id.trim())
+                );
+                let scope = format!("{graph_origin}/.default");
+                auth::TokenSource::new(http.clone(), token_url, scope, cfg.credentials)
+            }
+        };
+
+        let (drive, drive_id) = if drive_id_trimmed.eq_ignore_ascii_case("me") {
+            (format!("{graph_url}/me/drive"), "me".to_owned())
+        } else {
+            (
+                format!("{graph_url}/drives/{}", enc(drive_id_trimmed)),
+                drive_id_trimmed.to_owned(),
+            )
+        };
+
         Ok(Self {
-            drive: format!("{graph_url}/drives/{}", enc(cfg.drive_id.trim())),
-            drive_id: cfg.drive_id.trim().to_owned(),
+            drive,
+            drive_id,
             graph_origin,
             folder: cfg
                 .folder
@@ -437,7 +484,7 @@ impl GraphStore {
                 .filter(|n| !n.is_empty()),
             max_read_bytes: cfg.max_read_bytes,
             retry: cfg.retry,
-            auth: auth::TokenSource::new(http.clone(), token_url, scope, cfg.credentials),
+            auth,
             http,
             hashes: Mutex::new(HashMap::new()),
             delta_paths: Default::default(),
@@ -467,6 +514,9 @@ impl GraphStore {
     }
 
     fn by_path(&self, segments: &[String]) -> String {
+        if segments.is_empty() {
+            return format!("{}/root", self.drive);
+        }
         let joined: Vec<String> = segments.iter().map(|s| enc(s)).collect();
         format!("{}/root:/{}:", self.drive, joined.join("/"))
     }
@@ -725,8 +775,12 @@ impl GraphStore {
         if oid.is_empty() {
             return None;
         }
-        let tenant = self.auth.credentials().tenant_id.trim();
-        Some(format!("{ns}:{tenant}:{oid}").to_lowercase())
+        let tenant = self.auth.tenant_id();
+        if tenant.is_empty() {
+            Some(format!("{ns}:{oid}").to_lowercase())
+        } else {
+            Some(format!("{ns}:{tenant}:{oid}").to_lowercase())
+        }
     }
 
     fn meta(&self, file: &RemoteRef, v: &Version, sha256: String) -> RemoteMeta {

@@ -49,8 +49,8 @@ section does (the release job checks it). Suggested opening paragraph for the fi
 > is re-pinned by `escurel-server lake-upgrade` or adopted at boot). `ESCUREL_WRITE_ACL` now defaults to enforce.
 > MCP `tools/list` moves `execution` to `_meta.escurel.execution`. `ESCUREL_CURSOR_KEY` must be at least 32 bytes.
 > Secrets are per tenant (`ESCUREL_SECRET_<TENANT>__NAME`). MySQL is not supported (refused, not advertised).
-> DuckDB is 1.5.6: every DuckDB extension must be a v1.5.6 build (anofox_optimize and gdrive are published on
-> get.erpl.io under `v1.5.6/linux_amd64/`). A runner's health is now ONE overwritten record
+> DuckDB is 2.0.1: every DuckDB extension must be a v2.0.1 build (`anofox_optimize` and `gdrive` are published on
+> get.erpl.io under `v2.0.1/linux_amd64/`, and `duckir` comes from the DuckDB community repository). A runner's health is now ONE overwritten record
 > (`report_runner_status`, 88 tools; the heartbeat default is 5 minutes; a gateway older than this release makes
 > the runner fall back to heartbeat events) and `escurel admin purge-events` clears an old heartbeat backlog.
 
@@ -82,7 +82,7 @@ Do not build the message with a bare `git tag -a "$TAG" -m "$(sed ...)"`: git st
      `migrate-kind-job` and runs `069f63f22c2a` (the `v2026.10.17` build): apply 49.6 min, rehearsed on a copy at 67 min,
      `ESCUREL_MIGRATE_KIND_RENAME=kind=system_kind`. The lab move that proved `kind-migration.md` is
      `docs/notes/discovered/2026-10-15-lab-cutover-lessons.md`. The tag window re-pins the lab values to `:$TAG`.)
-   - hetzner lab: escurel image `:$TAG` with anofox_optimize + gdrive 1.5.6, agent-template (PR #359, writes
+   - hetzner lab: escurel image `:$TAG` with anofox_optimize + gdrive 2.0.1 + duckir, agent-template (PR #359, writes
      `kind:` pages) in the same window, then `escurel admin migrate-kind` per tenant
      (`docs/deploy/kind-migration.md`); the lab owns its values PR (ADR-0016).
    - heron (pins agent-template), anofox-evolve (Cargo `rev` → the release commit), datazoo-ai-engineering
@@ -91,6 +91,7 @@ Do not build the message with a bare `git tag -a "$TAG" -m "$(sed ...)"`: git st
 
 ## Known deltas and decisions
 
+- Before cutting a tag, run `bash scripts/test-packaging.sh` and `bash scripts/test-plugin.sh` alongside `scripts/check.sh`.
 - Shipped binaries and the container image carry the same optional backends: `--features s3,gcs,duckvfs`
   on top of the default features (`kreuzberg`, `gemini`). Keep the two lists in step
   (`.github/workflows/release.yml` and `Dockerfile`).

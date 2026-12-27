@@ -97,6 +97,9 @@ pub struct RunFinishedBody {
 pub struct RunnerProvenance {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// The runner (`ESCUREL_RUNNER_ID`) that executed the run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root_event_id: Option<String>,
     /// The skill the run ran.
@@ -108,6 +111,9 @@ pub struct RunnerProvenance {
     /// The model the runner chose (a harness may report another in `usage`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The resolved thinking level the runner applied, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<crate::runtime::ThinkingLevel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_page_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,5 +180,23 @@ mod tests {
             serde_json::to_value(&p).unwrap(),
             json!({ "skill": "note", "agent": "scribe", "harness": "echo", "depth": 2 })
         );
+    }
+
+    #[test]
+    fn runner_provenance_round_trips_runner_id_and_thinking() {
+        let p = RunnerProvenance::of(&json!({
+            "runner": {
+                "runner_id": "macbook-air",
+                "skill": "note",
+                "model": "opus",
+                "thinking": "max",
+                "harness": "claude"
+            }
+        }));
+        assert_eq!(p.runner_id.as_deref(), Some("macbook-air"));
+        assert_eq!(p.thinking, Some(crate::runtime::ThinkingLevel::Max));
+        let encoded = serde_json::to_value(&p).unwrap();
+        assert_eq!(encoded["runner_id"], "macbook-air");
+        assert_eq!(encoded["thinking"], "max");
     }
 }

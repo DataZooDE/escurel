@@ -93,6 +93,7 @@ const SCHEMA_KEYS: [&str; 7] = [
 pub struct GeminiHarness {
     auth: GeminiAuth,
     model: String,
+    thinking: Option<escurel_types::runtime::ThinkingLevel>,
     base_url: String,
     timeout: Duration,
     max_turns: u32,
@@ -116,6 +117,7 @@ impl std::fmt::Debug for GeminiHarness {
                 },
             )
             .field("model", &self.model)
+            .field("thinking", &self.thinking)
             .field("base_url", &self.base_url)
             .field("timeout", &self.timeout)
             .field("max_turns", &self.max_turns)
@@ -131,6 +133,7 @@ impl GeminiHarness {
         Self {
             auth: GeminiAuth::ApiKey(api_key.into()),
             model: DEFAULT_MODEL.to_owned(),
+            thinking: None,
             base_url: DEFAULT_BASE_URL.to_owned(),
             timeout: DEFAULT_TIMEOUT,
             max_turns: DEFAULT_MAX_TURNS,
@@ -155,6 +158,7 @@ impl GeminiHarness {
                 url: "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token".to_owned(),
             },
             model: VERTEX_MODEL.to_owned(),
+            thinking: None,
             base_url: format!("https://aiplatform.eu.rep.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google"),
             timeout: DEFAULT_TIMEOUT,
             max_turns: DEFAULT_MAX_TURNS,
@@ -211,6 +215,64 @@ impl GeminiHarness {
             self.model = m;
         }
         self
+    }
+
+    /// Set the canonical thinking level mapped to `generationConfig.thinkingConfig`.
+    #[must_use]
+    pub fn with_thinking(
+        mut self,
+        thinking: Option<escurel_types::runtime::ThinkingLevel>,
+    ) -> Self {
+        self.thinking = thinking;
+        self
+    }
+
+    /// Whether `model` supports `generationConfig.thinkingConfig` (`gemini-3*` or `gemini-2.5*`).
+    #[must_use]
+    pub fn model_supports_thinking(model: &str) -> bool {
+        let m = model
+            .strip_prefix("models/")
+            .unwrap_or(model)
+            .to_ascii_lowercase();
+        m.starts_with("gemini-3") || m.starts_with("gemini-2.5")
+    }
+
+    /// Build the Gemini `generationConfig.thinkingConfig` payload for `(model, level)`.
+    ///
+    /// - `gemini-3*`: `{"thinkingLevel": "LOW" | "MEDIUM" | "HIGH"}` (`Max -> "HIGH"`)
+    /// - `gemini-2.5*`: `{"thinkingBudget": 1024 | 8192 | 24576}` (`Max -> 24576`)
+    /// - Older non-thinking models: returns `Err(HarnessError::Unsupported)`.
+    pub fn thinking_config_for(
+        model: &str,
+        level: escurel_types::runtime::ThinkingLevel,
+    ) -> Result<Value, HarnessError> {
+        use escurel_types::runtime::ThinkingLevel;
+        let m = model
+            .strip_prefix("models/")
+            .unwrap_or(model)
+            .to_ascii_lowercase();
+        if m.starts_with("gemini-3") {
+            let wire = match level {
+                ThinkingLevel::Low => "LOW",
+                ThinkingLevel::Medium => "MEDIUM",
+                ThinkingLevel::High | ThinkingLevel::Max => "HIGH",
+            };
+            Ok(json!({ "thinkingLevel": wire }))
+        } else if m.starts_with("gemini-2.5") {
+            let budget = match level {
+                ThinkingLevel::Low => 1024,
+                ThinkingLevel::Medium => 8192,
+                ThinkingLevel::High | ThinkingLevel::Max => 24576,
+            };
+            Ok(json!({ "thinkingBudget": budget }))
+        } else {
+            Err(HarnessError::Unsupported {
+                harness: NAME,
+                reason: format!(
+                    "model `{model}` does not support thinkingConfig (requested thinking `{level}`)"
+                ),
+            })
+        }
     }
 
     /// Point the adapter at a different API base
@@ -343,6 +405,10 @@ impl GeminiHarness {
         task: &TaskContext,
         isolated: bool,
     ) -> Result<HarnessOutcome, HarnessError> {
+        let thinking_config = match (isolated, self.thinking) {
+            (false, Some(level)) => Some(Self::thinking_config_for(&self.model, level)?),
+            _ => None,
+        };
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -400,6 +466,9 @@ impl GeminiHarness {
                 "generationConfig": { "maxOutputTokens":
                     MAX_OUTPUT_TOKENS_PER_TURN.min(self.max_total_tokens - billed_tokens) },
             });
+            if let Some(cfg) = &thinking_config {
+                request["generationConfig"]["thinkingConfig"] = cfg.clone();
+            }
             if isolated {
                 request
                     .as_object_mut()
@@ -740,5 +809,60 @@ mod tests {
             GeminiHarness::sanitize_schema(&json!({ "properties": {} }))["type"],
             json!("object")
         );
+    }
+
+    #[test]
+    fn thinking_config_maps_gemini_3_and_2_5_and_rejects_older_models() {
+        use escurel_types::runtime::ThinkingLevel;
+        for (level, want) in [
+            (ThinkingLevel::Low, json!({"thinkingLevel": "LOW"})),
+            (ThinkingLevel::Medium, json!({"thinkingLevel": "MEDIUM"})),
+            (ThinkingLevel::High, json!({"thinkingLevel": "HIGH"})),
+            (ThinkingLevel::Max, json!({"thinkingLevel": "HIGH"})),
+        ] {
+            assert_eq!(
+                GeminiHarness::thinking_config_for("gemini-3.8-flash", level).unwrap(),
+                want
+            );
+            assert_eq!(
+                GeminiHarness::thinking_config_for("gemini-3.5-flash", level).unwrap(),
+                want
+            );
+        }
+        for (level, want) in [
+            (ThinkingLevel::Low, json!({"thinkingBudget": 1024})),
+            (ThinkingLevel::Medium, json!({"thinkingBudget": 8192})),
+            (ThinkingLevel::High, json!({"thinkingBudget": 24576})),
+            (ThinkingLevel::Max, json!({"thinkingBudget": 24576})),
+        ] {
+            assert_eq!(
+                GeminiHarness::thinking_config_for("gemini-2.5-pro", level).unwrap(),
+                want
+            );
+        }
+        assert!(
+            GeminiHarness::thinking_config_for("gemini-2.0-flash", ThinkingLevel::High).is_err()
+        );
+        assert!(GeminiHarness::thinking_config_for("gemini-1.5-pro", ThinkingLevel::Low).is_err());
+    }
+
+    #[tokio::test]
+    async fn older_gemini_model_fails_closed_with_unsupported_on_explicit_thinking() {
+        use escurel_types::runtime::ThinkingLevel;
+        let h = GeminiHarness::new("k")
+            .with_model(Some("gemini-2.0-flash".into()))
+            .with_thinking(Some(ThinkingLevel::High));
+        let task = TaskContext::for_test(
+            "inst".into(),
+            "in".into(),
+            "http://127.0.0.1:1/mcp".into(),
+            vec![],
+            escurel_runner_core::SecretString::from("tok".to_owned()),
+        );
+        let err = h
+            .run(&task)
+            .await
+            .expect_err("older model must fail closed");
+        assert!(matches!(err, HarnessError::Unsupported { .. }), "{err:?}");
     }
 }

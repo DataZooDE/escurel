@@ -278,7 +278,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.render();
     this.chatSocket = new EventSocket({
       gatewayUrl: this.services.gatewayUrl,
-      tokens: this.services.auth.refresher,
+      workspace: this.services.workspace,
+      tokens: this.services.tokens ?? this.services.auth.refresher,
       filters: { chat_group_id: this.current.group },
       onEvent: () => undefined,
       onChatMessage: (msg) => this.add(msg),
@@ -380,7 +381,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.progressSocket?.close();
     this.progressSocket = new EventSocket({
       gatewayUrl: this.services.gatewayUrl,
-      tokens: this.services.auth.refresher,
+      workspace: this.services.workspace,
+      tokens: this.services.tokens ?? this.services.auth.refresher,
       filters: { root_event_id: rootEventId },
       onEvent: (e: Event) => {
         if (e.title !== 'run-progress') return;

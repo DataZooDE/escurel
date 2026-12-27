@@ -84,12 +84,12 @@ dashmap = "6"
 # through feature unification — which is precisely why they are named here:
 # an upstream dropping them would otherwise break this crate's build.
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
-duckdb = { version = "1", default-features = false }
 escurel-admin = { path = "../escurel-admin" }
 escurel-auth = { path = "../escurel-auth" }
 escurel-crdt = { path = "../escurel-crdt" }
 escurel-embed = { path = "../escurel-embed" }
 escurel-index = { path = "../escurel-index" }
+escurel-local = { path = "../escurel-local" }
 escurel-mirror = { path = "../escurel-mirror" }
 escurel-md = { path = "../escurel-md" }
 escurel-obs = { path = "../escurel-obs" }
@@ -100,6 +100,9 @@ secrecy = "0.10"
 escurel-types = { path = "../escurel-types", features = ["redact", "schedule", "tarball"] }
 flate2 = "1"
 hmac = "0.12"
+notify = "9"
+notify-debouncer-mini = "0.8"
+rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 # Page frontmatter keeps the order it was written in, however this crate is built.
@@ -113,18 +116,19 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "fs", "cors"] }
 tracing = "0.1"
 ulid = "1"
+walkdir = "2"
 
 [dev-dependencies]
 assert_cmd = "2"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
-duckdb = { version = "1", default-features = false }
 escurel-admin = { path = "../escurel-admin" }
 escurel-client = { path = "../escurel-client" }
 escurel-crdt = { path = "../escurel-crdt" }
 escurel-embed = { path = "../escurel-embed" }
 escurel-index = { path = "../escurel-index" }
+escurel-local = { path = "../escurel-local" }
 escurel-mirror = { path = "../escurel-mirror" }
 escurel-obs = { path = "../escurel-obs" }
 # `graph-store-mock`: the wiring of `ESCUREL_MIRROR_REMOTE=graph` is tested
@@ -156,6 +160,18 @@ opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "testing"] }
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 # Seed / mutate / observe the live Postgres of `sql_rows_postgres` with a real libpq-protocol client.
 tokio-postgres = "0.7"
+
+[target.'cfg(not(windows))'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
+
+[target.'cfg(not(windows))'.dev-dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true

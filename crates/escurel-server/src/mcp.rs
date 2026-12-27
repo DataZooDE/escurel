@@ -28,13 +28,12 @@ use futures_util::FutureExt;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use escurel_admin::{TenantSpec as AdminTenantSpec, TenantStore, validate_tenant_id};
-use escurel_auth::Role;
 use escurel_crdt::{
     CrdtBackend, Op, Snapshot, Version, hydrate_content, snapshot_bytes_from_markdown,
     three_way_merge,
@@ -64,7 +63,10 @@ use tracing::Instrument;
 
 mod backend_view;
 mod ingest;
+mod notifications;
+mod profile;
 mod schema;
+pub(crate) use notifications::{McpSessionStore, mcp_sse};
 mod tools_admin;
 mod tools_branches;
 mod tools_control;
@@ -74,7 +76,7 @@ mod tools_mint;
 pub(crate) use tools_drafts::{draft_review_event, try_draft_review_event};
 pub(crate) use tools_mint::sweep_expired_minted_runs;
 pub(crate) use tools_runtimes::MAX_CLAIM_LEASE_SECS;
-pub(crate) use tools_write::blocking_issues_in;
+pub(crate) use tools_write::{blocking_issues_in, snapshot_if_new};
 mod tool_detail;
 mod tool_output;
 mod tools_progress;
@@ -90,7 +92,11 @@ pub(crate) use tools_write::announce_captured;
 mod skill_improvement;
 mod tools_read;
 mod tools_write;
-pub(crate) use ingest::{blob_get, ingest, ingest_upload};
+mod ui_resources;
+pub(crate) use ingest::{
+    IngestRequest, IngestUploadRequest, blob_get, ingest, ingest_local_bytes, ingest_upload,
+};
+pub use profile::ToolProfile;
 pub(crate) use schema::openapi_document;
 use schema::page_kind_str;
 use tools_admin::*;
@@ -107,10 +113,16 @@ pub(crate) use tools_write::{chat_message_to_json, event_to_json};
 /// ACL-fused hybrid search, errors flattened to their message (the
 /// JSON-RPC envelope is an HTTP concern).
 pub(crate) async fn ws_search(
+    state: &AppState,
     indexer: &escurel_index::Indexer,
     caller: escurel_index::acl::AclCaller<'_>,
     args: Value,
 ) -> Result<Value, String> {
+    if state.fts_refresh_enabled
+        && indexer.retrieval_mode() == escurel_index::RetrievalMode::FtsOnly
+    {
+        let _ = indexer.refresh_fts_if_stale().await;
+    }
     tools_read::tool_search(indexer, caller, args)
         .await
         .map_err(|e| e.message)
@@ -167,6 +179,7 @@ pub struct ToolsCallParams {
 /// body.
 pub async fn mcp(
     State(state): State<crate::server::AppState>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> axum::response::Response {
@@ -225,17 +238,14 @@ pub async fn mcp(
     // a TOOL span on the run's own trace (P3-3), and an OTel parent can
     // only be set on a span that has not started yet.
     let auth = crate::auth_gate::authenticate(&state, &headers).await;
-    match &auth {
-        Ok(Some(ctx)) => {
-            let claimed = ctx.run.as_ref().map(|r| r.run_id.as_str());
-            span.record("run_id", claimed.unwrap_or(run_hint.as_str()));
-        }
-        Ok(None) => {
-            span.record("run_id", run_hint.as_str());
-        }
-        Err(_) => {}
+    if let Ok(principal) = &auth {
+        let claimed = principal
+            .auth_context()
+            .and_then(|ctx| ctx.run.as_ref().map(|r| r.run_id.as_str()));
+        span.record("run_id", claimed.unwrap_or(run_hint.as_str()));
     }
-    if let Ok(Some(ctx)) = &auth
+    if let Ok(principal) = &auth
+        && let Some(ctx) = principal.auth_context()
         && let Some(run) = &ctx.run
     {
         span.record("openinference.span.kind", "TOOL");
@@ -249,7 +259,90 @@ pub async fn mcp(
             escurel_obs::attach_run_trace(&span, trace, &request_id);
         }
     }
-    mcp_inner(state, req, auth).instrument(span).await
+    let profile_res =
+        resolve_request_profile(state.mcp_tool_profile, raw_query.as_deref(), &headers);
+    let session_id = notifications::session_id_from_headers(&headers);
+    mcp_inner(state, req, auth, profile_res, session_id)
+        .instrument(span)
+        .await
+}
+
+pub(super) fn decode_query_component(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(
+                        "truncated percent-encoding in `profile` query parameter".to_owned()
+                    );
+                }
+                let hi = char::from(bytes[i + 1]).to_digit(16);
+                let lo = char::from(bytes[i + 2]).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => {
+                        out.push(((h << 4) | l) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        return Err(
+                            "invalid percent-encoding in `profile` query parameter".to_owned()
+                        );
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in `profile` query parameter".to_owned())
+}
+
+/// Resolve the effective MCP [`ToolProfile`] for a request.
+///
+/// Query (`?profile=<name>`) and header (`X-Escurel-Profile: <name>`) overrides
+/// may only **narrow** the server's configured base profile (`ESCUREL_MCP_TOOL_PROFILE`),
+/// never widen it (`Personal < Knowledge < Agent < Full`). Unknown profile names
+/// fail closed with JSON-RPC `-32602 invalid_params`.
+fn resolve_request_profile(
+    base: ToolProfile,
+    raw_query: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<ToolProfile, JsonRpcError> {
+    let mut effective = base;
+    if let Some(q) = raw_query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if decode_query_component(k).map_err(JsonRpcError::invalid_params)? == "profile" {
+                    let decoded =
+                        decode_query_component(v).map_err(JsonRpcError::invalid_params)?;
+                    let requested =
+                        ToolProfile::parse(&decoded).map_err(JsonRpcError::invalid_params)?;
+                    effective = effective.min(requested);
+                }
+            } else if pair == "profile" {
+                return Err(JsonRpcError::invalid_params(
+                    "unknown MCP tool profile ``; expected `full`, `agent`, `knowledge`, or `personal`",
+                ));
+            }
+        }
+    }
+    for hv in headers.get_all("x-escurel-profile") {
+        let s = hv
+            .to_str()
+            .map_err(|_| JsonRpcError::invalid_params("X-Escurel-Profile must be valid ASCII"))?;
+        let requested = ToolProfile::parse(s).map_err(JsonRpcError::invalid_params)?;
+        effective = effective.min(requested);
+    }
+    Ok(effective)
 }
 
 /// The run id a caller names in `x-escurel-run-id`: a plain token of at most 64 characters, else
@@ -290,22 +383,51 @@ fn canonical_claim(state: &crate::server::AppState, ids: &[String]) -> Option<Ve
     }
 }
 
+/// Routine read-only polling tools invoked repeatedly by runners and desktop UIs
+/// on safety-net fallback timers. Logged at `DEBUG` on start and on successful
+/// completion (`status == "ok"`) so idle `server.log` files stay quiet; errors,
+/// rejections, and all other tools remain at `INFO`.
+fn is_routine_poll_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "list_inbox" | "list_events" | "list_drafts" | "list_runtimes"
+    )
+}
+
 async fn mcp_inner(
     state: crate::server::AppState,
     mut req: JsonRpcRequest,
-    auth: Result<Option<escurel_auth::AuthContext>, axum::response::Response>,
+    auth: Result<crate::auth_gate::Principal, axum::response::Response>,
+    profile_res: Result<ToolProfile, JsonRpcError>,
+    session_id: Option<String>,
 ) -> axum::response::Response {
-    tracing::info!(msg = "mcp.request.start", "mcp.request.start");
+    let is_routine_poll = req.method == "tools/call"
+        && req
+            .params
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|n| schema::canonical_tool_name(n).unwrap_or(n))
+            .is_some_and(is_routine_poll_tool);
+    if is_routine_poll {
+        tracing::debug!(msg = "mcp.request.start", "mcp.request.start");
+    } else {
+        tracing::info!(msg = "mcp.request.start", "mcp.request.start");
+    }
 
     if req.jsonrpc != "2.0" {
         return error_response(req.id, -32600, "invalid jsonrpc version");
     }
 
-    // Auth gate — only enforced when a verifier is configured; resolved by
-    // the outer handler (before the span started) and handed in.
-    let auth_ctx = match auth {
-        Ok(ctx) => ctx,
+    // Auth gate — resolved by the outer handler as an explicit non-optional `Principal`.
+    let principal = match auth {
+        Ok(p) => p,
         Err(resp) => return resp,
+    };
+    let auth_ctx = principal.auth_context();
+
+    let profile = match profile_res {
+        Ok(p) => p,
+        Err(err) => return err.into_response(req.id),
     };
 
     // Dispatch-level tool ALIASES (API review B1): the verb-first
@@ -320,6 +442,42 @@ async fn mcp_inner(
         req.params["name"] = json!(canonical);
     }
 
+    // Local-mode gate BEFORE profile/quota gates: cloud/multi-tenant-only tools
+    // (checked against the canonical tool name) are neither advertised nor
+    // callable in `ServerMode::Local`.
+    if req.method == "tools/call"
+        && state.local_mode
+        && let Some(name) = req.params.get("name").and_then(Value::as_str)
+        && profile::is_excluded_in_local_mode(name)
+    {
+        return JsonRpcError {
+            code: -32001,
+            message: format!("tool `{name}` is not available in local mode"),
+            data: None,
+        }
+        .with_code("local_mode_restricted", false)
+        .into_response(req.id);
+    }
+
+    // Profile gate BEFORE quota gate: out-of-profile calls (checked against the
+    // canonical tool name) must never debit tenant rate-limit quota.
+    if req.method == "tools/call"
+        && profile != ToolProfile::Full
+        && let Some(name) = req.params.get("name").and_then(Value::as_str)
+        && !profile::profile_allows_tool_by_name(profile, name)
+    {
+        return JsonRpcError {
+            code: -32001,
+            message: format!(
+                "tool `{name}` is not permitted under MCP profile `{}`",
+                profile.as_str()
+            ),
+            data: None,
+        }
+        .with_code("profile_restricted", false)
+        .into_response(req.id);
+    }
+
     // Quota gate — only enforced when a quota manager is
     // configured (and an auth context is available to name the
     // tenant). The dimension is picked from the tool name; tools
@@ -330,37 +488,30 @@ async fn mcp_inner(
     // inside the tool body, so over-cap returns the
     // `session_cap_reached` JSON-RPC error rather than a
     // `429` from this middleware.
-    if let (Some(quota), Some(ctx)) = (state.quota.as_ref(), auth_ctx.as_ref())
+    if let Some(quota) = state.quota.as_ref()
+        && !principal.is_unauthenticated_dev()
         && let Some(dim) = dimension_for(&req.method, &req.params)
-        && let Err(err) = quota.try_consume(&ctx.tenant_id, dim)
+        && let Err(err) = quota.try_consume(principal.tenant_id(), dim)
     {
         return quota_response(req.id, &err);
     }
 
-    // Tenant id for tools that consume per-tenant resources
-    // (session slots, in M4.2). Falls back to a deterministic
-    // sentinel when no verifier is wired — dev / on-host mode.
-    let tenant_id = auth_ctx
-        .as_ref()
-        .map(|c| c.tenant_id.clone())
-        .unwrap_or_else(|| "default".to_owned());
+    let tenant_id = principal.tenant_id().to_owned();
+    let role = principal.role();
+    let is_admin = principal.is_admin();
+    let is_companion = principal.is_companion();
+    let operator = principal.is_operator();
+    // Single-owner local host mode has no separate identities for SoD;
+    // CompanionDevice, GatewayUser, and Anonymous are always `false`.
+    let single_owner = principal.is_single_owner();
+    let event_acl = principal.effective_event_acl(state.event_acl);
 
-    // Caller role for the admin-tool gate. `None` when no verifier
-    // is wired (dev / on-host mode) — the gateway is open, so admin
-    // tools are allowed (the local demo runs without a token).
-    let role = auth_ctx.as_ref().map(|c| c.role);
-    // Operator credential (cross-tenant administration). No verifier = open dev gateway = treated
-    // as an operator, exactly as it is treated as an admin.
-    let operator = auth_ctx.as_ref().is_none_or(|c| c.operator);
-
-    // #247 suspend gate: a suspended tenant rejects non-admin callers so an
-    // operator can still `resume` with an admin token. Only bites when a
-    // verifier is wired (a concrete non-admin role); dev/on-host mode
-    // (`role: None` ⇒ treated as admin elsewhere) is unaffected.
+    // #247 suspend gate: a suspended tenant rejects non-admin callers (including
+    // companion devices) so an admin/local owner can still `resume`.
     if state
         .tenant_suspended
         .load(std::sync::atomic::Ordering::Relaxed)
-        && matches!(role, Some(Role::Agent))
+        && principal.is_suspended_blocked()
     {
         let body = json!({
             "jsonrpc": "2.0",
@@ -374,51 +525,34 @@ async fn mcp_inner(
         return (StatusCode::FORBIDDEN, Json(body)).into_response();
     }
 
-    // Auth-derived audit fields for the `tool.completed` record.
-    // `subject` is the token `sub` claim; `anonymous` in
-    // unauthenticated dev mode.
-    let subject = auth_ctx
-        .as_ref()
-        .map(|c| c.subject.clone())
-        .unwrap_or_else(|| "anonymous".to_owned());
-
-    // RBAC token groups, projected from the JWT `groups_claim`
-    // (escurel-auth). The configured `admin_role_value` (e.g.
-    // `escurel:admin`) is stripped here so it can never act as an ordinary
-    // group name — admin authority comes only from the verified role, never
-    // a header grant. Reserved names (public/owner/admin) are stripped
-    // again inside escurel-index as defence in depth.
-    let token_groups = crate::auth_gate::rbac_groups(&state, auth_ctx.as_ref());
-    // The service-role gate (`ESCUREL_AUTH_ROLE_TOOLS`): `Some` = this token may call only these
-    // tools. Derived from the same verified groups the ACL reads, so a minted child token, which
-    // inherits its parent's groups, inherits the restriction too.
+    let subject = principal.subject();
+    let token_groups = crate::auth_gate::rbac_groups(&state, &principal);
     let restriction = state.role_tools.restriction(&token_groups);
 
     // Who the subject is acting FOR (#510), from the verified `act.sub`: a
     // per-run agent token names the runner that delegated to it. Audit
     // lineage only — never read for an authorization decision.
-    let actor = auth_ctx.as_ref().and_then(|c| c.actor.clone());
+    let actor = auth_ctx.and_then(|c| c.actor.clone());
     // The run this token was minted for (workbench backend P1): a per-run
     // agent bearer names its run; the gateway stamps that lineage onto what
     // the run writes. Never read for an authorization decision.
-    let run = auth_ctx.as_ref().and_then(|c| c.run.clone());
-    let agent_skill = auth_ctx.as_ref().and_then(|c| c.agent_skill.clone());
+    let run = auth_ctx.and_then(|c| c.run.clone());
+    let agent_skill = auth_ctx.and_then(|c| c.agent_skill.clone());
     // The agent profile the token runs as (#823): a NAME, whose scopes the
     // dispatch reads from the agent's own page — never from the token.
-    let agent_claim = auth_ctx.as_ref().and_then(|c| c.agent.clone());
+    let agent_claim = auth_ctx.and_then(|c| c.agent.clone());
     // A chat bridge's token (crew security F2): confined to its turn's calls.
-    let bridge = auth_ctx.as_ref().is_some_and(|c| c.bridge_turn);
+    let bridge = auth_ctx.is_some_and(|c| c.bridge_turn);
     // A minted group-principal turn's asker (#830), for the audit stamp on its captures.
-    let asker = auth_ctx.as_ref().and_then(|c| c.asker.clone());
+    let asker = auth_ctx.and_then(|c| c.asker.clone());
     // The built-in service role (#828) the credential holds for itself.
-    let service = auth_ctx.as_ref().and_then(|c| c.service);
+    let service = auth_ctx.and_then(|c| c.service);
     // When the token was issued: an agent token issued before its agent's `token_epoch` is revoked.
-    let issued_at = auth_ctx.as_ref().and_then(|c| c.issued_at);
+    let issued_at = auth_ctx.and_then(|c| c.issued_at);
     // The person the issuer asserts (`same_person`): turns on separation of duties in review.
-    let same_person = auth_ctx.as_ref().and_then(|c| c.same_person.clone());
+    let same_person = auth_ctx.and_then(|c| c.same_person.clone());
     // The person's verified identities in a remote store: the one four-eyes rule of store proposals.
     let verified_identities = auth_ctx
-        .as_ref()
         .and_then(|c| c.verified_identities.as_deref())
         .and_then(|ids| canonical_claim(&state, ids));
 
@@ -432,9 +566,56 @@ async fn mcp_inner(
         return StatusCode::ACCEPTED.into_response();
     }
 
+    let mut minted_session_id: Option<String> = None;
+    let sess_subject = notifications::session_subject(&principal);
     let result = match req.method.as_str() {
-        "initialize" => Ok(initialize_result(&req.params)),
+        "initialize" => {
+            minted_session_id = Some(state.mcp_sessions.create_session(&sess_subject, &tenant_id));
+            Ok(initialize_result(&req.params))
+        }
         "ping" => Ok(json!({})),
+        "resources/list" => Ok(ui_resources::list_resources()),
+        "resources/read" => {
+            let current_indexer = state.indexer.as_ref().map(IndexerHandle::current);
+            let agent_profile = match agent_claim.as_deref() {
+                None => Ok(None),
+                Some(id) => resolve_agent(current_indexer.as_deref(), id, issued_at)
+                    .await
+                    .map(Some),
+            };
+            match agent_profile {
+                Ok(agent_profile) => {
+                    let caller = AclCaller {
+                        subject: &subject,
+                        is_admin,
+                        token_groups: &token_groups,
+                        actor: actor.as_deref(),
+                        run_id: run.as_ref().map(|r| r.run_id.as_str()),
+                        root_event_id: run.as_ref().and_then(|r| r.root_event_id.as_deref()),
+                        agent_skill: agent_skill.as_deref(),
+                        agent: agent_profile.as_ref(),
+                        service,
+                        same_person: same_person.as_deref(),
+                        verified_identities: verified_identities.as_deref(),
+                        unauthenticated: single_owner,
+                    };
+                    ui_resources::read_resource(&state, &caller, event_acl, &req.params).await
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "resources/subscribe" => notifications::handle_subscribe(
+            &state,
+            session_id.as_deref(),
+            &sess_subject,
+            &req.params,
+        ),
+        "resources/unsubscribe" => notifications::handle_unsubscribe(
+            &state,
+            session_id.as_deref(),
+            &sess_subject,
+            &req.params,
+        ),
         "tools/list" => match agent_claim.as_deref() {
             // An agent token is offered what its `scopes.tools` lets it call,
             // read from the agent's page exactly as `tools/call` reads it — so
@@ -444,14 +625,22 @@ async fn mcp_inner(
                 resolve_agent(ix.as_deref(), id, issued_at)
                     .await
                     .map(|agent| {
-                        filter_tools_list(schema::tools_list_payload_for(role, service), |name| {
-                            restriction.as_ref().is_none_or(|r| r.contains(name))
-                                && agent.allows_tool(name)
-                        })
+                        filter_tools_list(
+                            profile::tools_list_payload_for_mode(
+                                role,
+                                service,
+                                profile,
+                                state.local_mode,
+                            ),
+                            |name| {
+                                restriction.as_ref().is_none_or(|r| r.contains(name))
+                                    && agent.allows_tool(name)
+                            },
+                        )
                     })
             }
             None => Ok(filter_tools_list(
-                schema::tools_list_payload_for(role, service),
+                profile::tools_list_payload_for_mode(role, service, profile, state.local_mode),
                 |name| {
                     restriction.as_ref().is_none_or(|r| r.contains(name))
                         && (!bridge || crate::bridge_gate::BRIDGE_TOOLS.contains(&name))
@@ -496,7 +685,10 @@ async fn mcp_inner(
             let r = std::panic::AssertUnwindSafe(dispatch_tools_call(
                 &state,
                 &tenant_id,
-                role,
+                is_admin,
+                is_companion,
+                event_acl,
+                single_owner,
                 operator,
                 &subject,
                 &token_groups,
@@ -569,16 +761,29 @@ async fn mcp_inner(
             // are hoisted from the span; tenant/subject/tool/duration are
             // on the event (the obs layer captures span fields at
             // creation, so auth-derived values must ride the event).
-            tracing::info!(
-                tenant = %tenant_id,
-                subject = %subject,
-                tool = %tool,
-                status,
-                duration_ms,
-                error_detail = error_detail.as_deref().unwrap_or(""),
-                msg = "tool.completed",
-                "tool.completed"
-            );
+            if status == "ok" && is_routine_poll_tool(&tool) {
+                tracing::debug!(
+                    tenant = %tenant_id,
+                    subject = %subject,
+                    tool = %tool,
+                    status,
+                    duration_ms,
+                    error_detail = error_detail.as_deref().unwrap_or(""),
+                    msg = "tool.completed",
+                    "tool.completed"
+                );
+            } else {
+                tracing::info!(
+                    tenant = %tenant_id,
+                    subject = %subject,
+                    tool = %tool,
+                    status,
+                    duration_ms,
+                    error_detail = error_detail.as_deref().unwrap_or(""),
+                    msg = "tool.completed",
+                    "tool.completed"
+                );
+            }
             // The span's sizes (P3-3), for a run's call only.
             if run.is_some() {
                 let span = tracing::Span::current();
@@ -664,15 +869,23 @@ async fn mcp_inner(
     };
 
     match result {
-        Ok(value) => (
-            StatusCode::OK,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": req.id,
-                "result": value,
-            })),
-        )
-            .into_response(),
+        Ok(value) => {
+            let mut resp = (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": req.id,
+                    "result": value,
+                })),
+            )
+                .into_response();
+            if let Some(sid) = minted_session_id
+                && let Ok(hv) = axum::http::HeaderValue::from_str(&sid)
+            {
+                resp.headers_mut().insert("mcp-session-id", hv);
+            }
+            resp
+        }
         Err(err) => err.into_response(req.id),
     }
 }
@@ -749,7 +962,15 @@ fn initialize_result(params: &Value) -> Value {
         .unwrap_or(DEFAULT_PROTOCOL_VERSION);
     json!({
         "protocolVersion": protocol_version,
-        "capabilities": { "tools": { "listChanged": false } },
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": true, "listChanged": false },
+            "extensions": {
+                ui_resources::UI_EXTENSION_ID: {
+                    "mimeTypes": [ui_resources::MCP_APP_MIME],
+                }
+            },
+        },
         "serverInfo": {
             "name": "escurel",
             "version": env!("CARGO_PKG_VERSION"),
@@ -793,6 +1014,7 @@ fn dimension_for(method: &str, params: &Value) -> Option<Dimension> {
         | "claim_event"
         | "renew_claim"
         | "assign_event"
+        | "dismiss_event"
         | "create_draft"
         | "promote_draft"
         | "discard_draft"
@@ -803,22 +1025,19 @@ fn dimension_for(method: &str, params: &Value) -> Option<Dimension> {
     })
 }
 
-/// Gate the admin-only MCP tools. The caller's `role` is `None` only
-/// when no OIDC verifier is wired (dev / on-host mode), in which case
-/// the gateway is unauthenticated and everything — including the
-/// admin tools — is open, so the local demo works without a token.
-/// When a verifier *is* configured, the JWT must carry the admin
-/// role; an agent-role caller gets a JSON-RPC error (it never reveals
-/// more than "admin role required").
-fn require_admin(role: Option<Role>) -> Result<(), JsonRpcError> {
-    match role {
-        None | Some(Role::Admin) => Ok(()),
-        Some(_) => Err(JsonRpcError {
+/// Gate the admin-only MCP tools using an explicit `is_admin` flag derived
+/// from [`crate::auth_gate::Principal`]. Missing or companion auth can never
+/// accidentally pass this check.
+fn require_admin(is_admin: bool) -> Result<(), JsonRpcError> {
+    if is_admin {
+        Ok(())
+    } else {
+        Err(JsonRpcError {
             code: -32001,
             message: "admin role required for this tool".to_owned(),
             data: None,
         }
-        .with_code("admin_required", false)),
+        .with_code("admin_required", false))
     }
 }
 
@@ -995,9 +1214,10 @@ fn to_value<T: serde::Serialize>(resp: T) -> Result<Value, JsonRpcError> {
 /// }
 /// ```
 ///
-/// `content[0].text` is a SHORT SUMMARY (what came back, counts, and where the rest is; a refusal's
-/// code and message) — it no longer repeats the payload. `structuredContent` carries the full payload
-/// object (escurel-client and every in-repo consumer decode this). `isError` is true when the payload is a refusal (see
+/// `content[0].text` repeats the payload as compact JSON for clients that read only the text, with
+/// credentials masked; a refusal gets a readable first line and only the fields a caller acts on (see
+/// [`summarise_payload`]). `structuredContent` carries the full payload object (escurel-client and
+/// every in-repo consumer decode this). `isError` is true when the payload is a refusal (see
 /// [`is_rejected_payload`]). Applied to the SUCCESS value of `tools/call`
 /// ONLY; tool errors keep the JSON-RPC error envelope, and `initialize` /
 /// `ping` / `tools/list` are returned raw (they are not `CallToolResult`s).
@@ -1009,14 +1229,16 @@ fn wrap_tool_result(payload: Value, rejected: bool) -> Value {
     })
 }
 
-/// The one-or-two-line text of a tool result: what came back and where the rest is. The full payload is
-/// `structuredContent` alone (it used to be sent twice, once as a JSON string here, doubling the tokens
-/// of every call). A refusal's summary carries its first issue's code and message, so a client that
-/// reads only the text still learns WHY.
+/// Serialise the compact JSON payload into `content[0].text` alongside `structuredContent`
+/// (MCP 2025-06-18 backwards-compatibility contract so clients that read only `content[]` — such as
+/// Pi `--exposure direct` — see the real data). A refusal is a concise `Refused: <code>: <message>`
+/// line followed by [`refusal_details`] as JSON; missing pages keep `Not found (page: null): ...`. The
+/// value of a credential-named key is NEVER repeated into `content[0].text`, at any depth (the text
+/// lands in transcripts and logs).
 fn summarise_payload(payload: &Value) -> String {
     const MORE: &str = "Full result in structuredContent.";
     let Some(obj) = payload.as_object() else {
-        return format!("{} {MORE}", short(&payload.to_string(), 200));
+        return serde_json::to_string(payload).unwrap_or_else(|_| payload.to_string());
     };
     if obj.get("ok") == Some(&Value::Bool(false))
         && let Some(issue) = obj.get("issues").and_then(|i| i.get(0))
@@ -1034,9 +1256,10 @@ fn summarise_payload(payload: &Value) -> String {
             .filter(|s| !s.is_empty())
             .map_or(String::new(), |s| format!(" Suggestion: {}", short(s, 600)));
         return format!(
-            "Refused: {}: {}{suggestion}{more}. {MORE}",
+            "Refused: {}: {}{suggestion}{more}. {MORE}\n{}",
             issue["code"].as_str().unwrap_or("error"),
             short(issue["message"].as_str().unwrap_or(""), 1200),
+            refusal_details(obj),
         );
     }
     // Absent: say so in words (it used to read "2 keys"). Covers `expand` / `resolve`.
@@ -1061,43 +1284,78 @@ fn summarise_payload(payload: &Value) -> String {
             "Agent token minted (secret: read it from structuredContent.token){expires}{run}."
         );
     }
-    let mut parts: Vec<String> = Vec::new();
-    for (k, v) in obj {
-        match v {
-            Value::Array(a) => parts.push(format!("{} {k}", a.len())),
-            Value::Null => {}
-            Value::Bool(b)
-                if k == "ok" || k == "has_more" || k == "held_for_review" || k == "replayed" =>
-            {
-                if *b {
-                    parts.push(k.clone());
+    let mut masked = payload.clone();
+    mask_secret_keys(&mut masked);
+    masked.to_string()
+}
+
+/// The most of a page a refusal's text repeats: enough to re-diff an ordinary page, bounded for a
+/// client that puts the text straight into a model's context.
+const REFUSAL_HEAD_CONTENT_MAX_BYTES: usize = 8192;
+
+/// The parts of a refusal a caller needs to try again, as compact JSON. An allowlist: a refusal may
+/// carry anything, and what is not named here stays in `structuredContent`.
+fn refusal_details(refusal: &serde_json::Map<String, Value>) -> String {
+    const SCRUBBED: &[&str] = &[
+        "issues",
+        "head_sha256",
+        "head_version",
+        "base_moved",
+        "draft_id",
+    ];
+    let mut out = serde_json::Map::new();
+    for key in SCRUBBED {
+        if let Some(v) = refusal.get(*key).filter(|v| !v.is_null()) {
+            // `scrub` keeps an object or array valid JSON; a scalar holds no nested key.
+            let clean = match v {
+                Value::String(s) => Value::String(escurel_types::redact::scrub(s, &[])),
+                Value::Array(_) | Value::Object(_) => {
+                    serde_json::from_str(&escurel_types::redact::scrub(&v.to_string(), &[]))
+                        .unwrap_or(Value::Null)
                 }
-            }
-            Value::String(c) if k == "next_cursor" => {
-                parts.push(format!(
-                    "next_cursor={c} (pass it as `cursor` for the next page)"
-                ));
-            }
-            _ => {}
+                scalar => scalar.clone(),
+            };
+            out.insert((*key).to_owned(), clean);
         }
     }
-    let mut head = if parts.is_empty() {
-        format!("{} keys", obj.len())
-    } else {
-        parts.join(", ")
-    };
-    if let Some(w) = obj
-        .get("issues")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-    {
-        head.push_str(&format!(
-            ", {} issue(s): {}",
-            w.len(),
-            w[0]["code"].as_str().unwrap_or("?")
-        ));
+    if let Some(content) = refusal.get("head_content").and_then(Value::as_str) {
+        let end = content.floor_char_boundary(REFUSAL_HEAD_CONTENT_MAX_BYTES);
+        out.insert("head_content".to_owned(), json!(content[..end]));
+        if end < content.len() {
+            out.insert("head_content_truncated".to_owned(), json!(true));
+        }
     }
-    format!("{} {MORE}", short(&head, 240))
+    Value::Object(out).to_string()
+}
+
+/// Mask every string held by a credential-named key, at any depth. Structure and numbers stay
+/// (`input_tokens: 12`), and so do the other fields of an object such a key holds.
+fn mask_secret_keys(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                match val {
+                    Value::String(s)
+                        if escurel_types::redact::is_secret_key(key) && !s.is_empty() =>
+                    {
+                        *s = escurel_types::redact::REDACTED.to_owned();
+                    }
+                    Value::Array(items) if escurel_types::redact::is_secret_key(key) => {
+                        for item in items {
+                            if item.is_string() {
+                                *item = json!(escurel_types::redact::REDACTED);
+                            } else {
+                                mask_secret_keys(item);
+                            }
+                        }
+                    }
+                    other => mask_secret_keys(other),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask_secret_keys),
+        _ => {}
+    }
 }
 
 fn short(s: &str, max: usize) -> String {
@@ -1212,7 +1470,10 @@ const SHARED_SURFACE_PROBES: &[SharedSurfaceProbe] = &[
 async fn dispatch_tools_call(
     state: &crate::server::AppState,
     tenant_id: &str,
-    role: Option<Role>,
+    is_admin: bool,
+    is_companion: bool,
+    event_acl: crate::server::EventAclMode,
+    unauthenticated: bool,
     operator: bool,
     subject: &str,
     token_groups: &[String],
@@ -1290,7 +1551,7 @@ async fn dispatch_tools_call(
     // write policy `update_page` does, so they need the caller too.
     let caller = AclCaller {
         subject,
-        is_admin: matches!(role, None | Some(Role::Admin)),
+        is_admin,
         token_groups,
         actor,
         run_id: run.map(|r| r.run_id.as_str()),
@@ -1300,7 +1561,7 @@ async fn dispatch_tools_call(
         service,
         same_person,
         verified_identities,
-        unauthenticated: role.is_none(),
+        unauthenticated,
     };
     let write_acl = state.write_acl_for(&caller);
 
@@ -1368,7 +1629,7 @@ async fn dispatch_tools_call(
     if schema::admin_scope_tools().contains(params.name.as_str())
         && !schema::service_grants(caller.service, params.name.as_str())
     {
-        require_admin(role)?;
+        require_admin(is_admin)?;
     }
     // The tenant registry spans tenants, so it is the operator's, not a tenant admin's.
     if OPERATOR_TOOLS.contains(&params.name.as_str()) {
@@ -1554,17 +1815,24 @@ async fn dispatch_tools_call(
         "get_operation" => tool_get_operation(indexer, caller, params.arguments).await,
         "resolve" => tool_resolve(indexer, &state.egress, caller, params.arguments).await,
         "expand" => tool_expand(state, indexer, caller, params.arguments).await,
-        "fetch_blob" => tool_fetch_blob(indexer, caller, state.event_acl, params.arguments).await,
+        "fetch_blob" => tool_fetch_blob(indexer, caller, event_acl, params.arguments).await,
         "put_run_transcript" => {
             tools_transcript::tool_put_run_transcript(indexer, caller, params.arguments).await
         }
         "ingest_upload" => {
-            ingest::tool_ingest_upload(state, indexer, caller, params.arguments).await
+            ingest::tool_ingest_upload(state, indexer, caller, is_companion, params.arguments).await
         }
         "neighbours" => tool_neighbours(indexer, caller, params.arguments).await,
         "provenance_ancestry" => tool_provenance_ancestry(indexer, caller, params.arguments).await,
         "provenance_report" => tool_provenance_report(indexer, caller, params.arguments).await,
-        "search" => tool_search(indexer, caller, params.arguments).await,
+        "search" => {
+            if state.fts_refresh_enabled
+                && indexer.retrieval_mode() == escurel_index::RetrievalMode::FtsOnly
+            {
+                let _ = indexer.refresh_fts_if_stale().await;
+            }
+            tool_search(indexer, caller, params.arguments).await
+        }
         // A parameterized read over ONE sql_view instance's view — an
         // agent-surface tool: the per-instance ACL gates the target instance
         // (the data), so it is not admin-gated (issue #205). The legacy
@@ -1581,7 +1849,15 @@ async fn dispatch_tools_call(
             {
                 return Ok(refusal);
             }
-            tool_create_draft(state, indexer, caller, write_acl, params.arguments).await
+            tool_create_draft(
+                state,
+                indexer,
+                caller,
+                event_acl,
+                write_acl,
+                params.arguments,
+            )
+            .await
         }
         "list_drafts" => tool_list_drafts(indexer, caller, params.arguments).await,
         "create_branch" => tool_create_branch(state, indexer, caller, params.arguments).await,
@@ -1594,13 +1870,29 @@ async fn dispatch_tools_call(
         "diff_draft" => tool_diff_draft(indexer, caller, params.arguments).await,
         "list_changesets" => tool_list_changesets(indexer, caller, params.arguments).await,
         "promote_changeset" => {
-            tool_promote_changeset(state, indexer, caller, write_acl, params.arguments).await
+            tool_promote_changeset(
+                state,
+                indexer,
+                caller,
+                event_acl,
+                write_acl,
+                params.arguments,
+            )
+            .await
         }
         "discard_changeset" => {
             tool_discard_changeset(state, indexer, caller, write_acl, params.arguments).await
         }
         "promote_draft" => {
-            tool_promote_draft(state, indexer, caller, write_acl, params.arguments).await
+            tool_promote_draft(
+                state,
+                indexer,
+                caller,
+                event_acl,
+                write_acl,
+                params.arguments,
+            )
+            .await
         }
         "discard_draft" => {
             tool_discard_draft(state, indexer, caller, write_acl, params.arguments).await
@@ -1639,17 +1931,58 @@ async fn dispatch_tools_call(
             if restriction.is_some() {
                 restricted_capture_check(indexer, &caller, &params.arguments).await?;
             }
-            tool_capture_event(
+            let release_trigger = (caller.may_keep_books()
+                && params.arguments["label_skill"].as_str() == Some("escurel:run")
+                && params.arguments["title"].as_str() == Some("run-finished"))
+            .then(|| {
+                let trigger_id = params.arguments["provenance"]["runner"]["event_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        params.arguments["provenance"]["runner"]["root_event_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_owned)?;
+                let finished_status = params.arguments["body"]
+                    .as_str()
+                    .and_then(|b| serde_json::from_str::<Value>(b).ok())
+                    .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned));
+                Some((trigger_id, finished_status))
+            })
+            .flatten();
+            let captured = tool_capture_event(
                 indexer,
                 caller,
                 bridge,
-                state.event_acl,
+                event_acl,
                 write_acl,
                 state.webhook.as_ref(),
                 &state.events_tx,
                 params.arguments,
             )
-            .await
+            .await?;
+            // A finished run stops `list_inbox` diagnostics from reporting `claimed`.
+            // Converged no-ops / completed / planned runs record a `(processed)` tombstone
+            // so a second runner cannot re-claim and double-fire an unassigned trigger
+            // (e.g. a scheduled tick); failed / cancelled runs call `unclaim` so operator
+            // retry / requeue continues working.
+            if let Some((trigger_event_id, finished_status)) = release_trigger {
+                let res = match finished_status.as_deref() {
+                    Some("processed" | "completed" | "planned") => state
+                        .event_claims
+                        .release(&trigger_event_id, chrono::Utc::now().timestamp_millis()),
+                    _ => state.event_claims.unclaim(&trigger_event_id),
+                };
+                if let Err(e) = res {
+                    tracing::warn!(
+                        event_id = %trigger_event_id,
+                        error = %e,
+                        "run-finished: claim not released"
+                    );
+                }
+            }
+            Ok(captured)
         }
         "start_operation" => {
             tool_start_operation(
@@ -1667,7 +2000,7 @@ async fn dispatch_tools_call(
                 indexer,
                 &state.event_claims,
                 caller,
-                state.event_acl,
+                event_acl,
                 params.arguments,
             )
             .await
@@ -1729,22 +2062,14 @@ async fn dispatch_tools_call(
             .await
         }
         "get_run_tool_calls" => {
-            tools_tool_calls::tool_get_run_tool_calls(
-                indexer,
-                caller,
-                state.event_acl,
-                params.arguments,
-            )
-            .await
+            tools_tool_calls::tool_get_run_tool_calls(indexer, caller, event_acl, params.arguments)
+                .await
         }
-        "list_lineage" => {
-            tool_list_lineage(indexer, caller, state.event_acl, params.arguments).await
-        }
+        "list_lineage" => tool_list_lineage(indexer, caller, event_acl, params.arguments).await,
         "list_events" => {
             // A by-id lookup also says who holds the event's claim lease (#818).
             let by_id = params.arguments["event_id"].as_str().map(str::to_owned);
-            let mut listed =
-                tool_list_events(indexer, caller, state.event_acl, params.arguments).await?;
+            let mut listed = tool_list_events(indexer, caller, event_acl, params.arguments).await?;
             if let Some(id) = by_id
                 && listed["events"].as_array().is_some_and(|e| !e.is_empty())
                 && let Some(claim) = tools_runtimes::claim_view(&state.event_claims, &id)
@@ -1768,7 +2093,7 @@ async fn dispatch_tools_call(
             let assigned = tool_assign_event(
                 indexer,
                 caller,
-                state.event_acl,
+                event_acl,
                 &state.assigned_tx,
                 params.arguments,
             )
@@ -1782,6 +2107,25 @@ async fn dispatch_tools_call(
                 tracing::warn!(event_id = %id, error = %e, "assign_event: claim not released");
             }
             Ok(assigned)
+        }
+        "dismiss_event" => {
+            let event_id = params.arguments["event_id"].as_str().map(str::to_owned);
+            let dismissed = tool_dismiss_event(
+                indexer,
+                caller,
+                event_acl,
+                &state.assigned_tx,
+                params.arguments,
+            )
+            .await?;
+            if let Some(id) = event_id
+                && let Err(e) = state
+                    .event_claims
+                    .release(&id, crate::event_claims::now_ms())
+            {
+                tracing::warn!(event_id = %id, error = %e, "dismiss_event: claim not released");
+            }
+            Ok(dismissed)
         }
         // Admin-gated ops tools (mirror the documented MCP admin
         // surface; delegate to the same logic as EscurelAdmin gRPC).
@@ -1872,6 +2216,16 @@ struct OpenSessionArgs {
 ///   which also catches a create-owned-by-someone-else. A body that does
 ///   not parse is left to `update_page_as` itself, which refuses it the
 ///   same way it always has.
+pub(crate) async fn session_write_allowed_bool(
+    ix: &Indexer,
+    caller: &AclCaller<'_>,
+    page_id: &str,
+) -> bool {
+    session_write_allowed(ix, caller, page_id, None)
+        .await
+        .unwrap_or(false)
+}
+
 async fn session_write_allowed(
     ix: &Indexer,
     caller: &AclCaller<'_>,
@@ -2685,9 +3039,16 @@ async fn tool_close_session(
             }
             // The autonomy gate: a MACHINE's commit to a review skill becomes an open draft carrying the
             // session's merged body. The session is closed without a write-through; the page is untouched.
-            if let Some(mut held) =
-                tools_write::hold_if_review_required(state, ix, &caller, write_acl, &page_id, &body)
-                    .await?
+            if let Some(mut held) = tools_write::hold_if_review_required(
+                state,
+                ix,
+                &caller,
+                write_acl,
+                &page_id,
+                &body,
+                tools_write::HoldBase::default(),
+            )
+            .await?
             {
                 if held.get("ok") == Some(&Value::Bool(true)) {
                     let v = sessions
@@ -3024,6 +3385,11 @@ mod search_fusion_tests {
         assert!(effective_queries(&args(Some("  "), Some(vec![" "]))).is_err());
     }
 
+    #[test]
+    fn effective_queries_rejects_simultaneous_non_empty_q_and_queries() {
+        assert!(effective_queries(&args(Some("alpha"), Some(vec!["beta"]))).is_err());
+    }
+
     fn hit(page_id: &str) -> escurel_index::SearchHit {
         escurel_index::SearchHit {
             page_id: page_id.to_owned(),
@@ -3328,4 +3694,77 @@ mod run_hint_tests {
 pub(crate) fn write_error_for_tests(tool: &str, e: &escurel_index::IndexerError) -> Value {
     let err = tools_write::write_error(tool, e);
     serde_json::json!({ "code": err.code, "message": err.message, "data": err.data })
+}
+
+#[cfg(test)]
+mod summary_text_tests {
+    use super::*;
+
+    /// The JSON line under the `Refused:` line.
+    fn details(text: &str) -> Value {
+        serde_json::from_str(text.split_once('\n').expect("a details line").1).expect("json")
+    }
+
+    #[test]
+    fn refusal_text_carries_head_sha_and_all_issues() {
+        let text = summarise_payload(&json!({
+            "ok": false,
+            "issues": [
+                {"code": "conflict", "message": "stale", "location": "base_sha256"},
+                {"code": "other", "message": "second", "location": "x"},
+            ],
+            "head_sha256": "abc123",
+            "head_version": "v7",
+            "head_content": "---\ntoken: kept, it is the page\n---\nbody",
+        }));
+        assert!(text.starts_with("Refused: conflict: stale"), "{text}");
+        let d = details(&text);
+        assert_eq!(d["issues"].as_array().unwrap().len(), 2);
+        assert_eq!(d["issues"][1]["message"], "second");
+        assert_eq!(d["head_sha256"], "abc123");
+        assert_eq!(d["head_version"], "v7");
+        assert_eq!(
+            d["head_content"],
+            "---\ntoken: kept, it is the page\n---\nbody"
+        );
+        assert!(d.get("head_content_truncated").is_none());
+    }
+
+    #[test]
+    fn refusal_text_cuts_a_long_page_on_a_character() {
+        let d = details(&summarise_payload(&json!({
+            "ok": false,
+            "issues": [{"code": "conflict", "message": "stale"}],
+            "head_content": format!("x{}", "ü".repeat(REFUSAL_HEAD_CONTENT_MAX_BYTES)),
+        })));
+        let kept = d["head_content"].as_str().unwrap();
+        assert_eq!(kept.len(), REFUSAL_HEAD_CONTENT_MAX_BYTES - 1);
+        assert_eq!(d["head_content_truncated"], true);
+    }
+
+    #[test]
+    fn refusal_text_never_contains_secret_keys() {
+        let text = summarise_payload(&json!({
+            "ok": false,
+            "issues": [{"code": "x", "message": "m", "api_key": "s3cr3t-value-1"}],
+            "token": "s3cr3t-value-2",
+            "debug": {"password": "s3cr3t-value-3"},
+        }));
+        assert!(!text.contains("s3cr3t"), "{text}");
+        assert!(details(&text).get("debug").is_none(), "{text}");
+    }
+
+    #[test]
+    fn nested_token_is_not_in_text() {
+        let text = summarise_payload(&json!({
+            "ok": true,
+            "run": {"token": "s3cr3t-value-1", "input_tokens": 12},
+            "list": [{"client_secret": "s3cr3t-value-2", "name": "kept"}],
+            "tokens": ["s3cr3t-value-3"],
+        }));
+        assert!(!text.contains("s3cr3t"), "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["run"]["input_tokens"], 12);
+        assert_eq!(v["list"][0]["name"], "kept");
+    }
 }

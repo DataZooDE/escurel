@@ -1,0 +1,26 @@
+{
+  "name": "escurel",
+  "description": "The Escurel plugin for Claude Code: skills, slash commands, and a dual-mode MCP server entry for a persistent, token-efficient Markdown knowledge base.",
+  "owner": {
+    "name": "DataZoo GmbH",
+    "url": "https://github.com/DataZooDE"
+  },
+  "plugins": [
+    {
+      "name": "escurel",
+      "source": "./plugins/escurel",
+      "description": "Use, organize, ingest into, sync, and operate an Escurel knowledge base from Claude Code: token-efficient search/resolve/expand, typed Markdown skills & wikilinks, PDF/Office ingestion, OneDrive/Google Drive multi-device sync, backups, and diagnostics.",
+      "keywords": [
+        "escurel",
+        "knowledge-base",
+        "mcp",
+        "memory",
+        "markdown",
+        "duckdb",
+        "duckir",
+        "second-brain",
+        "claude-code"
+      ]
+    }
+  ]
+}

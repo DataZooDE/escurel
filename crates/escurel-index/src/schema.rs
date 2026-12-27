@@ -49,24 +49,89 @@ impl Migrator {
     pub const LAKE_ADOPTS_FROM: &'static [u32] = &[9];
 
     /// Load the per-connection extension/session state Escurel relies on:
-    /// auto-install/-load plus `INSTALL`+`LOAD` of `vss`+`fts`
+    /// auto-install/-load plus `INSTALL`+`LOAD` of `duckir`+`fts`
     /// (see `sql/0001_a_autoload.sql`).
     ///
     /// This is **per-connection session state**, not durable schema — `LOAD`
     /// and `SET` apply only to the connection that ran them. It MUST run on
     /// **every** connection that touches the index, on every boot — not just
     /// when the DuckDB file is fresh. A connection opened against an existing
-    /// DB that skips this cannot modify the HNSW-indexed `blocks` table
-    /// (`Cannot bind index 'blocks', unknown index type 'HNSW'`). `INSTALL` is
-    /// idempotent (a no-op once the binary is on disk / baked in the image).
-    ///
-    /// NOTE: this no longer sets the experimental-HNSW-persistence flag.
-    /// Connections over a **persistent (file-backed)** database must ALSO call
-    /// [`Migrator::enable_hnsw_persistence`] — see that method for why the
-    /// flag is opt-in per connection.
+    /// DB that skips this cannot modify the `DUCKIR_VSS`-indexed `blocks`
+    /// table. `INSTALL` is idempotent (a no-op once the binary is on disk /
+    /// baked in the image).
     pub fn load_extensions(conn: &Connection) -> Result<(), MigrationError> {
+        Self::load_extensions_with_vector(conn, vector_index_enabled())
+    }
+
+    /// [`Migrator::load_extensions`] with explicit control over whether `duckir`
+    /// is installed and loaded (testable without mutating `ESCUREL_INDEX_VECTOR`).
+    pub fn load_extensions_with_vector(
+        conn: &Connection,
+        vector_enabled: bool,
+    ) -> Result<(), MigrationError> {
         conn.execute_batch(STAGE_1_AUTOLOAD)?;
+        if vector_enabled {
+            conn.execute_batch(STAGE_1_DUCKIR)?;
+        }
+        Self::ensure_utc_session(conn)
+    }
+
+    /// Make this instance read and write timestamps in UTC, whatever time zone
+    /// the process runs in.
+    ///
+    /// DuckDB converts `CURRENT_TIMESTAMP` to the SESSION zone when it lands in
+    /// a `TIMESTAMP` column, and every one of ours is served labelled `Z`. The
+    /// global setting covers connections cloned from this one.
+    ///
+    /// The rows a database wrote before this are local time. The ones this
+    /// crate stamps itself (`drafts`, `branches`, `run_tool_calls`) are moved to
+    /// UTC once, while the session is still in the zone that wrote them; the
+    /// `utc_timestamps` table records that they are. Chat and CRDT timestamps
+    /// mix caller-supplied UTC with local defaults, so they are left as stored.
+    pub fn ensure_utc_session(conn: &Connection) -> Result<(), MigrationError> {
+        let read_only: bool = conn.query_row(
+            "SELECT readonly FROM duckdb_databases() WHERE database_name = current_database()",
+            [],
+            |row| row.get(0),
+        )?;
+        if !read_only && !Self::has_table(conn, "utc_timestamps")? {
+            let mut backfill = String::new();
+            for (table, columns) in [
+                ("drafts", &["created_at", "decided_at"][..]),
+                ("branches", &["created_at", "decided_at"][..]),
+                ("run_tool_calls", &["at_ts"][..]),
+            ] {
+                if Self::has_table(conn, table)? {
+                    let set = columns
+                        .iter()
+                        .map(|c| format!("{c} = timezone('UTC', CAST({c} AS TIMESTAMPTZ))"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    backfill.push_str(&format!("UPDATE {table} SET {set};"));
+                }
+            }
+            if !backfill.is_empty() {
+                let done =
+                    conn.execute_batch(&format!("BEGIN; {backfill} {CREATE_UTC_MARKER} COMMIT;"));
+                if let Err(e) = done {
+                    // Leave the connection usable; the failure is what matters.
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e.into());
+                }
+            }
+        }
+        conn.execute_batch("SET GLOBAL TimeZone = 'UTC'; SET TimeZone = 'UTC';")?;
         Ok(())
+    }
+
+    fn has_table(conn: &Connection, name: &str) -> Result<bool, MigrationError> {
+        Ok(conn.query_row(
+            "SELECT count(*) > 0 FROM duckdb_tables() \
+             WHERE database_name = current_database() AND schema_name = 'main' \
+               AND table_name = ?",
+            [name],
+            |row| row.get(0),
+        )?)
     }
 
     /// `LOAD` the baked DuckDB extensions named by `ESCUREL_INDEX_EXTENSIONS`
@@ -122,24 +187,10 @@ impl Migrator {
         Ok(config)
     }
 
-    /// Enable experimental HNSW persistence on this connection.
-    ///
-    /// HNSW persistence is gated behind an "experimental" flag in the vss
-    /// extension. The Escurel storage spec (storage.md §HNSW persistence
-    /// model) relies on the on-disk HNSW index being loaded as-is on
-    /// `DuckDB.Open()` and rolled back atomically on mid-write SIGKILL, so
-    /// persistent HNSW is mandatory for the single-file backend. See
-    /// docs/notes/discovered/2026-05-24-vss-hnsw-experimental-persistence.md.
-    ///
-    /// Like [`Migrator::load_extensions`] this is **per-connection session
-    /// state**: call it on every connection that reads or writes a
-    /// file-backed index (the single-file boot path, the offline loader, the
-    /// eval harness, …). It is deliberately SEPARATE from `load_extensions`
-    /// so snapshot-style backends can load vss/fts without opting into
-    /// experimental persistence (DuckLake `IndexStore` seam). `vss` must be
-    /// loaded first — the flag belongs to the extension.
-    pub fn enable_hnsw_persistence(conn: &Connection) -> Result<(), MigrationError> {
-        conn.execute_batch("SET hnsw_enable_experimental_persistence = true;")?;
+    /// Compatibility no-op retained for callers written before `vss` was
+    /// replaced with `duckir` (`DUCKIR_VSS` is transactionally persistent
+    /// without an experimental persistence flag).
+    pub fn enable_hnsw_persistence(_conn: &Connection) -> Result<(), MigrationError> {
         Ok(())
     }
 
@@ -155,35 +206,22 @@ impl Migrator {
         Ok(())
     }
 
-    /// The vector-index DDL, as `ESCUREL_INDEX_HNSW` asks for it.
+    /// The vector-index DDL, as `ESCUREL_INDEX_VECTOR` asks for it.
     ///
-    /// **Off by default, and that is the fix for #431.** `vss` corrupts its own
-    /// state under the delete-then-insert cycle that every page write performs
-    /// (`materialise::replace_blocks`): the 192nd cycle blocks for ever inside
-    /// `usearch::index_dense_gt::remove`, and a rebuilt index segfaults instead
-    /// (`HNSWIndex::Append`). In the lab that was container exit 139 during a
-    /// seeding burst. Measured variants and stacks:
-    /// `docs/notes/discovered/2026-09-11-vss-hnsw-churn-hangs-then-segfaults.md`.
+    /// Enabled by default (`ESCUREL_INDEX_VECTOR=duckir`), creating the
+    /// `DUCKIR_VSS` cosine indexes on `blocks` and `chat_messages` with native
+    /// transactional persistence and predicate pushdown. Set
+    /// `ESCUREL_INDEX_VECTOR=none` to drop them and fall back to exact cosine
+    /// scans. (`ESCUREL_INDEX_HNSW` is deprecated and logs a boot warning if
+    /// set.)
     ///
-    /// Dropping it costs nothing anyone can measure. Every vector search
-    /// carries at least one filter (`build_filters` always appends
-    /// `scenario IS NULL`), so the plan is a filtered semi-join either way:
-    /// 10k blocks ran 29.6ms indexed vs 30.6ms scanned, and 100k ran ~0.29s
-    /// both ways in steady state. What the index actually bought was a
-    /// write-path budget of ~192 pages per boot.
-    ///
-    /// Run on EVERY boot, like the other `ensure_*`, and in BOTH directions:
-    /// a tenant DB provisioned while the index still existed drops it here,
-    /// and setting the flag brings it back without a rebuild. Keeping the DDL
-    /// (rather than deleting it) is deliberate — it is how we re-test when vss
-    /// is fixed, and it is one `SET` away from being exercised again.
+    /// Run on EVERY boot, like the other `ensure_*`, and in BOTH directions.
     ///
     /// # Errors
     ///
-    /// When the DDL fails. A `CREATE` needs `vss` loaded and, on a file-backed
-    /// database, [`Migrator::enable_hnsw_persistence`] on this connection.
+    /// When the DDL fails. A `CREATE` needs `duckir` loaded on this connection.
     pub fn ensure_vector_index(conn: &Connection) -> Result<(), MigrationError> {
-        Self::set_vector_index(conn, hnsw_enabled())
+        Self::set_vector_index(conn, vector_index_enabled())
     }
 
     /// [`Migrator::ensure_vector_index`] with the decision made by the caller
@@ -194,20 +232,25 @@ impl Migrator {
     ///
     /// When the DDL fails. See [`Migrator::ensure_vector_index`].
     pub fn set_vector_index(conn: &Connection, enabled: bool) -> Result<(), MigrationError> {
-        conn.execute_batch(if enabled { HNSW_CREATE } else { HNSW_DROP })?;
+        if enabled {
+            conn.execute_batch(DUCKIR_CREATE)?;
+        } else if has_duckir_indexes(conn)? {
+            conn.execute_batch(DUCKIR_DROP)?;
+        }
         Ok(())
     }
 
     /// The DDL [`Migrator::ensure_vector_index`] runs — the `CREATE`s when
-    /// `ESCUREL_INDEX_HNSW` is set, the `DROP`s when it is not. Exposed so the
-    /// bulk-load paths can execute it on a connection they already hold
-    /// without threading a second error type through `IndexerError`.
+    /// `ESCUREL_INDEX_VECTOR` enables DuckIR (the default), the `DROP`s when
+    /// it is set to `none`. Exposed so the bulk-load paths can execute it on
+    /// a connection they already hold without threading a second error type
+    /// through `IndexerError`.
     #[must_use]
     pub fn vector_index_ddl() -> &'static str {
-        if hnsw_enabled() {
-            HNSW_CREATE
+        if vector_index_enabled() {
+            DUCKIR_CREATE
         } else {
-            HNSW_DROP
+            DUCKIR_DROP
         }
     }
 
@@ -646,6 +689,37 @@ impl Migrator {
 
     /// Apply the v1 schema. Connection should be a fresh DuckDB.
     pub fn up(conn: &Connection) -> Result<(), MigrationError> {
+        Self::up_with_vector(conn, vector_index_enabled())
+    }
+
+    /// Ensure every table/column added after the initial v1 DDL exists
+    /// (idempotent). Shared between [`SingleFileStore::open`](crate::snapshot::SingleFileStore)
+    /// and [`adopt_lake`](crate::snapshot::adopt_lake) so reopened and adopted
+    /// databases never drift in schema.
+    pub fn ensure_reopen_tables(conn: &Connection) -> Result<(), MigrationError> {
+        Self::ensure_utc_session(conn)?;
+        conn.execute_batch(CREATE_UTC_MARKER)?;
+        Self::ensure_group_members(conn)?;
+        Self::ensure_external_credentials(conn)?;
+        Self::ensure_external_endpoints(conn)?;
+        Self::ensure_sql_view_search_text(conn)?;
+        Self::ensure_pack_subscriptions(conn)?;
+        Self::ensure_embedding_space(conn)?;
+        Self::ensure_block_context(conn)?;
+        Self::ensure_write_attribution(conn)?;
+        Self::ensure_events_lineage(conn)?;
+        Self::ensure_events_seq(conn)?;
+        Self::ensure_run_tool_calls(conn)?;
+        Self::ensure_run_transcripts(conn)?;
+        Self::ensure_drafts(conn)?;
+        Self::ensure_branches(conn)?;
+        Self::ensure_provenance_graph(conn)?;
+        Ok(())
+    }
+
+    /// [`Migrator::up`] with explicit control over whether `duckir` is
+    /// installed, loaded, and indexed (testable without mutating `ESCUREL_INDEX_VECTOR`).
+    pub fn up_with_vector(conn: &Connection, vector_enabled: bool) -> Result<(), MigrationError> {
         // The migration is split into staged batches because the
         // `fts` extension's `PRAGMA create_fts_index` resolves the
         // target table in a fresh context — it cannot see DDL from
@@ -659,20 +733,19 @@ impl Migrator {
         // (DataZooDE/escurel#63). Lives in its own batch so future
         // chat-only schema bumps can be added without disturbing
         // the core tables.
-        conn.execute_batch(STAGE_1_AUTOLOAD)?;
-        // Stage 2 creates the HNSW index on `blocks`; on a file-backed DB
-        // that DDL requires the experimental-persistence flag on THIS
-        // connection (the flag used to live in stage 1 — it moved out so
-        // `load_extensions` alone no longer implies persistent HNSW).
-        Self::enable_hnsw_persistence(conn)?;
+        Self::load_extensions_with_vector(conn, vector_enabled)?;
+        // Before the first table: every row of this database is UTC.
+        conn.execute_batch(CREATE_UTC_MARKER)?;
         conn.execute_batch(STAGE_2_TABLES_AND_INDEXES)?;
         // `blocks.context` (GH #216) must exist BEFORE stage 3 builds the
         // FTS index over ('body', 'context').
         conn.execute_batch(STAGE_9_BLOCK_CONTEXT)?;
         conn.execute_batch(STAGE_3_FTS)?;
         conn.execute_batch(STAGE_4_CHAT_MESSAGES)?;
+        Self::set_vector_index(conn, vector_enabled)?;
         conn.execute_batch(STAGE_5_SCENARIOS)?;
         conn.execute_batch(STAGE_6_EVENTS)?;
+        Self::ensure_embedding_space(conn)?;
         Self::ensure_sql_view_search_text(conn)?;
         // `events.kind` + lineage columns: a no-op here (0004 declares them)
         // — called so `up` and the reopen chain cannot disagree.
@@ -726,31 +799,54 @@ impl Migrator {
     }
 }
 
-/// Whether `ESCUREL_ALLOW_UNSIGNED_EXTENSIONS` opts this process into
-/// loading unsigned extensions. Accepts the same truthy spellings as the
-/// server's other boolean vars.
-/// The vector-index DDL, kept in one place so [`Migrator::ensure_vector_index`]
-/// and the bulk-load paths in `indexer.rs` cannot drift apart.
-pub(crate) const HNSW_CREATE: &str = "\
-    CREATE INDEX IF NOT EXISTS hnsw_blocks_vec ON blocks USING HNSW (dense_vec) \
-        WITH (metric = 'cosine', ef_construction = 128, ef_search = 64, M = 16); \
-    CREATE INDEX IF NOT EXISTS hnsw_chat_vec ON chat_messages USING HNSW (dense_vec) \
-        WITH (metric = 'cosine', ef_construction = 128, ef_search = 64, M = 16);";
+/// The DuckIR vector-index DDL, kept in one place so
+/// [`Migrator::ensure_vector_index`] and the bulk-load paths in `indexer.rs`
+/// cannot drift apart.
+pub(crate) const DUCKIR_CREATE: &str = "\
+    CREATE INDEX IF NOT EXISTS duckir_blocks_vec ON blocks USING DUCKIR_VSS (dense_vec) \
+        WITH (metric = 'cosine'); \
+    CREATE INDEX IF NOT EXISTS duckir_chat_vec ON chat_messages USING DUCKIR_VSS (dense_vec) \
+        WITH (metric = 'cosine');";
 
 /// The inverse. `IF EXISTS` so it is a no-op on a database that never had one.
-pub(crate) const HNSW_DROP: &str = "\
-    DROP INDEX IF EXISTS hnsw_blocks_vec; \
-    DROP INDEX IF EXISTS hnsw_chat_vec;";
+pub(crate) const DUCKIR_DROP: &str = "\
+    DROP INDEX IF EXISTS duckir_blocks_vec; \
+    DROP INDEX IF EXISTS duckir_chat_vec;";
 
-/// Whether to build the `vss` HNSW indexes. Default **off** — see
-/// [`Migrator::ensure_vector_index`] for why, and for what it costs.
-pub(crate) fn hnsw_enabled() -> bool {
-    std::env::var("ESCUREL_INDEX_HNSW").is_ok_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        )
-    })
+fn has_duckir_indexes(conn: &Connection) -> Result<bool, MigrationError> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM duckdb_indexes() \
+         WHERE index_name IN ('duckir_blocks_vec', 'duckir_chat_vec')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// Whether to build the DuckIR (`DUCKIR_VSS`) vector indexes.
+/// Default **on** (`ESCUREL_INDEX_VECTOR=duckir`). Set `ESCUREL_INDEX_VECTOR=none`
+/// to disable and fall back to exact cosine scans.
+pub(crate) fn vector_index_enabled() -> bool {
+    if let Ok(raw) = std::env::var("ESCUREL_INDEX_VECTOR") {
+        let norm = raw.trim().to_ascii_lowercase();
+        return match norm.as_str() {
+            "" | "duckir" | "true" | "1" | "yes" | "on" => true,
+            "none" | "false" | "0" | "no" | "off" => false,
+            other => {
+                tracing::warn!(
+                    value = other,
+                    "unrecognized ESCUREL_INDEX_VECTOR value; defaulting to duckir"
+                );
+                true
+            }
+        };
+    }
+    if std::env::var_os("ESCUREL_INDEX_HNSW").is_some() {
+        tracing::warn!(
+            "ESCUREL_INDEX_HNSW is deprecated; DuckIR vector indexes are enabled by default via ESCUREL_INDEX_VECTOR=duckir|none"
+        );
+    }
+    true
 }
 
 fn allow_unsigned_extensions() -> bool {
@@ -798,7 +894,11 @@ mod extension_path_tests {
     }
 }
 
+/// Its presence says the rows this crate stamps are UTC; see
+/// [`Migrator::ensure_utc_session`].
+const CREATE_UTC_MARKER: &str = "CREATE TABLE IF NOT EXISTS utc_timestamps (since VARCHAR);";
 const STAGE_1_AUTOLOAD: &str = include_str!("../sql/0001_a_autoload.sql");
+const STAGE_1_DUCKIR: &str = include_str!("../sql/0001_a_duckir.sql");
 const STAGE_2_TABLES_AND_INDEXES: &str = include_str!("../sql/0001_b_tables.sql");
 const STAGE_3_FTS: &str = include_str!("../sql/0001_c_fts.sql");
 const STAGE_4_CHAT_MESSAGES: &str = include_str!("../sql/0002_chat_messages.sql");
@@ -867,15 +967,13 @@ mod tests {
         assert_eq!(old, None);
     }
 
-    // Regression (DataZooDE/escurel): a restart against an EXISTING db is
-    // non-fresh, so the server skips `up` and only runs `load_extensions`.
-    // That connection must still be able to MODIFY the HNSW-indexed `blocks`
-    // table. Before the fix only `up` (fresh-only) loaded `vss`, so a reopened
-    // write connection failed with "unknown index type 'HNSW'".
+    // Regression: a restart against an EXISTING db is non-fresh, so the server
+    // skips `up` and only runs `load_extensions`. That connection must still be
+    // able to MODIFY the `DUCKIR_VSS`-indexed `blocks` table.
     #[test]
-    fn modifies_hnsw_blocks_after_reopen_with_only_load_extensions() {
+    fn modifies_duckir_blocks_after_reopen_with_only_load_extensions() {
         let path = std::env::temp_dir().join(format!(
-            "escurel-vss-regression-{}.duckdb",
+            "escurel-duckir-regression-{}.duckdb",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
@@ -891,7 +989,7 @@ mod tests {
             ))
         };
 
-        // Fresh boot: full migrate creates `blocks` + the HNSW index.
+        // Fresh boot: full migrate creates `blocks` + the DuckIR index.
         {
             let conn = Connection::open(&path).expect("open fresh");
             Migrator::up(&conn).expect("fresh migrate");
@@ -899,13 +997,12 @@ mod tests {
         }
 
         // Restart: the DB already exists, so production skips `up` and only
-        // runs `load_extensions` + `enable_hnsw_persistence` (the single-file
-        // reopen recipe). Writing the HNSW table must still succeed.
+        // runs `load_extensions` (the single-file reopen recipe). Writing the
+        // DuckIR-indexed table must still succeed.
         let conn = Connection::open(&path).expect("reopen");
         Migrator::load_extensions(&conn).expect("load_extensions on reopen");
-        Migrator::enable_hnsw_persistence(&conn).expect("enable_hnsw_persistence on reopen");
         insert(&conn, "b-reopen")
-            .expect("modifying the HNSW-indexed blocks table after reopen must succeed");
+            .expect("modifying the DuckIR-indexed blocks table after reopen must succeed");
 
         drop(conn);
         let _ = std::fs::remove_file(&path);

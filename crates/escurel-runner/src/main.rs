@@ -28,6 +28,7 @@
 //! later work-item, so for now a drain task empties the queue.
 
 mod skill_improvement;
+mod ws_wake;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -115,6 +116,9 @@ struct AppState {
     /// Set once shutdown begins: the ingress paths stop admitting new triggers
     /// while in-flight runs drain.
     draining: Arc<std::sync::atomic::AtomicBool>,
+    /// Wakes `status_loop` immediately when runner state (live runs, ledger
+    /// counts, pause/throttle state, credential role, or drain) changes.
+    status_notify: Arc<Notify>,
     /// The runner's own tenant (async-ops Phase 1, `/trigger` binding). This
     /// runner process is single-tenant by deployment (one runner per customer
     /// stack), so the authoritative tenant of an inbound webhook is THIS, never
@@ -166,8 +170,62 @@ impl ControlDecisions {
     }
 }
 
+const HELP: &str = "\
+escurel-runner - runs agents on the events of an escurel gateway
+
+USAGE:
+    escurel-runner [--version | --help]
+
+Without an option it starts the runner, configured by ESCUREL_* environment
+variables (ESCUREL_RUNNER_GATEWAY_URL, ESCUREL_RUNNER_TOKEN, ESCUREL_RUNNER_LISTEN, ...).
+
+OPTIONS:
+    -V, --version    Print the version and exit
+    -h, --help       Print this help and exit
+
+/dlq* and /debug/* answer loopback clients only, or, with
+ESCUREL_WEBHOOK_SECRET set, requests signed like the gateway's webhook: the
+HMAC of the body, or of the path and query when there is no body.
+";
+
+/// Answer the command line, before anything is configured, opened or bound.
+/// `None` = start the runner.
+fn answer_args(args: impl Iterator<Item = String>) -> Option<std::process::ExitCode> {
+    use std::process::ExitCode;
+    let args: Vec<String> = args.collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => None,
+        ["--version" | "-V"] => {
+            let version = std::env::var("VERSION")
+                .or_else(|_| std::env::var("ESCUREL_VERSION"))
+                .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
+            println!("escurel-runner {version}");
+            Some(ExitCode::SUCCESS)
+        }
+        ["--help" | "-h"] => {
+            print!("{HELP}");
+            Some(ExitCode::SUCCESS)
+        }
+        _ => {
+            eprintln!(
+                "escurel-runner: unexpected arguments: {}\n\n{HELP}",
+                args.join(" ")
+            );
+            Some(ExitCode::from(2))
+        }
+    }
+}
+
+fn main() -> anyhow::Result<std::process::ExitCode> {
+    if let Some(code) = answer_args(std::env::args().skip(1)) {
+        return Ok(code);
+    }
+    serve()?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn serve() -> anyhow::Result<()> {
     let mut config = RunnerConfig::from_env()?;
     config.labels.push("escurel:skill-improvement-v1".into());
 
@@ -214,9 +272,13 @@ async fn main() -> anyhow::Result<()> {
     let metrics = Arc::new(Metrics::new());
     metrics.set_up(true);
 
-    // Drain flag: shutdown sets it so ingress stops admitting new triggers
-    // while in-flight runs finish.
+    // Drain flag + instant shutdown broadcast: shutdown sets `draining` and wakes
+    // all push-driven loops immediately so ingress stops admitting new triggers
+    // and `poll_loop` drops its queue handle without waiting for a 30s fallback sleep.
     let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::new(Notify::new());
+    let status_notify = Arc::new(Notify::new());
+    let wakes = ws_wake::WakeSignals::new();
     // Which built-in role the runner credential holds (`admin` | `runner`), once the boot
     // preflight has asked the gateway; reported on the status record.
     let credential_role: Arc<std::sync::OnceLock<&'static str>> = Arc::default();
@@ -250,10 +312,10 @@ async fn main() -> anyhow::Result<()> {
     };
     // Chat runs answer as the asker with a minted run token (governed chat
     // agent); say once, at startup, that this runner will refuse them.
-    if tokens.as_ref().is_some_and(|t| !t.can_mint()) {
+    if tokens.as_ref().is_some_and(|t| t.runs_without_own_token()) {
         tracing::warn!(
             target: "escurel_runner",
-            "static ESCUREL_RUNNER_TOKEN: chat runs will fail with chat_requires_run_tokens \
+            "nothing can mint run tokens for this runner's credential: chat runs will fail with chat_requires_run_tokens \
              (set ESCUREL_RUNNER_AUTH_ISSUER + ESCUREL_RUNNER_AUTH_SIGNING_KEY to answer chat)"
         );
     }
@@ -276,6 +338,11 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     config.labels.push(format!("ledger:{}", ledger.identity()?));
+    config
+        .labels
+        .push(escurel_types::runtime::runner_identity_label(
+            &config.runner_id,
+        ));
     // The routing + claim gate (#818). Its holder id is the ledger's own
     // identity, so a restart on the same ledger keeps the leases it held.
     let gate: Option<Arc<RuntimeGate>> = match (config.tenant.as_ref(), tokens.as_ref()) {
@@ -313,6 +380,7 @@ async fn main() -> anyhow::Result<()> {
             config.gateway_url.clone(),
             Arc::clone(source),
             Arc::clone(&credential_role),
+            Arc::clone(&status_notify),
         ));
         tokio::spawn(lease_renewal_loop(
             config.gateway_url.clone(),
@@ -407,7 +475,9 @@ async fn main() -> anyhow::Result<()> {
                     Arc::clone(&metrics),
                     Arc::clone(&inflight),
                     runs.clone(),
+                    gate.clone(),
                     Arc::new(Notify::new()),
+                    Arc::clone(&status_notify),
                 )));
             }
             tokio::spawn(dispatch_loop(
@@ -420,7 +490,9 @@ async fn main() -> anyhow::Result<()> {
                 Arc::clone(&metrics),
                 Arc::clone(&inflight),
                 runs.clone(),
+                gate.clone(),
                 Arc::clone(&drained),
+                Arc::clone(&status_notify),
             ));
         }
         _ => {
@@ -438,6 +510,19 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // Push-first WebSocket wake subscriber: receives gateway `event` frames
+    // over `/ws` (or `/w/<workspace>/ws`) and wakes the matching loop instantly
+    // instead of waiting for the fallback poll interval.
+    if let (Some(_), Some(source)) = (config.tenant.as_ref(), tokens.clone()) {
+        tokio::spawn(ws_wake::ws_wake_loop(
+            config.gateway_url.clone(),
+            source,
+            wakes.clone(),
+            Arc::clone(&draining),
+            Arc::clone(&shutdown),
+        ));
+    }
+
     // The promotion tail (workbench backend P2-1): a human landing a held
     // write is the cascade the run could not emit itself. Same enablement
     // as the poller.
@@ -450,11 +535,14 @@ async fn main() -> anyhow::Result<()> {
             Arc::clone(&ledger),
             config.tail_max_age,
             Arc::clone(&draining),
+            Arc::clone(&wakes.review),
+            Arc::clone(&shutdown),
         ));
     }
 
-    // The inbox poller: the self-healing fallback for missed webhooks.
-    // Enabled only when both a tenant and a token are configured.
+    // The inbox poller: woken immediately by WebSocket push and backed up by
+    // the fallback poll interval for self-healing. Enabled only when both a
+    // tenant and a token are configured.
     match (config.tenant.clone(), tokens.clone()) {
         (Some(tenant), Some(source)) => {
             tokio::spawn(poll_loop(
@@ -472,6 +560,9 @@ async fn main() -> anyhow::Result<()> {
                 Arc::clone(&last_poll_ms),
                 gate.clone(),
                 config.admit_concurrency,
+                Arc::clone(&wakes.inbox),
+                Arc::clone(&shutdown),
+                Arc::clone(&status_notify),
             ));
         }
         _ => {
@@ -545,6 +636,7 @@ async fn main() -> anyhow::Result<()> {
         tokens: tokens.clone(),
         last_poll_ms: Arc::clone(&last_poll_ms),
         draining: Arc::clone(&draining),
+        status_notify: Arc::clone(&status_notify),
         tenant: config.tenant.clone().map(Arc::from),
         lineage_trust_subject: tokens.as_ref().and_then(|t| t.subject()).map(Arc::from),
         gate: gate.clone(),
@@ -561,6 +653,8 @@ async fn main() -> anyhow::Result<()> {
             source.clone(),
             config.poll_interval,
             config.tail_max_age,
+            Arc::clone(&wakes.control),
+            Arc::clone(&shutdown),
         ));
         tokio::spawn(status_loop(
             state.clone(),
@@ -574,6 +668,7 @@ async fn main() -> anyhow::Result<()> {
                 harness_allow: config.harness_allow.clone(),
             },
             config.status_interval,
+            Arc::clone(&shutdown),
         ));
     }
     if let (Some(source), Some(gate)) = (tokens.clone(), gate.as_ref()) {
@@ -587,17 +682,20 @@ async fn main() -> anyhow::Result<()> {
                 clis: harness_clis.clone(),
                 labels: config.labels.clone(),
                 max_concurrent: config.max_harness_procs as u64,
+                meta: escurel_runner_core::runtime::RuntimeMeta {
+                    display_name: config.runner_name.clone(),
+                    default_harness: Some(config.harness.clone()),
+                    default_thinking: config.thinking,
+                    exclusive: config.exclusive,
+                    allowed_models: config.model_allow.clone(),
+                },
             },
             config.probe_interval,
             Arc::clone(&draining),
         ));
     }
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/version", get(move || version_handler(version.clone())))
-        .route("/metrics", get(metrics_handler))
-        .route("/trigger", post(trigger))
+    // They cancel and requeue runs and name tenants, events and pages.
+    let control = Router::new()
         .route("/dlq", get(dlq_list))
         .route("/dlq/requeue", post(dlq_requeue))
         .route("/debug/seen", get(debug_seen))
@@ -606,7 +704,19 @@ async fn main() -> anyhow::Result<()> {
         .route("/debug/control", get(debug_control))
         .route("/debug/admission", get(debug_admission))
         .route("/debug/cancel", post(debug_cancel))
-        .with_state(state);
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            guard_control,
+        ));
+    let app = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/version", get(move || version_handler(version.clone())))
+        .route("/metrics", get(metrics_handler))
+        .route("/trigger", post(trigger))
+        .merge(control)
+        .with_state(state)
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
 
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let local_addr = listener.local_addr()?;
@@ -619,7 +729,10 @@ async fn main() -> anyhow::Result<()> {
     // `drained` — bounded by the configured drain timeout.
     let drain_timeout = config.drain_timeout;
     axum::serve(listener, app)
-        .with_graceful_shutdown(wait_for_shutdown(Arc::clone(&draining)))
+        .with_graceful_shutdown(wait_for_shutdown(
+            Arc::clone(&draining),
+            Arc::clone(&shutdown),
+        ))
         .await?;
 
     tracing::info!(
@@ -850,6 +963,7 @@ async fn trigger(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
                     trigger,
                     "webhook",
                 );
+                state.status_notify.notify_one();
             }
             // Noted only once any enqueue is on the ledger, so a reader that
             // sees the outcome also sees the run it did (or did not) start.
@@ -878,6 +992,7 @@ async fn trigger(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
         trigger,
         "webhook",
     );
+    state.status_notify.notify_one();
     StatusCode::ACCEPTED
 }
 
@@ -1151,6 +1266,10 @@ struct AttemptSink {
     usage: Option<Usage>,
     /// Every attempt's transcript records, in order (#822).
     transcript: Vec<escurel_runner_core::TranscriptRecord>,
+    /// The last attempt's run-bound token (when the gateway or runner minted
+    /// one), held redacted in `SecretString` so `store_transcript` can prefer
+    /// the run's own bearer before falling back to the runner's own client.
+    run_token: Option<SecretString>,
 }
 
 impl AttemptSink {
@@ -1203,48 +1322,87 @@ async fn resolve_run_agent_retrying(
 /// (`escurel_runner_run_events_failed_total{kind="transcript"}`) and the run
 /// is unaffected.
 ///
-/// Uploaded with a token for exactly this run when the runner mints, so the
-/// gateway's own-run rule applies; a static-bearer runner has no run token
-/// and uses its own admin bearer, which the gateway accepts for any run.
+/// Uploaded with a token for exactly this run when one is available (minted by
+/// the runner, or the run-bound token minted by the gateway for the attempt),
+/// so the gateway's own-run rule applies; when no run token can be minted or
+/// the per-run bearer cannot upload (e.g. Solo local mode without a signing
+/// key, or an unusable agent subject), falls back to the runner's own
+/// credential (`client`), which the gateway accepts via `may_keep_books`.
+#[allow(clippy::too_many_arguments)]
 async fn store_transcript(
     client: &escurel_client::Client,
     gateway_url: &str,
     tokens: &escurel_runner_core::TokenSource,
     trigger: &escurel_runner_core::Trigger,
     run: &escurel_runner_core::RunClaims,
+    attempt_run_token: Option<&SecretString>,
     metrics: &Metrics,
     records: &[escurel_runner_core::TranscriptRecord],
 ) -> Option<escurel_types::run_record::TranscriptSummary> {
     let (jsonl, _) = escurel_runner_core::to_jsonl(records)?;
-    let run_client = match tokens.mint_agent(&trigger.label_skill, 300, Some(run), None) {
-        Ok(Some(token)) => {
-            match escurel_client::Client::connect(
-                gateway_url,
-                escurel_runner_core::SecretString::from(token),
-            )
-            .await
-            {
-                Ok(c) => Some(c.with_run_id(&run.run_id)),
-                Err(e) => {
-                    record_run_event(metrics, "transcript", Err(e));
-                    return None;
-                }
-            }
-        }
-        Ok(None) => None,
+    let preferred_token = match tokens.mint_agent(&trigger.label_skill, 300, Some(run), None) {
+        Ok(Some(token)) => Some(SecretString::from(token)),
+        Ok(None) => attempt_run_token.cloned(),
         Err(e) => {
-            metrics.inc_runner_run_event_failed("transcript");
-            tracing::warn!(target: "escurel_runner", run_id = %run.run_id, error = %e,
-                "transcript: no run token; not stored (best-effort); run unaffected");
-            return None;
+            tracing::warn!(
+                target: "escurel_runner",
+                run_id = %run.run_id,
+                error = %e,
+                "transcript: could not mint per-run token; falling back to runner credential"
+            );
+            attempt_run_token.cloned()
         }
     };
-    match run_client
-        .as_ref()
-        .unwrap_or(client)
-        .put_run_transcript(&run.run_id, jsonl)
-        .await
-    {
+    if let Some(token) = preferred_token {
+        match escurel_client::Client::connect(gateway_url, token).await {
+            Ok(run_client) => {
+                match run_client
+                    .with_run_id(&run.run_id)
+                    .put_run_transcript(&run.run_id, jsonl.clone())
+                    .await
+                {
+                    Ok(stored) => {
+                        return Some(escurel_types::run_record::TranscriptSummary {
+                            records: stored.records,
+                            bytes: stored.bytes,
+                            sha256: stored.sha256,
+                        });
+                    }
+                    Err(e) => {
+                        let non_retryable_payload = matches!(
+                            &e,
+                            escurel_client::Error::JsonRpc { data_code: Some(code), .. }
+                                if matches!(
+                                    code.as_str(),
+                                    "transcript_exists"
+                                        | "transcript_too_large"
+                                        | "transcript_malformed"
+                                )
+                        );
+                        if non_retryable_payload {
+                            record_run_event(metrics, "transcript", Err(e));
+                            return None;
+                        }
+                        tracing::warn!(
+                            target: "escurel_runner",
+                            run_id = %run.run_id,
+                            error = %e,
+                            "transcript: upload with per-run token failed; retrying with runner credential"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "escurel_runner",
+                    run_id = %run.run_id,
+                    error = %e,
+                    "transcript: could not connect per-run client; falling back to runner credential"
+                );
+            }
+        }
+    }
+    match client.put_run_transcript(&run.run_id, jsonl).await {
         Ok(stored) => Some(escurel_types::run_record::TranscriptSummary {
             records: stored.records,
             bytes: stored.bytes,
@@ -1457,6 +1615,66 @@ async fn deliver_terminal(
     }
 }
 
+/// Who may use `/dlq*` and `/debug/*`: a client on this host, or one that holds
+/// the webhook secret. The runner listens on every interface by default, and
+/// without this anyone who reaches the port could cancel its runs.
+async fn guard_control(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    if peer.is_some_and(is_local_peer) {
+        return next.run(request).await;
+    }
+    let path = request.uri().path().to_owned();
+    let Some(secret) = state.webhook_secret.as_deref() else {
+        tracing::warn!(target: "escurel_runner", %path, "refused: not a loopback client");
+        return (
+            StatusCode::FORBIDDEN,
+            "only loopback clients may use this endpoint (or signed requests, with \
+             ESCUREL_WEBHOOK_SECRET set)\n",
+        )
+            .into_response();
+    };
+    let (parts, body) = request.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, CONTROL_BODY_MAX_BYTES).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    // A request with no body signs what it asks for, so one signature is not
+    // good for every read.
+    let signed = if body.is_empty() {
+        parts
+            .uri
+            .path_and_query()
+            .map_or("", |p| p.as_str())
+            .as_bytes()
+    } else {
+        &body[..]
+    };
+    let presented = parts
+        .headers
+        .get(WEBHOOK_SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok());
+    if !verify_signature(secret, signed, presented) {
+        tracing::warn!(target: "escurel_runner", %path, "refused: missing or invalid signature");
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(axum::extract::Request::from_parts(parts, body.into()))
+        .await
+}
+
+/// The largest body a signed control request may carry: a few ids.
+const CONTROL_BODY_MAX_BYTES: usize = 64 * 1024;
+
+fn is_local_peer(peer: std::net::IpAddr) -> bool {
+    // An IPv6 listener reports an IPv4 client as `::ffff:127.0.0.1`.
+    peer.to_canonical().is_loopback()
+}
+
 /// Operator DLQ list (#158): every dead-lettered run with its reason +
 /// originating event/instance. An ops/debug surface (like `/debug/*`), not
 /// part of the gateway-facing contract.
@@ -1638,14 +1856,17 @@ async fn enqueue_requeued(state: &AppState, tenant: &str, event_id: &str) -> Req
                     .expect("inflight slots mutex")
                     .remove(event_id);
                 park("queue full");
+                state.status_notify.notify_one();
                 return Requeued::Parked;
             }
         }
         _ => {
             park("over quota");
+            state.status_notify.notify_one();
             return Requeued::Parked;
         }
     }
+    state.status_notify.notify_one();
     tracing::info!(
         target: "escurel_runner",
         tenant = %tenant,
@@ -1718,38 +1939,19 @@ async fn debug_seen(State(state): State<AppState>) -> impl IntoResponse {
 /// gateway-facing contract. The single-tenant runner reports tenant-agnostic
 /// totals (`terminal` = all rows that are not `pending`).
 async fn debug_ledger(State(state): State<AppState>) -> impl IntoResponse {
-    let total = state.ledger.count_all_runs().unwrap_or(0);
-    let terminal = total.saturating_sub(
-        state
-            .ledger
-            .count_all_by_status(RunStatus::Pending)
-            .unwrap_or(0),
-    );
+    let counts = state.ledger.count_all_statuses().unwrap_or_default();
+    let total = counts.total;
+    let terminal = total.saturating_sub(counts.pending);
     // `succeeded` = runs recorded `processed` (the confirmed-effect terminal
     // status #155 records). The #155 integration test reads this to assert a
     // run converged to success after the transient failure cleared.
-    let succeeded = state
-        .ledger
-        .count_all_by_status(RunStatus::Processed)
-        .unwrap_or(0);
-    let failed = state
-        .ledger
-        .count_all_by_status(RunStatus::Failed)
-        .unwrap_or(0);
+    let succeeded = counts.processed;
+    let failed = counts.failed;
     // `dead_letter` = runs blocked by a loop control (#157). The no-mock
     // integration test reads this to assert the cascade was stopped.
-    let dead_letter = state
-        .ledger
-        .count_all_by_status(RunStatus::DeadLetter)
-        .unwrap_or(0);
-    let cancelled = state
-        .ledger
-        .count_all_by_status(RunStatus::Cancelled)
-        .unwrap_or(0);
-    let planned = state
-        .ledger
-        .count_all_by_status(RunStatus::Planned)
-        .unwrap_or(0);
+    let dead_letter = counts.dead_letter;
+    let cancelled = counts.cancelled;
+    let planned = counts.planned;
     axum::Json(serde_json::json!({
         "total": total,
         "terminal": terminal,
@@ -1798,6 +2000,7 @@ async fn debug_cancel(
     };
     match run_id {
         Some(run_id) if state.runs.cancel(&run_id, reason) => {
+            state.status_notify.notify_one();
             tracing::info!(target: "escurel_runner", run_id = %run_id, reason = ?reason, "run cancel requested");
             (
                 StatusCode::OK,
@@ -1978,12 +2181,30 @@ fn resolve_harness(
         .workflow
         .as_ref()
         .map(|wf| wf.harness.as_str())
-        .filter(|h| !h.is_empty() && *h != default.name());
+        .filter(|h| !h.is_empty());
+    if let Some(name) = declared {
+        if name == default.name() {
+            return Arc::clone(default);
+        }
+        return match build_harness_named(config, name) {
+            Some(h) => h,
+            None => {
+                tracing::error!(
+                    target: "escurel_runner",
+                    event_id = %trigger.event_id,
+                    declared = %name,
+                    "the workflow declares a harness this runner cannot build; failing the step \
+                     closed rather than running the default harness, which would fabricate a result"
+                );
+                Arc::new(RefusingHarness::new(name))
+            }
+        };
+    }
     // A manual start's ask (workbench backend P2-5), honoured only within
     // the allow-list: a name outside it fails the run closed — running the
     // default in its place would do something the requester did not ask.
     // Priority: a workflow step's declaration, then the manual ask, then
-    // the skill page's own `harness:` (P2-7) — the last two within the
+    // the agent/skill page's own `harness:` (P2-7) — the last two within the
     // allow-list.
     let manual = trigger
         .manual
@@ -1991,9 +2212,7 @@ fn resolve_harness(
         .and_then(|m| m.harness.as_deref())
         .filter(|h| !h.is_empty())
         .or(skill_harness.filter(|h| !h.is_empty()));
-    if declared.is_none()
-        && let Some(name) = manual
-    {
+    if let Some(name) = manual {
         if !config.harness_allow.iter().any(|a| a == name) {
             tracing::warn!(
                 target: "escurel_runner",
@@ -2012,22 +2231,7 @@ fn resolve_harness(
             None => Arc::new(RefusingHarness::new(name)),
         };
     }
-    let Some(name) = declared else {
-        return Arc::clone(default);
-    };
-    match build_harness_named(config, name) {
-        Some(h) => h,
-        None => {
-            tracing::error!(
-                target: "escurel_runner",
-                event_id = %trigger.event_id,
-                declared = %name,
-                "the workflow declares a harness this runner cannot build; failing the step \
-                 closed rather than running the default harness, which would fabricate a result"
-            );
-            Arc::new(RefusingHarness::new(name))
-        }
-    }
+    Arc::clone(default)
 }
 
 /// The model the runner itself configures for harness `name` — what a skill
@@ -2087,7 +2291,8 @@ fn long_model(config: &RunnerConfig, name: &str) -> Option<String> {
     (Some(&long) != configured_model(config, name).as_ref()).then_some(long)
 }
 
-/// Which model a run uses, by priority: the skill page's `model:` (within
+/// Which model a run uses, by priority:
+/// `manual.model` > `agent.model` > `skill.model` (all within
 /// `ESCUREL_RUNNER_MODEL_ALLOW`), else — for a chat run —
 /// `ESCUREL_RUNNER_CHAT_MODEL`, else — for a workflow step — the harness's
 /// long model, else the harness's configured one. The last two are the
@@ -2098,8 +2303,14 @@ fn select_model(
     skill_model: Option<&str>,
     trigger: &Trigger,
 ) -> (Arc<dyn Harness>, Option<String>) {
-    let skill_model = skill_model.map(str::trim).filter(|m| !m.is_empty());
-    if skill_model.is_none() {
+    let requested_model = trigger
+        .manual
+        .as_ref()
+        .and_then(|m| m.model.as_deref())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or_else(|| skill_model.map(str::trim).filter(|m| !m.is_empty()));
+    if requested_model.is_none() {
         if let Some(model) = trigger.chat.as_ref().and(config.chat_model.as_deref()) {
             return override_model(config, harness, model);
         }
@@ -2109,7 +2320,7 @@ fn select_model(
             return override_model(config, harness, &model);
         }
     }
-    apply_skill_model(config, harness, skill_model)
+    apply_skill_model(config, harness, requested_model)
 }
 
 /// Build an OpenAI-compatible preset from the runner's configuration: the API
@@ -2176,16 +2387,36 @@ fn apply_skill_model(
     else {
         return (harness, configured);
     };
-    if !config.model_allow.iter().any(|a| a == model) {
+    if !config.allows_model(model) {
         tracing::warn!(
             target: "escurel_runner",
             asked = %model,
             allow = ?config.model_allow,
-            "the skill asks for a model outside ESCUREL_RUNNER_MODEL_ALLOW; refusing"
+            "the run asks for a model outside ESCUREL_RUNNER_MODEL_ALLOW; refusing"
         );
         return (Arc::new(RefusingHarness::model_not_allowed(model)), None);
     }
     override_model(config, harness, model)
+}
+
+/// Clone `config` with harness `name`'s model slot overridden to `model`.
+/// Returns `None` for harnesses without a configurable model slot (`echo`,
+/// `delegate`, `gemini-vertex`).
+fn config_with_model(config: &RunnerConfig, name: &str, model: &str) -> Option<RunnerConfig> {
+    let mut overridden = config.clone();
+    let slot = match name {
+        "claude" => &mut overridden.claude_model,
+        "codex" => &mut overridden.codex_model,
+        "agy" => &mut overridden.agy_model,
+        "muse" => &mut overridden.muse_model,
+        "gemini" => &mut overridden.gemini_model,
+        "alibaba" => &mut overridden.alibaba.model,
+        "hetzner" => &mut overridden.hetzner.model,
+        "openai-compatible" => &mut overridden.openai_compatible.model,
+        _ => return None,
+    };
+    *slot = Some(model.to_owned());
+    Some(overridden)
 }
 
 /// Rebuild `harness` with `model` in its model slot. A harness with no slot
@@ -2200,24 +2431,12 @@ fn override_model(
     if name == "refusing" || configured.as_deref() == Some(model) {
         return (harness, configured);
     }
-    let mut overridden = config.clone();
-    let slot = match name.as_str() {
-        "claude" => &mut overridden.claude_model,
-        "codex" => &mut overridden.codex_model,
-        "agy" => &mut overridden.agy_model,
-        "muse" => &mut overridden.muse_model,
-        "gemini" => &mut overridden.gemini_model,
-        "alibaba" => &mut overridden.alibaba.model,
-        "hetzner" => &mut overridden.hetzner.model,
-        "openai-compatible" => &mut overridden.openai_compatible.model,
-        _ => {
-            return (
-                Arc::new(RefusingHarness::model_unsupported(&name, model)),
-                None,
-            );
-        }
+    let Some(overridden) = config_with_model(config, &name, model) else {
+        return (
+            Arc::new(RefusingHarness::model_unsupported(&name, model)),
+            None,
+        );
     };
-    *slot = Some(model.to_owned());
     if let Some(preset) = OpenAiPreset::from_name(&name) {
         // Rebuilt (the key file is re-read, so a rotated key is picked up);
         // a failure is reported as what it is, not as an unsupported model.
@@ -2238,8 +2457,113 @@ fn override_model(
     }
 }
 
+/// Resolve the explicit thinking override by strict precedence:
+/// `provenance.manual.thinking` > `agent.thinking` > `skill.thinking`.
+fn resolve_explicit_thinking(
+    trigger: &Trigger,
+    agent_thinking: Option<escurel_types::runtime::ThinkingLevel>,
+    skill_thinking: Option<escurel_types::runtime::ThinkingLevel>,
+) -> Option<escurel_types::runtime::ThinkingLevel> {
+    trigger
+        .manual
+        .as_ref()
+        .and_then(|m| m.thinking)
+        .or(agent_thinking)
+        .or(skill_thinking)
+}
+
+/// Apply canonical thinking effort to the chosen `(harness, step_model)`:
+/// `explicit_thinking` (`manual > agent > skill`) > `ESCUREL_RUNNER_THINKING`
+/// (thinking-capable harnesses/models only, when `apply_runner_default` is true)
+/// > CLI default.
+///
+/// Non-thinking harnesses (`echo`, `muse`, `delegate`) ignore the runner
+/// default and fail closed via [`RefusingHarness::thinking_unsupported`] when
+/// an explicit override is requested.
+fn select_thinking(
+    config: &RunnerConfig,
+    harness: Arc<dyn Harness>,
+    step_model: Option<&str>,
+    explicit_thinking: Option<escurel_types::runtime::ThinkingLevel>,
+    apply_runner_default: bool,
+) -> (
+    Arc<dyn Harness>,
+    Option<escurel_types::runtime::ThinkingLevel>,
+) {
+    let name = harness.name().to_owned();
+    if name == "refusing" {
+        return (harness, None);
+    }
+    let supported = !escurel_types::runtime::harness_thinking_levels(&name).is_empty();
+    if !supported {
+        if let Some(level) = explicit_thinking {
+            tracing::warn!(
+                target: "escurel_runner",
+                harness = %name,
+                thinking = %level,
+                "explicit thinking override requested on harness without thinking support; refusing"
+            );
+            return (
+                Arc::new(RefusingHarness::thinking_unsupported(&name, level)),
+                None,
+            );
+        }
+        return (harness, None);
+    }
+    let resolved = if let Some(level) = explicit_thinking {
+        Some(level)
+    } else if apply_runner_default {
+        if matches!(name.as_str(), "gemini" | "gemini-vertex")
+            && step_model.is_some_and(|m| !GeminiHarness::model_supports_thinking(m))
+        {
+            None
+        } else {
+            config.thinking
+        }
+    } else {
+        None
+    };
+    let Some(level) = resolved else {
+        return (harness, None);
+    };
+    let effective_config = match step_model {
+        Some(model) if configured_model(config, &name).as_deref() != Some(model) => {
+            match config_with_model(config, &name, model) {
+                Some(overridden) => std::borrow::Cow::Owned(overridden),
+                None => std::borrow::Cow::Borrowed(config),
+            }
+        }
+        _ => std::borrow::Cow::Borrowed(config),
+    };
+    if let Some(preset) = OpenAiPreset::from_name(&name) {
+        return match build_openai(&effective_config, preset) {
+            Ok(h) => (Arc::new(h.with_thinking(Some(level))), Some(level)),
+            Err(error) => (
+                Arc::new(RefusingHarness::unbuildable(&name, error.to_string())),
+                None,
+            ),
+        };
+    }
+    match build_harness_named_with_thinking(&effective_config, &name, Some(level)) {
+        Some(h) => (h, Some(level)),
+        None => (
+            Arc::new(RefusingHarness::thinking_unsupported(&name, level)),
+            None,
+        ),
+    }
+}
+
 /// Build one adapter by name, or `None` when the name is unknown.
 fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harness>> {
+    build_harness_named_with_thinking(config, name, None)
+}
+
+/// Build one adapter by name with an optional canonical thinking override.
+fn build_harness_named_with_thinking(
+    config: &RunnerConfig,
+    name: &str,
+    thinking: Option<escurel_types::runtime::ThinkingLevel>,
+) -> Option<Arc<dyn Harness>> {
     let built: Arc<dyn Harness> = match name {
         "echo" => Arc::new(EchoHarness::new(echo_harness_path())),
         // The A2A delegate harness (async-ops Phase 4 slice 3c): stateless —
@@ -2249,10 +2573,14 @@ fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harn
         // closed at the harness, never delegating with the runner's identity.
         n if n == escurel_runner_core::DELEGATE_HARNESS => Arc::new(DelegateHarness::new()),
         "claude" => Arc::new(
-            ClaudeHarness::new(config.claude_bin.clone()).with_model(config.claude_model.clone()),
+            ClaudeHarness::new(config.claude_bin.clone())
+                .with_model(config.claude_model.clone())
+                .with_thinking(thinking),
         ),
         "codex" => Arc::new(
-            CodexHarness::new(config.codex_bin.clone()).with_model(config.codex_model.clone()),
+            CodexHarness::new(config.codex_bin.clone())
+                .with_model(config.codex_model.clone())
+                .with_thinking(thinking),
         ),
         // A CLI harness for a HOST with agy installed and logged in — not for
         // the cluster, which has neither. It runs `autonomy: auto` skills
@@ -2261,6 +2589,7 @@ fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harn
         "agy" => Arc::new(
             AgyHarness::new(config.agy_bin.clone())
                 .with_model(config.agy_model.clone())
+                .with_thinking(thinking)
                 .with_home(config.agy_home.clone()),
         ),
         // Muse Code, on a HOST with `muse` installed and logged in. Like
@@ -2292,6 +2621,7 @@ fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harn
             Some(key) => {
                 let mut h = GeminiHarness::new(key)
                     .with_model(config.gemini_model.clone())
+                    .with_thinking(thinking)
                     .with_base_url(config.gemini_base_url.clone());
                 if let Some(turns) = config.harness_max_turns {
                     h = h.with_max_turns(turns);
@@ -2361,7 +2691,9 @@ fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harn
                     std::process::exit(2);
                 }
             }
-            h = h.with_base_url(config.gemini_base_url.clone());
+            h = h
+                .with_thinking(thinking)
+                .with_base_url(config.gemini_base_url.clone());
             if let Some(url) = config.gemini_metadata_url.clone() {
                 h = h.with_metadata_url(url);
             }
@@ -2376,7 +2708,9 @@ fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harn
         // A misconfigured preset was refused at boot (`build_harness`); one
         // that still fails here — a model override, a key file gone since —
         // is `None`, which fails the run closed rather than running another.
-        n => match OpenAiPreset::from_name(n).map(|p| build_openai(config, p)) {
+        n => match OpenAiPreset::from_name(n)
+            .map(|p| build_openai(config, p).map(|h| h.with_thinking(thinking)))
+        {
             Some(Ok(h)) => Arc::new(h),
             Some(Err(error)) => {
                 tracing::error!(target: "escurel_runner", harness = %n, %error, "cannot build the OpenAI-compatible harness");
@@ -2492,7 +2826,9 @@ async fn dispatch_loop(
     metrics: Arc<Metrics>,
     inflight: InflightSlots,
     runs: escurel_runner_core::RunRegistry,
+    gate: Option<Arc<RuntimeGate>>,
     drained: Arc<Notify>,
+    status_notify: Arc<Notify>,
 ) {
     // A PROBE, not the client this loop will use.
     //
@@ -2614,7 +2950,15 @@ async fn dispatch_loop(
         // from it and authorises `report_progress` by it, so it is a claim the
         // runner signs, never a header the harness could set.
         // Cancellable from here to the terminal (workbench backend P2-3a).
+        struct NotifyOnDrop(Arc<Notify>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _notify_end = NotifyOnDrop(Arc::clone(&status_notify));
         let cancel = runs.register(run_id.as_str(), config.cancel_grace);
+        status_notify.notify_one();
         let run_claims = escurel_runner_core::RunClaims {
             run_id: run_id.0.clone(),
             root_event_id: trigger.lineage.root_event_id.clone(),
@@ -2826,18 +3170,33 @@ async fn dispatch_loop(
             }
             _ => resolve_harness(&config, &harness, &trigger, skill_harness.as_deref()),
         };
-        // The skill's `model:`, within ESCUREL_RUNNER_MODEL_ALLOW; else, for a
-        // chat run, the operator's ESCUREL_RUNNER_CHAT_MODEL.
-        // A workflow step (the multi-step kind) takes the harness's long model.
+        // The skill's `model:` (after `manual.model` and `agent.model`), within
+        // ESCUREL_RUNNER_MODEL_ALLOW; else, for a chat run, the operator's
+        // ESCUREL_RUNNER_CHAT_MODEL. A workflow step (the multi-step kind)
+        // takes the harness's long model.
         let skill_model = profile
             .and_then(|p| p.model.as_deref())
             .or_else(|| skill_contract.as_ref().and_then(|c| c.model.as_deref()));
-        let (step_harness, step_model) = match &retained_policy {
+        let explicit_thinking = resolve_explicit_thinking(
+            &trigger,
+            profile.and_then(|p| p.thinking),
+            skill_contract.as_ref().and_then(|c| c.thinking),
+        );
+        let (step_harness, step_model, step_thinking) = match &retained_policy {
             Ok(Some(policy)) if !matches!(agent, escurel_runner_core::AgentChoice::Refused(_)) => {
                 let selected = resolve_harness(&config, &harness, &trigger, Some(&policy.harness));
-                select_model(&config, selected, policy.model.as_deref(), &trigger)
+                let (selected, model) =
+                    select_model(&config, selected, policy.model.as_deref(), &trigger);
+                let (selected, thinking) =
+                    select_thinking(&config, selected, model.as_deref(), policy.thinking, false);
+                (selected, model, thinking)
             }
-            _ => select_model(&config, step_harness, skill_model, &trigger),
+            _ => {
+                let (selected, model) = select_model(&config, step_harness, skill_model, &trigger);
+                let (selected, thinking) =
+                    select_thinking(&config, selected, model.as_deref(), explicit_thinking, true);
+                (selected, model, thinking)
+            }
         };
         // Capture durably BEFORE any attempt. All settings and instructions came from
         // one skill expansion; automatic attempts receive that exact captured body.
@@ -2853,6 +3212,7 @@ async fn dispatch_loop(
                 skill: skill.clone(),
                 harness: step_harness.name().to_owned(),
                 model: step_model.clone(),
+                thinking: step_thinking,
                 agent: profile.map(|p| p.id.clone()),
             };
             if let Err(error) = ledger.capture_policy(run_id.as_str(), &policy) {
@@ -2867,10 +3227,12 @@ async fn dispatch_loop(
         let _run_permits = governor
             .acquire_run(profile.map(|p| (p.id.as_str(), p.max_concurrent)))
             .await;
+        status_notify.notify_one();
         // The run's lifecycle as `escurel:run` events (workbench backend
         // P1): a projection of the ledger for the humans watching the run,
         // best-effort — a refusal is logged and counted, never acted on.
         let run_ctx = escurel_runner_core::RunEventCtx {
+            runner_id: Some(config.runner_id.clone()),
             runner_ledger_id: ledger.identity().ok(),
             skill_revision: if trigger.chat.is_none() && preparation_error.is_none() {
                 captured.map(|i| i.revision.clone())
@@ -2890,6 +3252,7 @@ async fn dispatch_loop(
             trace_id: Some(trace_id.clone()),
             harness: step_harness.name().to_owned(),
             model: step_model,
+            thinking: step_thinking,
             max_attempts: config.max_attempts,
             target_page_id: trigger.instance_page_id.clone(),
             manual: trigger
@@ -3117,6 +3480,7 @@ async fn dispatch_loop(
                 &tokens,
                 &trigger,
                 &run_claims,
+                sink.run_token.as_ref(),
                 &metrics,
                 &sink.transcript,
             )
@@ -3189,11 +3553,14 @@ async fn dispatch_loop(
                 "dispatch: run was a clean no-op; recorded processed (converged, no cascade)"
             );
         }
-        // Release the in-flight quota slot now this run reached a terminal.
+        // Release the in-flight quota slot and local claim lease now this run reached a terminal.
         inflight
             .lock()
             .expect("inflight slots mutex")
             .remove(&trigger.event_id);
+        if let Some(gate) = &gate {
+            gate.release(&trigger.event_id);
+        }
         match (&report.confirmed, result) {
             (Some(effect), Ok(())) => {
                 record_run_terminal(&metrics, &trigger.tenant, "processed");
@@ -3518,6 +3885,11 @@ async fn attempt_run(
         .await;
     }
     task.inject = inject.cloned();
+    if task.has_run_token()
+        && let Ok(mut s) = sink.lock()
+    {
+        s.run_token = Some(SecretString::from(task.token_str().to_owned()));
+    }
     let transcript = escurel_runner_core::TranscriptSink::new(attempt);
     task.transcript = Some(transcript.clone());
     task.prior_model_tokens = sink
@@ -3888,6 +4260,9 @@ async fn poll_loop(
     last_poll_ms: Arc<std::sync::atomic::AtomicU64>,
     gate: Option<Arc<RuntimeGate>>,
     admit_concurrency: usize,
+    wake: Arc<Notify>,
+    shutdown: Arc<Notify>,
+    status_notify: Arc<Notify>,
 ) {
     // A boot probe only — the per-tick client is built inside the loop.
     // A hoisted one carries a 30-minute minted bearer for the life of the
@@ -3914,66 +4289,76 @@ async fn poll_loop(
     // (runner-lineage-forge fix). `None` (a static token with no readable `sub`)
     // falls back to trust-all — the pre-fix behaviour.
     let self_subject = tokens.subject();
-    let mut ticker = tokio::time::interval(interval);
     loop {
-        ticker.tick().await;
         // Stop pulling new work once shutdown drain begins so the dispatch
         // loop's queue can close and in-flight runs finish. Dropping the
         // poller's queue clone here lets the channel reach `None`.
-        if draining.load(std::sync::atomic::Ordering::Relaxed) {
+        if draining.load(std::sync::atomic::Ordering::Acquire) {
             tracing::info!(
                 target: "escurel_runner",
                 "inbox poller stopping (drain); releasing queue handle"
             );
             return;
         }
-        let Some(client) = connect_now(&gateway_url, &tokens).await else {
-            // Already logged. The next tick is the retry; the poller's whole
-            // job is to be the self-healing fallback.
-            continue;
-        };
-        last_poll_ms.store(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        if let Some(gate) = &gate {
-            gate.prune();
-        }
-        match client.list_inbox(ListInboxRequest::default()).await {
-            Ok(resp) => {
-                // Route and claim BEFORE the ledger sees it (#818): an event this runner cannot
-                // satisfy, or another holds, stays in the inbox untouched by this runner. Up to
-                // `admit_concurrency` claims are in flight at once (#828), and `buffered` hands
-                // the answers back in inbox order, so what is enqueued keeps that order.
-                let admitted = match &gate {
-                    Some(gate) => admit_all(gate, &client, &resp.events, admit_concurrency).await,
-                    None => vec![true; resp.events.len()],
-                };
-                for (event, take) in resp.events.iter().zip(admitted) {
-                    if !take {
-                        continue;
-                    }
-                    let trigger = match self_subject.as_deref() {
-                        Some(subj) => Trigger::from_event_gated(event, tenant.clone(), subj),
-                        None => Trigger::from_event(event, tenant.clone()),
-                    };
-                    // Route through the same loop-control + quota gate the
-                    // webhook uses: the durable ledger decides create-vs-drop,
-                    // the depth/cycle/budget controls admit-or-dead-letter, and
-                    // the quota gate throttles (holds) an over-quota trigger.
-                    gate_and_enqueue(
-                        &ledger, &queue, &limits, &governor, &metrics, &inflight, trigger, "poll",
-                    );
-                }
+        if let Some(client) = connect_now(&gateway_url, &tokens).await {
+            last_poll_ms.store(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if let Some(gate) = &gate {
+                gate.prune();
             }
-            Err(e) => tracing::warn!(
+            match client.list_inbox(ListInboxRequest::default()).await {
+                Ok(resp) => {
+                    // Route and claim BEFORE the ledger sees it (#818): an event this runner cannot
+                    // satisfy, or another holds, stays in the inbox untouched by this runner. Up to
+                    // `admit_concurrency` claims are in flight at once (#828), and `buffered` hands
+                    // the answers back in inbox order, so what is enqueued keeps that order.
+                    let admitted = match &gate {
+                        Some(gate) => {
+                            admit_all(gate, &client, &resp.events, admit_concurrency).await
+                        }
+                        None => vec![true; resp.events.len()],
+                    };
+                    let mut gated_any = false;
+                    for (event, take) in resp.events.iter().zip(admitted) {
+                        if !take {
+                            continue;
+                        }
+                        let trigger = match self_subject.as_deref() {
+                            Some(subj) => Trigger::from_event_gated(event, tenant.clone(), subj),
+                            None => Trigger::from_event(event, tenant.clone()),
+                        };
+                        // Route through the same loop-control + quota gate the
+                        // webhook uses: the durable ledger decides create-vs-drop,
+                        // the depth/cycle/budget controls admit-or-dead-letter, and
+                        // the quota gate throttles (holds) an over-quota trigger.
+                        gate_and_enqueue(
+                            &ledger, &queue, &limits, &governor, &metrics, &inflight, trigger,
+                            "poll",
+                        );
+                        gated_any = true;
+                    }
+                    if gated_any {
+                        status_notify.notify_one();
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    target: "escurel_runner",
+                    error = %e,
+                    "inbox poll failed; will retry next tick"
+                ),
+            }
+        }
+        if !ws_wake::wait_for_wake_or_shutdown(interval, &wake, &draining, &shutdown).await {
+            tracing::info!(
                 target: "escurel_runner",
-                error = %e,
-                "inbox poll failed; will retry next tick"
-            ),
+                "inbox poller stopping (drain); releasing queue handle"
+            );
+            return;
         }
     }
 }
@@ -4246,6 +4631,7 @@ impl LabelTail {
 /// retried decision, a changeset's paired event or a restart cascades once.
 /// Best-effort and non-panicking, like the poller: the gateway stays the
 /// record; this only notifies.
+#[allow(clippy::too_many_arguments)]
 async fn promotion_tail_loop(
     gateway_url: String,
     tenant: String,
@@ -4254,6 +4640,8 @@ async fn promotion_tail_loop(
     ledger: Arc<Ledger>,
     tail_max_age: std::time::Duration,
     draining: Arc<std::sync::atomic::AtomicBool>,
+    wake: Arc<Notify>,
+    shutdown: Arc<Notify>,
 ) {
     use escurel_runner_core::{
         REVIEW_LABEL, cascade_event_id, emit_cascade_with_id, promoted_draft,
@@ -4271,109 +4659,109 @@ async fn promotion_tail_loop(
     tail.catch_up(&client).await;
     tracing::info!(target: "escurel_runner", tenant = %tenant, "promotion tail started");
 
-    let mut ticker = tokio::time::interval(interval);
     loop {
-        ticker.tick().await;
-        if draining.load(std::sync::atomic::Ordering::Relaxed) {
+        if draining.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let Some(client) = connect_now(&gateway_url, &tokens).await else {
-            continue;
-        };
-        for event in tail.poll(&client).await {
-            let Some(promoted) = promoted_draft(&event) else {
-                continue;
-            };
-            // The run that proposed the draft, by its trigger event.
-            let run = match ledger.get_run(&tenant, &promoted.trigger_event_id) {
-                Ok(Some(rec)) => rec,
-                Ok(None) => {
-                    tracing::debug!(
+        if let Some(client) = connect_now(&gateway_url, &tokens).await {
+            for event in tail.poll(&client).await {
+                let Some(promoted) = promoted_draft(&event) else {
+                    continue;
+                };
+                // The run that proposed the draft, by its trigger event.
+                let run = match ledger.get_run(&tenant, &promoted.trigger_event_id) {
+                    Ok(Some(rec)) => rec,
+                    Ok(None) => {
+                        tracing::debug!(
+                            target: "escurel_runner",
+                            draft_id = %promoted.draft_id,
+                            trigger = %promoted.trigger_event_id,
+                            "promotion tail: no run of ours behind this draft; not cascading"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "escurel_runner", error = %e, "promotion tail: ledger lookup failed");
+                        continue;
+                    }
+                };
+                // The trigger event itself is the cascade's parent — re-read by
+                // id so its lineage rides through the same trust gate the
+                // poller applies.
+                let trigger_event = match client
+                    .list_events(ListEventsRequest {
+                        event_id: Some(promoted.trigger_event_id.clone()),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(page) => page.events.into_iter().next(),
+                    Err(e) => {
+                        tracing::warn!(target: "escurel_runner", error = %e, "promotion tail: trigger read failed");
+                        continue;
+                    }
+                };
+                let Some(trigger_event) = trigger_event else {
+                    continue;
+                };
+                let trigger = match self_subject.as_deref() {
+                    Some(subj) => Trigger::from_event_gated(&trigger_event, tenant.clone(), subj),
+                    None => Trigger::from_event(&trigger_event, tenant.clone()),
+                };
+                let effect = escurel_runner_core::ConfirmedEffect {
+                    instance_page_id: promoted.target_page_id.clone(),
+                    version: "promoted".to_owned(),
+                    held: false,
+                    result_ref: None,
+                };
+                match emit_cascade_with_id(
+                    &client,
+                    &trigger,
+                    &run.run_id,
+                    &effect,
+                    Some(cascade_event_id(&promoted.draft_id)),
+                )
+                .await
+                {
+                    Ok(CascadeOutcome::Emitted {
+                        event_id,
+                        label_skill,
+                    }) => tracing::info!(
                         target: "escurel_runner",
                         draft_id = %promoted.draft_id,
-                        trigger = %promoted.trigger_event_id,
-                        "promotion tail: no run of ours behind this draft; not cascading"
-                    );
-                    continue;
+                        parent_run_id = %run.run_id,
+                        cascaded_event_id = %event_id,
+                        label_skill = %label_skill,
+                        "promotion tail: a promoted draft cascaded under its run's lineage"
+                    ),
+                    Ok(CascadeOutcome::NotAllowed { produced_skill }) => tracing::info!(
+                        target: "escurel_runner",
+                        event_id = %trigger.event_id,
+                        produced_skill = %produced_skill,
+                        "cascade: the skill's `actions` do not include the produced skill; no follow-on"
+                    ),
+                    Ok(CascadeOutcome::DepthCapped { max_depth }) => tracing::info!(
+                        target: "escurel_runner",
+                        event_id = %trigger.event_id,
+                        max_depth,
+                        "cascade: the skill's `cascade.max_depth` is reached; no follow-on"
+                    ),
+                    Ok(CascadeOutcome::NotCrossSkill) => tracing::debug!(
+                        target: "escurel_runner",
+                        draft_id = %promoted.draft_id,
+                        "promotion tail: promoted page is not a cross-skill change; no follow-on"
+                    ),
+                    Err(e) => tracing::warn!(
+                        target: "escurel_runner",
+                        draft_id = %promoted.draft_id,
+                        error = %e,
+                        "promotion tail: cascade emit failed (will not retry)"
+                    ),
                 }
-                Err(e) => {
-                    tracing::warn!(target: "escurel_runner", error = %e, "promotion tail: ledger lookup failed");
-                    continue;
-                }
-            };
-            // The trigger event itself is the cascade's parent — re-read by
-            // id so its lineage rides through the same trust gate the
-            // poller applies.
-            let trigger_event = match client
-                .list_events(ListEventsRequest {
-                    event_id: Some(promoted.trigger_event_id.clone()),
-                    ..Default::default()
-                })
-                .await
-            {
-                Ok(page) => page.events.into_iter().next(),
-                Err(e) => {
-                    tracing::warn!(target: "escurel_runner", error = %e, "promotion tail: trigger read failed");
-                    continue;
-                }
-            };
-            let Some(trigger_event) = trigger_event else {
-                continue;
-            };
-            let trigger = match self_subject.as_deref() {
-                Some(subj) => Trigger::from_event_gated(&trigger_event, tenant.clone(), subj),
-                None => Trigger::from_event(&trigger_event, tenant.clone()),
-            };
-            let effect = escurel_runner_core::ConfirmedEffect {
-                instance_page_id: promoted.target_page_id.clone(),
-                version: "promoted".to_owned(),
-                held: false,
-                result_ref: None,
-            };
-            match emit_cascade_with_id(
-                &client,
-                &trigger,
-                &run.run_id,
-                &effect,
-                Some(cascade_event_id(&promoted.draft_id)),
-            )
-            .await
-            {
-                Ok(CascadeOutcome::Emitted {
-                    event_id,
-                    label_skill,
-                }) => tracing::info!(
-                    target: "escurel_runner",
-                    draft_id = %promoted.draft_id,
-                    parent_run_id = %run.run_id,
-                    cascaded_event_id = %event_id,
-                    label_skill = %label_skill,
-                    "promotion tail: a promoted draft cascaded under its run's lineage"
-                ),
-                Ok(CascadeOutcome::NotAllowed { produced_skill }) => tracing::info!(
-                    target: "escurel_runner",
-                    event_id = %trigger.event_id,
-                    produced_skill = %produced_skill,
-                    "cascade: the skill's `actions` do not include the produced skill; no follow-on"
-                ),
-                Ok(CascadeOutcome::DepthCapped { max_depth }) => tracing::info!(
-                    target: "escurel_runner",
-                    event_id = %trigger.event_id,
-                    max_depth,
-                    "cascade: the skill's `cascade.max_depth` is reached; no follow-on"
-                ),
-                Ok(CascadeOutcome::NotCrossSkill) => tracing::debug!(
-                    target: "escurel_runner",
-                    draft_id = %promoted.draft_id,
-                    "promotion tail: promoted page is not a cross-skill change; no follow-on"
-                ),
-                Err(e) => tracing::warn!(
-                    target: "escurel_runner",
-                    draft_id = %promoted.draft_id,
-                    error = %e,
-                    "promotion tail: cascade emit failed (will not retry)"
-                ),
             }
+        }
+        if !ws_wake::wait_for_wake_or_shutdown(interval, &wake, &draining, &shutdown).await {
+            return;
         }
     }
 }
@@ -4444,6 +4832,7 @@ async fn act_on_control(
                 return ControlOutcome::refused("cancel names a run_id");
             };
             if state.runs.cancel(&run_id, text("reason").as_deref()) {
+                state.status_notify.notify_one();
                 return ControlOutcome::done("cancelled");
             }
             ControlOutcome::not_live(state, &run_id)
@@ -4513,10 +4902,12 @@ async fn act_on_control(
         }
         "pause" => {
             state.governor.pause(tenant);
+            state.status_notify.notify_one();
             ControlOutcome::done("paused")
         }
         "resume" => {
             state.governor.resume(tenant);
+            state.status_notify.notify_one();
             ControlOutcome::done("resumed")
         }
         "requeue" => {
@@ -4585,6 +4976,7 @@ fn knows_run(state: &AppState, run_id: &str) -> bool {
 /// then: the runner that owns the run answers first, and a lone runner still
 /// says `not_live`. While another runner holds the claim lease on the run's
 /// trigger event (#818), the stranger keeps waiting: the holder answers.
+#[allow(clippy::too_many_arguments)]
 async fn control_tail_loop(
     state: AppState,
     gateway_url: String,
@@ -4592,6 +4984,8 @@ async fn control_tail_loop(
     tokens: Arc<escurel_runner_core::TokenSource>,
     interval: std::time::Duration,
     tail_max_age: std::time::Duration,
+    wake: Arc<Notify>,
+    shutdown: Arc<Notify>,
 ) {
     let Some(client) = connect_now(&gateway_url, &tokens).await else {
         tracing::error!(
@@ -4606,55 +5000,61 @@ async fn control_tail_loop(
 
     let grace = interval.saturating_mul(3).max(CONTROL_STRANGER_GRACE_FLOOR);
     let mut deferred: Vec<(Instant, escurel_types::Event)> = Vec::new();
-    let mut ticker = tokio::time::interval(interval);
     loop {
-        ticker.tick().await;
-        if state.draining.load(std::sync::atomic::Ordering::Relaxed) {
+        if state.draining.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let Some(client) = connect_now(&gateway_url, &tokens).await else {
-            continue;
-        };
-        let now = Instant::now();
-        let (due, waiting): (Vec<_>, Vec<_>) = deferred.drain(..).partition(|(at, _)| *at <= now);
-        deferred = waiting;
-        for (_, event) in due {
-            if control_answered(&client, &event.event_id).await {
-                state
-                    .control_decisions
-                    .note(&event.event_id, "already_answered");
-                continue;
+        if let Some(client) = connect_now(&gateway_url, &tokens).await {
+            let now = Instant::now();
+            let (due, waiting): (Vec<_>, Vec<_>) =
+                deferred.drain(..).partition(|(at, _)| *at <= now);
+            deferred = waiting;
+            for (_, event) in due {
+                if control_answered(&client, &event.event_id).await {
+                    state
+                        .control_decisions
+                        .note(&event.event_id, "already_answered");
+                    continue;
+                }
+                // The runner holding the run's claim answers it (#818); look
+                // again later while it does. A run nobody holds falls through
+                // to this runner's `not_live`.
+                if let (Some(run_id), Some(gate)) =
+                    (run_scoped(&event.provenance["control"]), &state.gate)
+                    && let Some(holder) =
+                        escurel_runner_core::runtime::run_claim_holder(&client, run_id).await
+                    && Some(holder.as_str()) != gate.holder()
+                {
+                    state
+                        .control_decisions
+                        .note(&event.event_id, "left_to_holder");
+                    deferred.push((now + grace, event));
+                    continue;
+                }
+                answer_control(&state, &client, &tenant, &event).await;
             }
-            // The runner holding the run's claim answers it (#818); look
-            // again later while it does. A run nobody holds falls through
-            // to this runner's `not_live`.
-            if let (Some(run_id), Some(gate)) =
-                (run_scoped(&event.provenance["control"]), &state.gate)
-                && let Some(holder) =
-                    escurel_runner_core::runtime::run_claim_holder(&client, run_id).await
-                && Some(holder.as_str()) != gate.holder()
-            {
-                state
-                    .control_decisions
-                    .note(&event.event_id, "left_to_holder");
-                deferred.push((now + grace, event));
-                continue;
+            for event in tail.poll(&client).await {
+                let control = &event.provenance["control"];
+                if !control.is_object() {
+                    continue;
+                }
+                if let Some(run_id) = run_scoped(control)
+                    && !knows_run(&state, run_id)
+                {
+                    state.control_decisions.note(&event.event_id, "deferred");
+                    deferred.push((now + grace, event));
+                    continue;
+                }
+                answer_control(&state, &client, &tenant, &event).await;
             }
-            answer_control(&state, &client, &tenant, &event).await;
         }
-        for event in tail.poll(&client).await {
-            let control = &event.provenance["control"];
-            if !control.is_object() {
-                continue;
-            }
-            if let Some(run_id) = run_scoped(control)
-                && !knows_run(&state, run_id)
-            {
-                state.control_decisions.note(&event.event_id, "deferred");
-                deferred.push((now + grace, event));
-                continue;
-            }
-            answer_control(&state, &client, &tenant, &event).await;
+        let sleep_dur = deferred
+            .iter()
+            .map(|(at, _)| at.saturating_duration_since(Instant::now()))
+            .min()
+            .map_or(interval, |next_due| next_due.min(interval));
+        if !ws_wake::wait_for_wake_or_shutdown(sleep_dur, &wake, &state.draining, &shutdown).await {
+            return;
         }
     }
 }
@@ -4761,7 +5161,7 @@ fn status_snapshot(
     who: &StatusIdentity,
     started: Instant,
 ) -> (serde_json::Value, serde_json::Value) {
-    let count = |s: RunStatus| state.ledger.count_all_by_status(s).unwrap_or(0);
+    let counts = state.ledger.count_all_statuses().unwrap_or_default();
     let mut live: Vec<serde_json::Value> = state
         .runs
         .live()
@@ -4790,13 +5190,13 @@ fn status_snapshot(
         "live_runs": live,
         "paused_tenants": state.governor.paused_tenants(),
         "runs": {
-            "pending": count(RunStatus::Pending),
-            "processed": count(RunStatus::Processed),
-            "failed": count(RunStatus::Failed),
-            "dead_letter": count(RunStatus::DeadLetter),
-            "cancelled": count(RunStatus::Cancelled),
-            "planned": count(RunStatus::Planned),
-            "total": state.ledger.count_all_runs().unwrap_or(0),
+            "pending": counts.pending,
+            "processed": counts.processed,
+            "failed": counts.failed,
+            "dead_letter": counts.dead_letter,
+            "cancelled": counts.cancelled,
+            "planned": counts.planned,
+            "total": counts.total,
         },
         "throttled": {
             "runs_per_min": state.governor.throttled(escurel_runner_core::ThrottleReason::RunsPerMin),
@@ -4827,18 +5227,18 @@ fn status_snapshot(
 /// The status reporter (workbench backend P2-4). Writes this runner's
 /// health as ONE overwritten record, `runner-status:<runner_id>`, through the
 /// gateway's `report_runner_status` tool: `started` once, `changed` as soon
-/// as the stable part of the snapshot differs (checked every 250 ms),
-/// `heartbeat` every `interval` while nothing does, `stopping` on drain. The
-/// state is the record's title and travels in its body with the interval, so
-/// the table does not grow and a reader needs only the label's newest row
-/// (`list_events { label_skill, newest_first: true, limit: 1 }`).
+/// as a state transition notifies `state.status_notify` and the stable part
+/// of the snapshot differs, `heartbeat` every `interval` while idle,
+/// `stopping` on drain. Sleeps silently between heartbeats so an idle runner
+/// executes zero DuckDB queries.
 ///
 /// A gateway that does not know the tool (an image older than it) answers
 /// JSON-RPC `-32601`; the runner then logs it once and, for the rest of its
 /// life, files the same status as `escurel:runner-status` system events
 /// through `capture_event` (the gateway keeps a tenant's newest 50). Either
 /// way a successful write is what readiness means. Best-effort: a refused
-/// write is the next tick's problem.
+/// write is retried after a bounded delay.
+#[allow(clippy::too_many_arguments)]
 async fn status_loop(
     state: AppState,
     gateway_url: String,
@@ -4846,8 +5246,9 @@ async fn status_loop(
     tokens: Arc<escurel_runner_core::TokenSource>,
     who: StatusIdentity,
     interval: std::time::Duration,
+    shutdown: Arc<Notify>,
 ) {
-    const CHECK: std::time::Duration = std::time::Duration::from_millis(250);
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
     let started = Instant::now();
     let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut last_change_at = started_at.clone();
@@ -4855,111 +5256,153 @@ async fn status_loop(
     let mut record_supported = true;
     let mut last_stable: Option<serde_json::Value> = None;
     let mut last_sent = Instant::now();
-    let mut ticker = tokio::time::interval(CHECK.min(interval));
+    let mut last_write_failed = false;
+
     loop {
-        ticker.tick().await;
-        let draining = state.draining.load(std::sync::atomic::Ordering::Relaxed);
+        // Register the wake future BEFORE reading `status_snapshot()` so a
+        // transition occurring concurrently with the snapshot or HTTP write
+        // is never missed.
+        let notified = state.status_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let draining = state.draining.load(std::sync::atomic::Ordering::Acquire);
         let (stable, body) = status_snapshot(&state, &tenant, &who, started);
         let title = if draining {
-            "stopping"
+            Some("stopping")
         } else if last_stable.is_none() {
-            "started"
+            Some("started")
         } else if last_stable.as_ref() != Some(&stable) {
-            "changed"
+            Some("changed")
         } else if last_sent.elapsed() >= interval {
-            "heartbeat"
+            Some("heartbeat")
         } else {
-            continue;
+            None
         };
-        let Some(client) = connect_now(&gateway_url, &tokens).await else {
-            state
-                .control_plane_write
-                .store(4, std::sync::atomic::Ordering::Relaxed);
-            continue;
-        };
-        if title != "heartbeat" {
-            last_change_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        }
-        let mut written = if record_supported {
-            client
-                .report_runner_status(escurel_client::ReportRunnerStatusRequest {
-                    runner_id: who.runner_id.clone(),
-                    state: title.to_owned(),
-                    status_interval_s: interval.as_secs().max(1),
-                    started_at: started_at.clone(),
-                    last_change_at: last_change_at.clone(),
-                    body: body.to_string(),
-                })
-                .await
-                .map(|_| ())
-        } else {
-            Ok(())
-        };
-        if matches!(
-            &written,
-            Err(escurel_client::Error::JsonRpc { code: -32601, .. })
-        ) {
-            tracing::warn!(
-                target: "escurel_runner",
-                "runner-status: the gateway has no `report_runner_status` (an older image); \
-                 falling back to heartbeat events for the rest of this run"
-            );
-            record_supported = false;
-        }
-        if !record_supported {
-            written = client
-                .capture_event(escurel_client::CaptureEventRequest {
-                    source: "escurel-runner".to_owned(),
-                    mime: "application/json".to_owned(),
-                    label_skill: "escurel:runner-status".to_owned(),
-                    title: title.to_owned(),
-                    body: body.to_string(),
-                    provenance: json!({ "runner_status": { "runner_id": who.runner_id, "tenant": tenant } }),
-                    kind: "system".to_owned(),
-                    ..Default::default()
-                })
-                .await
-                .map(|_| ());
-        }
-        match written {
-            Ok(_) => {
-                *state
-                    .control_plane_written_at
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+
+        if let Some(title) = title {
+            let Some(client) = connect_now(&gateway_url, &tokens).await else {
                 state
                     .control_plane_write
-                    .store(2, std::sync::atomic::Ordering::Relaxed);
-                last_stable = Some(stable);
-                last_sent = Instant::now();
+                    .store(4, std::sync::atomic::Ordering::Relaxed);
+                last_write_failed = true;
+                if draining {
+                    return;
+                }
+                let retry_wait = RETRY_DELAY
+                    .min(interval)
+                    .max(std::time::Duration::from_millis(50));
+                tokio::select! {
+                    _ = ws_wake::wait_shutdown(&state.draining, &shutdown) => {}
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(retry_wait) => {}
+                }
+                continue;
+            };
+            if title != "heartbeat" {
+                last_change_at =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             }
-            Err(e) => {
-                let refused = matches!(
-                    &e,
-                    escurel_client::Error::Refused(_)
-                        | escurel_client::Error::JsonRpc {
-                            code: -32602 | -32001,
-                            ..
-                        }
-                        | escurel_client::Error::Http {
-                            status: 401 | 403,
-                            ..
-                        }
-                );
-                state.control_plane_write.store(
-                    if refused { 3 } else { 4 },
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+            let mut written = if record_supported {
+                client
+                    .report_runner_status(escurel_client::ReportRunnerStatusRequest {
+                        runner_id: who.runner_id.clone(),
+                        state: title.to_owned(),
+                        status_interval_s: interval.as_secs().max(1),
+                        started_at: started_at.clone(),
+                        last_change_at: last_change_at.clone(),
+                        body: body.to_string(),
+                    })
+                    .await
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            if matches!(
+                &written,
+                Err(escurel_client::Error::JsonRpc { code: -32601, .. })
+            ) {
                 tracing::warn!(
                     target: "escurel_runner",
-                    error = %e,
-                    title,
-                    "runner-status: system-event write failed (readiness degraded; will retry)"
+                    "runner-status: the gateway has no `report_runner_status` (an older image); \
+                     falling back to heartbeat events for the rest of this run"
                 );
+                record_supported = false;
+            }
+            if !record_supported {
+                written = client
+                    .capture_event(escurel_client::CaptureEventRequest {
+                        source: "escurel-runner".to_owned(),
+                        mime: "application/json".to_owned(),
+                        label_skill: "escurel:runner-status".to_owned(),
+                        title: title.to_owned(),
+                        body: body.to_string(),
+                        provenance: json!({ "runner_status": { "runner_id": who.runner_id, "tenant": tenant } }),
+                        kind: "system".to_owned(),
+                        ..Default::default()
+                    })
+                    .await
+                    .map(|_| ());
+            }
+            match written {
+                Ok(_) => {
+                    *state
+                        .control_plane_written_at
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                    state
+                        .control_plane_write
+                        .store(2, std::sync::atomic::Ordering::Relaxed);
+                    last_stable = Some(stable);
+                    last_sent = Instant::now();
+                    last_write_failed = false;
+                }
+                Err(e) => {
+                    let refused = matches!(
+                        &e,
+                        escurel_client::Error::Refused(_)
+                            | escurel_client::Error::JsonRpc {
+                                code: -32602 | -32001,
+                                ..
+                            }
+                            | escurel_client::Error::Http {
+                                status: 401 | 403,
+                                ..
+                            }
+                    );
+                    state.control_plane_write.store(
+                        if refused { 3 } else { 4 },
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    last_write_failed = true;
+                    tracing::warn!(
+                        target: "escurel_runner",
+                        error = %e,
+                        title,
+                        "runner-status: system-event write failed (readiness degraded; will retry)"
+                    );
+                }
+            }
+            if draining {
+                return;
             }
         }
-        if draining {
-            return;
+
+        if state.draining.load(std::sync::atomic::Ordering::Acquire) {
+            continue;
+        }
+
+        let wait_dur = if last_write_failed {
+            RETRY_DELAY
+                .min(interval)
+                .max(std::time::Duration::from_millis(50))
+        } else {
+            interval.saturating_sub(last_sent.elapsed())
+        };
+        tokio::select! {
+            _ = ws_wake::wait_shutdown(&state.draining, &shutdown) => {}
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(wait_dur) => {}
         }
     }
 }
@@ -5005,6 +5448,7 @@ struct Registration {
     clis: Vec<escurel_runner_core::runtime::HarnessSpec>,
     labels: Vec<String>,
     max_concurrent: u64,
+    meta: escurel_runner_core::runtime::RuntimeMeta,
 }
 
 /// Renew the leases this runner holds every third of the lease, on its own
@@ -5041,6 +5485,7 @@ async fn claim_preflight(
     gateway_url: String,
     tokens: Arc<escurel_runner_core::TokenSource>,
     role: Arc<std::sync::OnceLock<&'static str>>,
+    status_notify: Arc<Notify>,
 ) {
     let Some(client) = connect_now(&gateway_url, &tokens).await else {
         return;
@@ -5048,9 +5493,11 @@ async fn claim_preflight(
     match client.whoami().await {
         Ok(me) if me.is_admin => {
             let _ = role.set("admin");
+            status_notify.notify_one();
         }
         Ok(me) if me.service.as_deref() == Some("runner") => {
             let _ = role.set("runner");
+            status_notify.notify_one();
         }
         Ok(me) => tracing::error!(
             target: "escurel_runner",
@@ -5088,10 +5535,14 @@ fn harness_spec(config: &RunnerConfig, name: String) -> escurel_runner_core::run
     let cli = harness_cli(config, &name);
     let supports_inject =
         cli.is_some() && build_harness_named(config, &name).is_some_and(|h| h.supports_inject());
+    let default_model = configured_model(config, &name);
+    let thinking_levels = escurel_types::runtime::harness_thinking_levels(&name).to_vec();
     escurel_runner_core::runtime::HarnessSpec {
         name,
         cli,
         supports_inject,
+        default_model,
+        thinking_levels,
     }
 }
 
@@ -5135,7 +5586,7 @@ async fn runtime_loop(
         }
         let harnesses = probe_harnesses(&reg.clis).await;
         gate.apply_probe(&harnesses);
-        let seen = registration(&harnesses, &reg.labels, reg.max_concurrent);
+        let seen = registration(&harnesses, &reg.labels, reg.max_concurrent, &reg.meta);
         if written.as_ref() == Some(&seen) {
             continue;
         }
@@ -5148,6 +5599,7 @@ async fn runtime_loop(
             &harnesses,
             &reg.labels,
             reg.max_concurrent,
+            &reg.meta,
         );
         match client
             .update_page(escurel_client::UpdatePageRequest {
@@ -5183,7 +5635,7 @@ async fn runtime_loop(
 /// admitting new triggers and the poller releases its queue handle (#158). On
 /// non-unix targets, only Ctrl-C.
 #[cfg(unix)]
-async fn wait_for_shutdown(draining: Arc<std::sync::atomic::AtomicBool>) {
+async fn wait_for_shutdown(draining: Arc<std::sync::atomic::AtomicBool>, shutdown: Arc<Notify>) {
     use tokio::signal::unix::{SignalKind, signal};
 
     let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
@@ -5192,13 +5644,15 @@ async fn wait_for_shutdown(draining: Arc<std::sync::atomic::AtomicBool>) {
         _ = sigterm.recv() => {}
         _ = sigint.recv() => {}
     }
-    draining.store(true, std::sync::atomic::Ordering::Relaxed);
+    draining.store(true, std::sync::atomic::Ordering::Release);
+    shutdown.notify_waiters();
 }
 
 #[cfg(not(unix))]
-async fn wait_for_shutdown(draining: Arc<std::sync::atomic::AtomicBool>) {
+async fn wait_for_shutdown(draining: Arc<std::sync::atomic::AtomicBool>, shutdown: Arc<Notify>) {
     let _ = tokio::signal::ctrl_c().await;
-    draining.store(true, std::sync::atomic::Ordering::Relaxed);
+    draining.store(true, std::sync::atomic::Ordering::Release);
+    shutdown.notify_waiters();
 }
 
 #[cfg(test)]
@@ -5453,6 +5907,8 @@ mod tests {
         let mut approval = trigger_with_label("evt-evolve-approval", "evolve_run");
         approval.manual = Some(escurel_runner_core::ManualStart {
             harness: None,
+            model: None,
+            thinking: None,
             mode: "run".into(),
             requested_by: Some("dev-user".into()),
             approved_plan_run_id: Some("plan-1".into()),
@@ -5465,6 +5921,8 @@ mod tests {
         let mut plan = trigger_with_label("evt-evolve-plan", "evolve_run");
         plan.manual = Some(escurel_runner_core::ManualStart {
             harness: None,
+            model: None,
+            thinking: None,
             mode: "plan".into(),
             requested_by: Some("dev-user".into()),
             approved_plan_run_id: None,
@@ -5640,5 +6098,527 @@ mod tests {
             "an un-queueable trigger must be reset to retriable `failed` so \
              the poller re-drives it; left `pending` it is wedged for ever"
         );
+    }
+
+    #[tokio::test]
+    async fn status_loop_executes_zero_idle_ledger_queries_and_wakes_immediately_on_change() {
+        use axum::extract::State as AxumState;
+
+        #[derive(Clone)]
+        struct MockStatusGw {
+            reports: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+            notify: Arc<Notify>,
+        }
+
+        async fn mcp_handler(
+            AxumState(gw): AxumState<MockStatusGw>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let id = body.get("id").cloned().unwrap_or(json!(1));
+            let tool = body["params"]["name"].as_str().unwrap_or("");
+            if tool == "report_runner_status" {
+                let args = &body["params"]["arguments"];
+                let state = args["state"].as_str().unwrap_or("").to_owned();
+                let parsed: serde_json::Value =
+                    serde_json::from_str(args["body"].as_str().unwrap_or("{}"))
+                        .unwrap_or(json!({}));
+                gw.reports.lock().unwrap().push((state, parsed));
+                gw.notify.notify_waiters();
+            }
+            axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": "{\"ok\":true}" }]
+                }
+            }))
+        }
+
+        let gw = MockStatusGw {
+            reports: Arc::new(std::sync::Mutex::new(Vec::new())),
+            notify: Arc::new(Notify::new()),
+        };
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .with_state(gw.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (ledger, queue, limits, governor, metrics, inflight, _consumer) = gate_deps();
+        let ledger = Arc::new(ledger);
+        let metrics = Arc::new(metrics);
+        let status_notify = Arc::new(Notify::new());
+        let shutdown = Arc::new(Notify::new());
+        let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = AppState {
+            control_plane_write: Arc::new(std::sync::atomic::AtomicU8::new(1)),
+            control_plane_written_at: Arc::new(std::sync::Mutex::new(None)),
+            control_plane_max_age: Duration::from_secs(65),
+            webhook_secret: None,
+            queue,
+            ledger: Arc::clone(&ledger),
+            limits,
+            governor: governor.clone(),
+            metrics,
+            inflight,
+            runs: escurel_runner_core::RunRegistry::new(),
+            gateway_url: format!("http://{addr}"),
+            tokens: None,
+            last_poll_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            draining: Arc::clone(&draining),
+            status_notify: Arc::clone(&status_notify),
+            tenant: Some(Arc::from("acme")),
+            lineage_trust_subject: None,
+            gate: None,
+            control_decisions: ControlDecisions::default(),
+            credential_role: Arc::default(),
+        };
+        let tokens = Arc::new(escurel_runner_core::TokenSource::Static(
+            "unit-test-token".to_owned(),
+        ));
+        let who = StatusIdentity {
+            runner_id: "runner-idle-test".to_owned(),
+            version: "1.0.0".to_owned(),
+            harness: "echo".to_owned(),
+            harness_allow: vec!["echo".to_owned()],
+        };
+
+        let loop_task = tokio::spawn(status_loop(
+            state.clone(),
+            format!("http://{addr}"),
+            "acme".to_owned(),
+            tokens,
+            who,
+            Duration::from_secs(30),
+            Arc::clone(&shutdown),
+        ));
+
+        // Wait for initial `started` report.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !gw.reports.lock().unwrap().is_empty() {
+                    break;
+                }
+                gw.notify.notified().await;
+            }
+        })
+        .await
+        .expect("initial status publish timed out");
+        assert_eq!(gw.reports.lock().unwrap()[0].0, "started");
+
+        // Let the loop settle and verify ZERO ledger status queries occur over 2s idle.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let queries_after_boot = ledger.status_query_count();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let queries_after_idle = ledger.status_query_count();
+        assert_eq!(
+            queries_after_idle - queries_after_boot,
+            0,
+            "idle status_loop must execute 0 ledger queries over 2s window"
+        );
+
+        // A real state transition must wake status_loop immediately (< 500ms) and publish `changed`.
+        let t0 = Instant::now();
+        governor.pause("acme");
+        status_notify.notify_one();
+        tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if gw
+                    .reports
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(st, body)| st == "changed" && body["paused_tenants"] == json!(["acme"]))
+                {
+                    break;
+                }
+                gw.notify.notified().await;
+            }
+        })
+        .await
+        .expect("status_loop did not publish `changed` within 500ms of state transition");
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        // Draining must wake status_loop immediately (< 500ms) via shutdown, publish `stopping`, and exit.
+        draining.store(true, std::sync::atomic::Ordering::Release);
+        shutdown.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(500), loop_task)
+            .await
+            .expect("status_loop did not exit promptly on draining")
+            .unwrap();
+        assert_eq!(gw.reports.lock().unwrap().last().unwrap().0, "stopping");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn store_transcript_falls_back_to_runner_client_when_mint_agent_errors() {
+        use axum::extract::State as AxumState;
+        use rsa::pkcs8::EncodePrivateKey;
+
+        #[derive(Clone, Default)]
+        struct MockTranscriptGw {
+            stored: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        }
+
+        async fn mcp_handler(
+            AxumState(gw): AxumState<MockTranscriptGw>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let id = body.get("id").cloned().unwrap_or(json!(1));
+            let tool = body["params"]["name"].as_str().unwrap_or("");
+            if tool == "put_run_transcript" {
+                let args = &body["params"]["arguments"];
+                let run_id = args["run_id"].as_str().unwrap_or("").to_owned();
+                let records = args["records"].as_str().unwrap_or("").to_owned();
+                let count = records.lines().filter(|l| !l.trim().is_empty()).count() as u64;
+                let bytes = records.len() as u64;
+                gw.stored.lock().unwrap().push((run_id, records));
+                let payload = json!({
+                    "records": count,
+                    "bytes": bytes,
+                    "sha256": "sha256:0000"
+                })
+                .to_string();
+                return axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": payload }]
+                    }
+                }));
+            }
+            axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": "{}" }]
+                }
+            }))
+        }
+
+        let gw = MockTranscriptGw::default();
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .with_state(gw.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let gateway_url = format!("http://{addr}");
+        let client = escurel_client::Client::connect(
+            &gateway_url,
+            SecretString::from("runner-admin-bearer".to_owned()),
+        )
+        .await
+        .expect("connect");
+
+        let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048)
+            .unwrap()
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+        let signer = escurel_runner_core::Signer::build(
+            "https://issuer".into(),
+            "escurel".into(),
+            "acme".into(),
+            None,
+            &key,
+        )
+        .unwrap();
+        let tokens = escurel_runner_core::TokenSource::Minted {
+            signer,
+            subject: "escurel-runner".into(),
+            ttl_secs: 300,
+            cached: std::sync::Mutex::new(None),
+        };
+        // A label_skill containing `:` causes `tokens.mint_agent` to return Err(UnusableAgentSubject).
+        // `store_transcript` must fall back to the runner's own `client` rather than dropping the transcript.
+        let trigger = trigger_with_label("evt-tx-fallback", "invalid:skill:label");
+        let run = escurel_runner_core::RunClaims {
+            run_id: "01HTXFallback".to_owned(),
+            root_event_id: "evt-tx-fallback".to_owned(),
+            trace_id: None,
+        };
+        let sink = escurel_runner_core::TranscriptSink::new(1);
+        sink.record(
+            escurel_runner_core::TranscriptEntry::new(
+                escurel_runner_core::TranscriptKind::Message,
+                "completed cleanly",
+            ),
+            &[],
+        );
+        let records = sink.take();
+        let metrics = Metrics::new();
+
+        let summary = store_transcript(
+            &client,
+            &gateway_url,
+            &tokens,
+            &trigger,
+            &run,
+            None,
+            &metrics,
+            &records,
+        )
+        .await;
+        assert!(
+            summary.is_some(),
+            "store_transcript must fall back to runner client when mint_agent errors"
+        );
+        assert_eq!(summary.unwrap().records, 1);
+        assert_eq!(gw.stored.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn routing_precedence_for_harness_model_allow_and_thinking() {
+        use escurel_types::runtime::ThinkingLevel;
+
+        let dir = escurel_test_support::private_tempdir().expect("tempdir");
+        let key = dir.path().join("key");
+        std::fs::write(&key, "sk-test\n").expect("key");
+        let key = key.to_str().expect("utf8").to_owned();
+
+        // 1. Harness precedence: workflow > manual > agent > skill > default,
+        // even when workflow names the runner's default harness.
+        let config = RunnerConfig::from_env_with(|k| match k {
+            "ESCUREL_RUNNER_HARNESS" => Some("echo".to_owned()),
+            "ESCUREL_RUNNER_HARNESS_ALLOW" => {
+                Some("echo,claude,codex,agy,gemini,alibaba,muse".to_owned())
+            }
+            "ESCUREL_GEMINI_API_KEY" => Some("g-test".to_owned()),
+            "ESCUREL_RUNNER_ALIBABA_API_KEY_FILE" => Some(key.clone()),
+            "ESCUREL_RUNNER_CLAUDE_MODEL" => Some("claude-sonnet-4-6".to_owned()),
+            "ESCUREL_RUNNER_THINKING" => Some("medium".to_owned()),
+            _ => None,
+        })
+        .expect("config");
+        let default = build_harness(&config);
+
+        let mut wf_trigger = trigger_with_label("evt-wf", "note");
+        wf_trigger.workflow = Some(escurel_types::WorkflowProvenance {
+            harness: "echo".to_owned(),
+            ..Default::default()
+        });
+        wf_trigger.manual = Some(escurel_runner_core::ManualStart {
+            harness: Some("claude".to_owned()),
+            model: None,
+            thinking: None,
+            mode: "run".to_owned(),
+            requested_by: Some("alice".to_owned()),
+            approved_plan_run_id: None,
+        });
+        assert_eq!(
+            resolve_harness(&config, &default, &wf_trigger, Some("codex")).name(),
+            "echo",
+            "workflow.harness beats manual and skill even when it equals default"
+        );
+
+        let mut manual_trigger = trigger_with_label("evt-man", "note");
+        manual_trigger.manual = Some(escurel_runner_core::ManualStart {
+            harness: Some("claude".to_owned()),
+            model: None,
+            thinking: None,
+            mode: "run".to_owned(),
+            requested_by: Some("alice".to_owned()),
+            approved_plan_run_id: None,
+        });
+        assert_eq!(
+            resolve_harness(&config, &default, &manual_trigger, Some("codex")).name(),
+            "claude",
+            "manual.harness beats agent/skill harness"
+        );
+        let plain = trigger_with_label("evt-plain", "note");
+        assert_eq!(
+            resolve_harness(&config, &default, &plain, Some("codex")).name(),
+            "codex",
+            "agent/skill harness beats runner default"
+        );
+        assert_eq!(
+            resolve_harness(&config, &default, &plain, None).name(),
+            "echo",
+            "runner default wins when nothing overrides"
+        );
+
+        // 2. Model precedence & uniform ESCUREL_RUNNER_MODEL_ALLOW enforcement:
+        // default model_allow is empty (fail-closed) for manual, agent, and skill models,
+        // while the runner's own configured model is allowed.
+        let claude = build_harness_named(&config, "claude").expect("claude");
+        let (h, m) = select_model(&config, Arc::clone(&claude), None, &plain);
+        assert_eq!(
+            (h.name(), m.as_deref()),
+            ("claude", Some("claude-sonnet-4-6"))
+        );
+        let (h, m) = select_model(
+            &config,
+            Arc::clone(&claude),
+            Some("claude-sonnet-4-6"),
+            &plain,
+        );
+        assert_eq!(
+            (h.name(), m.as_deref()),
+            ("claude", Some("claude-sonnet-4-6")),
+            "matching the runner's own configured model needs no allow-list entry"
+        );
+        // Empty model_allow refuses both skill/agent model and manual.model.
+        let (h, _) = select_model(
+            &config,
+            Arc::clone(&claude),
+            Some("claude-opus-4-6"),
+            &plain,
+        );
+        assert_eq!(h.name(), "refusing");
+        let mut manual_model_trigger = trigger_with_label("evt-man-model", "note");
+        manual_model_trigger.manual = Some(escurel_runner_core::ManualStart {
+            harness: Some("claude".to_owned()),
+            model: Some("claude-opus-4-6".to_owned()),
+            thinking: None,
+            mode: "run".to_owned(),
+            requested_by: Some("alice".to_owned()),
+            approved_plan_run_id: None,
+        });
+        let (h, _) = select_model(
+            &config,
+            Arc::clone(&claude),
+            Some("claude-sonnet-4-6"),
+            &manual_model_trigger,
+        );
+        assert_eq!(
+            h.name(),
+            "refusing",
+            "manual.model beats configured/skill model and fails closed when disallowed"
+        );
+
+        // Wildcard ESCUREL_RUNNER_MODEL_ALLOW=* permits manual, agent, and skill models,
+        // with manual.model taking precedence over agent/skill model.
+        let mut wildcard_cfg = config.clone();
+        wildcard_cfg.model_allow = vec!["*".to_owned()];
+        let (h, m) = select_model(
+            &wildcard_cfg,
+            Arc::clone(&claude),
+            Some("claude-haiku-4-5"),
+            &manual_model_trigger,
+        );
+        assert_eq!(
+            (h.name(), m.as_deref()),
+            ("claude", Some("claude-opus-4-6")),
+            "manual.model beats skill/agent model under wildcard allow"
+        );
+        // Even with wildcard allow, a harness without a model slot (echo) fails closed.
+        let (h, m) = select_model(
+            &wildcard_cfg,
+            Arc::clone(&default),
+            None,
+            &manual_model_trigger,
+        );
+        assert_eq!((h.name(), m), ("refusing", None));
+
+        // 3. Thinking precedence: manual > agent > skill > ESCUREL_RUNNER_THINKING > CLI default.
+        let mut t_manual = trigger_with_label("evt-t", "note");
+        t_manual.manual = Some(escurel_runner_core::ManualStart {
+            harness: None,
+            model: None,
+            thinking: Some(ThinkingLevel::Max),
+            mode: "run".to_owned(),
+            requested_by: Some("alice".to_owned()),
+            approved_plan_run_id: None,
+        });
+        assert_eq!(
+            resolve_explicit_thinking(
+                &t_manual,
+                Some(ThinkingLevel::High),
+                Some(ThinkingLevel::Low)
+            ),
+            Some(ThinkingLevel::Max)
+        );
+        assert_eq!(
+            resolve_explicit_thinking(&plain, Some(ThinkingLevel::High), Some(ThinkingLevel::Low)),
+            Some(ThinkingLevel::High)
+        );
+        assert_eq!(
+            resolve_explicit_thinking(&plain, None, Some(ThinkingLevel::Low)),
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(resolve_explicit_thinking(&plain, None, None), None);
+
+        // Thinking-capable harness applies runner default when explicit is None and apply_runner_default=true,
+        // and preserves None when apply_runner_default=false (retained policy retry).
+        let (h, t) = select_thinking(
+            &wildcard_cfg,
+            Arc::clone(&claude),
+            Some("claude-opus-4-6"),
+            None,
+            true,
+        );
+        assert_eq!((h.name(), t), ("claude", Some(ThinkingLevel::Medium)));
+        let (h, t) = select_thinking(
+            &wildcard_cfg,
+            Arc::clone(&claude),
+            Some("claude-opus-4-6"),
+            None,
+            false,
+        );
+        assert_eq!((h.name(), t), ("claude", None));
+
+        // Non-thinking harnesses (echo, muse, delegate) ignore ESCUREL_RUNNER_THINKING default
+        // and fail closed via RefusingHarness::thinking_unsupported on explicit override.
+        for name in ["echo", "muse", escurel_runner_core::DELEGATE_HARNESS] {
+            let h = build_harness_named(&wildcard_cfg, name).expect(name);
+            let (out_h, out_t) = select_thinking(&wildcard_cfg, Arc::clone(&h), None, None, true);
+            assert_eq!(
+                (out_h.name(), out_t),
+                (name, None),
+                "{name} ignores runner default thinking"
+            );
+            let (refused, out_t) =
+                select_thinking(&wildcard_cfg, h, None, Some(ThinkingLevel::High), true);
+            assert_eq!(
+                (refused.name(), out_t),
+                ("refusing", None),
+                "{name} refuses explicit thinking override"
+            );
+        }
+
+        // Gemini with an older model ignores runner default thinking, but passes an explicit
+        // override through so GeminiHarness fails closed with HarnessError::Unsupported.
+        let gemini = build_harness_named(&wildcard_cfg, "gemini").expect("gemini");
+        let (h, t) = select_thinking(
+            &wildcard_cfg,
+            Arc::clone(&gemini),
+            Some("gemini-2.0-flash"),
+            None,
+            true,
+        );
+        assert_eq!((h.name(), t), ("gemini", None));
+        let (h, t) = select_thinking(
+            &wildcard_cfg,
+            gemini,
+            Some("gemini-2.0-flash"),
+            Some(ThinkingLevel::High),
+            true,
+        );
+        assert_eq!((h.name(), t), ("gemini", Some(ThinkingLevel::High)));
+
+        // 4. harness_spec advertises default_model and thinking_levels accurately.
+        let spec_claude = harness_spec(&config, "claude".to_owned());
+        assert_eq!(
+            spec_claude.default_model.as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(spec_claude.thinking_levels, ThinkingLevel::ALL);
+        let spec_alibaba = harness_spec(&config, "alibaba".to_owned());
+        assert_eq!(spec_alibaba.default_model.as_deref(), Some("qwen3.8-flash"));
+        assert_eq!(
+            spec_alibaba.thinking_levels,
+            vec![
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High
+            ]
+        );
+        let spec_echo = harness_spec(&config, "echo".to_owned());
+        assert_eq!(spec_echo.default_model, None);
+        assert!(spec_echo.thinking_levels.is_empty());
     }
 }

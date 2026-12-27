@@ -1,0 +1,28 @@
+{
+  "name": "escurel",
+  "owner": {
+    "name": "DataZoo GmbH",
+    "url": "https://github.com/DataZooDE"
+  },
+  "metadata": {
+    "description": "Official Escurel plugin marketplace for Codex (CLI & Desktop): self-bootstrapping knowledge base, skills, and MCP server."
+  },
+  "plugins": [
+    {
+      "name": "escurel",
+      "source": "./plugins/escurel",
+      "description": "Use, organize, ingest into, sync, and operate an Escurel knowledge base from Codex: token-efficient search/resolve/expand, typed Markdown skills & wikilinks, PDF/Office ingestion, OneDrive/Google Drive/iCloud/Dropbox/Obsidian sync, backups, and diagnostics.",
+      "keywords": [
+        "escurel",
+        "knowledge-base",
+        "mcp",
+        "memory",
+        "markdown",
+        "duckdb",
+        "duckir",
+        "second-brain",
+        "codex"
+      ]
+    }
+  ]
+}

@@ -1,8 +1,8 @@
 //! Verifies every page under `examples/crm-demo/` parses with
 //! `escurel_md::parse()` and carries the `type:` matching its
-//! subdirectory. The example tenant is the seed corpus for
-//! `apps/escurel-explore/`'s fixture mode; if it stops parsing, the
-//! UI's offline demo breaks before any user notices.
+//! subdirectory. The example tenant is a seed corpus for local demos
+//! and integration tests; if it stops parsing, they break before any
+//! user notices.
 //!
 //! This is a regression gate, not a coverage check — the parser's
 //! per-shape unit tests live alongside it in `src/lib.rs`.
