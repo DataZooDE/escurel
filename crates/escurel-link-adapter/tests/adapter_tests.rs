@@ -2258,3 +2258,47 @@ async fn in_process_recovery_when_blob_and_meta_exist_but_index_not_updated() {
     assert!(committed.already_committed);
     assert_eq!(committed.receipt, original_receipt);
 }
+
+#[test]
+fn normalize_escurel_pairing_uri_translates_scheme_and_fails_closed() {
+    let root_tp = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let secret = "AAAAAAAAAAAAAAAAAAAAAA";
+    let query = format!(
+        "origin=https%3A%2F%2Fgateway.escurel.io&code=abc123&secret={secret}&root={root_tp}"
+    );
+    let escurel_uri = format!("escurel-pair://v2?{query}");
+    let epl_uri = format!("epl-pair://v2?{query}");
+
+    let normalized = escurel_link_adapter::normalize_escurel_pairing_uri(&escurel_uri)
+        .expect("escurel-pair://v2 must normalize cleanly");
+    assert_eq!(normalized, epl_uri);
+    let parsed =
+        datazoo_link_core::parse_pairing_string(&normalized, false).expect("core must parse");
+    assert_eq!(parsed.gateway_origin, "https://gateway.escurel.io");
+    assert_eq!(parsed.code, "abc123");
+    assert_eq!(parsed.trust_root_thumbprint, root_tp);
+
+    assert_eq!(
+        escurel_link_adapter::normalize_escurel_pairing_uri(&epl_uri).expect("epl-pair allowed"),
+        epl_uri
+    );
+
+    for bad in [
+        "",
+        "escurel-pair://v2?",
+        "epl-pair://v2?",
+        "escurel-pair://v1?code=a",
+        "escurel-pair://v2v2?code=a",
+        "https://gateway.escurel.io/pair?code=a",
+        "javascript:alert(1)",
+        "escurel-pair://v2?code=a#frag",
+        "escurel-pair://v2?code=a b",
+        "escurel-pair://v2?code=a\nb",
+        "ESCUREL-PAIR://v2?code=a",
+    ] {
+        assert!(
+            escurel_link_adapter::normalize_escurel_pairing_uri(bad).is_err(),
+            "expected rejection for {bad:?}"
+        );
+    }
+}
