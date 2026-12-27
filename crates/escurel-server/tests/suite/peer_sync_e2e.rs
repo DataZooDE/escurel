@@ -1066,6 +1066,7 @@ device_code_url = "http://{addr}/oauth/devicecode"
         // Verify `/w/acme-team/readyz` and `/readyz` surface `peer_sync`.
         let ws_ready_b: Value = http
             .get(format!("{base_b}/w/acme-team/readyz"))
+            .bearer_auth("bearer-b")
             .send()
             .await
             .unwrap()
@@ -1080,6 +1081,7 @@ device_code_url = "http://{addr}/oauth/devicecode"
 
         let root_ready_b: Value = http
             .get(format!("{base_b}/readyz"))
+            .bearer_auth("bearer-b")
             .send()
             .await
             .unwrap()
@@ -1117,6 +1119,7 @@ device_code_url = "http://{addr}/oauth/devicecode"
         // Device B's `/w/acme-team/readyz` must surface the conflict, canonical stays DeviceA, conflict copy preserves DeviceB!
         let ws_ready_conflict: Value = http
             .get(format!("{base_b}/w/acme-team/readyz"))
+            .bearer_auth("bearer-b")
             .send()
             .await
             .unwrap()
@@ -1629,6 +1632,7 @@ device_code_url = "http://{addr}/oauth/devicecode"
 
         let ready_b: Value = http
             .get(format!("{base_b}/w/acme-team/readyz"))
+            .bearer_auth("bearer-b")
             .send()
             .await
             .unwrap()

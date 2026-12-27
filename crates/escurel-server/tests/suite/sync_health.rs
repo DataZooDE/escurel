@@ -339,6 +339,7 @@ pack = "personal-kb"
     // 2. Local-only workspace reports local_only and trigger returns triggered=false.
     let local_readyz: Value = http
         .get(format!("{base}/w/localonly/readyz"))
+        .bearer_auth(token)
         .send()
         .await
         .unwrap()
@@ -429,6 +430,7 @@ pack = "personal-kb"
     );
     let readyz_missing = http
         .get(format!("{base}/w/synced/readyz"))
+        .bearer_auth(token)
         .send()
         .await
         .unwrap();
@@ -462,6 +464,7 @@ pack = "personal-kb"
     // 7. Aggregate /readyz includes sync_health on every workspace.
     let agg: Value = http
         .get(format!("{base}/readyz"))
+        .bearer_auth(token)
         .send()
         .await
         .unwrap()

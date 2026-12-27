@@ -10455,9 +10455,13 @@
 
   function closeMobilePairSheet() {
     state.mobilePairPreviewSeq = (state.mobilePairPreviewSeq || 0) + 1;
+    state.mobilePairPreviewInFlight = false;
     state.mobilePairSheetOpen = false;
     state.mobilePairSheetError = "";
     state.pendingPairUri = null;
+    if (hasIpc()) {
+      void tauriInvoke("cancel_pending_pair_cmd").catch(() => {});
+    }
     renderMobilePairSheet(state.snapshot);
   }
 

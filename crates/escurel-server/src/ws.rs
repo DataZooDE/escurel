@@ -388,6 +388,9 @@ async fn handle_socket(
                 let (sub_id, args) = search_sub.as_ref().expect("arm gated");
                 match crate::mcp::ws_search(&state, &indexer, caller.acl(), args.clone()).await {
                     Ok(result) => {
+                        if close_if_auth_revoked(socket, &state, &caller).await {
+                            break;
+                        }
                         let mut frame = json!({
                             "type": "search_event",
                             "subscription_id": sub_id,
@@ -419,6 +422,9 @@ async fn handle_socket(
                         if event_filter.matches(&event)
                             && event_push_allowed(&state, &caller, &event).await
                         {
+                            if close_if_auth_revoked(socket, &state, &caller).await {
+                                break;
+                            }
                             let frame = json!({
                                 "type": "event_assigned",
                                 "subscription_id": event_sub_id,
@@ -455,6 +461,9 @@ async fn handle_socket(
                         if event_filter.matches(&event)
                             && event_push_allowed(&state, &caller, &event).await
                         {
+                            if close_if_auth_revoked(socket, &state, &caller).await {
+                                break;
+                            }
                             let frame = json!({
                                 "type": "event",
                                 "subscription_id": event_sub_id,
@@ -470,6 +479,9 @@ async fn handle_socket(
                     // dropping events — a consumer polling as fallback
                     // needs to know its push stream has gaps.
                     Err(RecvError::Lagged(skipped)) => {
+                        if close_if_auth_revoked(socket, &state, &caller).await {
+                            break;
+                        }
                         let notice = json!({
                             "type": "event_lagged",
                             "subscription_id": event_sub_id,
@@ -504,6 +516,9 @@ async fn handle_socket(
                         if event_filter.chat_group_id.as_deref() == Some(msg.chat_group_id.as_str())
                             && chat_subscribe_allowed(&state, &caller, &msg.chat_group_id).await
                         {
+                            if close_if_auth_revoked(socket, &state, &caller).await {
+                                break;
+                            }
                             let frame = json!({
                                 "type": "chat_message",
                                 "subscription_id": event_sub_id,
@@ -517,6 +532,9 @@ async fn handle_socket(
                         continue;
                     }
                     Err(RecvError::Lagged(skipped)) => {
+                        if close_if_auth_revoked(socket, &state, &caller).await {
+                            break;
+                        }
                         let notice = json!({
                             "type": "event_lagged",
                             "subscription_id": event_sub_id,
@@ -1210,6 +1228,9 @@ async fn session_loop(
             _ = auth_tick.tick() => continue,
             incoming = next_json(&mut stream) => incoming,
             peer = peers.recv(me), if peers_open => {
+                if close_if_auth_revoked(socket, state, caller).await {
+                    break;
+                }
                 match peer {
                     PeerRecv::Frame(f) => {
                         if send_json(socket, (*f).clone()).await.is_err() {
@@ -1422,7 +1443,7 @@ async fn may_write_session(state: &AppState, caller: &WsCaller, page_id: &str) -
     let mode = if caller.companion_device_id.is_some() {
         crate::server::WriteAclMode::Enforce
     } else {
-        state.write_acl_for(&acl_caller)
+        state.write_acl_for(&acl_caller).for_page(page_id, "")
     };
     if mode == crate::server::WriteAclMode::Off {
         return true;
@@ -1636,6 +1657,26 @@ where
 {
     use futures_util::SinkExt as _;
     socket.send(Message::Text(value.to_string().into())).await
+}
+
+async fn close_if_auth_revoked<S>(socket: &mut S, state: &AppState, caller: &WsCaller) -> bool
+where
+    S: futures_util::Sink<Message, Error = axum::Error> + Unpin,
+{
+    if caller.stream_auth_ok(state) {
+        return false;
+    }
+    let _ = send_json(
+        socket,
+        json!({
+            "type": "error",
+            "code": "unauthorized",
+            "message": "stream authorization revoked or expired",
+        }),
+    )
+    .await;
+    close(socket).await;
+    true
 }
 
 async fn close<S>(socket: &mut S)
