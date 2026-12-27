@@ -5366,7 +5366,15 @@
               setToast("warning", `Offline — showing saved inbox${when}`);
             } else if (offlineStaleActive) {
               offlineStaleActive = false;
-              setToast("info", "");
+              const before = state.notifications.length;
+              state.notifications = state.notifications.filter((n) => {
+                if (n.category === "general" && String(n.detail || "").startsWith("Offline — showing saved inbox")) {
+                  if (n.autoHideTimer) clearTimeout(n.autoHideTimer);
+                  return false;
+                }
+                return true;
+              });
+              if (state.notifications.length !== before) renderToasts();
             }
           };
           const activeTargetId = state.snapshot?.active_target || "local";

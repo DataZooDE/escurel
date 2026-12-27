@@ -135,6 +135,8 @@ pub struct McpCallError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
 }
 
 impl From<String> for McpCallError {
@@ -142,6 +144,7 @@ impl From<String> for McpCallError {
         Self {
             message,
             code: None,
+            status: None,
         }
     }
 }
@@ -151,6 +154,7 @@ impl From<crate::http_client::HttpMcpError> for McpCallError {
         Self {
             message: err.message,
             code: err.code,
+            status: err.status,
         }
     }
 }
@@ -4328,6 +4332,9 @@ pub fn upsert_remote_gateway(
             existing.hpke_thumbprint = None;
             existing.expires_at_unix = None;
             existing.refresh_supported = false;
+            if let Ok(cache) = crate::read_cache::EncryptedReadCache::open(data_dir.to_path_buf()) {
+                let _ = cache.invalidate_on_revocation(&format!("remote:{}", existing.name));
+            }
         }
     } else {
         records.push(crate::profiles::ProfileRecord {
@@ -4364,6 +4371,9 @@ pub fn remove_remote_gateway(
     let mut records = store.load()?;
     records.retain(|p| p.name != trimmed);
     store.save(&records)?;
+    if let Ok(cache) = crate::read_cache::EncryptedReadCache::open(data_dir.to_path_buf()) {
+        let _ = cache.invalidate_on_revocation(&format!("remote:{trimmed}"));
+    }
     load_remote_gateways(data_dir)
 }
 
@@ -4503,7 +4513,11 @@ fn parse_mcp_http_response(
         } else {
             format!("MCP HTTP {status_code}: {snippet}")
         };
-        return Err(redact(&msg).into());
+        return Err(McpCallError {
+            message: redact(&msg),
+            code: None,
+            status: Some(status_code),
+        });
     }
 
     let envelope = if content_type
@@ -4533,6 +4547,7 @@ fn parse_mcp_http_response(
                 .pointer("/data/code")
                 .and_then(Value::as_str)
                 .map(redact),
+            status: None,
         });
     }
 
@@ -4798,7 +4813,22 @@ pub fn save_paired_gateway_profile_with_exchange(
         refresh_supported: exchange.refresh_supported,
     };
     let store = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
+    // Wipe any prior cached inbox/cursor if replacing an existing destination or pairing ID.
+    let prior_match = store
+        .load()
+        .ok()
+        .and_then(|recs| recs.into_iter().find(|r| r.name == profile_name));
+    let replaced = prior_match.is_some_and(|prev| {
+        prev.url != record.url
+            || prev.workspace != record.workspace
+            || prev.token_id != record.token_id
+    });
     store.upsert(record)?;
+    if replaced
+        && let Ok(cache) = crate::read_cache::EncryptedReadCache::open(data_dir.to_path_buf())
+    {
+        let _ = cache.invalidate_on_revocation(&format!("remote:{profile_name}"));
+    }
     let saved = load_remote_gateways(data_dir)?;
     let meta = saved
         .iter()
@@ -5620,18 +5650,43 @@ pub fn call_mcp_for_target(
             call_local_mcp(data_dir, local_token_override, workspace, method, params)
         }
         GatewayTarget::Remote(profile) => {
+            let target_key = format!("remote:{}", profile.name);
+            let wipe_cache = || {
+                if let Ok(cache) =
+                    crate::read_cache::EncryptedReadCache::open(data_dir.to_path_buf())
+                {
+                    let _ = cache.invalidate_on_revocation(&target_key);
+                }
+            };
             let _ = ensure_fresh_remote_token(data_dir, &profile.name, workspace, false);
             match call_remote_mcp(profile, workspace, method, params.clone()) {
                 Ok(v) => Ok(v),
-                Err(err) if err.message.contains("401") => {
-                    if ensure_fresh_remote_token(data_dir, &profile.name, workspace, true)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    {
-                        call_remote_mcp(profile, workspace, method, params)
-                    } else {
-                        Err(err)
+                Err(err) if err.status == Some(403) => {
+                    wipe_cache();
+                    Err(err)
+                }
+                Err(err) if err.status == Some(401) || err.message.contains("401") => {
+                    match ensure_fresh_remote_token_typed(
+                        data_dir,
+                        &profile.name,
+                        workspace,
+                        None,
+                        true,
+                    ) {
+                        Ok(Some(_)) => {
+                            let retry = call_remote_mcp(profile, workspace, method, params);
+                            if let Err(ref e) = retry
+                                && matches!(e.status, Some(401 | 403))
+                            {
+                                wipe_cache();
+                            }
+                            retry
+                        }
+                        Err(RefreshError::Transport(_)) => Err(err),
+                        _ => {
+                            wipe_cache();
+                            Err(err)
+                        }
                     }
                 }
                 Err(err) => Err(err),
@@ -11063,5 +11118,94 @@ sleep 30\n",
         assert_eq!(rec.token_id.as_deref(), Some("dev-new"));
         assert_eq!(rec.expires_at_unix, Some(4_102_444_999));
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn mcp_403_and_profile_removal_wipe_cache() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().to_path_buf();
+        let tok_file = data_dir.join("mac.tok");
+        std::fs::write(&tok_file, "tok-403").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = "{\"error\":\"tenant_suspended\",\"message\":\"suspended\"}";
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+
+        let cache = crate::read_cache::EncryptedReadCache::open(data_dir.clone()).unwrap();
+        cache
+            .put(
+                "personal",
+                "remote:mac#deadbeef0000",
+                "delta:inbox",
+                serde_json::json!([{ "event_id": "evt-priv" }]),
+                1,
+                1,
+                None,
+            )
+            .unwrap();
+        let prof = RemoteGatewayProfile {
+            name: "mac".to_owned(),
+            url: format!("http://{addr}"),
+            workspace: Some("personal".to_owned()),
+            token_file: Some(tok_file.to_string_lossy().into_owned()),
+        };
+        let err = call_mcp_for_target(
+            &data_dir,
+            None,
+            &GatewayTarget::Remote(prof),
+            Some("personal"),
+            "tools/list",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, Some(403));
+        assert!(
+            cache
+                .get_latest_offline("personal", "remote:mac#deadbeef0000", "delta:inbox")
+                .is_none(),
+            "structured 403 from remote MCP must wipe cache immediately"
+        );
+        srv.join().unwrap();
+
+        // Profile removal also wipes gateway cache.
+        cache
+            .put(
+                "personal",
+                "remote:other#111122223333",
+                "delta:inbox",
+                serde_json::json!([{ "event_id": "evt-other" }]),
+                1,
+                1,
+                None,
+            )
+            .unwrap();
+        upsert_remote_gateway(
+            &data_dir,
+            RemoteGatewayProfile {
+                name: "other".to_owned(),
+                url: "https://other.ts.net".to_owned(),
+                workspace: Some("personal".to_owned()),
+                token_file: None,
+            },
+        )
+        .unwrap();
+        remove_remote_gateway(&data_dir, "other").unwrap();
+        assert!(
+            cache
+                .get_latest_offline("personal", "remote:other#111122223333", "delta:inbox")
+                .is_none(),
+            "removing profile must wipe its cached entries"
+        );
     }
 }

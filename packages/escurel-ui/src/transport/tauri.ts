@@ -94,6 +94,7 @@ export class TauriTransport implements EscurelTransport {
   private readonly targetId?: string;
   private readonly onOfflineStale?: (stale: boolean, cachedAtMs?: number) => void;
   private readonly invoke: TauriInvokeFn;
+  private warmInFlight: Promise<void> | null = null;
 
   constructor(options: TauriTransportOptions) {
     this.workspace = options.workspace;
@@ -252,6 +253,27 @@ export class TauriTransport implements EscurelTransport {
     return this.callTool<EventsPage>('list_events', { ...req });
   }
 
+  private warmOfflineCache(): Promise<void> {
+    if (this.warmInFlight) return this.warmInFlight;
+    const run = (async () => {
+      for (let i = 0; i < 5; i += 1) {
+        const res = (await this.invoke('sync_delta_cached_cmd', {
+          targetId: this.targetId,
+          workspace: this.workspace,
+          sinceCursor: null,
+          limit: 200,
+        })) as { has_more?: boolean; offline_stale?: boolean };
+        if (!res?.has_more || res?.offline_stale) break;
+      }
+    })()
+      .catch(() => {})
+      .finally(() => {
+        this.warmInFlight = null;
+      });
+    this.warmInFlight = run;
+    return run;
+  }
+
   async listInbox(req: ListInboxRequest = {}): Promise<EventsPage> {
     if (this.targetId && this.targetId !== 'local') {
       try {
@@ -259,20 +281,19 @@ export class TauriTransport implements EscurelTransport {
         // diagnostics, filters, and Team/Org gateways without `/sync/delta`.
         const online = await this.callTool<EventsPage>('list_inbox', { ...req });
         this.onOfflineStale?.(false);
-        // Opportunistically catch up the encrypted offline cache (Rust owns persisted cursor).
+        // Deduplicated bounded catch-up of the encrypted offline cache (max 200/page).
         if (!req.cursor) {
-          void this.invoke('sync_delta_cached_cmd', {
-            targetId: this.targetId,
-            workspace: this.workspace,
-            sinceCursor: null,
-            limit: req.limit ?? 50,
-          }).catch(() => {});
+          void this.warmOfflineCache();
         }
         return online;
       } catch (onlineErr) {
+        const errStatus = (onlineErr as { status?: number })?.status;
         const errMsg =
           onlineErr instanceof Error ? onlineErr.message : String(onlineErr ?? '');
-        const isAuthFailure = /\b(401|403|unauthorized|forbidden|revoked)\b/i.test(errMsg);
+        const isAuthFailure =
+          errStatus === 401 ||
+          errStatus === 403 ||
+          /\b(401|403|unauthorized|forbidden|revoked|tenant_suspended)\b/i.test(errMsg);
         if (req.cursor || isAuthFailure) {
           throw onlineErr;
         }
@@ -282,7 +303,7 @@ export class TauriTransport implements EscurelTransport {
             targetId: this.targetId,
             workspace: this.workspace,
             sinceCursor: null,
-            limit: req.limit ?? 50,
+            limit: 200,
           })) as {
             events?: EventsPage['events'];
             next_cursor?: string;

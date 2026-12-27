@@ -6,9 +6,9 @@
 //! transplanted across workspaces or stale ACL epochs. Secret titles/bodies are
 //! never written to disk in plaintext.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -154,7 +154,120 @@ fn load_or_create_key(path: &Path, rng: &SystemRandom) -> Result<LessSafeKey, St
     Ok(LessSafeKey::new(unbound))
 }
 
+fn cache_gen_map() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    static GENS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    GENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_gen_key(cache_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(cache_dir).unwrap_or_else(|_| cache_dir.to_path_buf())
+}
+
+fn target_matches_scope(rec_target: &str, target_id: &str) -> bool {
+    rec_target == target_id
+        || rec_target
+            .strip_prefix(target_id)
+            .is_some_and(|rest| rest.starts_with('#'))
+}
+
 impl EncryptedReadCache {
+    /// Current monotonic invalidation generation for this cache directory.
+    /// Bumped on every revocation / clear / reset so in-flight writes cannot resurrect wiped data.
+    #[must_use]
+    pub fn invalidation_gen(&self) -> u64 {
+        let key = cache_gen_key(&self.data_dir.join("cache"));
+        let guard = cache_gen_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&key).copied().unwrap_or(0)
+    }
+
+    fn bump_invalidation_gen(&self) {
+        let key = cache_gen_key(&self.data_dir.join("cache"));
+        let mut guard = cache_gen_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    /// Remove every entry in this cache and bump the invalidation generation.
+    pub fn clear_all(&self) -> Result<usize, String> {
+        let _guard = self.lock();
+        self.bump_invalidation_gen();
+        let mut file = self.load_unlocked();
+        let removed = file.entries.len();
+        if removed > 0 {
+            file.entries.clear();
+            self.save_unlocked(&file)?;
+        }
+        Ok(removed)
+    }
+
+    /// Encrypt and insert a cached value only if `invalidation_gen()` still equals `expected_gen`.
+    /// Returns `Ok(true)` if written, `Ok(false)` if fenced out by a concurrent revocation/clear.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_if_gen(
+        &self,
+        expected_gen: u64,
+        workspace: &str,
+        target_id: &str,
+        key: &str,
+        value: Value,
+        revision: u64,
+        acl_epoch: u64,
+        cursor: Option<String>,
+    ) -> Result<bool, String> {
+        let cached_at_ms = now_ms();
+        let plain = PlainCacheEntry {
+            value,
+            revision,
+            cached_at_ms,
+            cursor,
+        };
+        let mut buf = serde_json::to_vec(&plain)
+            .map_err(|e| format!("failed to serialize cache entry: {e}"))?;
+        let mut nonce_bytes = [0u8; 12];
+        self.rng
+            .fill(&mut nonce_bytes)
+            .map_err(|_| "failed to generate cache nonce".to_owned())?;
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let aad = entry_aad(workspace, target_id, key, acl_epoch);
+        self.key
+            .seal_in_place_append_tag(nonce, Aad::from(&aad), &mut buf)
+            .map_err(|_| "failed to encrypt cache entry".to_owned())?;
+
+        let _guard = self.lock();
+        if self.invalidation_gen() != expected_gen {
+            return Ok(false);
+        }
+        let mut file = self.load_unlocked();
+        file.entries.insert(
+            entry_id(workspace, target_id, key),
+            EncryptedRecord {
+                workspace: workspace.to_owned(),
+                target_id: target_id.to_owned(),
+                acl_epoch,
+                cached_at_ms,
+                nonce_b64: URL_SAFE_NO_PAD.encode(nonce_bytes),
+                ciphertext_b64: URL_SAFE_NO_PAD.encode(&buf),
+            },
+        );
+        while file.entries.len() > MAX_CACHE_ENTRIES {
+            let oldest = file
+                .entries
+                .iter()
+                .min_by_key(|(_, rec)| rec.cached_at_ms)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                file.entries.remove(&k);
+            } else {
+                break;
+            }
+        }
+        self.save_unlocked(&file)?;
+        Ok(true)
+    }
     pub fn open(data_dir: PathBuf) -> Result<Self, String> {
         let rng = SystemRandom::new();
         let cache_dir = data_dir.join("cache");
@@ -359,12 +472,15 @@ impl EncryptedReadCache {
         Ok(removed)
     }
 
-    /// Invalidate all cached entries belonging to a revoked target device/profile.
+    /// Invalidate all cached entries belonging to a revoked target device/profile
+    /// (including pairing-fingerprint-scoped entries `<target_id>#<fp>`).
     pub fn invalidate_on_revocation(&self, target_id: &str) -> Result<usize, String> {
         let _guard = self.lock();
+        self.bump_invalidation_gen();
         let mut file = self.load_unlocked();
         let before = file.entries.len();
-        file.entries.retain(|_, rec| rec.target_id != target_id);
+        file.entries
+            .retain(|_, rec| !target_matches_scope(&rec.target_id, target_id));
         let removed = before - file.entries.len();
         if removed > 0 {
             self.save_unlocked(&file)?;
@@ -392,10 +508,12 @@ impl EncryptedReadCache {
         target_id: &str,
     ) -> Result<usize, String> {
         let _guard = self.lock();
+        self.bump_invalidation_gen();
         let mut file = self.load_unlocked();
         let before = file.entries.len();
-        file.entries
-            .retain(|_, rec| !(rec.workspace == workspace && rec.target_id == target_id));
+        file.entries.retain(|_, rec| {
+            !(rec.workspace == workspace && target_matches_scope(&rec.target_id, target_id))
+        });
         let removed = before - file.entries.len();
         if removed > 0 {
             self.save_unlocked(&file)?;
@@ -512,6 +630,49 @@ mod tests {
             cache
                 .get_with_freshness("personal", "laptop-b", "page:2", 2, true)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn put_if_gen_rejects_resurrection_after_revocation_and_matches_scoped_target() {
+        let dir = tempdir().unwrap();
+        let cache = EncryptedReadCache::open(dir.path().to_path_buf()).unwrap();
+        let gen0 = cache.invalidation_gen();
+        assert!(
+            cache
+                .put_if_gen(
+                    gen0,
+                    "personal",
+                    "remote:mac#abcdef123456",
+                    "delta:inbox",
+                    json!([{ "event_id": "evt-1" }]),
+                    1,
+                    1,
+                    Some("v1:1:1".to_owned()),
+                )
+                .unwrap()
+        );
+        assert_eq!(cache.invalidate_on_revocation("remote:mac").unwrap(), 1);
+        assert_ne!(cache.invalidation_gen(), gen0);
+        // Stale writer holding gen0 must be fenced out and NOT resurrect wiped cache.
+        assert!(
+            !cache
+                .put_if_gen(
+                    gen0,
+                    "personal",
+                    "remote:mac#abcdef123456",
+                    "delta:inbox",
+                    json!([{ "event_id": "evt-resurrected" }]),
+                    1,
+                    1,
+                    Some("v1:1:2".to_owned()),
+                )
+                .unwrap()
+        );
+        assert!(
+            cache
+                .get_latest_offline("personal", "remote:mac#abcdef123456", "delta:inbox")
+                .is_none()
         );
     }
 }
