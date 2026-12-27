@@ -418,7 +418,12 @@ fn sweep_stale_tmp_files(dir: &Path) -> Result<()> {
         let name = ent.file_name();
         let name_s = name.to_string_lossy();
         if name_s.starts_with('.') && name_s.contains(".tmp.") {
-            let _ = fs::remove_file(ent.path());
+            fs::remove_file(ent.path()).map_err(|e| {
+                AdapterError::StorageError(format!(
+                    "failed to remove stale temp file {}: {e}",
+                    ent.path().display()
+                ))
+            })?;
         }
     }
     Ok(())
@@ -463,11 +468,23 @@ impl FileIngestStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            lock_opts.mode(0o600);
+            lock_opts
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let root_lock = lock_opts
             .open(&lock_path)
             .map_err(|e| AdapterError::StorageError(format!("open store lock: {e}")))?;
+        if !root_lock
+            .metadata()
+            .map_err(|e| AdapterError::StorageError(format!("stat store lock: {e}")))?
+            .file_type()
+            .is_file()
+        {
+            return Err(AdapterError::StorageError(
+                "store lock path is not a regular file".to_owned(),
+            ));
+        }
         root_lock.try_lock_exclusive().map_err(|e| {
             AdapterError::StorageError(format!(
                 "FileIngestStore root {} is locked by another instance: {e}",
@@ -483,6 +500,7 @@ impl FileIngestStore {
         set_dir_0700(&staging_dir)?;
         set_dir_0700(&blobs_dir)?;
         set_dir_0700(&meta_dir)?;
+        sweep_stale_tmp_files(&root_dir)?;
         sweep_stale_tmp_files(&blobs_dir)?;
         sweep_stale_tmp_files(&meta_dir)?;
 
@@ -534,6 +552,33 @@ impl FileIngestStore {
             index
                 .committed
                 .insert((m.workspace.clone(), m.event_id.clone()), m);
+        }
+        // P1 #2: Because `meta/<stem>.json` is the atomic commit point under `.lock`, any
+        // `blobs/<stem>.bin` without a matching entry in `index.committed` is provably uncommitted.
+        let valid_stems: std::collections::HashSet<String> = index
+            .committed
+            .keys()
+            .map(|(ws, eid)| Self::record_stem(ws, eid))
+            .collect();
+        for ent in fs::read_dir(&blobs_dir)
+            .map_err(|e| AdapterError::StorageError(format!("read blobs dir: {e}")))?
+        {
+            let ent =
+                ent.map_err(|e| AdapterError::StorageError(format!("blob dir entry error: {e}")))?;
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("bin") {
+                continue;
+            }
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                && !valid_stems.contains(stem)
+            {
+                fs::remove_file(&p).map_err(|e| {
+                    AdapterError::StorageError(format!(
+                        "failed to remove orphan blob {}: {e}",
+                        p.display()
+                    ))
+                })?;
+            }
         }
         Ok(Self {
             _root_lock: root_lock,
@@ -863,7 +908,12 @@ impl IngestStore for FileIngestStore {
                 "rename committed blob: {e}"
             )));
         }
-        sync_dir(&self.blobs_dir)?;
+        if let Err(e) = sync_dir(&self.blobs_dir) {
+            if !self.meta_path(workspace, event_id).exists() {
+                let _ = fs::remove_file(&final_blob);
+            }
+            return Err(e);
+        }
 
         // 2. Durably persist metadata + signed receipt (atomic 0600 + fsync).
         let meta = CommittedBlobMeta {
@@ -878,7 +928,13 @@ impl IngestStore for FileIngestStore {
         };
         let meta_bytes = serde_json::to_vec(&meta)
             .map_err(|e| AdapterError::StorageError(format!("serialize meta: {e}")))?;
-        atomic_write_file_0600(&self.meta_path(workspace, event_id), &meta_bytes)?;
+        let meta_path = self.meta_path(workspace, event_id);
+        if let Err(e) = atomic_write_file_0600(&meta_path, &meta_bytes) {
+            if !meta_path.exists() {
+                let _ = fs::remove_file(&final_blob);
+            }
+            return Err(e);
+        }
 
         // 3. Update in-memory index and ONLY THEN remove staged parts!
         let key = (workspace.to_owned(), event_id.to_owned());
@@ -1162,82 +1218,87 @@ impl ChunkedIngestService {
             }
 
             // Re-check get_committed() under the sessions lock to avoid racing orphan sessions!
-            if let Some(existing) = self.store.get_committed(&req.workspace, &req.event_id)? {
-                let r = if ct_equals_str(&existing.content_sha256, &req.content_sha256) {
-                    Ok(IngestBeginResponse {
-                        upload_id: String::new(),
-                        chunk_size_bytes: INGEST_CHUNK_SIZE_BYTES,
-                        next_part: 0,
-                        already_committed: true,
-                        receipt: Some(existing),
-                    })
-                } else {
-                    Err(AdapterError::EventIdConflict(
-                        "event_id already committed with different content_sha256".to_owned(),
-                    ))
-                };
-                (idle_ids, r)
-            } else {
-                let key = (req.workspace.clone(), req.event_id.clone());
-                let r = if let Some(existing_id) = g.by_event.get(&key).cloned()
-                    && let Some(sess) = g.by_id.get_mut(&existing_id)
-                {
-                    if !ct_equals_str(&sess.content_sha256, &req.content_sha256)
-                        || sess.total_size_bytes != req.total_size_bytes
-                    {
+            match self.store.get_committed(&req.workspace, &req.event_id) {
+                Ok(Some(existing)) => {
+                    let r = if ct_equals_str(&existing.content_sha256, &req.content_sha256) {
+                        Ok(IngestBeginResponse {
+                            upload_id: String::new(),
+                            chunk_size_bytes: INGEST_CHUNK_SIZE_BYTES,
+                            next_part: 0,
+                            already_committed: true,
+                            receipt: Some(existing),
+                        })
+                    } else {
                         Err(AdapterError::EventIdConflict(
-                            "in-progress event_id has conflicting metadata or SHA-256".to_owned(),
+                            "event_id already committed with different content_sha256".to_owned(),
+                        ))
+                    };
+                    (idle_ids, r)
+                }
+                Err(e) => (idle_ids, Err(e)),
+                Ok(None) => {
+                    let key = (req.workspace.clone(), req.event_id.clone());
+                    let r = if let Some(existing_id) = g.by_event.get(&key).cloned()
+                        && let Some(sess) = g.by_id.get_mut(&existing_id)
+                    {
+                        if !ct_equals_str(&sess.content_sha256, &req.content_sha256)
+                            || sess.total_size_bytes != req.total_size_bytes
+                        {
+                            Err(AdapterError::EventIdConflict(
+                                "in-progress event_id has conflicting metadata or SHA-256"
+                                    .to_owned(),
+                            ))
+                        } else {
+                            sess.last_activity = now;
+                            Ok(IngestBeginResponse {
+                                upload_id: sess.upload_id.clone(),
+                                chunk_size_bytes: INGEST_CHUNK_SIZE_BYTES,
+                                next_part: sess.next_contiguous_part(),
+                                already_committed: false,
+                                receipt: None,
+                            })
+                        }
+                    } else if g.by_id.len() >= MAX_ACTIVE_SESSIONS {
+                        Err(AdapterError::ResourceExhausted(
+                            "global active ingest session cap reached".to_owned(),
+                        ))
+                    } else if g
+                        .by_id
+                        .values()
+                        .filter(|s| s.workspace == req.workspace)
+                        .count()
+                        >= MAX_SESSIONS_PER_WORKSPACE
+                    {
+                        Err(AdapterError::ResourceExhausted(
+                            "per-workspace active ingest session cap reached".to_owned(),
                         ))
                     } else {
-                        sess.last_activity = now;
+                        let upload_id = format!("upl-{}", rand_hex(12));
+                        let sess = UploadSession {
+                            upload_id: upload_id.clone(),
+                            workspace: req.workspace,
+                            event_id: req.event_id,
+                            filename: req.filename,
+                            mime: req.mime,
+                            label_skill: req.label_skill,
+                            total_size_bytes: req.total_size_bytes,
+                            content_sha256: req.content_sha256,
+                            part_hashes: BTreeMap::new(),
+                            state: SessionState::Active,
+                            last_activity: now,
+                        };
+                        g.by_event.insert(key, upload_id.clone());
+                        g.by_id.insert(upload_id.clone(), sess);
                         Ok(IngestBeginResponse {
-                            upload_id: sess.upload_id.clone(),
+                            upload_id,
                             chunk_size_bytes: INGEST_CHUNK_SIZE_BYTES,
-                            next_part: sess.next_contiguous_part(),
+                            next_part: 0,
                             already_committed: false,
                             receipt: None,
                         })
-                    }
-                } else if g.by_id.len() >= MAX_ACTIVE_SESSIONS {
-                    Err(AdapterError::ResourceExhausted(
-                        "global active ingest session cap reached".to_owned(),
-                    ))
-                } else if g
-                    .by_id
-                    .values()
-                    .filter(|s| s.workspace == req.workspace)
-                    .count()
-                    >= MAX_SESSIONS_PER_WORKSPACE
-                {
-                    Err(AdapterError::ResourceExhausted(
-                        "per-workspace active ingest session cap reached".to_owned(),
-                    ))
-                } else {
-                    let upload_id = format!("upl-{}", rand_hex(12));
-                    let sess = UploadSession {
-                        upload_id: upload_id.clone(),
-                        workspace: req.workspace,
-                        event_id: req.event_id,
-                        filename: req.filename,
-                        mime: req.mime,
-                        label_skill: req.label_skill,
-                        total_size_bytes: req.total_size_bytes,
-                        content_sha256: req.content_sha256,
-                        part_hashes: BTreeMap::new(),
-                        state: SessionState::Active,
-                        last_activity: now,
                     };
-                    g.by_event.insert(key, upload_id.clone());
-                    g.by_id.insert(upload_id.clone(), sess);
-                    Ok(IngestBeginResponse {
-                        upload_id,
-                        chunk_size_bytes: INGEST_CHUNK_SIZE_BYTES,
-                        next_part: 0,
-                        already_committed: false,
-                        receipt: None,
-                    })
-                };
-                (idle_ids, r)
+                    (idle_ids, r)
+                }
             }
         };
         for id in reaped {
@@ -1277,11 +1338,11 @@ impl ChunkedIngestService {
 
         // Validate session existence, Active state, exact expected chunk length, and conflicts.
         {
-            let g = self
+            let mut g = self
                 .sessions
                 .lock()
                 .map_err(|_| AdapterError::StorageError("ingest sessions poisoned".to_owned()))?;
-            let sess = g.by_id.get(&req.upload_id).ok_or_else(|| {
+            let sess = g.by_id.get_mut(&req.upload_id).ok_or_else(|| {
                 AdapterError::NotFound(format!("unknown upload_id {}", req.upload_id))
             })?;
             if sess.state != SessionState::Active {
@@ -1302,6 +1363,7 @@ impl ChunkedIngestService {
             }
             if let Some(existing_sha) = sess.part_hashes.get(&req.part_index) {
                 return if ct_equals_str(existing_sha, &actual_sha) {
+                    sess.last_activity = Instant::now();
                     Ok(IngestPartResponse {
                         upload_id: sess.upload_id.clone(),
                         part_index: req.part_index,
@@ -1437,6 +1499,7 @@ impl ChunkedIngestService {
                 && let Some(s) = g.by_id.get_mut(uid)
             {
                 s.state = SessionState::Active;
+                s.last_activity = Instant::now();
             }
         };
 

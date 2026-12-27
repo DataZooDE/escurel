@@ -1341,8 +1341,29 @@ impl DropCommitSink for MockCommitSink {
         *g += 1;
         Ok(*g)
     }
+    fn get_pending_ack(
+        &self,
+        _drop_id: &str,
+        _ct_sha: &str,
+    ) -> escurel_link_adapter::Result<Option<(String, OwnerReceipt)>> {
+        Ok(None)
+    }
+    fn record_pending_ack(
+        &self,
+        _drop_id: &str,
+        _ct_sha: &str,
+        _event_id: &str,
+        _receipt: &OwnerReceipt,
+    ) -> escurel_link_adapter::Result<()> {
+        Ok(())
+    }
+    fn clear_pending_ack(&self, _drop_id: &str, _ct_sha: &str) -> escurel_link_adapter::Result<()> {
+        Ok(())
+    }
     fn commit_drop_atomic(
         &self,
+        _drop_id: &str,
+        _ciphertext_sha256: &str,
         aad: &DropAad,
         inner: &DropInnerPayload,
         _content: &[u8],
@@ -1854,6 +1875,8 @@ async fn round2_audit_regressions_cancel_audit_lock_corrupt_meta_idle_reap_pendi
         }
         fn commit_drop_atomic(
             &self,
+            drop_id: &str,
+            ciphertext_sha256: &str,
             aad: &DropAad,
             inner: &DropInnerPayload,
             _content: &[u8],
@@ -1862,6 +1885,11 @@ async fn round2_audit_regressions_cancel_audit_lock_corrupt_meta_idle_reap_pendi
             self.committed.lock().unwrap().insert(
                 (aad.workspace.clone(), aad.event_id.clone()),
                 (inner.content_sha256.clone(), receipt.clone()),
+            );
+            // Atomically record pending-ACK alongside commit!
+            self.pending.lock().unwrap().insert(
+                (drop_id.to_owned(), ciphertext_sha256.to_owned()),
+                (inner.event_id.clone(), receipt.clone()),
             );
             Ok(DropCommitOutcome::Committed(receipt.clone()))
         }
@@ -1973,5 +2001,178 @@ async fn round2_audit_regressions_cancel_audit_lock_corrupt_meta_idle_reap_pendi
     assert!(
         solo.verify_solo_confirm(&c_jwt, &inactive_enrollment, &cctx, &cv, &replay)
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn round3_audit_regressions_pending_ack_error_and_orphan_blob_recovery() {
+    // 1. P1 #1(b): get_pending_ack storage error MUST return RetryableError (never fall through to NACK!)
+    struct FailingPendingAckSink;
+    impl DropCommitSink for FailingPendingAckSink {
+        fn get_pending_ack(
+            &self,
+            _drop_id: &str,
+            _ct_sha: &str,
+        ) -> escurel_link_adapter::Result<Option<(String, OwnerReceipt)>> {
+            Err(AdapterError::StorageError("db locked".to_owned()))
+        }
+        fn record_pending_ack(
+            &self,
+            _drop_id: &str,
+            _ct_sha: &str,
+            _event_id: &str,
+            _receipt: &OwnerReceipt,
+        ) -> escurel_link_adapter::Result<()> {
+            Ok(())
+        }
+        fn clear_pending_ack(
+            &self,
+            _drop_id: &str,
+            _ct_sha: &str,
+        ) -> escurel_link_adapter::Result<()> {
+            Ok(())
+        }
+        fn get_committed(
+            &self,
+            _ws: &str,
+            _eid: &str,
+        ) -> escurel_link_adapter::Result<Option<(String, OwnerReceipt)>> {
+            Ok(None)
+        }
+        fn next_revision(&self, _ws: &str) -> escurel_link_adapter::Result<u64> {
+            Ok(1)
+        }
+        fn commit_drop_atomic(
+            &self,
+            _drop_id: &str,
+            _ct_sha: &str,
+            _aad: &DropAad,
+            _inner: &DropInnerPayload,
+            _content: &[u8],
+            receipt: &OwnerReceipt,
+        ) -> escurel_link_adapter::Result<DropCommitOutcome> {
+            Ok(DropCommitOutcome::Committed(receipt.clone()))
+        }
+    }
+
+    let kp = Arc::new(HpkeKeypair::generate("node-1", 2).unwrap());
+    let node_sk = ec_generate();
+    let signer: Arc<dyn CoreSigner> = Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+    let alice_sk = ec_generate();
+    let mut keys = HashMap::new();
+    keys.insert(
+        ("tenant-1".to_owned(), "phone-alice".to_owned()),
+        (*alice_sk.verifying_key(), "alice@example.com".to_owned()),
+    );
+    let drop_item = build_drop(
+        &kp,
+        &alice_sk,
+        "phone-alice",
+        "alice@example.com",
+        "personal",
+        "evt-pa-err",
+        NOW_S - 10,
+        b"important",
+    );
+    let gw = Arc::new(MockDropGateway {
+        rev_result: Mutex::new(Ok(RevocationDelta {
+            revocation_seq: 1,
+            revoked_device_ids: vec![],
+            revoked_subs: vec![],
+        })),
+        list_calls: AtomicUsize::new(0),
+        drops: Mutex::new(vec![drop_item]),
+        acks: Mutex::new(Vec::new()),
+        nacks: Mutex::new(Vec::new()),
+        fail_next_ack: AtomicBool::new(false),
+    });
+    let drainer = OfflineDropDrainer::new(
+        "tenant-1",
+        "node-1",
+        kp,
+        signer.clone(),
+        gw.clone(),
+        Arc::new(InMemoryRevocationStore::new()),
+        Arc::new(MockKeyDir(keys)),
+        Arc::new(TestAcl::allow_all_for("alice@example.com", "personal")),
+        Arc::new(FailingPendingAckSink),
+        DEFAULT_MAX_OFFLINE_AGE_SEC,
+    )
+    .with_clock(Arc::new(ManualClock::from_secs(NOW_S + 30 * 86_400)));
+    let summary = drainer.drain_once(NOW_S).await.unwrap();
+    assert!(matches!(
+        summary.outcomes[0],
+        DrainOutcome::RetryableError { .. }
+    ));
+    assert!(
+        gw.nacks.lock().unwrap().is_empty(),
+        "storage error on get_pending_ack must NEVER trigger a terminal NACK"
+    );
+
+    // 2. P1 #2: Orphan blobs/<stem>.bin (no matching meta/*.json) is swept on FileIngestStore::new(),
+    //    allowing restart + commit of the same event_id to succeed!
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let _store = FileIngestStore::new(dir.path()).expect("init store");
+    }
+    let data = b"hello after orphan recovery".to_vec();
+    let sha = sha256_hex(&data);
+    let orphan_stem = {
+        use sha2::{Digest as _, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"personal");
+        h.update(b"\0");
+        h.update(b"evt-orphan");
+        hex::encode(h.finalize())
+    };
+    let orphan_blob = dir.path().join("blobs").join(format!("{orphan_stem}.bin"));
+    std::fs::write(&orphan_blob, b"partial crash debris").unwrap();
+    assert!(orphan_blob.exists());
+    let stale_rev_tmp = dir.path().join(".revisions.json.tmp.deadbeef");
+    std::fs::write(&stale_rev_tmp, b"{}").unwrap();
+
+    let recovered = Arc::new(FileIngestStore::new(dir.path()).expect("reopen sweeps orphan"));
+    assert!(
+        !orphan_blob.exists(),
+        "orphan blob must be swept on startup"
+    );
+    assert!(!stale_rev_tmp.exists(), "stale revisions tmp must be swept");
+
+    let svc = ChunkedIngestService::new("node-1", signer, recovered.clone());
+    let b = svc
+        .begin(IngestBeginRequest {
+            workspace: "personal".to_owned(),
+            event_id: "evt-orphan".to_owned(),
+            filename: "ok.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+            total_size_bytes: data.len() as u64,
+            content_sha256: sha.clone(),
+            label_skill: None,
+        })
+        .unwrap();
+    svc.put_part(IngestPartRequest {
+        upload_id: b.upload_id.clone(),
+        part_index: 0,
+        sha256: sha.clone(),
+        bytes: data.clone(),
+    })
+    .await
+    .unwrap();
+    svc.commit(
+        IngestCommitRequest {
+            workspace: "personal".to_owned(),
+            event_id: "evt-orphan".to_owned(),
+            upload_id: Some(b.upload_id),
+            total_parts: 1,
+            content_sha256: sha,
+        },
+        NOW_S,
+    )
+    .expect("commit after orphan sweep must succeed");
+    assert_eq!(
+        recovered
+            .load_committed_blob("personal", "evt-orphan")
+            .unwrap(),
+        Some(data)
     );
 }
