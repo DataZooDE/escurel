@@ -27,7 +27,7 @@ pub use ingest::{
     MAX_ACTIVE_SESSIONS, MAX_IN_FLIGHT_CHUNKS, MAX_SESSIONS_PER_WORKSPACE, MAX_STAGED_TOTAL_BYTES,
     MAX_TOTAL_UPLOAD_BYTES, MAX_UPLOAD_RAM_BYTES,
 };
-pub use pairing::{EPL_PAIR_PREFIX, ESCUREL_PAIR_PREFIX, normalize_escurel_pairing_uri};
+pub use pairing::{EPL_PAIR_PREFIX, PAIR_URI_PREFIX_ESCUREL, normalize_escurel_pairing_uri};
 pub use policy::{
     ApprovalMode, EscurelPolicyConfig, EscurelTrustPolicy, WorkspaceAclChecker,
     default_read_only_tools,

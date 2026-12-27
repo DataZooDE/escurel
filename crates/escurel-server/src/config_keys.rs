@@ -42,6 +42,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "path to the `0600` local shared bearer token file used by server and CLI when `ESCUREL_MODE=local` and `ESCUREL_AUTH_OIDC_ISSUER` is unset (refused in `ESCUREL_MODE=server`)",
     },
     ConfigKey {
+        name: "ESCUREL_ALLOW_LEGACY_NON_POP_PAIRING",
+        component: "Server",
+        default: "false",
+        doc: "set to `1`/`true` to temporarily allow legacy non-PoP companion pairing exchanges during migration (disabled by default; fail-closed)",
+    },
+    ConfigKey {
         name: "VERSION",
         component: "Server",
         default: "0.0.0-dev",
