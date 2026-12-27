@@ -261,6 +261,14 @@ pub async fn compute_dataset_acl_epoch(
                     hasher.update(acl_val.to_string().as_bytes());
                     hasher.update(b"\n");
                 }
+                if let Some(ref owner_key) = sk.owner_field
+                    && let Some(owner_val) = inst.frontmatter.get(owner_key)
+                {
+                    hasher.update(inst.page_id.as_bytes());
+                    hasher.update(b".owner=");
+                    hasher.update(owner_val.to_string().as_bytes());
+                    hasher.update(b"\n");
+                }
             }
             if next.is_none() {
                 break;
@@ -407,9 +415,12 @@ pub async fn publish_audience_dataset(
         }
     }
 
-    // Page events via cursor until collecting `max_events` EXPLICITLY authorized rows or EOF.
-    // Fail closed on un-stamped events (captured_by == None) unless explicitly granted by skill
-    // `read_events` or a readable `instance_page_id`.
+    // Page events via cursor until collecting `max_events` ACL-authorized rows or EOF.
+    // `may_read_event` is authoritative (enforcing private-lineage checks and Limb 2 narrowing
+    // even for the author). For analytical exports, additionally fail closed on:
+    //  1. events filed into an unreadable or missing `instance_page_id` (even when `label_skill`
+    //     carries an `acl.read_events` worker-drain grant), and
+    //  2. legacy un-stamped unassigned rows unless explicitly granted by `acl.read_events`.
     let mut allowed_events = Vec::new();
     if spec.include_events {
         let filter = EventListFilter {
@@ -430,24 +441,27 @@ pub async fn publish_audience_dataset(
                 if allowed_events.len() >= max_evts {
                     break;
                 }
-                let is_author = captured_by(&ev.provenance) == Some(spec.audience_subject.as_str());
-                let granted = indexer.may_read_event_by_grant(&caller, &ev).await?;
-                let readable_target = if let Some(ref pid) = ev.instance_page_id {
-                    if let Some(&cached) = readable_target_cache.get(pid) {
+                if !indexer.may_read_event(&caller, &ev).await? {
+                    continue;
+                }
+                if let Some(ref pid) = ev.instance_page_id {
+                    let ok = if let Some(&cached) = readable_target_cache.get(pid) {
                         cached
                     } else {
-                        let ok = readable_instance_target(indexer, &acl_ctx, &caller, pid)
-                            .await
-                            .unwrap_or(false);
-                        readable_target_cache.insert(pid.clone(), ok);
-                        ok
+                        let readable =
+                            readable_instance_target(indexer, &acl_ctx, &caller, pid).await?;
+                        readable_target_cache.insert(pid.clone(), readable);
+                        readable
+                    };
+                    if !ok {
+                        continue;
                     }
-                } else {
-                    false
-                };
-                if is_author || granted || readable_target {
-                    allowed_events.push(ev);
+                } else if captured_by(&ev.provenance).is_none()
+                    && !indexer.may_read_event_by_grant(&caller, &ev).await?
+                {
+                    continue;
                 }
+                allowed_events.push(ev);
             }
             if page.next_cursor.is_none() {
                 break;
@@ -921,6 +935,108 @@ mod tests {
                 expected_epoch: e3,
                 exported_epoch: e2,
             }
+        );
+
+        // On an `owner`-visibility skill, transferring `owner:` in frontmatter MUST change acl_epoch!
+        indexer
+            .update_page(
+                "markdown/skills/owned_doc.md",
+                "---\nkind: skill\nid: owned_doc\ndescription: Owned docs\nvisibility: owner\nowner_field: owner\nbackend:\n  kind: document\n  accepts: [text/plain]\n---\n# owned_doc\n",
+            )
+            .await
+            .unwrap();
+        indexer
+            .update_page(
+                "markdown/instances/owned_doc/spec.md",
+                "---\nkind: instance\nskill: owned_doc\nid: spec\ntitle: Spec\nowner: oidc:alice@example.com\n---\nOwned by Alice.\n",
+            )
+            .await
+            .unwrap();
+        let e4 = compute_dataset_acl_epoch(&indexer, "oidc:alice@example.com", &[])
+            .await
+            .unwrap();
+        indexer
+            .update_page(
+                "markdown/instances/owned_doc/spec.md",
+                "---\nkind: instance\nskill: owned_doc\nid: spec\ntitle: Spec\nowner: oidc:bob@example.com\n---\nTransferred to Bob.\n",
+            )
+            .await
+            .unwrap();
+        let e5 = compute_dataset_acl_epoch(&indexer, "oidc:alice@example.com", &[])
+            .await
+            .unwrap();
+        assert_ne!(
+            e4, e5,
+            "owner_field transfer on an owner-visibility skill must invalidate acl_epoch"
+        );
+    }
+
+    #[tokio::test]
+    async fn event_filed_into_private_instance_excluded_even_for_author() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (indexer, kb_path) = setup_indexer(tmp.path()).await;
+        let vault_page_id: String = {
+            let conn = indexer.conn.lock().await;
+            conn.query_row(
+                "SELECT page_id FROM pages WHERE skill = 'secret' AND page_type = 'instance' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // Alice captures an event that is filed into the admin-only `secret/vault` instance.
+        // Limb 2 narrowing in `may_read_event` MUST deny Alice from exporting it.
+        indexer
+            .capture_event(NewEvent {
+                event_id: Some("evt-alice-in-vault".to_owned()),
+                at: Some("2026-12-27T10:05:00Z".to_owned()),
+                source: "mobile".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "project".to_owned(),
+                instance_page_id: Some(vault_page_id),
+                title: "Filed into secret vault".to_owned(),
+                body: "Admin-only record".to_owned(),
+                provenance: Some(serde_json::json!({ "captured_by": "oidc:alice@example.com" })),
+                kind: EventKind::User,
+                root_event_id: None,
+                run_id: None,
+            })
+            .await
+            .unwrap();
+
+        let out_path = tmp.path().join("alice_narrowed.duckdb");
+        let _rep = publish_audience_dataset(
+            &indexer,
+            &kb_path,
+            &out_path,
+            &DatasetSpec {
+                dataset_id: "ds_alice_narrow".to_owned(),
+                workspace: "personal".to_owned(),
+                owner_node: "node-mac".to_owned(),
+                audience_subject: "oidc:alice@example.com".to_owned(),
+                audience_groups: vec!["team".to_owned()],
+                source_version: 2,
+                acl_epoch: 0,
+                include_skills: vec!["project".to_owned()],
+                include_events: true,
+                max_rows_per_skill: 100,
+                max_events: 100,
+            },
+        )
+        .await
+        .unwrap();
+
+        let ro = reopen_readonly(&out_path).unwrap();
+        let leaked: i64 = ro
+            .query_row(
+                "SELECT count(*) FROM curated_events WHERE event_id = 'evt-alice-in-vault'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            leaked, 0,
+            "author must NOT export event filed into an unreadable admin instance"
         );
     }
 }

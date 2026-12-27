@@ -1442,6 +1442,7 @@ async fn resolve_federation_targets(
         let stored_records = profiles::ProfileStore::new(dd.clone())
             .load()
             .unwrap_or_default();
+        let cache = read_cache::EncryptedReadCache::open(dd.clone()).ok();
         let filter: Option<std::collections::HashSet<String>> =
             target_ids.map(|ids| ids.into_iter().collect());
         let mut out = Vec::new();
@@ -1452,6 +1453,7 @@ async fn resolve_federation_targets(
                 local_token_override_path().unwrap_or_else(|| dd.join("token")),
             )
         {
+            let initial_gen = cache.as_ref().map(|c| c.target_invalidation_gen("local"));
             out.push(federation::OwnerTarget {
                 target_id: "local".to_owned(),
                 label: "This device".to_owned(),
@@ -1461,6 +1463,7 @@ async fn resolve_federation_targets(
                 acl_epoch: 1,
                 profile_name: None,
                 token_id: None,
+                initial_gen,
             });
         }
         for p in remote_profiles {
@@ -1483,6 +1486,7 @@ async fn resolve_federation_targets(
                 .or_else(|| p.token_file.clone());
             let profile_name = rec.filter(|r| r.refresh_supported).map(|r| r.name.clone());
             let target_ws = p.workspace.clone().unwrap_or_else(|| ws.clone());
+            let initial_gen = cache.as_ref().map(|c| c.target_invalidation_gen(&tid));
             out.push(federation::OwnerTarget {
                 target_id: tid,
                 label: rec
@@ -1494,6 +1498,7 @@ async fn resolve_federation_targets(
                 acl_epoch: 1,
                 profile_name,
                 token_id,
+                initial_gen,
             });
         }
         Ok::<_, String>(out)

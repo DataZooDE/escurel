@@ -58,6 +58,8 @@ pub struct OwnerTarget {
     pub profile_name: Option<String>,
     /// Optional pairing identity (`token_id` or `token_file`) scoping offline cache.
     pub token_id: Option<String>,
+    /// Optional `(clear_all_gen, target_gen)` snapshotted under `profile_store_lock`.
+    pub initial_gen: Option<(u64, u64)>,
 }
 
 impl OwnerTarget {
@@ -302,11 +304,13 @@ async fn federate_fanout(
                     "arguments": args_t,
                 },
             });
-            // Capture per-target invalidation gen so another owner's revocation
-            // never fences out this owner's valid concurrent cache write.
-            let expected_gen = cache_t
-                .as_ref()
-                .map(|c| c.target_invalidation_gen(&target.target_id));
+            // Prefer the generation snapshotted under `profile_store_lock` so a revocation
+            // racing between target resolution and fan-out cannot leak stale data into cache.
+            let expected_gen = target.initial_gen.or_else(|| {
+                cache_t
+                    .as_ref()
+                    .map(|c| c.target_invalidation_gen(&target.target_id))
+            });
             let mut active_tok = target.bearer_token.clone();
             let mut call_res = tokio::time::timeout(
                 timeout,
@@ -701,6 +705,7 @@ mod tests {
             acl_epoch: 1,
             profile_name: None,
             token_id: Some("dev-a".to_owned()),
+            initial_gen: None,
         };
         let tb = OwnerTarget {
             target_id: "desktop-b".to_owned(),
@@ -711,6 +716,7 @@ mod tests {
             acl_epoch: 3,
             profile_name: None,
             token_id: Some("dev-b".to_owned()),
+            initial_gen: None,
         };
         let tc = OwnerTarget {
             target_id: "desktop-c".to_owned(),
@@ -721,6 +727,7 @@ mod tests {
             acl_epoch: 5,
             profile_name: None,
             token_id: Some("dev-c".to_owned()),
+            initial_gen: None,
         };
         let td = OwnerTarget {
             target_id: "desktop-d".to_owned(),
@@ -731,6 +738,7 @@ mod tests {
             acl_epoch: 2,
             profile_name: None,
             token_id: Some("dev-d".to_owned()),
+            initial_gen: None,
         };
 
         // Seed pairing-scoped caches for B, C, D.
@@ -841,17 +849,30 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let data_dir = tmp.path().to_path_buf();
         let cache = EncryptedReadCache::open(data_dir.clone()).unwrap();
+        let lz = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_z = lz.local_addr().unwrap();
+        let sz = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = lz.accept().await {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let _ = s.shutdown().await;
+                    });
+                }
+            }
+        });
+
         let tz = OwnerTarget {
             target_id: "desktop-z".to_owned(),
             label: "Laptop Z".to_owned(),
-            base_url: "http://127.0.0.1:1".to_owned(),
+            base_url: format!("http://{addr_z}"),
             workspace: "personal".to_owned(),
             bearer_token: Some("tok-z".to_owned()),
-            acl_epoch: 2,
+            acl_epoch: 1,
             profile_name: None,
             token_id: Some("dev-z".to_owned()),
+            initial_gen: None,
         };
-
         cache
             .put(
                 "personal",
@@ -864,27 +885,20 @@ mod tests {
             )
             .unwrap();
 
-        let lz = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr_z = lz.local_addr().unwrap();
-        let sz = tokio::spawn(async move {
-            if let Ok((mut s, _)) = lz.accept().await {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let _ = s.shutdown().await;
-            }
-        });
-        let mut tz_live = tz;
-        tz_live.base_url = format!("http://{addr_z}");
+        let cfg = FederationConfig {
+            max_concurrency: 2,
+            per_owner_timeout: Duration::from_millis(150),
+        };
+        // Control: identical `cache_scope()` with matching `acl_epoch: 1` serves cached item.
+        let hit = federate_inbox(&data_dir, std::slice::from_ref(&tz), 20, cfg).await;
+        assert_eq!(hit.owners[0].status, OwnerStatus::AsleepCached);
+        assert_eq!(hit.items.len(), 1);
+        assert_eq!(hit.items[0].id, "evt-old");
 
-        let resp = federate_inbox(
-            &data_dir,
-            &[tz_live],
-            20,
-            FederationConfig {
-                max_concurrency: 2,
-                per_owner_timeout: Duration::from_millis(150),
-            },
-        )
-        .await;
+        // Same `cache_scope()`, bumped `acl_epoch: 2` MUST miss cache and return empty.
+        let mut tz_bumped = tz;
+        tz_bumped.acl_epoch = 2;
+        let resp = federate_inbox(&data_dir, &[tz_bumped], 20, cfg).await;
         assert!(resp.partial);
         assert!(
             resp.items.is_empty(),
