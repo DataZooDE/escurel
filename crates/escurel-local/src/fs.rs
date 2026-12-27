@@ -6,6 +6,52 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use rand::RngCore as _;
+use sha2::{Digest as _, Sha256};
+
+/// Acquire an exclusive advisory OS lock on the sibling `<path>.guard` file.
+///
+/// Creates `<path>`'s parent directory (`0700` on Unix) if missing. The returned
+/// [`File`] releases the lock on drop; keep it bound for the entire read-modify-write
+/// critical section.
+pub(crate) fn acquire_guard_lock(path: &Path) -> std::io::Result<(File, PathBuf)> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_dir_0700(parent)?;
+    }
+    let mut guard_os = path.as_os_str().to_owned();
+    guard_os.push(".guard");
+    let guard_path = PathBuf::from(guard_os);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&guard_path)?;
+    file.lock()?;
+    Ok((file, guard_path))
+}
+
+/// Constant-time byte-slice equality comparison (no early exit on mismatch).
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = u8::from(a.len() != b.len());
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Lowercase hex-encoded SHA-256 digest of `input`.
+pub(crate) fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 /// Generate `byte_len * 2` lowercase hex characters from `OsRng`.
 #[must_use]

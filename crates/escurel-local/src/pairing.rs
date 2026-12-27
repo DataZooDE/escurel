@@ -7,18 +7,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::companion_token::{
     CompanionTokenError, CompanionTokenRecord, CompanionTokenStore, validate_workspace_grant,
 };
-use crate::fs::{create_dir_0700, random_hex, write_secret_0600};
+use crate::fs::{acquire_guard_lock, ct_eq, random_hex, sha256_hex, write_secret_0600};
 use crate::token::{TokenError, generate_hex_token, verify_token_permissions};
 
 /// Default filename under `<data_dir>` for single-use pairing code hashes.
@@ -300,34 +299,12 @@ impl PairingCodeStore {
         Ok(issued)
     }
 
-    fn guard_path(&self) -> PathBuf {
-        let mut p = self.path.as_os_str().to_owned();
-        p.push(".guard");
-        PathBuf::from(p)
-    }
-
     fn acquire_guard(&self) -> Result<File, PairingExchangeError> {
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            create_dir_0700(parent).map_err(|source| PairingExchangeError::Io {
-                path: parent.to_path_buf(),
+        let (file, _guard_path) =
+            acquire_guard_lock(&self.path).map_err(|source| PairingExchangeError::Io {
+                path: self.path.clone(),
                 source,
             })?;
-        }
-        let guard_path = self.guard_path();
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&guard_path)
-            .map_err(|source| PairingExchangeError::Io {
-                path: guard_path.clone(),
-                source,
-            })?;
-        file.lock().map_err(|source| PairingExchangeError::Io {
-            path: guard_path,
-            source,
-        })?;
         Ok(file)
     }
 
@@ -379,31 +356,11 @@ fn prune_records(records: &mut Vec<PairingCodeRecord>, now_unix: u64) {
     });
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = u8::from(a.len() != b.len());
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn sha256_hex(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::companion_token::default_companion_tokens_path;
+    use crate::fs::create_dir_0700;
 
     #[test]
     fn single_use_code_exchanges_once_then_rejects_reuse_expiry_and_wrong_workspace() {

@@ -1021,16 +1021,19 @@ async function runTests() {
       "Cancel must NEVER invoke pair_from_uri_cmd"
     );
 
-    // Triggering again and clicking Connect invokes pair_from_uri_cmd with confirmed: true.
+    // Triggering again and double-clicking Connect invokes pair_from_uri_cmd ONLY once.
     await pairHandler({ payload: maliciousUri });
     await flushMicrotasks();
-    await byId.get("mobile-pair-confirm-connect-btn").click();
+    const connectBtn = byId.get("mobile-pair-confirm-connect-btn");
+    const firstClick = connectBtn.click();
+    const secondClick = connectBtn.click();
+    await Promise.all([firstClick, secondClick]);
     await flushMicrotasks();
     const calls = pairCalls.filter((c) => c.cmd === "pair_from_uri_cmd");
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 1, "double-clicking Connect must trigger exactly 1 pair_from_uri_cmd call");
     assert.equal(calls[0].args.confirmed, true);
     assert.equal(calls[0].args.uri, maliciousUri);
-    console.log("PASS 9: S3 escurel://pair deep link shows confirmation modal; Cancel leaves state untouched; Connect requires confirmed=true");
+    console.log("PASS 9: S3 escurel://pair deep link shows confirmation modal; Cancel leaves state untouched; Connect requires confirmed=true and deduplicates double-tap");
   }
 
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");

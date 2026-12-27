@@ -2468,10 +2468,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn e2e_s2_companion_denied_admin_and_s3_single_use_qr_exchange() {
+        use escurel_crdt::{CrdtBackend, DuckdbCrdtBackend};
+        use escurel_embed::{Embedder, ZeroEmbedder};
+        use escurel_index::{Indexer, IndexerHandle, Migrator};
         use escurel_local::{
             CompanionTokenStore, CompanionTokenVerifier, PairingCodeStore, create_dir_0700,
             default_companion_tokens_path, default_pairing_codes_path,
         };
+        use escurel_storage::{FsStore, LaneStore};
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
         let dir = tempfile::TempDir::new().unwrap();
@@ -2485,8 +2491,40 @@ mod tests {
         let verifier = Arc::new(CompanionTokenVerifier::new(&companion_path));
         let pairing_store = Arc::new(PairingCodeStore::new(default_pairing_codes_path(&data_dir)));
 
+        // Wire a real ephemeral Indexer + DuckdbCrdtBackend with Enforce ACL modes.
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(dir.path().join("lane")));
+        let conn = duckdb::Connection::open(dir.path().join("personal.duckdb")).unwrap();
+        Migrator::up(&conn).unwrap();
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let indexer = Arc::new(Indexer::new(store, embedder, conn, "personal").unwrap());
+        indexer
+            .update_page(
+                "markdown/skills/document.md",
+                "---\nkind: skill\nid: document\ndescription: Public docs.\nacl:\n  create: [public]\n  read: [public]\n  read_events: [public]\nbackend:\n  kind: document\n  accepts: [text/plain]\n---\n# document\n",
+            )
+            .await
+            .unwrap();
+        indexer
+            .update_page(
+                "markdown/skills/secret_doc.md",
+                "---\nkind: skill\nid: secret_doc\ndescription: Admin-only docs.\nacl:\n  create: [admin]\n  read: [admin]\n  read_events: [admin]\nbackend:\n  kind: document\n  accepts: [text/markdown]\n---\n# secret_doc\n",
+            )
+            .await
+            .unwrap();
+
+        let crdt_conn = duckdb::Connection::open(dir.path().join("crdt.duckdb")).unwrap();
+        Migrator::up(&crdt_conn).unwrap();
+        let crdt_backend: Arc<dyn CrdtBackend> =
+            Arc::new(DuckdbCrdtBackend::new(Arc::new(Mutex::new(crdt_conn))));
+
+        let mut personal_cfg = test_server_config("personal");
+        personal_cfg.indexer = Some(IndexerHandle::fixed(Arc::clone(&indexer)));
+        personal_cfg.crdt_backend = Some(crdt_backend);
+        personal_cfg.write_acl = crate::WriteAclMode::Enforce;
+        personal_cfg.event_acl = crate::EventAclMode::Enforce;
+
         let mut workspaces = BTreeMap::new();
-        workspaces.insert("personal".to_owned(), test_server_config("personal"));
+        workspaces.insert("personal".to_owned(), personal_cfg);
         workspaces.insert("work".to_owned(), test_server_config("work"));
 
         let handle = serve_local(
@@ -2659,7 +2697,7 @@ mod tests {
             "expected admin_required for companion purge_page, got {admin_call}"
         );
 
-        // Local owner bearer passes the admin gate (fails later with no indexer, never admin_required).
+        // Local owner bearer passes the admin gate (purge_page executes against real Indexer and returns not_found, never admin_required).
         let owner_admin_call: Value = client
             .post(format!("{base}/w/personal/mcp"))
             .bearer_auth(&owner_plain)
@@ -2667,7 +2705,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 30,
                 "method": "tools/call",
-                "params": { "name": "purge_page", "arguments": { "page_id": "markdown/instances/note/x.md" } }
+                "params": { "name": "purge_page", "arguments": { "page_id": "markdown/instances/document/x.md" } }
             }))
             .send()
             .await
@@ -2679,6 +2717,237 @@ mod tests {
             owner_admin_call["error"]["data"]["code"], "admin_required",
             "local owner must pass admin gate, got {owner_admin_call}"
         );
+
+        // 3b. Companion ALLOWED normal capture (capture_event + /ingest/upload into public `document`) and read (`list_inbox`).
+        let cap_ok: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&exchanged_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "capture_event",
+                    "arguments": {
+                        "source": "mobile",
+                        "body": "Hello from paired phone",
+                        "label_skill": "document"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            cap_ok.get("error").is_none() && cap_ok["result"]["isError"].as_bool() != Some(true),
+            "companion capture_event into public skill should succeed, got {cap_ok}"
+        );
+
+        let upload_public = client
+            .post(format!("{base}/w/personal/ingest/upload"))
+            .bearer_auth(&exchanged_token)
+            .json(&json!({
+                "content_type": "text/plain",
+                "content": "public companion note",
+                "skill": "document",
+                "title": "Phone Note"
+            }))
+            .send()
+            .await
+            .unwrap();
+        let upload_public_status = upload_public.status();
+        let upload_public_body = upload_public.text().await.unwrap();
+        assert!(
+            upload_public_status.is_success(),
+            "companion ingest/upload into public `document` skill should succeed, got {upload_public_status} body={upload_public_body}"
+        );
+
+        let inbox_read: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&exchanged_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": { "name": "list_inbox", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            inbox_read.get("error").is_none(),
+            "companion list_inbox should succeed, got {inbox_read}"
+        );
+        let inbox_str = inbox_read.to_string();
+        assert!(
+            inbox_str.contains("Hello from paired phone"),
+            "companion list_inbox should see its public captured event, got {inbox_str}"
+        );
+
+        // 3c. Companion DENIED admin-only /ingest/upload (`secret_doc` create: [admin]).
+        let upload_admin = client
+            .post(format!("{base}/w/personal/ingest/upload"))
+            .bearer_auth(&exchanged_token)
+            .json(&json!({
+                "content_type": "text/markdown",
+                "content": "# Top Secret",
+                "skill": "secret_doc",
+                "title": "Admin Secret"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            upload_admin.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "companion ingest/upload into admin-only skill must be 403"
+        );
+
+        // 3d. Companion DENIED reserved system capture (`escurel:run-status`).
+        let cap_sys: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&exchanged_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {
+                    "name": "capture_event",
+                    "arguments": {
+                        "source": "mobile",
+                        "kind": "system",
+                        "body": "spoofed system event",
+                        "label_skill": "escurel:run-status"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            cap_sys.get("error").is_some() || cap_sys["result"]["isError"].as_bool() == Some(true),
+            "companion capture_event into reserved escurel: skill must be denied, got {cap_sys}"
+        );
+
+        // 3e. Owner creates a draft & opens a CRDT session; companion DENIED /ws attach, owner ALLOWED.
+        let draft_res: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&owner_plain)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 34,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_draft",
+                    "arguments": {
+                        "target_page_id": "markdown/instances/document/owner-draft.md",
+                        "base_sha256": "",
+                        "content": "---\nkind: instance\nid: owner-draft\nskill: document\ntitle: Owner Private Draft\n---\n# Private draft body\n"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let draft_id = draft_res["result"]["structuredContent"]["draft"]["draft_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("create_draft should return draft.draft_id, got {draft_res}"))
+            .to_owned();
+        let open_res: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&owner_plain)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 35,
+                "method": "tools/call",
+                "params": { "name": "open_session", "arguments": { "draft_id": draft_id } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let session_id = open_res["result"]["structuredContent"]["session_id"]
+            .as_str()
+            .or_else(|| open_res["result"]["structuredContent"]["session"].as_str())
+            .unwrap_or_else(|| panic!("open_session should return session_id, got {open_res}"))
+            .to_owned();
+
+        // Companion tries to attach to owner's private draft over /ws -> rejected with forbidden error frame.
+        let mut comp_ws_req = format!("{ws_base}/w/personal/ws")
+            .into_client_request()
+            .unwrap();
+        comp_ws_req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {exchanged_token}").parse().unwrap(),
+        );
+        let (mut comp_ws, _) = tokio_tungstenite::connect_async(comp_ws_req)
+            .await
+            .expect("companion WS upgrade succeeds");
+        comp_ws
+            .send(WsMessage::Text(
+                json!({ "type": "hello", "session": session_id }).to_string(),
+            ))
+            .await
+            .unwrap();
+        let comp_reply = tokio::time::timeout(Duration::from_secs(3), comp_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let comp_frame: Value = serde_json::from_str(comp_reply.to_text().unwrap()).unwrap();
+        assert_eq!(
+            comp_frame["type"], "error",
+            "companion must be denied owner draft attach, got {comp_frame}"
+        );
+        assert_eq!(comp_frame["code"], "forbidden");
+        let _ = comp_ws.close(None).await;
+
+        // Owner attaches to own draft cleanly (send `close` to observe non-error session response).
+        let mut owner_ws_req = format!("{ws_base}/w/personal/ws")
+            .into_client_request()
+            .unwrap();
+        owner_ws_req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {owner_plain}").parse().unwrap(),
+        );
+        let (mut owner_ws, _) = tokio_tungstenite::connect_async(owner_ws_req)
+            .await
+            .expect("owner WS upgrade succeeds");
+        owner_ws
+            .send(WsMessage::Text(
+                json!({ "type": "hello", "session": session_id }).to_string(),
+            ))
+            .await
+            .unwrap();
+        owner_ws
+            .send(WsMessage::Text(json!({ "type": "presence" }).to_string()))
+            .await
+            .unwrap();
+        let owner_reply = tokio::time::timeout(Duration::from_secs(3), owner_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let owner_frame: Value = serde_json::from_str(owner_reply.to_text().unwrap()).unwrap();
+        assert_ne!(
+            owner_frame["type"], "error",
+            "owner must attach to own draft cleanly, got {owner_frame}"
+        );
+        let _ = owner_ws.close(None).await;
 
         // 4. Denied expired companion token on HTTP /mcp, /ingest/upload, /ws, and SSE GET /mcp.
         let (_e_rec, expired_tok) = companion_store
@@ -2724,14 +2993,78 @@ mod tests {
             other => panic!("expected 401 for expired WS token, got {other:?}"),
         }
 
-        // 5. Valid companion token still connects to SSE GET /mcp (200) and WS (101).
-        let sse_ok = client
+        // 5. SSE GET /w/personal/mcp filters admin-only events while delivering public events to companion.
+        let mut sse_ok = client
             .get(format!("{base}/w/personal/mcp"))
             .bearer_auth(&exchanged_token)
             .send()
             .await
             .unwrap();
         assert_eq!(sse_ok.status(), reqwest::StatusCode::OK);
+        // Owner captures an admin-only event (`secret_doc`, read_events: [admin]) -> companion SSE must NOT receive it.
+        let owner_secret_ev: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&owner_plain)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 36,
+                "method": "tools/call",
+                "params": {
+                    "name": "capture_event",
+                    "arguments": {
+                        "source": "admin",
+                        "body": "secret admin event",
+                        "label_skill": "secret_doc"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(owner_secret_ev.get("error").is_none(), "{owner_secret_ev}");
+        let no_secret_chunk =
+            tokio::time::timeout(Duration::from_millis(250), sse_ok.chunk()).await;
+        assert!(
+            no_secret_chunk.is_err(),
+            "companion SSE must NOT receive admin-only event notification, got {no_secret_chunk:?}"
+        );
+        // Owner captures a public event (`document`, read_events: [public]) -> companion SSE DOES receive it.
+        let owner_pub_ev: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&owner_plain)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 37,
+                "method": "tools/call",
+                "params": {
+                    "name": "capture_event",
+                    "arguments": {
+                        "source": "desktop",
+                        "body": "public desktop event",
+                        "label_skill": "document"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(owner_pub_ev.get("error").is_none(), "{owner_pub_ev}");
+        let pub_chunk = tokio::time::timeout(Duration::from_secs(3), sse_ok.chunk())
+            .await
+            .expect("companion SSE should receive public event notification")
+            .unwrap()
+            .expect("non-empty SSE chunk");
+        let pub_text = String::from_utf8_lossy(&pub_chunk);
+        assert!(
+            pub_text.contains("notifications/resources/updated"),
+            "expected resource update SSE event, got {pub_text}"
+        );
         drop(sse_ok);
 
         let mut ws_ok_req = format!("{ws_base}/w/personal/ws")

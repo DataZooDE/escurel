@@ -10461,6 +10461,7 @@
   }
 
   function cancelPendingPair() {
+    if (state.mobilePairConfirmBusy) return;
     state.pendingPairUri = null;
     state.mobilePairSheetError = "";
     state.mobilePairSheetOpen = false;
@@ -10494,6 +10495,10 @@
         if (preview.pairing_id) lines.push(`Pairing ID: ${preview.pairing_id}`);
         meta.textContent = lines.join(" · ");
       }
+      const connectBtn = $("mobile-pair-confirm-connect-btn");
+      if (connectBtn) connectBtn.disabled = Boolean(state.mobilePairConfirmBusy);
+      const cancelBtn = $("mobile-pair-confirm-cancel-btn");
+      if (cancelBtn) cancelBtn.disabled = Boolean(state.mobilePairConfirmBusy);
     }
     const list = $("mobile-pair-sheet-list");
     if (!list) return;
@@ -10541,7 +10546,9 @@
 
   async function confirmPendingPair() {
     const pending = state.pendingPairUri;
-    if (!pending || !hasIpc()) return;
+    if (!pending || state.mobilePairConfirmBusy || !hasIpc()) return;
+    state.mobilePairConfirmBusy = true;
+    renderMobilePairSheet(state.snapshot);
     try {
       const res = await tauriInvoke("pair_from_uri_cmd", {
         uri: pending.uri,
@@ -10557,6 +10564,8 @@
       state.pendingPairUri = null;
       state.mobilePairSheetOpen = true;
       state.mobilePairSheetError = errorText(err);
+    } finally {
+      state.mobilePairConfirmBusy = false;
       renderMobilePairSheet(state.snapshot);
     }
   }

@@ -9,10 +9,11 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
-use crate::fs::{create_dir_0700, random_hex, write_secret_0600};
+use crate::fs::{
+    acquire_guard_lock, create_dir_0700, ct_eq, random_hex, sha256_hex, write_secret_0600,
+};
 use crate::lock::utc_rfc3339_now;
 use crate::pairing::current_unix_secs;
 use crate::token::{TokenError, generate_hex_token, verify_token_permissions};
@@ -277,6 +278,10 @@ impl CompanionTokenStore {
             ));
         }
 
+        let _guard = acquire_guard_lock(&self.path).map_err(|source| CompanionTokenError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
         let mut records = self.load_records()?;
         let plaintext = generate_hex_token();
         let record = CompanionTokenRecord {
@@ -311,6 +316,10 @@ impl CompanionTokenStore {
         if !path_exists_or_symlink(&self.path) {
             return Ok(false);
         }
+        let _guard = acquire_guard_lock(&self.path).map_err(|source| CompanionTokenError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
         let mut records = self.load_records()?;
         let before = records.len();
         records.retain(|r| r.id != target);
@@ -326,6 +335,10 @@ impl CompanionTokenStore {
         if !path_exists_or_symlink(&self.path) {
             return Ok(0);
         }
+        let _guard = acquire_guard_lock(&self.path).map_err(|source| CompanionTokenError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
         let records = self.load_records()?;
         let removed = records.len();
         self.save_records(&[])?;
@@ -550,27 +563,6 @@ fn verify_records_at(
     }
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = u8::from(a.len() != b.len());
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn sha256_hex(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,6 +716,44 @@ mod tests {
             verifier.verify_status_at(&exp_plain, 1_700_000_060),
             TokenCheck::Expired
         );
+    }
+
+    #[test]
+    fn concurrent_issue_and_revoke_never_lose_updates() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        create_dir_0700(&dir).unwrap();
+        let path = default_companion_tokens_path(&dir);
+        let store = CompanionTokenStore::new(&path);
+
+        // Pre-issue 8 tokens that will be revoked concurrently while 8 new ones are issued.
+        let mut to_revoke = Vec::new();
+        for i in 0..8 {
+            let (rec, _tok) = store.issue(&format!("old-{i}"), "personal").unwrap();
+            to_revoke.push(rec.id);
+        }
+
+        let issued_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for (i, rev_id) in to_revoke.into_iter().enumerate() {
+            let s = store.clone();
+            let ids = std::sync::Arc::clone(&issued_ids);
+            handles.push(std::thread::spawn(move || {
+                let (rec, _tok) = s.issue(&format!("new-{i}"), "personal").unwrap();
+                ids.lock().unwrap().push(rec.id);
+                assert!(s.revoke(&rev_id).unwrap());
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let remaining: std::collections::BTreeSet<String> =
+            store.list().unwrap().into_iter().map(|r| r.id).collect();
+        let expected: std::collections::BTreeSet<String> =
+            issued_ids.lock().unwrap().iter().cloned().collect();
+        assert_eq!(remaining.len(), 8);
+        assert_eq!(remaining, expected);
     }
 
     #[test]

@@ -1005,4 +1005,76 @@ mod tests {
             })
         );
     }
+
+    #[tokio::test]
+    async fn exchange_pairing_code_handles_200_once_410_reuse_and_403_wrong_workspace() {
+        let client = EscurelHttpClient::new().unwrap();
+
+        // 200 OK once -> returns exchanged companion token and hits /w/<ws>/pair/exchange.
+        let ok_body = serde_json::to_vec(&json!({
+            "id": "dev_1",
+            "label": "Pixel 9",
+            "workspace": "personal",
+            "role": "device",
+            "expires_at_unix": 4_102_444_800u64,
+            "token": "exchanged_tok_123"
+        }))
+        .unwrap();
+        let (base_ok, h_ok) = spawn_mock_server("200 OK", "application/json", &[], ok_body).await;
+        let tok = client
+            .exchange_pairing_code(
+                &base_ok,
+                "personal",
+                "one_time_code_secret",
+                Some("Pixel 9"),
+            )
+            .await
+            .expect("first exchange succeeds");
+        assert_eq!(tok, "exchanged_tok_123");
+        let req_ok = h_ok.await.unwrap();
+        assert_eq!(
+            req_ok.request_line,
+            "POST /w/personal/pair/exchange HTTP/1.1"
+        );
+        assert!(req_ok.header("authorization").is_none());
+        let sent: Value = serde_json::from_slice(&req_ok.body).unwrap();
+        assert_eq!(
+            sent,
+            json!({ "code": "one_time_code_secret", "label": "Pixel 9" })
+        );
+
+        // 410 Gone reuse -> redacted error carrying code `pairing_code_already_used`.
+        let reuse_body = serde_json::to_vec(&json!({
+            "error": "pairing_code_already_used",
+            "message": "pairing code one_time_code_secret has already been used"
+        }))
+        .unwrap();
+        let (base_410, _h_410) =
+            spawn_mock_server("410 Gone", "application/json", &[], reuse_body).await;
+        let err_410 = client
+            .exchange_pairing_code(&base_410, "personal", "one_time_code_secret", None)
+            .await
+            .expect_err("reused code must fail");
+        assert_eq!(err_410.code.as_deref(), Some("pairing_code_already_used"));
+        assert!(!err_410.message.contains("one_time_code_secret"));
+        assert!(err_410.message.contains("[REDACTED]"));
+        assert!(err_410.message.contains("410"));
+
+        // 403 Forbidden wrong workspace -> redacted error carrying `forbidden`.
+        let ws_body = serde_json::to_vec(&json!({
+            "error": "forbidden",
+            "message": "pairing code is scoped to workspace `personal`, not `work`"
+        }))
+        .unwrap();
+        let (base_403, h_403) =
+            spawn_mock_server("403 Forbidden", "application/json", &[], ws_body).await;
+        let err_403 = client
+            .exchange_pairing_code(&base_403, "work", "one_time_code_secret", None)
+            .await
+            .expect_err("wrong workspace must fail");
+        assert_eq!(err_403.code.as_deref(), Some("forbidden"));
+        assert!(err_403.message.contains("403"));
+        let req_403 = h_403.await.unwrap();
+        assert_eq!(req_403.request_line, "POST /w/work/pair/exchange HTTP/1.1");
+    }
 }
