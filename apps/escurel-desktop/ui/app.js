@@ -10305,8 +10305,23 @@
     }
     state.qcSubmitting = true;
     renderQuickCaptureModal(state.snapshot);
+    let switchedTarget = false;
+    const ensureSelectedTargetActive = async () => {
+      if (!selectedTargetId || selectedTargetId === getActiveTargetId(state.snapshot)) {
+        return;
+      }
+      await tauriInvoke("set_active_target_cmd", { targetId: selectedTargetId });
+      switchedTarget = true;
+      if (state.snapshot) {
+        state.snapshot = { ...state.snapshot, active_target: selectedTargetId };
+      }
+      renderMobileShell(state.snapshot);
+    };
     try {
       if (isSendTo) {
+        if (state.qcSendToMode !== "extract_index") {
+          await ensureSelectedTargetActive();
+        }
         const res = await tauriInvoke("execute_send_to_cmd", {
           paths: state.qcSendToPaths,
           workspace,
@@ -10335,9 +10350,7 @@
           desc: summary,
         };
       } else {
-        if (selectedTargetId && selectedTargetId !== getActiveTargetId(state.snapshot)) {
-          await tauriInvoke("set_active_target_cmd", { targetId: selectedTargetId });
-        }
+        await ensureSelectedTargetActive();
         if (isStagedShare) {
           const filesToSend = state.qcStagedFiles.slice();
           let enqueuedCount = 0;
@@ -10435,6 +10448,9 @@
     } finally {
       state.qcSubmitting = false;
       renderQuickCaptureModal(state.snapshot);
+      if (switchedTarget) {
+        void refresh();
+      }
     }
   }
 

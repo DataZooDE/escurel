@@ -181,6 +181,7 @@ class MockElement {
     if (this.tagName === "SELECT") {
       this.options = [];
       this._selectedIndex = -1;
+      this._value = "";
     }
     for (const n of nodes) {
       if (n == null) continue;
@@ -1344,16 +1345,23 @@ async function runTests() {
     console.log("PASS 12: runtime bootApp confirms mobile empty states show pairing copy / Pair & Settings (0 run_up_cmd) while desktop keeps daemon copy");
   }
 
-  // 13. Mobile Quick Capture preserves activeTarget when two profiles share workspace name "personal"
+  // 13. Mobile & remote-only desktop Quick Capture preserves activeTarget across duplicate workspace names,
+  //     syncs state.snapshot.active_target immediately after set_active_target_cmd (including on enqueue failure),
+  //     and switches target for non-extract_index Send-to modes.
   {
+    let backendActiveTarget = "remote:gw-0fa9080738-personal";
+    let failNextEnqueue = false;
+    let holdGetSnapshot = false;
     const calls = [];
-    const mobileSnap = {
+    const enqueuedTargets = [];
+    const sendToTargets = [];
+    const makeMobileSnap = (activeTarget) => ({
       ...makeSnapshot({
         platformOs: "android",
         binaryPath: null,
         status: { running: false, workspaces: [] },
       }),
-      active_target: "remote:gw-0fa9080738-personal",
+      active_target: activeTarget,
       remote_gateways: [
         {
           name: "pixel-9-direct",
@@ -1377,18 +1385,35 @@ async function runTests() {
           token_configured: true,
         },
       ],
-    };
+    });
     const { byId, window: win } = await bootApp(async (cmd, args) => {
       calls.push({ cmd, args });
       if (cmd === "platform_info_cmd") return { mobile: true };
-      if (cmd === "get_snapshot") return mobileSnap;
+      if (cmd === "get_snapshot") {
+        if (holdGetSnapshot) {
+          return new Promise(() => {});
+        }
+        return makeMobileSnap(backendActiveTarget);
+      }
+      if (cmd === "set_active_target_cmd") {
+        backendActiveTarget = args.targetId;
+        return null;
+      }
       if (cmd === "outbox_list_cmd") return [];
-      if (cmd === "outbox_enqueue_text_cmd") return { id: "evt-1" };
+      if (cmd === "outbox_enqueue_text_cmd") {
+        if (failNextEnqueue) {
+          failNextEnqueue = false;
+          throw new Error("simulated enqueue failure");
+        }
+        enqueuedTargets.push(backendActiveTarget);
+        return { id: `evt-${enqueuedTargets.length}` };
+      }
       if (cmd === "outbox_flush_cmd") return { delivered: 1, remaining: 0 };
       if (cmd === "mcp_call_cmd") return {};
       return null;
     });
 
+    // (1) Active gateway submit lands on gateway with 0 target switches.
     await byId.get("mobile-capture-pill").click();
     await flushMicrotasks();
     const wsSelect = byId.get("qc-workspace");
@@ -1408,18 +1433,13 @@ async function runTests() {
     byId.get("qc-body").value = "S4 gateway capture test";
     await byId.get("qc-submit-btn").click();
     await flushMicrotasks();
+    assert.equal(calls.filter((c) => c.cmd === "set_active_target_cmd").length, 0);
+    assert.equal(enqueuedTargets.length, 1);
+    assert.equal(enqueuedTargets[0], "remote:gw-0fa9080738-personal");
 
-    const targetSwitches = calls.filter((c) => c.cmd === "set_active_target_cmd");
-    assert.equal(
-      targetSwitches.length,
-      0,
-      `Quick Capture must NOT flip activeTarget away from gw-0fa9080738-personal (got ${JSON.stringify(targetSwitches)})`
-    );
-    const enqueues = calls.filter((c) => c.cmd === "outbox_enqueue_text_cmd");
-    assert.equal(enqueues.length, 1);
-    assert.equal(enqueues[0].args.workspace, "personal");
-
-    // Re-open Quick Capture and explicitly select index 0 (pixel-9-direct) -> must switch targetId.
+    // (2) Repro A: explicit switch to index 0 (direct) lands on direct AND reopening before
+    //     get_snapshot poll resolves MUST display index 0 (direct), not stale index 1 (gateway).
+    holdGetSnapshot = true;
     await byId.get("qc-cancel-btn").click();
     await flushMicrotasks();
     await byId.get("mobile-capture-pill").click();
@@ -1429,31 +1449,140 @@ async function runTests() {
     byId.get("qc-body").value = "Explicit direct capture";
     await byId.get("qc-submit-btn").click();
     await flushMicrotasks();
-    const explicitSwitches = calls.filter((c) => c.cmd === "set_active_target_cmd").map((c) => c.args);
-    assert.equal(explicitSwitches.length, 1, "explicitly selecting index 0 must emit exactly 1 target switch");
+    assert.equal(backendActiveTarget, "remote:pixel-9-direct");
+    assert.equal(enqueuedTargets[1], "remote:pixel-9-direct");
     assert.equal(
-      explicitSwitches[0].targetId,
-      "remote:pixel-9-direct",
-      "explicitly selecting index 0 must switch target to pixel-9-direct"
+      byId.get("mobile-target-select").value,
+      "remote:pixel-9-direct::personal",
+      "mobile-target-select must sync immediately after Quick Capture switches target"
     );
 
-    // Re-open Quick Capture via incoming share prefill with duplicate workspace name "personal" -> must still prefer activeTarget.
     await byId.get("qc-cancel-btn").click();
     await flushMicrotasks();
-    calls.length = 0;
+    await byId.get("mobile-capture-pill").click();
+    await flushMicrotasks();
+    assert.equal(
+      wsSelect.selectedIndex,
+      0,
+      "reopening Quick Capture before next poll must reflect switched target (index 0), not stale gateway (index 1)"
+    );
+    assert.equal(wsSelect.selectedOptions[0]?.dataset?.targetId, "remote:pixel-9-direct");
+
+    // (3) Repro B: switch to index 1 (gateway), set_active_target_cmd succeeds but enqueue fails;
+    //     switch back to index 0 (direct) and retry -> MUST switch backend back and enqueue to direct.
+    wsSelect.selectedIndex = 1;
+    failNextEnqueue = true;
+    byId.get("qc-body").value = "Retry capture";
+    await byId.get("qc-submit-btn").click();
+    await flushMicrotasks();
+    assert.equal(backendActiveTarget, "remote:gw-0fa9080738-personal");
+    assert.equal(enqueuedTargets.length, 2, "failed enqueue must not record a delivery");
+
+    wsSelect.selectedIndex = 0;
+    await byId.get("qc-submit-btn").click();
+    await flushMicrotasks();
+    assert.equal(backendActiveTarget, "remote:pixel-9-direct");
+    assert.equal(enqueuedTargets.length, 3);
+    assert.equal(
+      enqueuedTargets[2],
+      "remote:pixel-9-direct",
+      "retry after failed enqueue must not silently route to the previous target"
+    );
+
+    // (4) Fresh gateway state for incoming share prefill checks.
+    holdGetSnapshot = false;
+    await byId.get("qc-cancel-btn").click();
+    await flushMicrotasks();
+    wsSelect.selectedIndex = 1;
+    win.__ESCUREL_HANDLE_SHARE__({ text: "Switch back", workspace: "personal" });
+    await flushMicrotasks();
+    assert.equal(wsSelect.selectedIndex, 0, "share prefill while direct is active keeps direct index 0");
+
+    // Switch backend + UI back to gateway via mobile-target-select change.
+    const topSelect = byId.get("mobile-target-select");
+    topSelect.value = "remote:gw-0fa9080738-personal::personal";
+    await topSelect.dispatch("change");
+    await flushMicrotasks();
+    assert.equal(backendActiveTarget, "remote:gw-0fa9080738-personal");
+
     win.__ESCUREL_HANDLE_SHARE__({ text: "Shared note", workspace: "personal" });
     await flushMicrotasks();
     assert.equal(wsSelect.selectedIndex, 1, "prefill workspace='personal' must keep activeTarget index 1");
     assert.equal(wsSelect.selectedOptions[0]?.dataset?.targetId, "remote:gw-0fa9080738-personal");
 
-    // Incoming share prefill with workspace "team-ops" -> selects matching remote profile.
     await byId.get("qc-cancel-btn").click();
     await flushMicrotasks();
     win.__ESCUREL_HANDLE_SHARE__({ text: "Team note", workspace: "team-ops" });
     await flushMicrotasks();
     assert.equal(wsSelect.selectedIndex, 2, "prefill workspace='team-ops' must select team profile");
     assert.equal(wsSelect.selectedOptions[0]?.dataset?.targetId, "remote:gw-0fa9080738-team");
-    console.log("PASS 13: mobile Quick Capture preserves activeTarget across duplicate workspace names and honors explicit switch");
+
+    // (5) Remote-only desktop isSendTo with attach_raw must switch target before execute_send_to_cmd.
+    let deskActiveTarget = "remote:pixel-9-direct";
+    const deskBoot = await bootApp(async (cmd, args) => {
+      if (cmd === "platform_info_cmd") return { mobile: false };
+      if (cmd === "get_snapshot") {
+        return {
+          ...makeSnapshot({
+            platformOs: "linux",
+            binaryPath: "/usr/bin/escurel",
+            status: { running: false, workspaces: [] },
+          }),
+          active_target: deskActiveTarget,
+          remote_gateways: [
+            {
+              name: "pixel-9-direct",
+              workspace: "personal",
+              url: "http://127.0.0.1:18451",
+              mode: "direct",
+              token_configured: true,
+            },
+            {
+              name: "gw-0fa9080738-personal",
+              workspace: "personal",
+              url: "https://192.168.1.100:18443",
+              mode: "gateway",
+              token_configured: true,
+            },
+          ],
+        };
+      }
+      if (cmd === "set_active_target_cmd") {
+        deskActiveTarget = args.targetId;
+        return null;
+      }
+      if (cmd === "inspect_local_paths_cmd") {
+        return [{ path: "/tmp/example.pdf", name: "example.pdf", kind: "file", size_bytes: 128 }];
+      }
+      if (cmd === "execute_send_to_cmd") {
+        sendToTargets.push({ target: deskActiveTarget, mode: args.mode, workspace: args.workspace });
+        return { delivered: true, workspace: args.workspace, summary: "Sent." };
+      }
+      if (cmd === "outbox_list_cmd") return [];
+      return null;
+    });
+    const sendToListener = deskBoot.listeners.get("escurel://send-to-files");
+    assert.ok(sendToListener, "escurel://send-to-files listener must be registered");
+    await sendToListener({ payload: ["/tmp/example.pdf"] });
+    await flushMicrotasks();
+    const attachRawBtn = deskBoot.byId
+      .get("qc-mode-segmented")
+      .querySelectorAll("button")
+      .find((b) => b.dataset.qcMode === "attach_raw");
+    assert.ok(attachRawBtn, "attach_raw mode button must exist");
+    await attachRawBtn.click();
+    const deskWsSelect = deskBoot.byId.get("qc-workspace");
+    assert.equal(deskWsSelect.selectedIndex, 0);
+    deskWsSelect.selectedIndex = 1;
+    await deskBoot.byId.get("qc-submit-btn").click();
+    await flushMicrotasks();
+    assert.equal(sendToTargets.length, 1);
+    assert.equal(
+      sendToTargets[0].target,
+      "remote:gw-0fa9080738-personal",
+      "isSendTo attach_raw must switch backend target before execute_send_to_cmd"
+    );
+    console.log("PASS 13: Quick Capture & Send-to preserve activeTarget, sync snapshot immediately (incl. enqueue failure), and switch backend target cleanly");
   }
 
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");
