@@ -72,6 +72,25 @@ fn compute_enc_kid(pk: &PublicKey) -> Result<String> {
     Ok(b64url_encode(&sha256(canon.as_bytes())))
 }
 
+/// Flush parent directory metadata after atomic rename on Unix.
+/// On Windows, `File::open(dir)` fails with `ERROR_ACCESS_DENIED (os error 5)` without
+/// `FILE_FLAG_BACKUP_SEMANTICS`, and `FlushFileBuffers` on directories requires elevated
+/// privileges; file contents are already `file.sync_all()`'d before `fs::rename` and NTFS journals metadata.
+fn sync_parent_dir(parent: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = File::open(parent)
+            .map_err(|e| DropError::IoError(format!("parent dir open failed: {e}")))?;
+        dir.sync_all()
+            .map_err(|e| DropError::IoError(format!("parent dir fsync failed: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
+}
+
 impl HpkeKeypair {
     pub fn generate(node_id: impl Into<String>, enrollment_gen: u64) -> Result<Self> {
         let node_id = node_id.into();
@@ -215,11 +234,7 @@ impl HpkeKeypair {
             let _ = fs::remove_file(&tmp_path);
             return Err(DropError::IoError(format!("atomic rename failed: {e}")));
         }
-        let dir = File::open(parent)
-            .map_err(|e| DropError::IoError(format!("parent dir open failed: {e}")))?;
-        dir.sync_all()
-            .map_err(|e| DropError::IoError(format!("parent dir fsync failed: {e}")))?;
-        Ok(())
+        sync_parent_dir(parent)
     }
 
     /// Safely loads an HPKE keypair enforcing `O_NOFOLLOW`, regular file check, `0600` mode,

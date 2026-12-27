@@ -441,6 +441,15 @@ pub(crate) fn atomic_write_0600(target: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Flushes the parent directory entry after atomic rename or unlink.
+///
+/// On Unix, opening the directory and calling `sync_all()` ensures the directory metadata
+/// update is durable across power loss. On Windows, `File::open(dir)` always fails with
+/// `ERROR_ACCESS_DENIED (os error 5)` without `FILE_FLAG_BACKUP_SEMANTICS`, and
+/// `FlushFileBuffers` on a directory handle requires elevated privileges. File contents are
+/// already flushed via `file.sync_all()` before `fs::rename`, and NTFS journals directory
+/// metadata, so non-Unix targets return `Ok(())`.
+#[cfg(unix)]
 fn sync_parent_dir(parent: &Path) -> Result<()> {
     let dir = File::open(parent).map_err(|e| {
         LinkError::new(ErrorCode::IoError, format!("parent dir open failed: {e}"))
@@ -448,5 +457,10 @@ fn sync_parent_dir(parent: &Path) -> Result<()> {
     dir.sync_all().map_err(|e| {
         LinkError::new(ErrorCode::IoError, format!("parent dir fsync failed: {e}"))
     })?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_parent: &Path) -> Result<()> {
     Ok(())
 }

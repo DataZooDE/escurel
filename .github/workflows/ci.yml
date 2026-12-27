@@ -393,6 +393,10 @@ jobs:
         shell: bash
         run: cargo test -p escurel-local
 
+      - name: cargo test -p escurel-offline-drop -p escurel-link-adapter
+        shell: bash
+        run: cargo test -p escurel-offline-drop -p escurel-link-adapter
+
       - name: cargo test -p escurel-runner-harness --lib
         shell: bash
         run: cargo test -p escurel-runner-harness --lib
