@@ -5358,9 +5358,18 @@
         let el;
         const hasRealTauri = Boolean(window.__TAURI__?.core?.invoke);
         if (viewId === "inbox") {
+          const onOfflineStale = (stale, cachedAtMs) => {
+            if (stale) {
+              const when = cachedAtMs ? ` (last updated ${new Date(cachedAtMs).toLocaleTimeString()})` : "";
+              showToast(`Offline — showing saved inbox${when}`, "warn", 6000);
+            }
+          };
+          const activeTargetId = state.snapshot?.active_target || "local";
           if (hasRealTauri && typeof mod.mountEscurelInbox === "function") {
             el = mod.mountEscurelInbox(mountEl, {
               workspace: wsName,
+              targetId: activeTargetId,
+              onOfflineStale,
               pushActive: state.pushConnected,
               compactMobile: Boolean(state.platformMobile),
             });
@@ -5370,6 +5379,8 @@
             el.compactMobile = Boolean(state.platformMobile);
             el.transport = new mod.TauriTransport({
               workspace: wsName,
+              targetId: activeTargetId,
+              onOfflineStale,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
             mountEl.replaceChildren(el);

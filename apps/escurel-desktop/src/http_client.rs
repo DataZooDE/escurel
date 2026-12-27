@@ -382,6 +382,7 @@ pub struct SyncDeltaResponse {
     pub workspace: String,
     pub acl_epoch: u64,
     pub events: Vec<Value>,
+    pub removed_event_ids: Vec<String>,
     pub next_cursor: String,
     pub has_more: bool,
 }
@@ -559,6 +560,22 @@ impl EscurelHttpClient {
         label: Option<&str>,
         device_key: Option<&crate::device_keys::DeviceSigningKeypair>,
     ) -> Result<PairingExchangeResponse, HttpMcpError> {
+        self.exchange_pairing_code_with_proof_and_pin(
+            base_url, workspace, code, label, device_key, None,
+        )
+        .await
+    }
+
+    /// Exchange a single-use QR pairing code with ES256 PoP and optional QR owner-key thumbprint pin (`ok=`).
+    pub async fn exchange_pairing_code_with_proof_and_pin(
+        &self,
+        base_url: &str,
+        workspace: &str,
+        code: &str,
+        label: Option<&str>,
+        device_key: Option<&crate::device_keys::DeviceSigningKeypair>,
+        expected_owner_key_thumbprint: Option<&str>,
+    ) -> Result<PairingExchangeResponse, HttpMcpError> {
         let url = build_endpoint_url(base_url, Some(workspace), "/pair/exchange", Some(code))?;
         let mut payload = Map::new();
         payload.insert("code".to_owned(), Value::String(code.to_owned()));
@@ -618,6 +635,24 @@ impl EscurelHttpClient {
                 Some(code),
             ));
         }
+        if let Some(expected_fp) = expected_owner_key_thumbprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(ref actual_pub) = validated.owner_signing_pubkey_b64 else {
+                return Err(HttpMcpError::msg(
+                    "pairing exchange response missing owner signing key required by QR pin",
+                    Some(code),
+                ));
+            };
+            let actual_fp = crate::device_keys::sha256_hex(actual_pub.as_bytes());
+            if !actual_fp.eq_ignore_ascii_case(expected_fp) {
+                return Err(HttpMcpError::msg(
+                    "pairing exchange owner signing key does not match QR thumbprint",
+                    Some(code),
+                ));
+            }
+        }
         Ok(validated)
     }
 
@@ -648,7 +683,9 @@ impl EscurelHttpClient {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| HttpMcpError::msg(format!("token refresh failed: {e}"), None))?;
+            .map_err(|e| {
+                HttpMcpError::msg(format!("token refresh failed: {}", e.without_url()), None)
+            })?;
         let (status, _ct, body) = self.read_bounded_text(response, None).await?;
         let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         if !status.is_success() {
@@ -795,6 +832,16 @@ impl EscurelHttpClient {
                 .get("events")
                 .and_then(Value::as_array)
                 .cloned()
+                .unwrap_or_default(),
+            removed_event_ids: parsed
+                .get("removed_event_ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
                 .unwrap_or_default(),
             next_cursor: parsed
                 .get("next_cursor")
@@ -1610,5 +1657,56 @@ mod tests {
             }
             other => panic!("expected DeltaError::Transport, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn exchange_pairing_code_verifies_qr_owner_key_thumbprint_pin() {
+        let client = EscurelHttpClient::new().unwrap();
+        let dev = crate::device_keys::DeviceSigningKeypair::generate();
+        let owner_pub = "owner-ed25519-pub-test-b64";
+        let good_fp = crate::device_keys::sha256_hex(owner_pub.as_bytes());
+        let bad_fp = "0".repeat(64);
+        let ok_body = serde_json::to_vec(&json!({
+            "id": "dev-pin",
+            "label": "Phone",
+            "workspace": "personal",
+            "role": "device",
+            "expires_at_unix": 4_102_444_800u64,
+            "token": "tok_pin",
+            "refresh_supported": true,
+            "owner_node": "node-1",
+            "owner_signing_pubkey_b64": owner_pub
+        }))
+        .unwrap();
+
+        let (base_ok, _h_ok) =
+            spawn_mock_server("200 OK", "application/json", &[], ok_body.clone()).await;
+        let res = client
+            .exchange_pairing_code_with_proof_and_pin(
+                &base_ok,
+                "personal",
+                "code-ok",
+                Some("Phone"),
+                Some(&dev),
+                Some(&good_fp),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.token, "tok_pin");
+
+        let (base_bad, _h_bad) =
+            spawn_mock_server("200 OK", "application/json", &[], ok_body).await;
+        let err = client
+            .exchange_pairing_code_with_proof_and_pin(
+                &base_bad,
+                "personal",
+                "code-bad",
+                Some("Phone"),
+                Some(&dev),
+                Some(&bad_fp),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("thumbprint"));
     }
 }

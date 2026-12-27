@@ -4,9 +4,10 @@
 //! mode `0600` on Unix) and stages blob copies at `<data_dir>/outbox/blobs/<event_id>.bin`
 //! so ephemeral share URIs (such as Android `content://`) never lose captured files.
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -14,8 +15,8 @@ use serde_json::Value;
 
 use crate::device_keys::{SignedCaptureReceipt, sha256_hex, verify_capture_receipt};
 
-/// Default maximum staged blob size (12 MiB, matching server's 16 MiB base64 JSON limit).
-pub const DEFAULT_MAX_BLOB_BYTES: usize = 12 * 1024 * 1024;
+/// Default maximum staged blob size (11 MiB, leaving base64 + JSON headroom under server's 16 MiB cap).
+pub const DEFAULT_MAX_BLOB_BYTES: usize = 11 * 1024 * 1024;
 /// Default aggregate queue byte quota (512 MiB).
 pub const DEFAULT_MAX_QUEUE_BYTES: u64 = 512 * 1024 * 1024;
 /// Default aggregate queue item quota.
@@ -406,28 +407,52 @@ fn is_needs_attention_error(err: &str) -> Option<&'static str> {
     }
 }
 
-/// Cross-process/cross-instance exclusive OS lock guarding `queue.json` mutations.
-struct OutboxFileGuard {
-    _mem: (),
-    _file: std::fs::File,
+/// Process-wide mutex keyed by canonical directory path so concurrent in-process
+/// handles serialize safely on every OS (including Android where `File::lock()` is unsupported).
+pub(crate) fn path_lock(dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
-fn acquire_outbox_file_lock(outbox_dir: &Path) -> Result<std::fs::File, String> {
-    ensure_dir_private(outbox_dir)?;
-    let guard_path = outbox_dir.join(".queue.guard");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
+/// Cross-process exclusive advisory OS lock where supported (`File::lock()` returns
+/// `Unsupported` on Android in Rust 1.91.1, so Android relies on [`path_lock`]).
+pub(crate) fn acquire_advisory_file_lock(
+    dir: &Path,
+    filename: &str,
+) -> Result<Option<std::fs::File>, String> {
+    ensure_dir_private(dir)?;
+    #[cfg(target_os = "android")]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+        let _ = filename;
+        Ok(None)
     }
-    let file = opts
-        .open(&guard_path)
-        .map_err(|e| format!("failed to open outbox lock {}: {e}", guard_path.display()))?;
-    file.lock()
-        .map_err(|e| format!("failed to lock outbox {}: {e}", guard_path.display()))?;
-    Ok(file)
+    #[cfg(not(target_os = "android"))]
+    {
+        let guard_path = dir.join(filename);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&guard_path)
+            .map_err(|e| format!("failed to open lock {}: {e}", guard_path.display()))?;
+        file.lock()
+            .map_err(|e| format!("failed to acquire lock {}: {e}", guard_path.display()))?;
+        Ok(Some(file))
+    }
+}
+
+/// Cross-process/cross-instance exclusive guard protecting mutable store files.
+struct OutboxFileGuard {
+    _file: Option<std::fs::File>,
 }
 
 /// Durable disk-backed capture queue rooted at `<data_dir>/outbox/`.
@@ -435,7 +460,7 @@ fn acquire_outbox_file_lock(outbox_dir: &Path) -> Result<std::fs::File, String> 
 pub struct OutboxStore {
     data_dir: PathBuf,
     config: OutboxConfig,
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
 }
 
 impl OutboxStore {
@@ -460,10 +485,11 @@ impl OutboxStore {
         if config.max_queue_items == 0 || config.max_queue_bytes == 0 {
             return Err("outbox aggregate quota must be greater than zero".to_owned());
         }
+        let lock = path_lock(&data_dir.join("outbox"));
         Ok(Self {
             data_dir,
             config,
-            lock: Mutex::new(()),
+            lock,
         })
     }
 
@@ -560,14 +586,8 @@ impl OutboxStore {
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let file = acquire_outbox_file_lock(&self.outbox_dir())?;
-        Ok((
-            mem,
-            OutboxFileGuard {
-                _mem: (),
-                _file: file,
-            },
-        ))
+        let file = acquire_advisory_file_lock(&self.outbox_dir(), ".queue.guard")?;
+        Ok((mem, OutboxFileGuard { _file: file }))
     }
 
     pub fn enqueue_text(&self, input: TextCapture) -> Result<OutboxItem, String> {

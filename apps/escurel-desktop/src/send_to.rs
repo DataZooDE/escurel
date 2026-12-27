@@ -20,8 +20,9 @@ pub const MAX_ZIP_FILES: usize = 250;
 pub const MAX_ZIP_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
 /// Maximum uncompressed bytes allowed for any single ZIP entry (50 MiB).
 pub const MAX_ZIP_ENTRY_BYTES: u64 = 50 * 1024 * 1024;
-/// Maximum size of a single raw attachment sent to the Inbox outbox (50 MiB).
-pub const MAX_RAW_ATTACH_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum size of a single raw attachment sent to the Inbox outbox (11 MiB,
+/// matching `outbox::DEFAULT_MAX_BLOB_BYTES` with base64+JSON headroom under server's 16 MiB cap).
+pub const MAX_RAW_ATTACH_BYTES: u64 = 11 * 1024 * 1024;
 /// Maximum number of inline text snippets included in a ZIP inventory Markdown note.
 pub const MAX_ZIP_INVENTORY_SNIPPETS: usize = 5;
 /// Maximum byte length read for a single inline snippet inside a ZIP inventory note.

@@ -95,12 +95,22 @@ export function mountEscurelChat(
 
 export function mountEscurelInbox(
   container: HTMLElement,
-  options: { workspace: string; pushActive?: boolean; compactMobile?: boolean },
+  options: {
+    workspace: string;
+    targetId?: string;
+    onOfflineStale?: (stale: boolean, cachedAtMs?: number) => void;
+    pushActive?: boolean;
+    compactMobile?: boolean;
+  },
 ): EscurelInboxPanel {
   const el = document.createElement('escurel-inbox-panel') as EscurelInboxPanel;
   if (options.pushActive !== undefined) el.pushActive = options.pushActive;
   if (options.compactMobile !== undefined) el.compactMobile = Boolean(options.compactMobile);
-  el.transport = new TauriTransport({ workspace: options.workspace });
+  el.transport = new TauriTransport({
+    workspace: options.workspace,
+    targetId: options.targetId,
+    onOfflineStale: options.onOfflineStale,
+  });
   container.replaceChildren(el);
   return el;
 }

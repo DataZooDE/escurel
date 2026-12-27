@@ -3907,19 +3907,19 @@ ${e.body??""}`).slice(0,4);if(r.length&&n.resolve){let h=await Promise.all(r.map
           </div>
         </details>
       </article>
-    `}renderOutboxBanner(){let e=this.outboxItems??[];if(!e.length)return f;let n=e.slice(0,2).map(o=>o.title||o.event_id).join(", "),s=e.length>2?` +${e.length-2} more`:"",r=e.find(o=>o.error)?.error;return d`
+    `}renderOutboxBanner(){let e=this.outboxItems??[];if(!e.length)return f;let n=e[0],s=e.slice(0,2).map(u=>u.title||u.event_id).join(", "),r=e.length>2?` +${e.length-2} more`:"",o=e.find(u=>u.error)?.error,a=n?.delivery_label||"Saved on this phone",l=n?.action_label||"Retry";return d`
       <div class="outbox-banner" data-outbox-banner role="status">
         <span class="outbox-banner-text">
-          <strong>Offline outbox (${e.length}):</strong>
-          <span>${n}${s}</span>
-          ${r?d`<span class="muted">(${r})</span>`:f}
+          <strong>${a} (${e.length}):</strong>
+          <span>${s}${r}</span>
+          ${o?d`<span class="muted">(${o})</span>`:f}
         </span>
         <button
           type="button"
           data-action="retry-outbox"
           @click=${()=>this.dispatchEvent(new CustomEvent("escurel-outbox-flush",{bubbles:!0,composed:!0}))}
         >
-          Retry
+          ${l}
         </button>
       </div>
     `}renderUndoBar(){if(!this.heldDecisions.length)return f;let e=this.heldDecisions.find(r=>r.id===this.lastHeldId)??this.heldDecisions[this.heldDecisions.length-1],n=e.item.action==="approve"?"Approved":"Discarded",s=this.heldDecisions.length>1?` (+${this.heldDecisions.length-1} more queued)`:"";return d`

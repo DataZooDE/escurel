@@ -2337,21 +2337,36 @@ async fn workspace_mcp(
     let Some(st) = local.workspaces.get(&workspace) else {
         return workspace_not_found(&workspace);
     };
-    let capture_sha = if body.0.method == "tools/call"
+    let (capture_sha, caller_supplied_event_id, label_skill) = if body.0.method == "tools/call"
         && body.0.params.get("name").and_then(Value::as_str) == Some("capture_event")
     {
-        body.0
-            .params
-            .get("arguments")
+        let args = body.0.params.get("arguments");
+        let sha = args
             .and_then(|a| a.get("body"))
             .and_then(Value::as_str)
-            .map(escurel_local::fs::sha256_hex)
+            .map(escurel_local::fs::sha256_hex);
+        let supplied_id = args
+            .and_then(|a| a.get("event_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let label = args
+            .and_then(|a| a.get("label_skill"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_owned);
+        (sha, supplied_id, label)
     } else {
-        None
+        (None, None, None)
     };
+    let is_reserved_or_control = label_skill
+        .as_deref()
+        .is_some_and(|l| l.starts_with("escurel:"));
     let owner_keys = local.owner_keys.clone();
     let resp = crate::mcp::mcp(State(st.clone()), raw_query, headers, body).await;
     if resp.status().is_success()
+        && !is_reserved_or_control
         && let (Some(keys), Some(sha)) = (owner_keys, capture_sha)
         && resp
             .headers()
@@ -2387,22 +2402,36 @@ async fn workspace_mcp(
                             })
                     })
             {
+                // Skip receipt/conflict check on idempotent server no-op responses (`already: true`).
+                let is_already = rpc_val
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|sc| sc.get("already"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if is_already {
+                    return axum::response::Response::from_parts(
+                        parts,
+                        axum::body::Body::from(bytes),
+                    );
+                }
+                // Fail closed (no receipt) when stored row lookup fails or is absent.
                 let stored_body = if let Some(handle) = st.indexer.as_ref() {
-                    handle
-                        .current()
-                        .get_event(&evt_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|ev| ev.body)
+                    match handle.current().get_event(&evt_id).await {
+                        Ok(Some(ev)) => Some(ev.body),
+                        Ok(None) | Err(_) => None,
+                    }
                 } else {
                     None
                 };
-                let stored_sha = stored_body
-                    .as_deref()
-                    .map(escurel_local::fs::sha256_hex)
-                    .unwrap_or_else(|| sha.clone());
-                if stored_body.is_some() && stored_sha != sha {
+                let Some(stored_text) = stored_body else {
+                    return axum::response::Response::from_parts(
+                        parts,
+                        axum::body::Body::from(bytes),
+                    );
+                };
+                let stored_sha = escurel_local::fs::sha256_hex(&stored_text);
+                if caller_supplied_event_id.is_some() && stored_sha != sha {
                     let conflict = json!({
                         "jsonrpc": "2.0",
                         "id": rpc_val.get("id").cloned().unwrap_or(Value::Null),
@@ -2641,7 +2670,8 @@ async fn workspace_sync_delta(
         0
     };
 
-    let events = match indexer.list_inbox_since_seq(after_seq, 10_000).await {
+    let batch_cap = escurel_index::EVENTS_MAX_LIMIT;
+    let events = match indexer.list_inbox_since_seq(after_seq, batch_cap).await {
         Ok(list) => list,
         Err(err) => {
             tracing::error!(error = %err, workspace, "sync/delta list_inbox_since_seq failed");
@@ -2653,6 +2683,8 @@ async fn workspace_sync_delta(
         }
     };
 
+    let raw_len = events.len();
+    let last_scanned_seq = events.last().map(|(seq, _)| *seq);
     let caller = crate::ws::WsCaller::from_principal(ws_state, &principal);
     let mut visible = Vec::with_capacity(events.len());
     for (seq, ev) in events {
@@ -2661,13 +2693,27 @@ async fn workspace_sync_delta(
         }
     }
 
-    let has_more = visible.len() > limit;
+    let has_more = visible.len() > limit || raw_len >= batch_cap;
     let slice = &visible[..visible.len().min(limit)];
-    let next_cursor = slice
-        .last()
-        .map(|(seq, _)| format!("v1:{acl_epoch}:{seq}"))
-        .or(since_cursor)
-        .unwrap_or_else(|| format!("v1:{acl_epoch}:0"));
+    // If more visible events remain inside this scanned batch, resume from the last
+    // returned visible event's seq. Otherwise advance past ALL scanned rows (including
+    // ACL-filtered rows!) so delta sync can never stall behind a filtered batch.
+    let next_cursor = if visible.len() > limit {
+        slice
+            .last()
+            .map(|(seq, _)| format!("v1:{acl_epoch}:{seq}"))
+            .unwrap_or_else(|| format!("v1:{acl_epoch}:{}", last_scanned_seq.unwrap_or(after_seq)))
+    } else {
+        format!("v1:{acl_epoch}:{}", last_scanned_seq.unwrap_or(after_seq))
+    };
+    let removed_event_ids = if after_seq > 0 {
+        indexer
+            .list_non_inbox_event_ids(batch_cap)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let event_json: Vec<Value> = slice
         .iter()
         .map(|(_, ev)| crate::mcp::event_to_json(ev))
@@ -2678,6 +2724,7 @@ async fn workspace_sync_delta(
             "workspace": workspace,
             "acl_epoch": acl_epoch,
             "events": event_json,
+            "removed_event_ids": removed_event_ids,
             "next_cursor": next_cursor,
             "has_more": has_more,
         })),
@@ -4690,6 +4737,67 @@ mod tests {
             d3_ids,
             vec!["0002-burst-a"],
             "same-second capture with smaller event_id must not be skipped"
+        );
+
+        // An all-ACL-filtered batch at higher seq MUST advance next_cursor (never stall!).
+        let d3_cursor = d3["next_cursor"].as_str().unwrap().to_owned();
+        indexer
+            .capture_event(escurel_index::NewEvent {
+                event_id: Some("evt-p1-secret-2".to_owned()),
+                at: None,
+                source: "email".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "secret_doc".to_owned(),
+                instance_page_id: None,
+                title: "Hidden after cursor".to_owned(),
+                body: "classified 2".to_owned(),
+                provenance: Some(json!({ "captured_by": "owner" })),
+                kind: escurel_index::EventKind::User,
+                root_event_id: None,
+                run_id: None,
+            })
+            .await
+            .unwrap();
+        let d_filtered: Value = client
+            .get(format!(
+                "{base}/w/personal/sync/delta?since_cursor={d3_cursor}&limit=10"
+            ))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(d_filtered["events"].as_array().unwrap().len(), 0);
+        let d_filtered_cursor = d_filtered["next_cursor"].as_str().unwrap().to_owned();
+        assert_ne!(
+            d_filtered_cursor, d3_cursor,
+            "all-filtered batch must advance cursor past hidden rows"
+        );
+
+        // Dismissing an event propagates its ID in removed_event_ids on subsequent delta calls.
+        indexer.dismiss_event("0002-burst-a").await.unwrap();
+        let d_after_dismiss: Value = client
+            .get(format!(
+                "{base}/w/personal/sync/delta?since_cursor={d_filtered_cursor}&limit=10"
+            ))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let removed: Vec<&str> = d_after_dismiss["removed_event_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            removed.contains(&"0002-burst-a"),
+            "dismissed event must appear in removed_event_ids: {removed:?}"
         );
 
         // Live skill ACL edit (read_events: [public] -> [admin]) changes acl_epoch and

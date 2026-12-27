@@ -69,6 +69,8 @@ export type TauriInvokeFn = (
 
 export interface TauriTransportOptions {
   workspace: string;
+  targetId?: string;
+  onOfflineStale?: (stale: boolean, cachedAtMs?: number) => void;
   invoke?: TauriInvokeFn;
 }
 
@@ -89,10 +91,14 @@ function defaultTauriInvoke(): TauriInvokeFn {
  */
 export class TauriTransport implements EscurelTransport {
   private readonly workspace: string;
+  private readonly targetId?: string;
+  private readonly onOfflineStale?: (stale: boolean, cachedAtMs?: number) => void;
   private readonly invoke: TauriInvokeFn;
 
   constructor(options: TauriTransportOptions) {
     this.workspace = options.workspace;
+    this.targetId = options.targetId;
+    this.onOfflineStale = options.onOfflineStale;
     this.invoke = options.invoke ?? defaultTauriInvoke();
   }
 
@@ -246,7 +252,34 @@ export class TauriTransport implements EscurelTransport {
     return this.callTool<EventsPage>('list_events', { ...req });
   }
 
-  listInbox(req: ListInboxRequest = {}): Promise<EventsPage> {
+  async listInbox(req: ListInboxRequest = {}): Promise<EventsPage> {
+    if (this.targetId && this.targetId !== 'local') {
+      const fetchDelta = (cursor?: string) =>
+        this.invoke('sync_delta_cached_cmd', {
+          targetId: this.targetId,
+          workspace: this.workspace,
+          sinceCursor: cursor ?? null,
+          limit: req.limit ?? 50,
+        }) as Promise<{
+          events?: EventsPage['events'];
+          next_cursor?: string;
+          has_more?: boolean;
+          cursor_expired?: boolean;
+          offline_stale?: boolean;
+          cached_at_ms?: number;
+        }>;
+      let res = await fetchDelta(req.cursor);
+      if (res?.cursor_expired) {
+        res = await fetchDelta(undefined);
+      }
+      this.onOfflineStale?.(Boolean(res?.offline_stale), res?.cached_at_ms);
+      return {
+        events: Array.isArray(res?.events) ? res.events : [],
+        next_cursor: res?.next_cursor,
+        has_more: Boolean(res?.has_more),
+      };
+    }
+    this.onOfflineStale?.(false);
     return this.callTool<EventsPage>('list_inbox', { ...req });
   }
 

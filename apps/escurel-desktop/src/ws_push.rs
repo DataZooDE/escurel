@@ -617,8 +617,14 @@ pub async fn run_push_loop<F, S>(
     let max = backoff.max.max(initial);
     let mut delay = initial;
 
+    let resolver = Arc::new(resolve_config);
     while !*shutdown.borrow() {
-        let was_subscribed = match resolve_config() {
+        let resolver_step = Arc::clone(&resolver);
+        let cfg_res = tokio::task::spawn_blocking(move || resolver_step())
+            .await
+            .map_err(|e| format!("ws config resolver task failed: {e}"))
+            .and_then(|r| r);
+        let was_subscribed = match cfg_res {
             Ok(cfg) => run_single_connection(&cfg, sink.as_ref(), &mut shutdown).await,
             Err(_) => false,
         };
@@ -1270,5 +1276,92 @@ mod tests {
         assert_eq!(serialized.get("sync_state"), Some(&json!("conflict")));
         assert!(serialized.get("run_outcome").is_none());
         assert!(serialized.get("run_error_summary").is_none());
+    }
+
+    #[tokio::test]
+    async fn run_push_loop_refreshes_expired_token_off_async_runtime_without_panic() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let tok_file = data_dir.join("remote.tok");
+        std::fs::write(&tok_file, "expired-tok").unwrap();
+
+        // Mock refresh endpoint returning 200 OK with a fresh token.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refresh_hit = Arc::new(AtomicBool::new(false));
+        let hit_clone = Arc::clone(&refresh_hit);
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hit_clone.store(true, Ordering::SeqCst);
+                let body = serde_json::json!({
+                    "id": "dev-ws-1",
+                    "label": "Phone",
+                    "workspace": "personal",
+                    "role": "device",
+                    "expires_at_unix": 4_102_444_800u64,
+                    "token": "fresh-ws-tok",
+                    "refresh_supported": true
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let store = crate::profiles::ProfileStore::new(data_dir.clone());
+        store
+            .upsert(crate::profiles::ProfileRecord {
+                name: "mac".to_owned(),
+                url: format!("http://{addr}"),
+                workspace: Some("personal".to_owned()),
+                token_file: Some(tok_file.to_string_lossy().into_owned()),
+                label: Some("Mac".to_owned()),
+                token_id: Some("dev-ws-1".to_owned()),
+                owner_node: Some("node-1".to_owned()),
+                owner_signing_pubkey_b64: Some("pub".to_owned()),
+                hpke_public_key_b64: None,
+                hpke_thumbprint: None,
+                expires_at_unix: Some(1), // already expired!
+                refresh_supported: true,
+            })
+            .unwrap();
+
+        struct NoopSink;
+        impl PushSink for NoopSink {
+            fn on_state(&self, _state: PushStatePayload) {}
+            fn on_event(&self, _event: PushEventPayload) {}
+        }
+
+        let (tx, rx) = watch::channel(false);
+        let dd_for_resolve = data_dir.clone();
+        let tx_done = tx.clone();
+        let task = tokio::spawn(run_push_loop(
+            move || {
+                let profiles = cli_bridge::load_remote_gateways(&dd_for_resolve)?;
+                let target = cli_bridge::resolve_gateway_target("remote:mac", &profiles)?;
+                let cfg = resolve_ws_connection(&dd_for_resolve, None, &target, Some("personal"))?;
+                let _ = tx_done.send(true);
+                Ok(cfg)
+            },
+            Arc::new(NoopSink),
+            BackoffConfig::default(),
+            rx,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("push loop should not hang")
+            .expect("push loop must NOT panic on nested runtime block_on");
+        let _ = srv.await;
+        assert!(refresh_hit.load(Ordering::SeqCst));
+        assert_eq!(
+            std::fs::read_to_string(&tok_file).unwrap().trim(),
+            "fresh-ws-tok"
+        );
     }
 }

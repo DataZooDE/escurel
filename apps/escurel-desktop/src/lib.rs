@@ -198,36 +198,47 @@ fn start_ws_push_subscription(
     let handle = app.clone();
     let resolve_handle = app.clone();
     let resolve_ws = normalized_ws.clone();
+    let cleanup_handle = app.clone();
+    let cleanup_gen = next_gen;
     let sink = Arc::new(GenerationPushSink::new(
         TauriPushSink { app: handle },
         next_gen,
-        active_generation,
+        Arc::clone(&active_generation),
         connected,
     ));
 
-    tauri::async_runtime::spawn(ws_push::run_push_loop(
-        move || {
-            let cached_dir = resolve_handle
-                .state::<LocalDataDirCache>()
-                .0
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
-            let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-            let profiles = cli_bridge::load_remote_gateways(&data_dir).unwrap_or_default();
-            let target = cli_bridge::resolve_gateway_target(&target_id, &profiles)?;
-            let token_override = local_token_override_path();
-            ws_push::resolve_ws_connection(
-                &data_dir,
-                token_override.as_deref(),
-                &target,
-                resolve_ws.as_deref(),
-            )
-        },
-        sink,
-        BackoffConfig::default(),
-        shutdown_rx,
-    ));
+    tauri::async_runtime::spawn(async move {
+        ws_push::run_push_loop(
+            move || {
+                let cached_dir = resolve_handle
+                    .state::<LocalDataDirCache>()
+                    .0
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+                let profiles = cli_bridge::load_remote_gateways(&data_dir).unwrap_or_default();
+                let target = cli_bridge::resolve_gateway_target(&target_id, &profiles)?;
+                let token_override = local_token_override_path();
+                ws_push::resolve_ws_connection(
+                    &data_dir,
+                    token_override.as_deref(),
+                    &target,
+                    resolve_ws.as_deref(),
+                )
+            },
+            sink,
+            BackoffConfig::default(),
+            shutdown_rx,
+        )
+        .await;
+        // Clear stale subscription entry if this generation is still active when the loop exits.
+        if active_generation.load(Ordering::SeqCst) == cleanup_gen
+            && let Ok(mut g) = cleanup_handle.state::<WsPushManager>().current.lock()
+        {
+            *g = None;
+        }
+    });
 
     Ok(PushSubscriptionStatus {
         subscribed: true,
@@ -1149,8 +1160,19 @@ async fn poll_pair_status_cmd(
         .map_err(|e| e.to_string())
 }
 
-fn merge_delta_events(existing: &[Value], incoming: &[Value]) -> Vec<Value> {
+fn merge_delta_events(
+    existing: &[Value],
+    incoming: &[Value],
+    removed_ids: &[String],
+) -> Vec<Value> {
     let mut merged: Vec<Value> = existing.to_vec();
+    if !removed_ids.is_empty() {
+        merged.retain(|m| {
+            m.get("event_id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| !removed_ids.iter().any(|r| r == id))
+        });
+    }
     for ev in incoming {
         let ev_id = ev.get("event_id").and_then(Value::as_str);
         if let Some(id) = ev_id
@@ -1233,8 +1255,15 @@ async fn sync_delta_cached_cmd(
     {
         let dd = data_dir.clone();
         let ws_r = ws.clone();
+        let rejected_tok = token.clone();
         let refresh_res = tauri::async_runtime::spawn_blocking(move || {
-            cli_bridge::ensure_fresh_remote_token(&dd, &prof_name, Some(&ws_r), true)
+            cli_bridge::ensure_fresh_remote_token_typed(
+                &dd,
+                &prof_name,
+                Some(&ws_r),
+                Some(&rejected_tok),
+                true,
+            )
         })
         .await
         .map_err(|e| format!("background task failed: {e}"))?;
@@ -1250,7 +1279,7 @@ async fn sync_delta_cached_cmd(
                     )
                     .await;
             }
-            Err(ref e) if e.contains("401") || e.contains("403") => {
+            Err(cli_bridge::RefreshError::Rejected(401 | 403, _)) => {
                 refresh_rejected = true;
             }
             _ => {}
@@ -1265,7 +1294,7 @@ async fn sync_delta_cached_cmd(
                     .get_with_freshness(&ws, &target_id, "delta:inbox", delta.acl_epoch, true)
                     .and_then(|e| e.value.as_array().cloned())
                     .unwrap_or_default();
-                let mut merged = merge_delta_events(&prev, &delta.events);
+                let mut merged = merge_delta_events(&prev, &delta.events, &delta.removed_event_ids);
                 if merged.len() > 1000 {
                     let drop_n = merged.len() - 1000;
                     merged.drain(0..drop_n);
@@ -1287,6 +1316,7 @@ async fn sync_delta_cached_cmd(
                 "workspace": delta.workspace,
                 "acl_epoch": delta.acl_epoch,
                 "events": delta.events,
+                "removed_event_ids": delta.removed_event_ids,
                 "next_cursor": delta.next_cursor,
                 "has_more": delta.has_more,
                 "offline_stale": false,
@@ -1375,12 +1405,13 @@ async fn pair_from_uri_cmd(
     .map_err(|e| format!("background task failed: {e}"))??;
     let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
     let exchange_resp = client
-        .exchange_pairing_code_with_proof(
+        .exchange_pairing_code_with_proof_and_pin(
             &parsed.url,
             &parsed.workspace,
             &parsed.code,
             Some(&parsed.label),
             Some(&dev_key),
+            parsed.owner_key_thumbprint.as_deref(),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -3051,17 +3082,6 @@ async fn execute_send_to_cmd(
                     }
                     let file = std::fs::File::open(p)
                         .map_err(|e| format!("failed to open {}: {e}", p.display()))?;
-                    let mut bytes = Vec::with_capacity(meta.len() as usize);
-                    file.take(send_to::MAX_RAW_ATTACH_BYTES.saturating_add(1))
-                        .read_to_end(&mut bytes)
-                        .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
-                    if bytes.len() as u64 > send_to::MAX_RAW_ATTACH_BYTES {
-                        return Err(format!(
-                            "file {} exceeds {} byte attachment limit",
-                            p.display(),
-                            send_to::MAX_RAW_ATTACH_BYTES
-                        ));
-                    }
                     let raw_name = p
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -3079,7 +3099,7 @@ async fn execute_send_to_cmd(
                         Some(target_id.clone()),
                         safe_filename.clone(),
                         mime.clone(),
-                        std::io::Cursor::new(bytes),
+                        file.take(send_to::MAX_RAW_ATTACH_BYTES.saturating_add(1)),
                         attach_title,
                         clean_skill.clone(),
                         None,

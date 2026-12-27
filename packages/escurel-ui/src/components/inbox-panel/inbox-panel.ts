@@ -77,6 +77,8 @@ export interface InboxOutboxItem {
   title: string;
   mime: string;
   status: string;
+  delivery_label?: string;
+  action_label?: string;
   error?: string;
 }
 
@@ -3965,21 +3967,15 @@ export class EscurelInboxPanel extends LitElement {
   private renderOutboxBanner() {
     const items = this.outboxItems ?? [];
     if (!items.length) return nothing;
-    const first = items[0] as unknown as {
-      delivery_label?: string;
-      action_label?: string;
-      title?: string;
-      event_id?: string;
-      error?: string;
-    };
+    const first = items[0];
     const summary = items
       .slice(0, 2)
       .map((item) => item.title || item.event_id)
       .join(', ');
     const more = items.length > 2 ? ` +${items.length - 2} more` : '';
     const firstErr = items.find((item) => item.error)?.error;
-    const stateLabel = first.delivery_label || 'Saved on this phone';
-    const actionLabel = first.action_label || 'Retry';
+    const stateLabel = first?.delivery_label || 'Saved on this phone';
+    const actionLabel = first?.action_label || 'Retry';
     return html`
       <div class="outbox-banner" data-outbox-banner role="status">
         <span class="outbox-banner-text">

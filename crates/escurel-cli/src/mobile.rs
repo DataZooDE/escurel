@@ -221,15 +221,24 @@ pub(crate) fn build_pair_uri(
     label: &str,
     id: &str,
     expires_at_unix: u64,
+    owner_key_thumbprint: Option<&str>,
 ) -> String {
-    format!(
+    let mut uri = format!(
         "escurel://pair?url={}&ws={}&code={}&name={}&id={}&exp={expires_at_unix}",
         percent_encode(url),
         percent_encode(workspace),
         percent_encode(code),
         percent_encode(label),
         percent_encode(id),
-    )
+    );
+    if let Some(ok_fp) = owner_key_thumbprint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        uri.push_str("&ok=");
+        uri.push_str(&percent_encode(ok_fp));
+    }
+    uri
 }
 
 pub(crate) fn parse_tailscale_dns_name(status_json: &str) -> Option<String> {
@@ -302,6 +311,15 @@ pub(crate) fn pair_with_store(
     let (record, code) = pairing_store
         .issue(&args.label, workspace)
         .context("issue single-use pairing code")?;
+    let owner_key_thumbprint =
+        escurel_local::OwnerKeypair::load_or_create(&escurel_local::default_owner_keys_path(
+            pairing_store
+                .path()
+                .parent()
+                .unwrap_or_else(|| Path::new(".")),
+        ))
+        .ok()
+        .map(|k| escurel_local::fs::sha256_hex(&k.public_bundle().signing_public_key_b64));
     let pair_uri = build_pair_uri(
         &url,
         &record.workspace,
@@ -309,6 +327,7 @@ pub(crate) fn pair_with_store(
         &record.label,
         &record.id,
         record.expires_at_unix,
+        owner_key_thumbprint.as_deref(),
     );
     let qr_code = qr::QrCode::encode(pair_uri.as_bytes()).context("generate pairing QR code")?;
     let qr_svg = qr_code.to_svg(4, 4);

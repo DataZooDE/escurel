@@ -929,6 +929,37 @@ impl Indexer {
         Ok(out)
     }
 
+    /// Event IDs of `user` events that are no longer in `status = 'inbox'`
+    /// (triaged/processed/dismissed), bounded by `limit`, so delta-sync clients
+    /// can prune stale items from encrypted local caches.
+    pub async fn list_non_inbox_event_ids(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<String>, IndexerError> {
+        let cap = limit.clamp(1, EVENTS_MAX_LIMIT);
+        let table = self.events_table();
+        let tenant = self.events_tenant_scope().map(str::to_owned);
+        let mut where_clauses = vec!["status != 'inbox'".to_owned(), HIDE_SYSTEM.to_owned()];
+        if tenant.is_some() {
+            where_clauses.push("tenant = ?".to_owned());
+        }
+        let sql = format!(
+            "SELECT event_id FROM {table} WHERE {} ORDER BY COALESCE(seq, 0) DESC LIMIT {}",
+            where_clauses.join(" AND "),
+            cap,
+        );
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(&sql)?;
+        let ids: Vec<String> = if let Some(t) = tenant.as_deref() {
+            stmt.query_map([t], |row| row.get(0))?
+                .collect::<duckdb::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<duckdb::Result<Vec<_>>>()?
+        };
+        Ok(ids)
+    }
+
     /// An instance's processed `user` event history, oldest first (the
     /// event sequence whose projection is the instance's state). System
     /// rows are hidden; [`Self::list_events_page`] can include them.

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -18,7 +18,7 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::outbox::write_atomic_0600;
+use crate::outbox::{acquire_advisory_file_lock, path_lock, write_atomic_0600};
 
 const CACHE_FILE: &str = "read-cache.enc.json";
 const CACHE_KEY_FILE: &str = "read-cache.key";
@@ -67,12 +67,18 @@ pub struct CachedEntry {
     pub is_offline_stale: bool,
 }
 
+/// Cross-process/cross-instance guard for encrypted read cache files.
+struct CacheLockGuard<'a> {
+    _mem: std::sync::MutexGuard<'a, ()>,
+    _file: Option<std::fs::File>,
+}
+
 /// AES-256-GCM encrypted local read cache rooted at `<data_dir>/cache/`.
 pub struct EncryptedReadCache {
     data_dir: PathBuf,
     key: LessSafeKey,
     rng: SystemRandom,
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for EncryptedReadCache {
@@ -152,12 +158,19 @@ impl EncryptedReadCache {
     pub fn open(data_dir: PathBuf) -> Result<Self, String> {
         let rng = SystemRandom::new();
         let cache_dir = data_dir.join("cache");
-        let key = load_or_create_key(&cache_dir.join(CACHE_KEY_FILE), &rng)?;
+        let lock = path_lock(&cache_dir);
+        let key = {
+            let _mem = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _file = acquire_advisory_file_lock(&cache_dir, ".cache.guard")?;
+            load_or_create_key(&cache_dir.join(CACHE_KEY_FILE), &rng)?
+        };
         Ok(Self {
             data_dir,
             key,
             rng,
-            lock: Mutex::new(()),
+            lock,
         })
     }
 
@@ -171,10 +184,18 @@ impl EncryptedReadCache {
         self.data_dir.join("cache").join(CACHE_KEY_FILE)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock
+    fn lock(&self) -> CacheLockGuard<'_> {
+        let mem = self
+            .lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file = acquire_advisory_file_lock(&self.data_dir.join("cache"), ".cache.guard")
+            .ok()
+            .flatten();
+        CacheLockGuard {
+            _mem: mem,
+            _file: file,
+        }
     }
 
     fn load_unlocked(&self) -> EncryptedCacheFile {

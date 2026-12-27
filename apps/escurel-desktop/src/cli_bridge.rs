@@ -4309,6 +4309,10 @@ pub fn upsert_remote_gateway(
     profile: RemoteGatewayProfile,
 ) -> Result<Vec<RemoteGatewayProfile>, String> {
     let valid = validate_remote_gateway_profile(profile)?;
+    let store_lock = crate::profiles::profile_store_lock(data_dir);
+    let _guard = store_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let store = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
     let mut records = store.load()?;
     if let Some(existing) = records.iter_mut().find(|p| p.name == valid.name) {
@@ -4352,6 +4356,10 @@ pub fn remove_remote_gateway(
     name: &str,
 ) -> Result<Vec<RemoteGatewayProfile>, String> {
     let trimmed = name.trim();
+    let store_lock = crate::profiles::profile_store_lock(data_dir);
+    let _guard = store_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let store = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
     let mut records = store.load()?;
     records.retain(|p| p.name != trimmed);
@@ -4549,14 +4557,6 @@ where
         })?;
     let client = crate::http_client::EscurelHttpClient::new()?;
     rt.block_on(op(client))
-}
-
-fn run_http_client_blocking<F, Fut, T>(op: F) -> Result<T, McpCallError>
-where
-    F: FnOnce(crate::http_client::EscurelHttpClient) -> Fut,
-    Fut: std::future::Future<Output = Result<T, crate::http_client::HttpMcpError>>,
-{
-    run_http_client_blocking_http(op).map_err(McpCallError::from)
 }
 
 fn send_http_mcp_post_http(
@@ -5082,17 +5082,36 @@ fn profile_refresh_lock(profile_key: &str) -> std::sync::Arc<std::sync::Mutex<()
     )
 }
 
-/// Shared per-profile key-bound token refresh helper:
-/// - Proactively refreshes when `< 300s` remain on `expires_at_unix`.
-/// - Forces refresh when `force_refresh` is true (e.g. after HTTP `401`).
-/// - Returns `Ok(None)` for non-key-bound legacy/static profiles.
-/// - Serialized per `(data_dir, profile_name)` so concurrent MCP/WS/outbox calls never collide.
-pub fn ensure_fresh_remote_token(
+/// Typed error returned by [`ensure_fresh_remote_token_typed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshError {
+    /// Server definitively rejected the refresh proof with HTTP 401/403.
+    Rejected(u16, String),
+    /// Transient transport/network/5xx/429 failure — never treat as revocation.
+    Transport(String),
+    /// Local store/key/config failure.
+    Local(String),
+}
+
+impl std::fmt::Display for RefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(_, msg) | Self::Transport(msg) | Self::Local(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Refresh a key-bound device's short-lived bearer token when expiring soon (`< 300s`)
+/// or forced on HTTP `401`. Uses a per-profile mutex to deduplicate refreshes, reloads
+/// `ProfileStore` under the shared store lock before updating ONLY this profile's
+/// `expires_at_unix` (never clobbering concurrent profile edits), and returns typed errors.
+pub fn ensure_fresh_remote_token_typed(
     data_dir: &Path,
     profile_name: &str,
     workspace_hint: Option<&str>,
+    rejected_token: Option<&str>,
     force_refresh: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, RefreshError> {
     let lock_key = format!("{}::{profile_name}", data_dir.display());
     let prof_lock = profile_refresh_lock(&lock_key);
     let _guard = prof_lock
@@ -5100,56 +5119,101 @@ pub fn ensure_fresh_remote_token(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let store = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
-    let mut profiles = store.load()?;
-    let Some(rec) = profiles.iter_mut().find(|p| p.name == profile_name) else {
-        return Ok(None);
+    let (device_id, token_file, expires_at_unix, workspace, stripped_url) = {
+        let store_lock = crate::profiles::profile_store_lock(data_dir);
+        let _sguard = store_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let profiles = store.load().map_err(RefreshError::Local)?;
+        let Some(rec) = profiles.iter().find(|p| p.name == profile_name) else {
+            return Ok(None);
+        };
+        if !rec.refresh_supported {
+            return Ok(None);
+        }
+        let Some(device_id) = rec.token_id.clone() else {
+            return Ok(None);
+        };
+        let Some(token_file) = rec.token_file.clone() else {
+            return Ok(None);
+        };
+        let workspace = workspace_hint
+            .or(rec.workspace.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RefreshError::Local("missing workspace for token refresh".to_owned()))?
+            .to_owned();
+        let base_url = validate_remote_gateway_url(&rec.url).map_err(RefreshError::Local)?;
+        let stripped = base_url
+            .trim_end_matches('/')
+            .strip_suffix("/mcp")
+            .unwrap_or_else(|| base_url.trim_end_matches('/'))
+            .to_owned();
+        (
+            device_id,
+            token_file,
+            rec.expires_at_unix,
+            workspace,
+            stripped,
+        )
     };
-    if !rec.refresh_supported {
-        return Ok(None);
-    }
-    let Some(device_id) = rec.token_id.clone() else {
-        return Ok(None);
-    };
-    let Some(token_file) = rec.token_file.clone() else {
-        return Ok(None);
-    };
+
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let expiring_soon = rec
-        .expires_at_unix
-        .is_some_and(|exp| exp <= now_unix.saturating_add(300));
-    if !force_refresh && !expiring_soon {
-        let existing = std::fs::read_to_string(&token_file)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        return Ok(existing);
+    let expiring_soon = expires_at_unix.is_some_and(|exp| exp <= now_unix.saturating_add(300));
+    let current_tok = std::fs::read_to_string(&token_file)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    // Skip redundant refresh if another thread already rotated past the rejected token.
+    if let Some(ref cur) = current_tok
+        && !expiring_soon
+        && (!force_refresh || rejected_token.is_some_and(|bad| bad != cur))
+    {
+        return Ok(Some(cur.clone()));
     }
-    let workspace = workspace_hint
-        .or(rec.workspace.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing workspace for token refresh".to_owned())?
-        .to_owned();
-    let base_url = validate_remote_gateway_url(&rec.url)?;
-    let stripped = base_url
-        .trim_end_matches('/')
-        .strip_suffix("/mcp")
-        .unwrap_or_else(|| base_url.trim_end_matches('/'))
-        .to_owned();
+
     let key_store = crate::device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
-    let dev_key = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
-    let refreshed = run_http_client_blocking(|client| async move {
+    let dev_key = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store)
+        .map_err(RefreshError::Local)?;
+    let refreshed = run_http_client_blocking_http(|client| async move {
         client
-            .refresh_device_token(&stripped, &workspace, &device_id, &dev_key)
+            .refresh_device_token(&stripped_url, &workspace, &device_id, &dev_key)
             .await
     })
-    .map_err(|e| e.message)?;
-    crate::outbox::write_atomic_0600(Path::new(&token_file), refreshed.token.as_bytes())?;
-    rec.expires_at_unix = Some(refreshed.expires_at_unix);
-    store.save(&profiles)?;
+    .map_err(|e| match e.status {
+        Some(code @ (401 | 403)) => RefreshError::Rejected(code, e.message),
+        _ => RefreshError::Transport(e.message),
+    })?;
+
+    // Write rotated token atomically, then reload ProfileStore under the shared lock and
+    // update ONLY this profile's expires_at_unix so concurrent add/remove edits survive!
+    crate::outbox::write_atomic_0600(Path::new(&token_file), refreshed.token.as_bytes())
+        .map_err(RefreshError::Local)?;
+    {
+        let store_lock = crate::profiles::profile_store_lock(data_dir);
+        let _sguard = store_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut profiles = store.load().map_err(RefreshError::Local)?;
+        if let Some(rec) = profiles.iter_mut().find(|p| p.name == profile_name) {
+            rec.expires_at_unix = Some(refreshed.expires_at_unix);
+            store.save(&profiles).map_err(RefreshError::Local)?;
+        }
+    }
     Ok(Some(refreshed.token))
+}
+
+pub fn ensure_fresh_remote_token(
+    data_dir: &Path,
+    profile_name: &str,
+    workspace_hint: Option<&str>,
+    force_refresh: bool,
+) -> Result<Option<String>, String> {
+    ensure_fresh_remote_token_typed(data_dir, profile_name, workspace_hint, None, force_refresh)
+        .map_err(|e| e.to_string())
 }
 
 impl HttpCaptureSender {
@@ -9169,6 +9233,7 @@ echo "{\"args\":\"$*\"}"
             expires_at_unix: Some(4_102_444_800),
             label: "Phone Profile".to_owned(),
             pairing_id: Some("t1".to_owned()),
+            owner_key_thumbprint: None,
         };
         let (active_id, ws, meta) = save_paired_gateway_profile(&data_dir, &pair, "rem_tok_secret")
             .expect("save paired profile");
@@ -9186,6 +9251,7 @@ echo "{\"args\":\"$*\"}"
             expires_at_unix: Some(4_102_444_800),
             label: "Phone Profile".to_owned(),
             pairing_id: Some("t2".to_owned()),
+            owner_key_thumbprint: None,
         };
         let (coll_id, _coll_ws, coll_meta) =
             save_paired_gateway_profile(&data_dir, &colliding, "other_tok_secret")
@@ -9220,6 +9286,7 @@ echo "{\"args\":\"$*\"}"
             expires_at_unix: Some(4_102_444_800),
             label: "laptop-a".to_owned(),
             pairing_id: Some("dev-a".to_owned()),
+            owner_key_thumbprint: None,
         };
         let ex_a = crate::http_client::PairingExchangeResponse {
             id: Some("dev-a".to_owned()),
@@ -10800,5 +10867,97 @@ sleep 30\n",
         assert!(res.is_err());
         assert_eq!(login_events.len(), 1);
         assert_eq!(login_events[0]["user_code"], "ABCD-1234");
+    }
+
+    #[test]
+    fn ensure_fresh_remote_token_typed_preserves_concurrent_profile_and_types_401() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().to_path_buf();
+        let tok_file = data_dir.join("mac.tok");
+        std::fs::write(&tok_file, "old-tok").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dd_srv = data_dir.clone();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            // First request: add a concurrent profile while refresh is in flight, then reply 200 OK.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf);
+            upsert_remote_gateway(
+                &dd_srv,
+                RemoteGatewayProfile {
+                    name: "other-laptop".to_owned(),
+                    url: "https://other.ts.net".to_owned(),
+                    workspace: Some("work".to_owned()),
+                    token_file: None,
+                },
+            )
+            .unwrap();
+            let body = serde_json::json!({
+                "id": "dev-r1",
+                "label": "Phone",
+                "workspace": "personal",
+                "role": "device",
+                "expires_at_unix": 4_102_444_800u64,
+                "token": "new-tok",
+                "refresh_supported": true
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s1.write_all(resp.as_bytes());
+
+            // Second request: definitive 401 rejection.
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = s2.read(&mut buf);
+            let r401 = "{\"error\":\"unauthorized\",\"message\":\"revoked\"}";
+            let resp2 = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{r401}",
+                r401.len()
+            );
+            let _ = s2.write_all(resp2.as_bytes());
+        });
+
+        let store = crate::profiles::ProfileStore::new(data_dir.clone());
+        store
+            .upsert(crate::profiles::ProfileRecord {
+                name: "mac".to_owned(),
+                url: format!("http://{addr}"),
+                workspace: Some("personal".to_owned()),
+                token_file: Some(tok_file.to_string_lossy().into_owned()),
+                label: Some("Mac".to_owned()),
+                token_id: Some("dev-r1".to_owned()),
+                owner_node: Some("node-1".to_owned()),
+                owner_signing_pubkey_b64: Some("pub".to_owned()),
+                hpke_public_key_b64: None,
+                hpke_thumbprint: None,
+                expires_at_unix: Some(1),
+                refresh_supported: true,
+            })
+            .unwrap();
+
+        let fresh = ensure_fresh_remote_token_typed(&data_dir, "mac", Some("personal"), None, true)
+            .unwrap();
+        assert_eq!(fresh.as_deref(), Some("new-tok"));
+        let profiles = load_remote_gateways(&data_dir).unwrap();
+        assert!(
+            profiles.iter().any(|p| p.name == "other-laptop"),
+            "concurrently added profile must NOT be clobbered by token refresh"
+        );
+
+        let err = ensure_fresh_remote_token_typed(
+            &data_dir,
+            "mac",
+            Some("personal"),
+            Some("new-tok"),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RefreshError::Rejected(401, _)));
+        srv.join().unwrap();
     }
 }

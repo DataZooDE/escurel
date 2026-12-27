@@ -5,12 +5,18 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::http_client::{validate_gateway_url, validate_workspace_segment};
-use crate::outbox::write_atomic_0600;
+use crate::outbox::{path_lock, write_atomic_0600};
+
+/// Shared process-wide lock protecting `remote_gateways.json` read-modify-write cycles.
+pub(crate) fn profile_store_lock(data_dir: &Path) -> Arc<Mutex<()>> {
+    path_lock(data_dir)
+}
 
 /// Parsed `escurel://pair?...` deep link payload (pairing code redacted in [`fmt::Debug`]).
 #[derive(Clone, PartialEq, Eq)]
@@ -21,6 +27,8 @@ pub struct PairUri {
     pub expires_at_unix: Option<u64>,
     pub label: String,
     pub pairing_id: Option<String>,
+    /// Optional SHA-256 hex thumbprint of the owner's Ed25519 receipt-signing key (`ok=`).
+    pub owner_key_thumbprint: Option<String>,
 }
 
 impl fmt::Debug for PairUri {
@@ -32,6 +40,7 @@ impl fmt::Debug for PairUri {
             .field("expires_at_unix", &self.expires_at_unix)
             .field("label", &self.label)
             .field("pairing_id", &self.pairing_id)
+            .field("owner_key_thumbprint", &self.owner_key_thumbprint)
             .finish()
     }
 }
@@ -49,6 +58,8 @@ pub struct PairPreview {
     pub pairing_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_key_thumbprint: Option<String>,
     pub is_expired: bool,
 }
 
@@ -98,6 +109,7 @@ impl PairUri {
             label: self.label.clone(),
             pairing_id: self.pairing_id.clone(),
             expires_at_unix: self.expires_at_unix,
+            owner_key_thumbprint: self.owner_key_thumbprint.clone(),
             is_expired,
         }
     }
@@ -261,6 +273,21 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
         .get("id")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let owner_key_thumbprint = match params
+        .get("ok")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        Some(fp) => {
+            if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(
+                    "pair URI 'ok' owner-key thumbprint must be 64 hex characters".to_owned(),
+                );
+            }
+            Some(fp)
+        }
+        None => None,
+    };
 
     Ok(PairUri {
         url,
@@ -269,6 +296,7 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
         expires_at_unix,
         label,
         pairing_id,
+        owner_key_thumbprint,
     })
 }
 
@@ -518,5 +546,31 @@ mod tests {
         assert!(store.remove("work").unwrap());
         assert!(!store.remove("work").unwrap());
         assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_pair_uri_validates_owner_key_thumbprint_ok_param() {
+        let valid_ok = "a".repeat(64);
+        let uri = format!(
+            "escurel://pair?url=https%3A%2F%2Fmac.ts.net&ws=personal&code=c1&name=Mac&ok={valid_ok}"
+        );
+        let parsed = parse_pair_uri(&uri).unwrap();
+        assert_eq!(
+            parsed.owner_key_thumbprint.as_deref(),
+            Some(valid_ok.as_str())
+        );
+        assert_eq!(
+            parsed.preview(100).owner_key_thumbprint.as_deref(),
+            Some(valid_ok.as_str())
+        );
+
+        let bad_len = "escurel://pair?url=https%3A%2F%2Fmac.ts.net&ws=personal&code=c1&ok=abcd";
+        assert!(parse_pair_uri(bad_len).is_err());
+
+        let bad_hex = format!(
+            "escurel://pair?url=https%3A%2F%2Fmac.ts.net&ws=personal&code=c1&ok={}",
+            "z".repeat(64)
+        );
+        assert!(parse_pair_uri(&bad_hex).is_err());
     }
 }
