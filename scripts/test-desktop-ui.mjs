@@ -73,7 +73,7 @@ class MockElement {
     this.parentNode = null;
     this._listeners = new Map();
     this._textContent = "";
-    this.value = attrs.value ?? "";
+    this._value = attrs.value ?? "";
     this.type = attrs.type ?? "";
     this.placeholder = attrs.placeholder ?? "";
     this.disabled = false;
@@ -84,7 +84,48 @@ class MockElement {
     this.clientHeight = 0;
     this.style = {};
     this.options = [];
-    this.selectedOptions = [];
+    this._selectedIndex = -1;
+  }
+
+  get value() {
+    if (this.tagName === "SELECT" && this.options.length > 0) {
+      const idx = this.selectedIndex;
+      return idx >= 0 && idx < this.options.length ? String(this.options[idx].value ?? "") : "";
+    }
+    return this._value;
+  }
+  set value(val) {
+    const s = String(val ?? "");
+    if (this.tagName === "SELECT" && this.options.length > 0) {
+      const idx = this.options.findIndex((o) => String(o.value ?? "") === s);
+      this.selectedIndex = idx;
+      this._value = idx >= 0 ? s : "";
+      return;
+    }
+    this._value = s;
+  }
+
+  get selectedIndex() {
+    if (this.tagName !== "SELECT") return -1;
+    const bySelected = this.options.findIndex((o) => o.selected);
+    if (bySelected >= 0) return bySelected;
+    if (this._selectedIndex >= 0 && this._selectedIndex < this.options.length) return this._selectedIndex;
+    return -1;
+  }
+  set selectedIndex(idx) {
+    if (this.tagName !== "SELECT") return;
+    const n = Number(idx);
+    const valid = Number.isInteger(n) && n >= 0 && n < this.options.length;
+    this._selectedIndex = valid ? n : -1;
+    for (let i = 0; i < this.options.length; i++) {
+      this.options[i].selected = i === this._selectedIndex;
+    }
+  }
+
+  get selectedOptions() {
+    if (this.tagName !== "SELECT") return [];
+    const idx = this.selectedIndex;
+    return idx >= 0 && idx < this.options.length ? [this.options[idx]] : [];
   }
 
   get className() {
@@ -125,6 +166,12 @@ class MockElement {
     this.children.push(child);
     if (this.tagName === "SELECT" && child.tagName === "OPTION") {
       this.options.push(child);
+      if (child.selected) {
+        this.selectedIndex = this.options.length - 1;
+      } else if (this._selectedIndex < 0 && this.options.length === 1) {
+        this._selectedIndex = 0;
+        child.selected = true;
+      }
     }
     return child;
   }
@@ -133,6 +180,7 @@ class MockElement {
     this._textContent = "";
     if (this.tagName === "SELECT") {
       this.options = [];
+      this._selectedIndex = -1;
     }
     for (const n of nodes) {
       if (n == null) continue;
@@ -363,6 +411,7 @@ async function bootApp(mockInvoke, options = {}) {
 
   return {
     byId,
+    window: mockWindow,
     intervals,
     clearedIntervals,
     listeners,
@@ -1293,6 +1342,118 @@ async function runTests() {
       /The local background daemon is stopped\. Start it to browse skills, pages, links, and pending drafts for/
     );
     console.log("PASS 12: runtime bootApp confirms mobile empty states show pairing copy / Pair & Settings (0 run_up_cmd) while desktop keeps daemon copy");
+  }
+
+  // 13. Mobile Quick Capture preserves activeTarget when two profiles share workspace name "personal"
+  {
+    const calls = [];
+    const mobileSnap = {
+      ...makeSnapshot({
+        platformOs: "android",
+        binaryPath: null,
+        status: { running: false, workspaces: [] },
+      }),
+      active_target: "remote:gw-0fa9080738-personal",
+      remote_gateways: [
+        {
+          name: "pixel-9-direct",
+          workspace: "personal",
+          url: "http://127.0.0.1:18451",
+          mode: "direct",
+          token_configured: true,
+        },
+        {
+          name: "gw-0fa9080738-personal",
+          workspace: "personal",
+          url: "https://192.168.1.100:18443",
+          mode: "gateway",
+          token_configured: true,
+        },
+        {
+          name: "gw-0fa9080738-team",
+          workspace: "team-ops",
+          url: "https://192.168.1.100:18443",
+          mode: "gateway",
+          token_configured: true,
+        },
+      ],
+    };
+    const { byId, window: win } = await bootApp(async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === "platform_info_cmd") return { mobile: true };
+      if (cmd === "get_snapshot") return mobileSnap;
+      if (cmd === "outbox_list_cmd") return [];
+      if (cmd === "outbox_enqueue_text_cmd") return { id: "evt-1" };
+      if (cmd === "outbox_flush_cmd") return { delivered: 1, remaining: 0 };
+      if (cmd === "mcp_call_cmd") return {};
+      return null;
+    });
+
+    await byId.get("mobile-capture-pill").click();
+    await flushMicrotasks();
+    const wsSelect = byId.get("qc-workspace");
+    assert.equal(wsSelect.options.length, 3);
+    assert.equal(
+      wsSelect.selectedIndex,
+      1,
+      "populateWorkspaceSelect must select the active gateway profile, not index 0 with duplicate value"
+    );
+    assert.equal(wsSelect.value, "personal");
+    assert.equal(
+      wsSelect.selectedOptions[0]?.dataset?.targetId,
+      "remote:gw-0fa9080738-personal",
+      "selectedOptions[0] must keep active gateway targetId"
+    );
+
+    byId.get("qc-body").value = "S4 gateway capture test";
+    await byId.get("qc-submit-btn").click();
+    await flushMicrotasks();
+
+    const targetSwitches = calls.filter((c) => c.cmd === "set_active_target_cmd");
+    assert.equal(
+      targetSwitches.length,
+      0,
+      `Quick Capture must NOT flip activeTarget away from gw-0fa9080738-personal (got ${JSON.stringify(targetSwitches)})`
+    );
+    const enqueues = calls.filter((c) => c.cmd === "outbox_enqueue_text_cmd");
+    assert.equal(enqueues.length, 1);
+    assert.equal(enqueues[0].args.workspace, "personal");
+
+    // Re-open Quick Capture and explicitly select index 0 (pixel-9-direct) -> must switch targetId.
+    await byId.get("qc-cancel-btn").click();
+    await flushMicrotasks();
+    await byId.get("mobile-capture-pill").click();
+    await flushMicrotasks();
+    assert.equal(wsSelect.selectedIndex, 1);
+    wsSelect.selectedIndex = 0;
+    byId.get("qc-body").value = "Explicit direct capture";
+    await byId.get("qc-submit-btn").click();
+    await flushMicrotasks();
+    const explicitSwitches = calls.filter((c) => c.cmd === "set_active_target_cmd").map((c) => c.args);
+    assert.equal(explicitSwitches.length, 1, "explicitly selecting index 0 must emit exactly 1 target switch");
+    assert.equal(
+      explicitSwitches[0].targetId,
+      "remote:pixel-9-direct",
+      "explicitly selecting index 0 must switch target to pixel-9-direct"
+    );
+
+    // Re-open Quick Capture via incoming share prefill with duplicate workspace name "personal" -> must still prefer activeTarget.
+    await byId.get("qc-cancel-btn").click();
+    await flushMicrotasks();
+    calls.length = 0;
+    win.__ESCUREL_HANDLE_SHARE__({ text: "Shared note", workspace: "personal" });
+    await flushMicrotasks();
+    assert.equal(wsSelect.selectedIndex, 1, "prefill workspace='personal' must keep activeTarget index 1");
+    assert.equal(wsSelect.selectedOptions[0]?.dataset?.targetId, "remote:gw-0fa9080738-personal");
+
+    // Incoming share prefill with workspace "team-ops" -> selects matching remote profile.
+    await byId.get("qc-cancel-btn").click();
+    await flushMicrotasks();
+    win.__ESCUREL_HANDLE_SHARE__({ text: "Team note", workspace: "team-ops" });
+    await flushMicrotasks();
+    assert.equal(wsSelect.selectedIndex, 2, "prefill workspace='team-ops' must select team profile");
+    assert.equal(wsSelect.selectedOptions[0]?.dataset?.targetId, "remote:gw-0fa9080738-team");
+    console.log("PASS 13: mobile Quick Capture preserves activeTarget across duplicate workspace names and honors explicit switch");
   }
 
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");
