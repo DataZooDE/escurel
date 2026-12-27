@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::device_keys::{SignedCaptureReceipt, sha256_hex, verify_capture_receipt};
 
-/// Default maximum staged blob size (50 MiB).
-pub const DEFAULT_MAX_BLOB_BYTES: usize = 50 * 1024 * 1024;
+/// Default maximum staged blob size (12 MiB, matching server's 16 MiB base64 JSON limit).
+pub const DEFAULT_MAX_BLOB_BYTES: usize = 12 * 1024 * 1024;
 /// Default aggregate queue byte quota (512 MiB).
 pub const DEFAULT_MAX_QUEUE_BYTES: u64 = 512 * 1024 * 1024;
 /// Default aggregate queue item quota.
@@ -186,6 +186,15 @@ pub struct PinnedTarget {
     pub owner_node: String,
     pub signing_pubkey_b64: String,
     pub expected_workspace: String,
+}
+
+/// Verification policy for a single outbox item's target.
+/// Returning `Err` fails closed so paired profiles can NEVER silently skip receipt pinning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinPolicy {
+    Pinned(PinnedTarget),
+    /// Explicitly unpinned local loopback daemon.
+    UnpinnedLocal,
 }
 
 /// Outcome returned by [`ReceiptCaptureSender`].
@@ -385,11 +394,40 @@ fn is_needs_attention_error(err: &str) -> Option<&'static str> {
     let lower = err.to_ascii_lowercase();
     if lower.contains("401") || lower.contains("revoked") || lower.contains("expired") {
         Some("Reconnect laptop")
+    } else if lower.contains("413")
+        || lower.contains("too large")
+        || lower.contains("payload too large")
+    {
+        Some("File too large")
     } else if lower.contains("403") || lower.contains("acl") || lower.contains("forbidden") {
         Some("Review permissions")
     } else {
         None
     }
+}
+
+/// Cross-process/cross-instance exclusive OS lock guarding `queue.json` mutations.
+struct OutboxFileGuard {
+    _mem: (),
+    _file: std::fs::File,
+}
+
+fn acquire_outbox_file_lock(outbox_dir: &Path) -> Result<std::fs::File, String> {
+    ensure_dir_private(outbox_dir)?;
+    let guard_path = outbox_dir.join(".queue.guard");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&guard_path)
+        .map_err(|e| format!("failed to open outbox lock {}: {e}", guard_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("failed to lock outbox {}: {e}", guard_path.display()))?;
+    Ok(file)
 }
 
 /// Durable disk-backed capture queue rooted at `<data_dir>/outbox/`.
@@ -430,7 +468,7 @@ impl OutboxStore {
     }
 
     pub fn quota_status(&self) -> Result<OutboxQuotaStatus, String> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let items = self.load_unlocked()?;
         let total_bytes = items.iter().map(|i| i.blob_size_bytes).sum();
         Ok(OutboxQuotaStatus {
@@ -495,6 +533,7 @@ impl OutboxStore {
         }
     }
 
+    #[cfg(test)]
     fn read_staged_blob(&self, item: &OutboxItem) -> Result<Vec<u8>, String> {
         let expected = self.blob_path_for(&item.event_id)?;
         let candidate = item
@@ -516,15 +555,24 @@ impl OutboxStore {
             .map_err(|e| format!("failed to read staged blob for {}: {e}", item.event_id))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock
+    fn lock(&self) -> Result<(std::sync::MutexGuard<'_, ()>, OutboxFileGuard), String> {
+        let mem = self
+            .lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file = acquire_outbox_file_lock(&self.outbox_dir())?;
+        Ok((
+            mem,
+            OutboxFileGuard {
+                _mem: (),
+                _file: file,
+            },
+        ))
     }
 
     pub fn enqueue_text(&self, input: TextCapture) -> Result<OutboxItem, String> {
         let event_id = resolve_event_id(input.event_id)?;
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let mut items = self.load_unlocked()?;
         let body_bytes = input.body.len() as u64;
         let body_sha = sha256_hex(input.body.as_bytes());
@@ -607,28 +655,34 @@ impl OutboxStore {
         conversation: Option<String>,
     ) -> Result<OutboxItem, String> {
         let event_id = resolve_event_id(event_id)?;
-        let _guard = self.lock();
-        let mut items = self.load_unlocked()?;
-        if let Some(existing) = items.iter().find(|item| item.event_id == event_id) {
-            let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
-            let mut reader = reader;
-            let mut buf = [0u8; STREAM_CHUNK_BYTES];
-            loop {
-                let n = reader
-                    .read(&mut buf)
-                    .map_err(|e| format!("failed to read duplicate blob stream: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
+        // Stream to a randomized temp file BEFORE acquiring the queue lock so
+        // concurrent enqueues/flushes are never blocked during large file I/O.
+        let stage_path = self.blobs_dir().join(format!(
+            ".stage-{}-{}.tmp",
+            event_id,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let (written, content_sha) =
+            write_streaming_0600(&stage_path, reader, self.config.max_blob_bytes as u64)?;
+        let blob_path = self.blob_path_for(&event_id)?;
+
+        let _guard = match self.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = std::fs::remove_file(&stage_path);
+                return Err(e);
             }
-            let incoming_sha = hasher
-                .finish()
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            if existing.content_sha256.as_deref() == Some(incoming_sha.as_str()) {
+        };
+        let mut items = match self.load_unlocked() {
+            Ok(list) => list,
+            Err(e) => {
+                let _ = std::fs::remove_file(&stage_path);
+                return Err(e);
+            }
+        };
+        if let Some(existing) = items.iter().find(|item| item.event_id == event_id) {
+            let _ = std::fs::remove_file(&stage_path);
+            if existing.content_sha256.as_deref() == Some(content_sha.as_str()) {
                 return Ok(existing.clone());
             }
             return Err(format!(
@@ -636,26 +690,18 @@ impl OutboxStore {
             ));
         }
         if items.len() >= self.config.max_queue_items {
+            let _ = std::fs::remove_file(&stage_path);
             return Err("outbox item quota reached; existing captures retained safely".to_owned());
         }
         let used_bytes: u64 = items.iter().map(|i| i.blob_size_bytes).sum();
-        let remaining_quota = self.config.max_queue_bytes.saturating_sub(used_bytes);
-        let effective_max = remaining_quota.min(self.config.max_blob_bytes as u64);
-        if remaining_quota == 0 {
+        if used_bytes.saturating_add(written) > self.config.max_queue_bytes {
+            let _ = std::fs::remove_file(&stage_path);
             return Err("outbox byte quota reached; existing captures retained safely".to_owned());
         }
-
-        let blob_path = self.blob_path_for(&event_id)?;
-        let (written, content_sha) = write_streaming_0600(&blob_path, reader, effective_max)
-            .map_err(|e| {
-                if used_bytes.saturating_add(effective_max) >= self.config.max_queue_bytes
-                    && remaining_quota < self.config.max_blob_bytes as u64
-                {
-                    format!("outbox byte quota reached; existing captures retained safely ({e})")
-                } else {
-                    e
-                }
-            })?;
+        if let Err(e) = std::fs::rename(&stage_path, &blob_path) {
+            let _ = std::fs::remove_file(&stage_path);
+            return Err(format!("failed to finalize staged blob: {e}"));
+        }
 
         let item = OutboxItem {
             event_id: event_id.clone(),
@@ -687,13 +733,13 @@ impl OutboxStore {
     }
 
     pub fn list(&self) -> Result<Vec<OutboxItem>, String> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         self.load_unlocked()
     }
 
     pub fn remove(&self, event_id: &str) -> Result<bool, String> {
         validate_event_id(event_id)?;
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let mut items = self.load_unlocked()?;
         let before = items.len();
         items.retain(|item| item.event_id != event_id);
@@ -705,10 +751,13 @@ impl OutboxStore {
         Ok(removed)
     }
 
+    #[cfg(test)]
     pub fn flush<S: CaptureSender>(&self, sender: &S) -> FlushReport {
         let mut report = FlushReport::default();
         let snapshot = {
-            let _guard = self.lock();
+            let Ok(_guard) = self.lock() else {
+                return report;
+            };
             self.load_unlocked().unwrap_or_default()
         };
 
@@ -721,7 +770,10 @@ impl OutboxStore {
                     .and_then(|bytes| sender.send_blob(&item, bytes)),
             };
 
-            let _guard = self.lock();
+            let Ok(_guard) = self.lock() else {
+                report.failed += 1;
+                continue;
+            };
             let mut items = match self.load_unlocked() {
                 Ok(list) => list,
                 Err(e) => {
@@ -766,29 +818,55 @@ impl OutboxStore {
             }
         }
 
-        report.remaining = {
-            let _guard = self.lock();
-            self.load_unlocked().map_or(0, |items| items.len())
-        };
+        report.remaining = self
+            .lock()
+            .ok()
+            .and_then(|_| self.load_unlocked().ok())
+            .map_or(0, |items| items.len());
         report
     }
 
     /// Deliver queued captures keeping each item's destination `(target_id, workspace)`
-    /// immutable and requiring a verified signed owner receipt before deleting when
-    /// `owner_key_for_target` returns `Some((owner_node, signing_pubkey_b64))`.
-    pub fn flush_with_receipts<S, F>(&self, sender: &S, owner_key_for_target: F) -> FlushReport
+    /// immutable, marking `InTransit` while sending, and failing closed when pin policy
+    /// returns `Err` or a pinned receipt is missing/invalid.
+    pub fn flush_with_receipts<S, F>(&self, sender: &S, pin_policy_for_target: F) -> FlushReport
     where
         S: ReceiptCaptureSender,
-        F: Fn(&OutboxItem) -> Option<PinnedTarget>,
+        F: Fn(&OutboxItem) -> Result<PinPolicy, String>,
     {
         let mut report = FlushReport::default();
         let snapshot = {
-            let _guard = self.lock();
+            let Ok(_guard) = self.lock() else {
+                return report;
+            };
             self.load_unlocked().unwrap_or_default()
         };
 
         for item in snapshot {
             report.attempted += 1;
+            if let Ok(_guard) = self.lock()
+                && let Ok(mut items) = self.load_unlocked()
+                && let Some(existing) = items
+                    .iter_mut()
+                    .find(|existing| existing.event_id == item.event_id)
+            {
+                existing.delivery_state = DeliveryState::InTransit;
+                let _ = self.save_unlocked(&items);
+            }
+
+            let policy = match pin_policy_for_target(&item) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = self.record_failure(&item.event_id, &err);
+                    report.failed += 1;
+                    report.errors.push(FlushItemError {
+                        event_id: item.event_id,
+                        error: err,
+                    });
+                    continue;
+                }
+            };
+
             let result = match item.kind {
                 OutboxKind::Text => sender.send_text(&item),
                 OutboxKind::Blob => {
@@ -821,7 +899,7 @@ impl OutboxStore {
 
             let verified = result.and_then(|outcome| {
                 let mut revision = None;
-                if let Some(pinned) = owner_key_for_target(&item) {
+                if let PinPolicy::Pinned(pinned) = policy {
                     let Some(ref rcpt) = outcome.receipt else {
                         return Err("missing signed owner receipt; retaining for retry".to_owned());
                     };
@@ -838,7 +916,10 @@ impl OutboxStore {
                 Ok((revision, outcome.index_state))
             });
 
-            let _guard = self.lock();
+            let Ok(_guard) = self.lock() else {
+                report.failed += 1;
+                continue;
+            };
             let mut items = match self.load_unlocked() {
                 Ok(list) => list,
                 Err(e) => {
@@ -896,11 +977,33 @@ impl OutboxStore {
             }
         }
 
-        report.remaining = {
-            let _guard = self.lock();
-            self.load_unlocked().map_or(0, |items| items.len())
-        };
+        report.remaining = self
+            .lock()
+            .ok()
+            .and_then(|_| self.load_unlocked().ok())
+            .map_or(0, |items| items.len());
         report
+    }
+
+    fn record_failure(&self, event_id: &str, err: &str) -> Result<(), String> {
+        let _guard = self.lock()?;
+        let mut items = self.load_unlocked()?;
+        if let Some(existing) = items
+            .iter_mut()
+            .find(|existing| existing.event_id == event_id)
+        {
+            existing.attempts = existing.attempts.saturating_add(1);
+            existing.last_error = Some(err.to_owned());
+            if let Some(action) = is_needs_attention_error(err) {
+                existing.delivery_state = DeliveryState::NeedsAttention;
+                existing.action_label = Some(action.to_owned());
+            } else {
+                existing.delivery_state = DeliveryState::SavedLocal;
+                existing.action_label = None;
+            }
+            self.save_unlocked(&items)?;
+        }
+        Ok(())
     }
 }
 
@@ -1314,11 +1417,11 @@ mod tests {
         let r1 = store.flush_with_receipts(&MissingReceiptSender, |it| {
             assert_eq!(it.target_id.as_deref(), Some("laptop-a"));
             assert_eq!(it.workspace.as_deref(), Some("personal"));
-            Some(PinnedTarget {
+            Ok(PinPolicy::Pinned(PinnedTarget {
                 owner_node: "node-a".to_owned(),
                 signing_pubkey_b64: owner_pub.clone(),
                 expected_workspace: "personal".to_owned(),
-            })
+            }))
         });
         assert_eq!(r1.sent, 0);
         assert_eq!(r1.remaining, 1);
@@ -1338,11 +1441,11 @@ mod tests {
             }
         }
         let _ = store.flush_with_receipts(&DeniedSender, |_| {
-            Some(PinnedTarget {
+            Ok(PinPolicy::Pinned(PinnedTarget {
                 owner_node: "node-a".to_owned(),
                 signing_pubkey_b64: owner_pub.clone(),
                 expected_workspace: "personal".to_owned(),
-            })
+            }))
         });
         let after_deny = store.list().unwrap();
         assert_eq!(after_deny[0].delivery_state, DeliveryState::NeedsAttention);
@@ -1375,11 +1478,11 @@ mod tests {
             }
         }
         let r3 = store.flush_with_receipts(&ValidReceiptSender(&owner), |_| {
-            Some(PinnedTarget {
+            Ok(PinPolicy::Pinned(PinnedTarget {
                 owner_node: "node-a".to_owned(),
                 signing_pubkey_b64: owner_pub.clone(),
                 expected_workspace: "personal".to_owned(),
-            })
+            }))
         });
         assert_eq!(r3.sent, 1);
         assert_eq!(r3.remaining, 0);
@@ -1392,7 +1495,14 @@ mod tests {
     fn streaming_enqueue_50mib_into_100_item_queue_uses_constant_payload_ram() {
         use std::io::Read as _;
         let dir = tempdir().unwrap();
-        let store = OutboxStore::new(dir.path().to_path_buf()).unwrap();
+        let store = OutboxStore::with_config(
+            dir.path().to_path_buf(),
+            OutboxConfig {
+                max_blob_bytes: 50 * 1024 * 1024,
+                ..OutboxConfig::default()
+            },
+        )
+        .unwrap();
         let mut seed_bytes: u64 = 0;
         for i in 0..100 {
             let body = format!("seed item {i}");
@@ -1508,11 +1618,11 @@ mod tests {
             dropped_once: Cell::new(false),
         };
         let r1 = reopened.flush_with_receipts(&srv, |_| {
-            Some(PinnedTarget {
+            Ok(PinPolicy::Pinned(PinnedTarget {
                 owner_node: "node-w".to_owned(),
                 signing_pubkey_b64: owner_pub.clone(),
                 expected_workspace: "work".to_owned(),
-            })
+            }))
         });
         assert_eq!(r1.sent, 99);
         assert_eq!(r1.remaining, 1);
@@ -1520,14 +1630,127 @@ mod tests {
 
         // Retry delivers the remaining item idempotently; server holds exactly 100 unique events!
         let r2 = reopened.flush_with_receipts(&srv, |_| {
-            Some(PinnedTarget {
+            Ok(PinPolicy::Pinned(PinnedTarget {
                 owner_node: "node-w".to_owned(),
                 signing_pubkey_b64: owner_pub.clone(),
                 expected_workspace: "work".to_owned(),
-            })
+            }))
         });
         assert_eq!(r2.sent, 1);
         assert_eq!(r2.remaining, 0);
         assert_eq!(srv.stored.lock().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn flush_with_receipts_fails_closed_on_pin_err_and_maps_413_to_needs_attention() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = OutboxStore::new(dir.path().to_path_buf()).unwrap();
+        store
+            .enqueue_text(TextCapture {
+                event_id: Some("evt-pin-err".to_owned()),
+                body: "keep me".to_owned(),
+                title: Some("Pin err".to_owned()),
+                mime: None,
+                label_skill: None,
+                conversation: None,
+                workspace: Some("personal".to_owned()),
+                target_id: Some("remote:mac".to_owned()),
+            })
+            .unwrap();
+        store
+            .enqueue_text(TextCapture {
+                event_id: Some("evt-too-big".to_owned()),
+                body: "too big".to_owned(),
+                title: Some("Big".to_owned()),
+                mime: None,
+                label_skill: None,
+                conversation: None,
+                workspace: Some("personal".to_owned()),
+                target_id: Some("remote:mac".to_owned()),
+            })
+            .unwrap();
+
+        struct Err413Sender;
+        impl ReceiptCaptureSender for Err413Sender {
+            fn send_text(&self, _item: &OutboxItem) -> Result<SendOutcome, String> {
+                Err("upload HTTP 413: payload too large".to_owned())
+            }
+            fn send_blob(
+                &self,
+                _item: &OutboxItem,
+                _blob_path: &Path,
+            ) -> Result<SendOutcome, String> {
+                Err("upload HTTP 413: payload too large".to_owned())
+            }
+        }
+
+        let report = store.flush_with_receipts(&Err413Sender, |it| {
+            if it.event_id == "evt-pin-err" {
+                Err("pin load failed".to_owned())
+            } else {
+                Ok(PinPolicy::UnpinnedLocal)
+            }
+        });
+        assert_eq!(report.sent, 0);
+        assert_eq!(report.remaining, 2);
+        let items = store.list().unwrap();
+        let pin_item = items.iter().find(|i| i.event_id == "evt-pin-err").unwrap();
+        assert_eq!(pin_item.attempts, 1);
+        assert!(
+            pin_item
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("pin load failed")
+        );
+        let big_item = items.iter().find(|i| i.event_id == "evt-too-big").unwrap();
+        assert_eq!(big_item.delivery_state, DeliveryState::NeedsAttention);
+        assert_eq!(big_item.action_label.as_deref(), Some("File too large"));
+    }
+
+    #[test]
+    fn concurrent_enqueue_across_separate_store_instances_keeps_all_items() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let r1 = root.clone();
+        let r2 = root.clone();
+        let t1 = std::thread::spawn(move || {
+            let store = OutboxStore::new(r1).unwrap();
+            for i in 0..20 {
+                store
+                    .enqueue_text(TextCapture {
+                        event_id: Some(format!("evt-t1-{i:02}")),
+                        body: format!("body t1 {i}"),
+                        title: None,
+                        mime: None,
+                        label_skill: None,
+                        conversation: None,
+                        workspace: Some("personal".to_owned()),
+                        target_id: None,
+                    })
+                    .unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            let store = OutboxStore::new(r2).unwrap();
+            for i in 0..20 {
+                store
+                    .enqueue_text(TextCapture {
+                        event_id: Some(format!("evt-t2-{i:02}")),
+                        body: format!("body t2 {i}"),
+                        title: None,
+                        mime: None,
+                        label_skill: None,
+                        conversation: None,
+                        workspace: Some("personal".to_owned()),
+                        target_id: None,
+                    })
+                    .unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let final_items = OutboxStore::new(root).unwrap().list().unwrap();
+        assert_eq!(final_items.len(), 40);
     }
 }

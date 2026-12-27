@@ -880,6 +880,55 @@ impl Indexer {
         self.hydrate_events(&sql, None, tenant.as_deref()).await
     }
 
+    /// Unprocessed `user` inbox events with durable monotonic `seq > after_seq`,
+    /// ordered strictly by `seq ASC` so uploads (`at: None`), same-second bursts,
+    /// and backdated events are never skipped by delta sync.
+    pub async fn list_inbox_since_seq(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, EventInfo)>, IndexerError> {
+        let cap = limit.clamp(1, EVENTS_MAX_LIMIT);
+        let table = self.events_table();
+        let tenant = self.events_tenant_scope().map(str::to_owned);
+        let mut where_clauses = vec![
+            "status = 'inbox'".to_owned(),
+            HIDE_SYSTEM.to_owned(),
+            "COALESCE(seq, 0) > ?".to_owned(),
+        ];
+        if tenant.is_some() {
+            where_clauses.push("tenant = ?".to_owned());
+        }
+        let sql = format!(
+            "SELECT event_id, strftime(timezone('UTC', CAST(at_ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), \
+             source, mime, label_skill, instance_page_id, status, title, body, provenance::VARCHAR, \
+             COALESCE(kind, 'user'), root_event_id, run_id, COALESCE(seq, 0) \
+             FROM {table} WHERE {} ORDER BY COALESCE(seq, 0) ASC LIMIT {}",
+            where_clauses.join(" AND "),
+            cap,
+        );
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows: Vec<(EventRow, i64)> = if let Some(t) = tenant.as_deref() {
+            stmt.query_map(duckdb::params![after_seq, t], |row| {
+                Ok((event_row_from_row(row)?, row.get(13)?))
+            })?
+            .collect::<duckdb::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map([after_seq], |row| {
+                Ok((event_row_from_row(row)?, row.get(13)?))
+            })?
+            .collect::<duckdb::Result<Vec<_>>>()?
+        };
+        drop(stmt);
+        drop(conn);
+        let mut out = Vec::with_capacity(rows.len());
+        for (er, seq) in rows {
+            out.push((seq, event_from_row(er)?));
+        }
+        Ok(out)
+    }
+
     /// An instance's processed `user` event history, oldest first (the
     /// event sequence whose projection is the instance's state). System
     /// rows are hidden; [`Self::list_events_page`] can include them.

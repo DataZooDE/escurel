@@ -21,13 +21,25 @@ pub struct HttpMcpError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
 }
 
 impl HttpMcpError {
     fn new(message: impl AsRef<str>, code: Option<String>, token: Option<&str>) -> Self {
+        Self::with_status(message, code, None, token)
+    }
+
+    fn with_status(
+        message: impl AsRef<str>,
+        code: Option<String>,
+        status: Option<u16>,
+        token: Option<&str>,
+    ) -> Self {
         Self {
             message: redact_token(message.as_ref(), token),
             code: code.map(|c| redact_token(&c, token)),
+            status,
         }
     }
 
@@ -293,7 +305,9 @@ fn extract_sse_json_value(body: &str) -> Result<Value, String> {
 }
 
 fn extract_jsonrpc_error(envelope: &Value, token: Option<&str>) -> Option<HttpMcpError> {
-    let err_val = envelope.get("error").filter(|v| !v.is_null())?;
+    // Only treat `error` as a JSON-RPC error when it is an object; REST auth
+    // bodies like `{"error":"unauthorized","message":"..."}` must keep their HTTP status.
+    let err_val = envelope.get("error").filter(|v| v.is_object())?;
     let rpc_code = err_val
         .get("code")
         .and_then(Value::as_i64)
@@ -375,8 +389,10 @@ pub struct SyncDeltaResponse {
 /// Error returned by [`EscurelHttpClient::fetch_sync_delta`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeltaError {
+    Unauthorized(String),
+    Forbidden(String),
     CursorExpired(String),
-    Other(String),
+    Transport(String),
 }
 
 fn validate_pairing_token_response(
@@ -584,13 +600,25 @@ impl EscurelHttpClient {
                 .get("error")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            return Err(HttpMcpError::new(
+            return Err(HttpMcpError::with_status(
                 format!("{msg} (HTTP {})", status.as_u16()),
                 err_code,
+                Some(status.as_u16()),
                 Some(code),
             ));
         }
-        validate_pairing_token_response(&parsed, workspace, Some(code))
+        let validated = validate_pairing_token_response(&parsed, workspace, Some(code))?;
+        if device_key.is_some()
+            && (!validated.refresh_supported
+                || validated.owner_node.is_none()
+                || validated.owner_signing_pubkey_b64.is_none())
+        {
+            return Err(HttpMcpError::msg(
+                "pairing exchange response downgraded or missing pinned owner keys",
+                Some(code),
+            ));
+        }
+        Ok(validated)
     }
 
     /// Refresh a key-bound device's short-lived token using an ES256 PoP signature.
@@ -628,8 +656,10 @@ impl EscurelHttpClient {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("token refresh rejected");
-            return Err(HttpMcpError::msg(
+            return Err(HttpMcpError::with_status(
                 format!("{msg} (HTTP {})", status.as_u16()),
+                None,
+                Some(status.as_u16()),
                 None,
             ));
         }
@@ -695,7 +725,7 @@ impl EscurelHttpClient {
     }
 
     /// Fetch workspace-scoped recoverable delta events (`GET /w/<ws>/sync/delta`).
-    /// Returns [`DeltaError::CursorExpired`] cleanly on HTTP `410`.
+    /// Returns typed [`DeltaError`] variants without leaking URLs/epochs into errors.
     pub async fn fetch_sync_delta(
         &self,
         base_url: &str,
@@ -705,13 +735,13 @@ impl EscurelHttpClient {
         limit: usize,
     ) -> Result<SyncDeltaResponse, DeltaError> {
         let url = build_endpoint_url(base_url, Some(workspace), "/sync/delta", Some(token))
-            .map_err(|e| DeltaError::Other(e.message))?;
+            .map_err(|e| DeltaError::Transport(e.message))?;
         let mut params = vec![("limit", limit.clamp(1, 200).to_string())];
         if let Some(cur) = since_cursor.map(str::trim).filter(|s| !s.is_empty()) {
             params.push(("since_cursor", cur.to_owned()));
         }
         let auth_header =
-            build_bearer_header(Some(token)).map_err(|e| DeltaError::Other(e.message))?;
+            build_bearer_header(Some(token)).map_err(|e| DeltaError::Transport(e.message))?;
         let mut req = self
             .client
             .get(&url)
@@ -720,28 +750,39 @@ impl EscurelHttpClient {
         if let Some(val) = auth_header {
             req = req.header(AUTHORIZATION, val);
         }
-        let response = req
-            .send()
-            .await
-            .map_err(|e| DeltaError::Other(format!("sync delta request failed: {e}")))?;
+        let response = req.send().await.map_err(|e| {
+            DeltaError::Transport(format!("sync delta request failed: {}", e.without_url()))
+        })?;
         let (status, _ct, body) = self
             .read_bounded_text(response, Some(token))
             .await
-            .map_err(|e| DeltaError::Other(e.message))?;
+            .map_err(|e| DeltaError::Transport(e.message))?;
         let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-        if status.as_u16() == 410 {
-            let msg = parsed
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("cursor expired")
-                .to_owned();
-            return Err(DeltaError::CursorExpired(msg));
-        }
-        if !status.is_success() {
-            return Err(DeltaError::Other(format!(
-                "sync delta rejected (HTTP {})",
-                status.as_u16()
-            )));
+        match status.as_u16() {
+            401 => {
+                return Err(DeltaError::Unauthorized(
+                    "sync delta unauthorized (HTTP 401)".to_owned(),
+                ));
+            }
+            403 => {
+                return Err(DeltaError::Forbidden(
+                    "sync delta forbidden (HTTP 403)".to_owned(),
+                ));
+            }
+            410 => {
+                let msg = parsed
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cursor expired")
+                    .to_owned();
+                return Err(DeltaError::CursorExpired(msg));
+            }
+            code if !status.is_success() => {
+                return Err(DeltaError::Transport(format!(
+                    "sync delta rejected (HTTP {code})"
+                )));
+            }
+            _ => {}
         }
         Ok(SyncDeltaResponse {
             workspace: parsed
@@ -811,8 +852,9 @@ impl EscurelHttpClient {
 
         if !status.is_success() {
             if let Ok(env) = parse_envelope()
-                && let Some(rpc_err) = extract_jsonrpc_error(&env, token)
+                && let Some(mut rpc_err) = extract_jsonrpc_error(&env, token)
             {
+                rpc_err.status = Some(status.as_u16());
                 return Err(rpc_err);
             }
             let snippet = truncate_snippet(&body_text);
@@ -821,7 +863,12 @@ impl EscurelHttpClient {
             } else {
                 format!("MCP HTTP {}: {snippet}", status.as_u16())
             };
-            return Err(HttpMcpError::msg(msg, token));
+            return Err(HttpMcpError::with_status(
+                msg,
+                None,
+                Some(status.as_u16()),
+                token,
+            ));
         }
 
         let envelope = parse_envelope().map_err(|e| HttpMcpError::msg(e, token))?;
@@ -912,7 +959,12 @@ impl EscurelHttpClient {
             } else {
                 format!("upload HTTP {}: {snippet}", status.as_u16())
             };
-            return Err(HttpMcpError::msg(msg, token));
+            return Err(HttpMcpError::with_status(
+                msg,
+                None,
+                Some(status.as_u16()),
+                token,
+            ));
         }
 
         serde_json::from_str::<Value>(&body_text)
@@ -1471,5 +1523,92 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DeltaError::CursorExpired(_)));
+    }
+
+    #[tokio::test]
+    async fn rest_401_downgrade_and_typed_delta_errors_preserve_status_without_url() {
+        let client = EscurelHttpClient::new().unwrap();
+
+        // REST 401 with string `error` field must preserve HTTP 401 status (not become "unknown MCP error").
+        let rest_401 = serde_json::to_vec(&json!({
+            "error": "unauthorized",
+            "message": "token expired"
+        }))
+        .unwrap();
+        let (base_401, _h_401) =
+            spawn_mock_server("401 Unauthorized", "application/json", &[], rest_401).await;
+        let rpc_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let mcp_err = client
+            .mcp_post(&base_401, Some("personal"), Some("tok_secret"), &rpc_req)
+            .await
+            .unwrap_err();
+        assert_eq!(mcp_err.status, Some(401));
+        assert!(mcp_err.message.contains("401"));
+        assert!(!mcp_err.message.contains("tok_secret"));
+
+        // Exchange with device_key must reject downgraded non-PoP / missing-owner-key response.
+        let dev = crate::device_keys::DeviceSigningKeypair::generate();
+        let downgraded = serde_json::to_vec(&json!({
+            "id": "dev-old",
+            "label": "Phone",
+            "workspace": "personal",
+            "role": "device",
+            "expires_at_unix": 4_102_444_800u64,
+            "token": "long_lived_tok",
+            "refresh_supported": false
+        }))
+        .unwrap();
+        let (base_dg, _h_dg) =
+            spawn_mock_server("200 OK", "application/json", &[], downgraded).await;
+        let dg_err = client
+            .exchange_pairing_code_with_proof(&base_dg, "personal", "code-123", None, Some(&dev))
+            .await
+            .unwrap_err();
+        assert!(dg_err.message.contains("downgraded"));
+
+        // Delta sync returns typed Unauthorized / Forbidden, and Transport strips URL/epoch.
+        let (base_d401, _h_d401) =
+            spawn_mock_server("401 Unauthorized", "application/json", &[], b"{}".to_vec()).await;
+        assert!(matches!(
+            client
+                .fetch_sync_delta(&base_d401, "personal", "tok", Some("v1:401403:1"), 10)
+                .await
+                .unwrap_err(),
+            DeltaError::Unauthorized(_)
+        ));
+        let (base_d403, _h_d403) =
+            spawn_mock_server("403 Forbidden", "application/json", &[], b"{}".to_vec()).await;
+        assert!(matches!(
+            client
+                .fetch_sync_delta(&base_d403, "personal", "tok", Some("v1:401403:1"), 10)
+                .await
+                .unwrap_err(),
+            DeltaError::Forbidden(_)
+        ));
+        // Closed port -> Transport error must NOT embed the epoch-bearing URL.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let tr_err = client
+            .fetch_sync_delta(
+                &format!("http://{closed_addr}"),
+                "personal",
+                "tok",
+                Some("v1:9940140399:1"),
+                10,
+            )
+            .await
+            .unwrap_err();
+        match tr_err {
+            DeltaError::Transport(msg) => {
+                assert!(
+                    !msg.contains("9940140399"),
+                    "epoch leaked in transport error: {msg}"
+                );
+                assert!(!msg.contains("401"), "status-like substring leaked: {msg}");
+                assert!(!msg.contains("403"), "status-like substring leaked: {msg}");
+            }
+            other => panic!("expected DeltaError::Transport, got {other:?}"),
+        }
     }
 }

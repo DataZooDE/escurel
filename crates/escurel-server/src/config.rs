@@ -5273,6 +5273,8 @@ impl EscurelConfig {
             companion_tokens,
             companion_token_store,
             pairing_codes,
+            allow_legacy_non_pop_exchange: std::env::var("ESCUREL_ALLOW_LEGACY_NON_POP_PAIRING")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             recovery_notices: preflight.recovery_notices,
             reembed_outcomes,
             fts_refresh: self.fts_refresh,

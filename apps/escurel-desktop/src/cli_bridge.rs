@@ -4534,7 +4534,7 @@ fn parse_mcp_http_response(
         .ok_or_else(|| "MCP response missing JSON-RPC result".to_owned().into())
 }
 
-fn run_http_client_blocking<F, Fut, T>(op: F) -> Result<T, McpCallError>
+fn run_http_client_blocking_http<F, Fut, T>(op: F) -> Result<T, crate::http_client::HttpMcpError>
 where
     F: FnOnce(crate::http_client::EscurelHttpClient) -> Fut,
     Fut: std::future::Future<Output = Result<T, crate::http_client::HttpMcpError>>,
@@ -4542,9 +4542,32 @@ where
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| McpCallError::from(format!("failed to initialize HTTP runtime: {e}")))?;
+        .map_err(|e| crate::http_client::HttpMcpError {
+            message: format!("failed to initialize HTTP runtime: {e}"),
+            code: None,
+            status: None,
+        })?;
     let client = crate::http_client::EscurelHttpClient::new()?;
-    rt.block_on(op(client)).map_err(McpCallError::from)
+    rt.block_on(op(client))
+}
+
+fn run_http_client_blocking<F, Fut, T>(op: F) -> Result<T, McpCallError>
+where
+    F: FnOnce(crate::http_client::EscurelHttpClient) -> Fut,
+    Fut: std::future::Future<Output = Result<T, crate::http_client::HttpMcpError>>,
+{
+    run_http_client_blocking_http(op).map_err(McpCallError::from)
+}
+
+fn send_http_mcp_post_http(
+    base_url: &str,
+    workspace: Option<&str>,
+    token: Option<&str>,
+    req_body: &Value,
+) -> Result<Value, crate::http_client::HttpMcpError> {
+    run_http_client_blocking_http(|client| async move {
+        client.mcp_post(base_url, workspace, token, req_body).await
+    })
 }
 
 fn send_http_mcp_post(
@@ -4553,9 +4576,7 @@ fn send_http_mcp_post(
     token: Option<&str>,
     req_body: &Value,
 ) -> Result<Value, McpCallError> {
-    run_http_client_blocking(|client| async move {
-        client.mcp_post(base_url, workspace, token, req_body).await
-    })
+    send_http_mcp_post_http(base_url, workspace, token, req_body).map_err(McpCallError::from)
 }
 
 /// Decode standard padded RFC 4648 base64 with a strict upper bound on output bytes.
@@ -5014,7 +5035,7 @@ impl crate::outbox::CaptureSender for HttpCaptureSender {
                 "arguments": Value::Object(arguments),
             },
         });
-        send_http_mcp_post(&base_url, ws.as_deref(), token.as_deref(), &rpc_req)
+        send_http_mcp_post_http(&base_url, ws.as_deref(), token.as_deref(), &rpc_req)
             .map_err(|e| e.message)
     }
 
@@ -5037,13 +5058,98 @@ impl crate::outbox::CaptureSender for HttpCaptureSender {
             title: item.title.clone(),
             label_skill: item.label_skill.clone(),
         };
-        run_http_client_blocking(|client| async move {
+        run_http_client_blocking_http(|client| async move {
             client
                 .ingest_upload(&base_url, ws.as_deref(), token.as_deref(), payload)
                 .await
         })
         .map_err(|e| e.message)
     }
+}
+
+fn profile_refresh_lock(profile_key: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        guard
+            .entry(profile_key.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+/// Shared per-profile key-bound token refresh helper:
+/// - Proactively refreshes when `< 300s` remain on `expires_at_unix`.
+/// - Forces refresh when `force_refresh` is true (e.g. after HTTP `401`).
+/// - Returns `Ok(None)` for non-key-bound legacy/static profiles.
+/// - Serialized per `(data_dir, profile_name)` so concurrent MCP/WS/outbox calls never collide.
+pub fn ensure_fresh_remote_token(
+    data_dir: &Path,
+    profile_name: &str,
+    workspace_hint: Option<&str>,
+    force_refresh: bool,
+) -> Result<Option<String>, String> {
+    let lock_key = format!("{}::{profile_name}", data_dir.display());
+    let prof_lock = profile_refresh_lock(&lock_key);
+    let _guard = prof_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let store = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
+    let mut profiles = store.load()?;
+    let Some(rec) = profiles.iter_mut().find(|p| p.name == profile_name) else {
+        return Ok(None);
+    };
+    if !rec.refresh_supported {
+        return Ok(None);
+    }
+    let Some(device_id) = rec.token_id.clone() else {
+        return Ok(None);
+    };
+    let Some(token_file) = rec.token_file.clone() else {
+        return Ok(None);
+    };
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let expiring_soon = rec
+        .expires_at_unix
+        .is_some_and(|exp| exp <= now_unix.saturating_add(300));
+    if !force_refresh && !expiring_soon {
+        let existing = std::fs::read_to_string(&token_file)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        return Ok(existing);
+    }
+    let workspace = workspace_hint
+        .or(rec.workspace.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing workspace for token refresh".to_owned())?
+        .to_owned();
+    let base_url = validate_remote_gateway_url(&rec.url)?;
+    let stripped = base_url
+        .trim_end_matches('/')
+        .strip_suffix("/mcp")
+        .unwrap_or_else(|| base_url.trim_end_matches('/'))
+        .to_owned();
+    let key_store = crate::device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
+    let dev_key = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
+    let refreshed = run_http_client_blocking(|client| async move {
+        client
+            .refresh_device_token(&stripped, &workspace, &device_id, &dev_key)
+            .await
+    })
+    .map_err(|e| e.message)?;
+    crate::outbox::write_atomic_0600(Path::new(&token_file), refreshed.token.as_bytes())?;
+    rec.expires_at_unix = Some(refreshed.expires_at_unix);
+    store.save(&profiles)?;
+    Ok(Some(refreshed.token))
 }
 
 impl HttpCaptureSender {
@@ -5065,60 +5171,147 @@ impl HttpCaptureSender {
         )
     }
 
-    /// Look up pinned owner signing key and effective expected workspace for an outbox item's target.
-    #[must_use]
+    /// Resolve strict receipt verification policy for an outbox item's target.
+    /// Fails closed (`Err`) if a remote profile cannot be loaded or is missing pinned keys.
     pub fn pinned_target(
         &self,
         item: &crate::outbox::OutboxItem,
-    ) -> Option<crate::outbox::PinnedTarget> {
-        let name = self.resolve_remote_profile_name(item)?;
+    ) -> Result<crate::outbox::PinPolicy, String> {
+        let Some(name) = self.resolve_remote_profile_name(item) else {
+            return Ok(crate::outbox::PinPolicy::UnpinnedLocal);
+        };
         let store = crate::profiles::ProfileStore::new(self.data_dir.clone());
-        let profiles = store.load().ok()?;
-        let rec = profiles.into_iter().find(|p| p.name == name)?;
+        let profiles = store.load()?;
+        let rec = profiles
+            .into_iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| format!("paired profile `{name}` not found"))?;
+        let (Some(owner_node), Some(signing_pubkey_b64)) =
+            (rec.owner_node, rec.owner_signing_pubkey_b64)
+        else {
+            if rec.refresh_supported {
+                return Err(format!(
+                    "paired profile `{name}` is missing pinned owner signing key"
+                ));
+            }
+            return Ok(crate::outbox::PinPolicy::UnpinnedLocal);
+        };
         let expected_workspace = item
             .workspace
             .clone()
             .or(rec.workspace)
             .unwrap_or_else(|| "personal".to_owned());
-        Some(crate::outbox::PinnedTarget {
-            owner_node: rec.owner_node?,
-            signing_pubkey_b64: rec.owner_signing_pubkey_b64?,
-            expected_workspace,
-        })
+        Ok(crate::outbox::PinPolicy::Pinned(
+            crate::outbox::PinnedTarget {
+                owner_node,
+                signing_pubkey_b64,
+                expected_workspace,
+            },
+        ))
     }
 
-    fn try_refresh_remote_token(
+    fn send_text_http(
         &self,
         item: &crate::outbox::OutboxItem,
-        base_url: &str,
-        ws: Option<&str>,
-    ) -> Option<String> {
-        let name = self.resolve_remote_profile_name(item)?;
-        let workspace = ws?.trim();
-        let store = crate::profiles::ProfileStore::new(self.data_dir.clone());
-        let mut profiles = store.load().ok()?;
-        let rec = profiles.iter_mut().find(|p| p.name == name)?;
-        if !rec.refresh_supported {
-            return None;
+    ) -> Result<Value, crate::http_client::HttpMcpError> {
+        let (base_url, ws, token) =
+            self.resolve_endpoint(item)
+                .map_err(|e| crate::http_client::HttpMcpError {
+                    message: e,
+                    code: None,
+                    status: None,
+                })?;
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("event_id".to_owned(), Value::String(item.event_id.clone()));
+        arguments.insert("source".to_owned(), Value::String(self.source.to_owned()));
+        arguments.insert(
+            "mime".to_owned(),
+            Value::String(item.mime.as_deref().unwrap_or("text/plain").to_owned()),
+        );
+        arguments.insert(
+            "body".to_owned(),
+            Value::String(item.body.as_deref().unwrap_or("").to_owned()),
+        );
+        if let Some(title) = item
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            arguments.insert("title".to_owned(), Value::String(title.to_owned()));
         }
-        let device_id = rec.token_id.clone()?;
-        let token_file = rec.token_file.clone()?;
-        let key_store =
-            crate::device_keys::FileDeviceKeyStore::new(self.data_dir.join("device.key"));
-        let dev_key = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store).ok()?;
-        let base_owned = base_url.to_owned();
-        let ws_owned = workspace.to_owned();
-        let refreshed = run_http_client_blocking(|client| async move {
+        let label_skill = item
+            .label_skill
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("note");
+        arguments.insert(
+            "label_skill".to_owned(),
+            Value::String(label_skill.to_owned()),
+        );
+        if let Some(conv) = item
+            .conversation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            arguments.insert(
+                "provenance".to_owned(),
+                serde_json::json!({ "conversation": conv }),
+            );
+        }
+        let rpc_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "capture_event",
+                "arguments": Value::Object(arguments),
+            },
+        });
+        send_http_mcp_post_http(&base_url, ws.as_deref(), token.as_deref(), &rpc_req)
+    }
+
+    fn send_blob_http(
+        &self,
+        item: &crate::outbox::OutboxItem,
+        blob_path: &Path,
+    ) -> Result<Value, crate::http_client::HttpMcpError> {
+        let (base_url, ws, token) =
+            self.resolve_endpoint(item)
+                .map_err(|e| crate::http_client::HttpMcpError {
+                    message: e,
+                    code: None,
+                    status: None,
+                })?;
+        let bytes = std::fs::read(blob_path).map_err(|e| crate::http_client::HttpMcpError {
+            message: format!("failed to read staged blob for {}: {e}", item.event_id),
+            code: None,
+            status: None,
+        })?;
+        let filename =
+            crate::http_client::sanitize_filename(item.filename.as_deref().unwrap_or("upload.bin"));
+        let mime = item
+            .mime
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let payload = crate::http_client::IngestUploadPayload {
+            bytes,
+            filename,
+            mime,
+            event_id: item.event_id.clone(),
+            title: item.title.clone(),
+            label_skill: item.label_skill.clone(),
+        };
+        run_http_client_blocking_http(|client| async move {
             client
-                .refresh_device_token(&base_owned, &ws_owned, &device_id, &dev_key)
+                .ingest_upload(&base_url, ws.as_deref(), token.as_deref(), payload)
                 .await
         })
-        .ok()?;
-        crate::outbox::write_atomic_0600(Path::new(&token_file), refreshed.token.as_bytes())
-            .ok()?;
-        rec.expires_at_unix = Some(refreshed.expires_at_unix);
-        let _ = store.save(&profiles);
-        Some(refreshed.token)
     }
 
     fn extract_receipt(val: &Value) -> Option<crate::device_keys::SignedCaptureReceipt> {
@@ -5134,21 +5327,30 @@ impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
         &self,
         item: &crate::outbox::OutboxItem,
     ) -> Result<crate::outbox::SendOutcome, String> {
-        let first = crate::outbox::CaptureSender::send_text(self, item);
-        let val = match first {
+        if let Some(name) = self.resolve_remote_profile_name(item) {
+            let _ =
+                ensure_fresh_remote_token(&self.data_dir, &name, item.workspace.as_deref(), false);
+        }
+        let val = match self.send_text_http(item) {
             Ok(v) => v,
-            Err(err) if err.contains("401") => {
-                let (base_url, ws, _) = self.resolve_endpoint(item)?;
-                if self
-                    .try_refresh_remote_token(item, &base_url, ws.as_deref())
+            Err(err) if err.status == Some(401) => {
+                if let Some(name) = self.resolve_remote_profile_name(item)
+                    && ensure_fresh_remote_token(
+                        &self.data_dir,
+                        &name,
+                        item.workspace.as_deref(),
+                        true,
+                    )
+                    .ok()
+                    .flatten()
                     .is_some()
                 {
-                    crate::outbox::CaptureSender::send_text(self, item)?
+                    self.send_text_http(item).map_err(|e| e.message)?
                 } else {
-                    return Err(err);
+                    return Err(err.message);
                 }
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.message),
         };
         Ok(crate::outbox::SendOutcome {
             receipt: Self::extract_receipt(&val),
@@ -5161,23 +5363,32 @@ impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
         item: &crate::outbox::OutboxItem,
         blob_path: &Path,
     ) -> Result<crate::outbox::SendOutcome, String> {
-        let bytes = std::fs::read(blob_path)
-            .map_err(|e| format!("failed to read staged blob for {}: {e}", item.event_id))?;
-        let first = crate::outbox::CaptureSender::send_blob(self, item, bytes.clone());
-        let val = match first {
+        if let Some(name) = self.resolve_remote_profile_name(item) {
+            let _ =
+                ensure_fresh_remote_token(&self.data_dir, &name, item.workspace.as_deref(), false);
+        }
+        let val = match self.send_blob_http(item, blob_path) {
             Ok(v) => v,
-            Err(err) if err.contains("401") => {
-                let (base_url, ws, _) = self.resolve_endpoint(item)?;
-                if self
-                    .try_refresh_remote_token(item, &base_url, ws.as_deref())
+            Err(err) if err.status == Some(401) => {
+                if let Some(name) = self.resolve_remote_profile_name(item)
+                    && ensure_fresh_remote_token(
+                        &self.data_dir,
+                        &name,
+                        item.workspace.as_deref(),
+                        true,
+                    )
+                    .ok()
+                    .flatten()
                     .is_some()
                 {
-                    crate::outbox::CaptureSender::send_blob(self, item, bytes)?
+                    // Re-read from disk on retry (no second in-memory clone!).
+                    self.send_blob_http(item, blob_path)
+                        .map_err(|e| e.message)?
                 } else {
-                    return Err(err);
+                    return Err(err.message);
                 }
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.message),
         };
         Ok(crate::outbox::SendOutcome {
             receipt: Self::extract_receipt(&val),
@@ -5329,7 +5540,24 @@ pub fn call_mcp_for_target(
         GatewayTarget::Local => {
             call_local_mcp(data_dir, local_token_override, workspace, method, params)
         }
-        GatewayTarget::Remote(profile) => call_remote_mcp(profile, workspace, method, params),
+        GatewayTarget::Remote(profile) => {
+            let _ = ensure_fresh_remote_token(data_dir, &profile.name, workspace, false);
+            match call_remote_mcp(profile, workspace, method, params.clone()) {
+                Ok(v) => Ok(v),
+                Err(err) if err.message.contains("401") => {
+                    if ensure_fresh_remote_token(data_dir, &profile.name, workspace, true)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        call_remote_mcp(profile, workspace, method, params)
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
     }
 }
 
@@ -9053,9 +9281,13 @@ echo "{\"args\":\"$*\"}"
             blob_size_bytes: 2,
             content_sha256: None,
         };
-        let pinned = bare_sender
+        let pinned = match bare_sender
             .pinned_target(&bare_item)
-            .expect("bare name must resolve pinned target");
+            .expect("bare name lookup must succeed")
+        {
+            crate::outbox::PinPolicy::Pinned(p) => p,
+            other => panic!("expected Pinned policy, got {other:?}"),
+        };
         assert_eq!(pinned.owner_node, "node-a");
         assert_eq!(pinned.signing_pubkey_b64, "sig-pub-a");
         assert_eq!(pinned.expected_workspace, "work");

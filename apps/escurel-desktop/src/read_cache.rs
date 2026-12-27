@@ -363,6 +363,24 @@ impl EncryptedReadCache {
         }
         Ok(removed)
     }
+
+    /// Remove cached entries for a single `(workspace, target_id)` pair (never wipes other laptops).
+    pub fn clear_workspace_target(
+        &self,
+        workspace: &str,
+        target_id: &str,
+    ) -> Result<usize, String> {
+        let _guard = self.lock();
+        let mut file = self.load_unlocked();
+        let before = file.entries.len();
+        file.entries
+            .retain(|_, rec| !(rec.workspace == workspace && rec.target_id == target_id));
+        let removed = before - file.entries.len();
+        if removed > 0 {
+            self.save_unlocked(&file)?;
+        }
+        Ok(removed)
+    }
 }
 
 #[cfg(test)]

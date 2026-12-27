@@ -32,7 +32,7 @@ use crate::cli_bridge::{
     OutboxSummary, ProcessEnv, RemoteGatewayMetadata, RemoteGatewayProfile, TargetOs,
     WorkspaceContentCounts, WorkspaceSyncHealth,
 };
-use crate::outbox::{BlobCapture, OutboxStore, TextCapture};
+use crate::outbox::{OutboxStore, TextCapture};
 use crate::ws_push::{
     BackoffConfig, GenerationPushSink, PushEventPayload, PushSink, PushStatePayload,
 };
@@ -925,21 +925,21 @@ async fn outbox_enqueue_file_cmd(
         let safe_filename = http_client::sanitize_filename(&filename);
         let data_dir = resolve_data_dir_from_cache(cached_dir)?;
         let store = OutboxStore::new(data_dir)?;
-        let item = store.enqueue_blob_bytes(BlobCapture {
+        let item = store.enqueue_blob_reader(
             event_id,
-            workspace: if ws.is_empty() {
+            if ws.is_empty() {
                 None
             } else {
                 Some(ws.to_owned())
             },
-            target_id: Some(target_id),
-            filename: safe_filename,
+            Some(target_id),
+            safe_filename,
             mime,
-            bytes,
+            std::io::Cursor::new(bytes),
             title,
             label_skill,
             conversation,
-        })?;
+        )?;
         let summaries: Vec<OutboxSummary> =
             store.list()?.iter().map(OutboxSummary::from_item).collect();
         Ok::<_, String>((item.event_id, summaries))
@@ -989,21 +989,21 @@ async fn outbox_enqueue_staged_file_cmd(
             &staging_name,
             outbox::DEFAULT_MAX_BLOB_BYTES,
             |bytes| {
-                store.enqueue_blob_bytes(BlobCapture {
+                store.enqueue_blob_reader(
                     event_id,
-                    workspace: if ws.is_empty() {
+                    if ws.is_empty() {
                         None
                     } else {
                         Some(ws.to_owned())
                     },
-                    target_id: Some(target_id),
-                    filename: safe_filename,
+                    Some(target_id),
+                    safe_filename,
                     mime,
-                    bytes,
+                    std::io::Cursor::new(bytes),
                     title,
                     label_skill,
                     conversation,
-                })
+                )
             },
         )?;
         let summaries: Vec<OutboxSummary> =
@@ -1225,46 +1225,35 @@ async fn sync_delta_cached_cmd(
         .fetch_sync_delta(&base_url, &ws, &token, since_cursor.as_deref(), page_limit)
         .await;
 
-    // On 401 (normal 1h key-bound token expiry), attempt device-key refresh FIRST
-    // before treating the target as revoked and wiping its encrypted read cache.
-    if let Err(http_client::DeltaError::Other(ref err)) = result
-        && err.contains("401")
-        && let Some((prof_name, device_id, token_file)) = remote_refresh_info
+    // On typed 401 (normal 1h key-bound token expiry), use the shared per-profile
+    // refresh helper FIRST before treating the target as revoked.
+    let mut refresh_rejected = false;
+    if let Err(http_client::DeltaError::Unauthorized(_)) = result
+        && let Some((prof_name, _device_id, _token_file)) = remote_refresh_info
     {
         let dd = data_dir.clone();
-        let dev_key_res = tauri::async_runtime::spawn_blocking(move || {
-            let ks = device_keys::FileDeviceKeyStore::new(dd.join("device.key"));
-            device_keys::DeviceSigningKeypair::load_or_create(&ks)
+        let ws_r = ws.clone();
+        let refresh_res = tauri::async_runtime::spawn_blocking(move || {
+            cli_bridge::ensure_fresh_remote_token(&dd, &prof_name, Some(&ws_r), true)
         })
         .await
         .map_err(|e| format!("background task failed: {e}"))?;
-        if let Ok(dev_key) = dev_key_res
-            && let Ok(refreshed) = client
-                .refresh_device_token(&base_url, &ws, &device_id, &dev_key)
-                .await
-            && outbox::write_atomic_0600(Path::new(&token_file), refreshed.token.as_bytes()).is_ok()
-        {
-            let dd2 = data_dir.clone();
-            let new_exp = refreshed.expires_at_unix;
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                let p_store = profiles::ProfileStore::new(dd2);
-                if let Ok(mut list) = p_store.load()
-                    && let Some(rec) = list.iter_mut().find(|r| r.name == prof_name)
-                {
-                    rec.expires_at_unix = Some(new_exp);
-                    let _ = p_store.save(&list);
-                }
-            })
-            .await;
-            result = client
-                .fetch_sync_delta(
-                    &base_url,
-                    &ws,
-                    &refreshed.token,
-                    since_cursor.as_deref(),
-                    page_limit,
-                )
-                .await;
+        match refresh_res {
+            Ok(Some(fresh_tok)) => {
+                result = client
+                    .fetch_sync_delta(
+                        &base_url,
+                        &ws,
+                        &fresh_tok,
+                        since_cursor.as_deref(),
+                        page_limit,
+                    )
+                    .await;
+            }
+            Err(ref e) if e.contains("401") || e.contains("403") => {
+                refresh_rejected = true;
+            }
+            _ => {}
         }
     }
 
@@ -1276,7 +1265,12 @@ async fn sync_delta_cached_cmd(
                     .get_with_freshness(&ws, &target_id, "delta:inbox", delta.acl_epoch, true)
                     .and_then(|e| e.value.as_array().cloned())
                     .unwrap_or_default();
-                merge_delta_events(&prev, &delta.events)
+                let mut merged = merge_delta_events(&prev, &delta.events);
+                if merged.len() > 1000 {
+                    let drop_n = merged.len() - 1000;
+                    merged.drain(0..drop_n);
+                }
+                merged
             } else {
                 delta.events.clone()
             };
@@ -1299,7 +1293,7 @@ async fn sync_delta_cached_cmd(
             }))
         }
         Err(http_client::DeltaError::CursorExpired(msg)) => {
-            let _ = cache.clear_workspace(&ws);
+            let _ = cache.clear_workspace_target(&ws, &target_id);
             Ok(serde_json::json!({
                 "cursor_expired": true,
                 "message": msg,
@@ -1307,12 +1301,18 @@ async fn sync_delta_cached_cmd(
                 "offline_stale": false,
             }))
         }
-        Err(http_client::DeltaError::Other(err)) => {
-            if err.contains("401") || err.contains("403") {
-                let _ = cache.invalidate_on_revocation(&target_id);
-                return Err(err);
-            }
-            // Offline / transient network error: serve encrypted local cache with stale marker.
+        Err(http_client::DeltaError::Forbidden(err)) => {
+            let _ = cache.invalidate_on_revocation(&target_id);
+            Err(err)
+        }
+        Err(http_client::DeltaError::Unauthorized(err)) if refresh_rejected => {
+            let _ = cache.invalidate_on_revocation(&target_id);
+            Err(err)
+        }
+        Err(
+            http_client::DeltaError::Transport(err) | http_client::DeltaError::Unauthorized(err),
+        ) => {
+            // Offline / transient network or 5xx/429 error: serve encrypted local cache with stale marker.
             if let Some(cached) = cache.get_latest_offline(&ws, &target_id, "delta:inbox") {
                 return Ok(serde_json::json!({
                     "workspace": ws,
@@ -2996,7 +2996,7 @@ async fn execute_send_to_cmd(
 
                 let token_override = local_token_override_path();
                 let sender = HttpCaptureSender::new(data_dir, token_override, target_id);
-                let report = store.flush(&sender);
+                let report = store.flush_with_receipts(&sender, |it| sender.pinned_target(it));
                 let summaries: Vec<OutboxSummary> =
                     store.list()?.iter().map(OutboxSummary::from_item).collect();
                 let delivered = report.sent > 0 && report.failed == 0;
@@ -3073,17 +3073,17 @@ async fn execute_send_to_cmd(
                     } else {
                         Some(safe_filename.clone())
                     };
-                    let item = store.enqueue_blob_bytes(BlobCapture {
-                        event_id: None,
-                        workspace: Some(ws.clone()),
-                        target_id: Some(target_id.clone()),
-                        filename: safe_filename.clone(),
-                        mime: mime.clone(),
-                        bytes,
-                        title: attach_title,
-                        label_skill: clean_skill.clone(),
-                        conversation: None,
-                    })?;
+                    let item = store.enqueue_blob_reader(
+                        None,
+                        Some(ws.clone()),
+                        Some(target_id.clone()),
+                        safe_filename.clone(),
+                        mime.clone(),
+                        std::io::Cursor::new(bytes),
+                        attach_title,
+                        clean_skill.clone(),
+                        None,
+                    )?;
                     details.push(serde_json::json!({
                         "event_id": item.event_id,
                         "filename": safe_filename,
@@ -3093,7 +3093,7 @@ async fn execute_send_to_cmd(
 
                 let token_override = local_token_override_path();
                 let sender = HttpCaptureSender::new(data_dir, token_override, target_id);
-                let report = store.flush(&sender);
+                let report = store.flush_with_receipts(&sender, |it| sender.pinned_target(it));
                 let summaries: Vec<OutboxSummary> =
                     store.list()?.iter().map(OutboxSummary::from_item).collect();
                 let delivered = report.sent > 0 && report.failed == 0;

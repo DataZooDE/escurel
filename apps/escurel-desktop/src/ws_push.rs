@@ -234,6 +234,12 @@ pub fn resolve_ws_connection(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let url = derive_ws_url(&profile.url, effective_ws.as_deref())?;
+            let _ = crate::cli_bridge::ensure_fresh_remote_token(
+                data_dir,
+                &profile.name,
+                effective_ws.as_deref(),
+                false,
+            );
             let bearer_token = if let Some(tf) = profile
                 .token_file
                 .as_deref()

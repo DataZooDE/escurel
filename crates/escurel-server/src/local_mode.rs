@@ -1080,6 +1080,8 @@ pub(crate) struct LocalServeConfig {
     pub companion_tokens: Option<Arc<escurel_local::CompanionTokenVerifier>>,
     pub companion_token_store: Option<Arc<escurel_local::CompanionTokenStore>>,
     pub pairing_codes: Option<Arc<escurel_local::PairingCodeStore>>,
+    /// Explicit opt-in for legacy non-PoP pairing exchange (default `false`).
+    pub allow_legacy_non_pop_exchange: bool,
     pub recovery_notices: BTreeMap<String, CorruptionRecoveryNotice>,
     pub reembed_outcomes: BTreeMap<String, EmbeddingSpaceOutcome>,
     pub fts_refresh: Option<Duration>,
@@ -1103,6 +1105,7 @@ struct LocalRouterState {
     version: String,
     companion_token_store: Option<Arc<escurel_local::CompanionTokenStore>>,
     pairing_codes: Option<Arc<escurel_local::PairingCodeStore>>,
+    allow_legacy_non_pop_exchange: bool,
     owner_keys: Option<Arc<escurel_local::OwnerKeypair>>,
     pair_exchange_sem: Arc<tokio::sync::Semaphore>,
     shutdown_req_tx: Arc<watch::Sender<bool>>,
@@ -1306,6 +1309,7 @@ pub(crate) async fn serve_local(
         version: config.version.clone(),
         companion_token_store: config.companion_token_store.clone(),
         pairing_codes: config.pairing_codes.clone(),
+        allow_legacy_non_pop_exchange: config.allow_legacy_non_pop_exchange,
         owner_keys,
         pair_exchange_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         shutdown_req_tx: Arc::new(shutdown_req_tx),
@@ -1896,6 +1900,15 @@ async fn workspace_pair_exchange(
             })),
         )
             .into_response();
+    } else if !local.allow_legacy_non_pop_exchange {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "pop_required",
+                "message": "device proof-of-possession is required for pairing exchange",
+            })),
+        )
+            .into_response();
     } else {
         None
     };
@@ -2374,11 +2387,42 @@ async fn workspace_mcp(
                             })
                     })
             {
+                let stored_body = if let Some(handle) = st.indexer.as_ref() {
+                    handle
+                        .current()
+                        .get_event(&evt_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|ev| ev.body)
+                } else {
+                    None
+                };
+                let stored_sha = stored_body
+                    .as_deref()
+                    .map(escurel_local::fs::sha256_hex)
+                    .unwrap_or_else(|| sha.clone());
+                if stored_body.is_some() && stored_sha != sha {
+                    let conflict = json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_val.get("id").cloned().unwrap_or(Value::Null),
+                        "error": {
+                            "code": -32009,
+                            "message": "event_id already exists with conflicting body",
+                            "data": { "code": "event_id_conflict", "event_id": evt_id }
+                        }
+                    });
+                    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                    return axum::response::Response::from_parts(
+                        parts,
+                        axum::body::Body::from(serde_json::to_vec(&conflict).unwrap_or_default()),
+                    );
+                }
                 let receipt = keys.sign_capture_receipt(
                     &evt_id,
                     &workspace,
                     1,
-                    &sha,
+                    &stored_sha,
                     escurel_local::current_unix_secs(),
                 );
                 if let Some(res_obj) = rpc_val.get_mut("result").and_then(Value::as_object_mut) {
@@ -2558,9 +2602,9 @@ async fn workspace_sync_delta(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let cursor_target = if let Some(ref cur) = since_cursor {
+    let after_seq: i64 = if let Some(ref cur) = since_cursor {
         let mut parts = cur.splitn(3, ':');
-        let (Some("v1"), Some(ep_str), Some(ev_id)) = (parts.next(), parts.next(), parts.next())
+        let (Some("v1"), Some(ep_str), Some(seq_str)) = (parts.next(), parts.next(), parts.next())
         else {
             return (
                 StatusCode::GONE,
@@ -2582,51 +2626,14 @@ async fn workspace_sync_delta(
             )
                 .into_response();
         }
-        Some(ev_id.to_owned())
-    } else {
-        None
-    };
-
-    let mut events = match indexer.list_inbox(Some(10_000)).await {
-        Ok(list) => list,
-        Err(err) => {
-            tracing::error!(error = %err, workspace, "sync/delta list_inbox failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "delta_failed", "message": "failed to load delta events" })),
-            )
-                .into_response();
-        }
-    };
-    // Sort chronologically by `(at, event_id)` so newly captured UUIDv4 events
-    // that sort lexicographically before a prior cursor are never skipped.
-    events.sort_by(|a, b| {
-        a.at.as_deref()
-            .unwrap_or("")
-            .cmp(b.at.as_deref().unwrap_or(""))
-            .then_with(|| a.event_id.cmp(&b.event_id))
-    });
-
-    let caller = crate::ws::WsCaller::from_principal(ws_state, &principal);
-    let mut visible = Vec::with_capacity(events.len());
-    for ev in events {
-        if crate::ws::event_push_allowed(ws_state, &caller, &ev).await {
-            visible.push(ev);
-        }
-    }
-
-    let start_idx = if let Some(target_id) = cursor_target {
-        if target_id == "start" || target_id == "head" {
+        if seq_str == "start" || seq_str == "head" {
             0
-        } else if let Some(pos) = visible.iter().position(|e| e.event_id == target_id) {
-            pos + 1
+        } else if let Ok(s) = seq_str.parse::<i64>() {
+            s
         } else {
             return (
                 StatusCode::GONE,
-                Json(json!({
-                    "error": "cursor_expired",
-                    "message": "cursor no longer in retained history; perform snapshot resync"
-                })),
+                Json(json!({ "error": "cursor_expired", "message": "cursor sequence invalid; perform snapshot resync" })),
             )
                 .into_response();
         }
@@ -2634,15 +2641,37 @@ async fn workspace_sync_delta(
         0
     };
 
-    let end_idx = start_idx.saturating_add(limit).min(visible.len());
-    let has_more = end_idx < visible.len();
-    let slice = &visible[start_idx..end_idx];
+    let events = match indexer.list_inbox_since_seq(after_seq, 10_000).await {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::error!(error = %err, workspace, "sync/delta list_inbox_since_seq failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "delta_failed", "message": "failed to load delta events" })),
+            )
+                .into_response();
+        }
+    };
+
+    let caller = crate::ws::WsCaller::from_principal(ws_state, &principal);
+    let mut visible = Vec::with_capacity(events.len());
+    for (seq, ev) in events {
+        if crate::ws::event_push_allowed(ws_state, &caller, &ev).await {
+            visible.push((seq, ev));
+        }
+    }
+
+    let has_more = visible.len() > limit;
+    let slice = &visible[..visible.len().min(limit)];
     let next_cursor = slice
         .last()
-        .map(|e| format!("v1:{acl_epoch}:{}", e.event_id))
+        .map(|(seq, _)| format!("v1:{acl_epoch}:{seq}"))
         .or(since_cursor)
-        .unwrap_or_else(|| format!("v1:{acl_epoch}:start"));
-    let event_json: Vec<Value> = slice.iter().map(crate::mcp::event_to_json).collect();
+        .unwrap_or_else(|| format!("v1:{acl_epoch}:0"));
+    let event_json: Vec<Value> = slice
+        .iter()
+        .map(|(_, ev)| crate::mcp::event_to_json(ev))
+        .collect();
     (
         StatusCode::OK,
         Json(json!({
@@ -3094,6 +3123,7 @@ mod tests {
                 pairing_codes: Some(Arc::new(escurel_local::PairingCodeStore::new(
                     escurel_local::default_pairing_codes_path(&data_dir),
                 ))),
+                allow_legacy_non_pop_exchange: true,
                 recovery_notices: BTreeMap::new(),
                 reembed_outcomes: BTreeMap::new(),
                 fts_refresh: None,
@@ -3293,6 +3323,7 @@ mod tests {
                 companion_tokens: Some(verifier),
                 companion_token_store: Some(Arc::clone(&companion_store)),
                 pairing_codes: Some(Arc::clone(&pairing_store)),
+                allow_legacy_non_pop_exchange: true,
                 recovery_notices: BTreeMap::new(),
                 reembed_outcomes: BTreeMap::new(),
                 fts_refresh: None,
@@ -4106,6 +4137,7 @@ mod tests {
                 companion_tokens: Some(verifier),
                 companion_token_store: Some(Arc::clone(&companion_store)),
                 pairing_codes: Some(Arc::clone(&pairing_store)),
+                allow_legacy_non_pop_exchange: false,
                 recovery_notices: BTreeMap::new(),
                 reembed_outcomes: BTreeMap::new(),
                 fts_refresh: None,
@@ -4158,6 +4190,17 @@ mod tests {
             claim_body.get("label").is_none(),
             "unauth claim must not expose label"
         );
+
+        // Non-PoP exchange must be rejected with 400 pop_required by default (no 90-day downgrade).
+        let legacy_resp = client
+            .post(format!("{base}/w/personal/pair/exchange"))
+            .json(&json!({ "code": code_a }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let legacy_body: Value = legacy_resp.json().await.unwrap();
+        assert_eq!(legacy_body["error"], "pop_required");
 
         // Partial PoP fields without device_pubkey_b64 must fail 400 (never silently mint 90-day bearer).
         assert_eq!(
@@ -4306,8 +4349,8 @@ mod tests {
         assert_eq!(empty_delta["events"].as_array().unwrap().len(), 0);
         let empty_cursor = empty_delta["next_cursor"].as_str().unwrap().to_owned();
         assert!(
-            empty_cursor.ends_with(":start"),
-            "empty cursor should end with :start: {empty_cursor}"
+            empty_cursor.ends_with(":0"),
+            "empty seq cursor should end with :0: {empty_cursor}"
         );
 
         // Phone B uploads 3 captures -> each returns a cryptographically verified signed receipt!
@@ -4404,6 +4447,36 @@ mod tests {
         )
         .expect("MCP signed receipt must verify");
 
+        // Conflicting duplicate event_id on MCP capture_event MUST fail with event_id_conflict
+        // and NO forged receipt!
+        let mcp_conflict: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&tok_b)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 44,
+                "method": "tools/call",
+                "params": {
+                    "name": "capture_event",
+                    "arguments": {
+                        "event_id": "evt-p1-mcp-txt",
+                        "source": "mobile",
+                        "mime": "text/plain",
+                        "title": "Tampered",
+                        "body": "DIFFERENT BODY MUST NOT BE RECEIPTED",
+                        "label_skill": "document"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mcp_conflict["error"]["data"]["code"], "event_id_conflict");
+        assert!(mcp_conflict["result"].get("receipt").is_none());
+
         // Error MCP capture_event (isError: true, reserved namespace) must NOT receive a receipt.
         let mcp_err: Value = client
             .post(format!("{base}/w/personal/mcp"))
@@ -4499,19 +4572,22 @@ mod tests {
         );
         assert!(items2.iter().any(|e| e["event_id"] == "evt-p1-3"));
 
-        // Newly captured event with lexicographically EARLIER event_id ("0000-new")
-        // MUST still be delivered after the previous cursor because ordering is `(at, event_id)`.
+        // Newly captured events with:
+        // (a) lexicographically EARLIER event_id ("0000-new") + backdated timestamp,
+        // (b) interleaved upload with `at: None` ("0001-upload-no-at"),
+        // (c) same-second burst where later event has smaller id ("0002-burst-b" then "0002-burst-a")
+        // MUST all be delivered after d2_cursor in durable monotonic `events.seq` order!
         let d2_cursor = d2["next_cursor"].as_str().unwrap().to_owned();
         indexer
             .capture_event(escurel_index::NewEvent {
                 event_id: Some("0000-new".to_owned()),
-                at: Some("2099-01-01T00:00:00Z".to_owned()),
+                at: Some("2020-01-01T00:00:00Z".to_owned()),
                 source: "mobile".to_owned(),
                 mime: "text/plain".to_owned(),
                 label_skill: "document".to_owned(),
                 instance_page_id: None,
-                title: "Chronological test".to_owned(),
-                body: "later timestamp earlier id".to_owned(),
+                title: "Backdated test".to_owned(),
+                body: "backdated timestamp earlier id".to_owned(),
                 provenance: None,
                 kind: escurel_index::EventKind::User,
                 root_event_id: None,
@@ -4519,7 +4595,41 @@ mod tests {
             })
             .await
             .unwrap();
-        let d3: Value = client
+        indexer
+            .capture_event(escurel_index::NewEvent {
+                event_id: Some("0001-upload-no-at".to_owned()),
+                at: None,
+                source: "mobile".to_owned(),
+                mime: "image/png".to_owned(),
+                label_skill: "document".to_owned(),
+                instance_page_id: None,
+                title: "Upload without at".to_owned(),
+                body: "interleaved upload".to_owned(),
+                provenance: None,
+                kind: escurel_index::EventKind::User,
+                root_event_id: None,
+                run_id: None,
+            })
+            .await
+            .unwrap();
+        indexer
+            .capture_event(escurel_index::NewEvent {
+                event_id: Some("0002-burst-b".to_owned()),
+                at: Some("2026-12-27T10:00:00Z".to_owned()),
+                source: "mobile".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "document".to_owned(),
+                instance_page_id: None,
+                title: "Burst B".to_owned(),
+                body: "first in same second".to_owned(),
+                provenance: None,
+                kind: escurel_index::EventKind::User,
+                root_event_id: None,
+                run_id: None,
+            })
+            .await
+            .unwrap();
+        let d3_mid: Value = client
             .get(format!(
                 "{base}/w/personal/sync/delta?since_cursor={d2_cursor}&limit=10"
             ))
@@ -4530,13 +4640,56 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert!(
-            d3["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|e| e["event_id"] == "0000-new"),
-            "chronologically newer event with earlier event_id must not be skipped"
+        let d3_mid_ids: Vec<&str> = d3_mid["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["event_id"].as_str())
+            .collect();
+        assert_eq!(
+            d3_mid_ids,
+            vec!["0000-new", "0001-upload-no-at", "0002-burst-b"],
+            "backdated, at:None upload, and burst-b must all be returned in seq order"
+        );
+        let d3_mid_cursor = d3_mid["next_cursor"].as_str().unwrap().to_owned();
+        indexer
+            .capture_event(escurel_index::NewEvent {
+                event_id: Some("0002-burst-a".to_owned()),
+                at: Some("2026-12-27T10:00:00Z".to_owned()),
+                source: "mobile".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "document".to_owned(),
+                instance_page_id: None,
+                title: "Burst A".to_owned(),
+                body: "second in same second smaller id".to_owned(),
+                provenance: None,
+                kind: escurel_index::EventKind::User,
+                root_event_id: None,
+                run_id: None,
+            })
+            .await
+            .unwrap();
+        let d3: Value = client
+            .get(format!(
+                "{base}/w/personal/sync/delta?since_cursor={d3_mid_cursor}&limit=10"
+            ))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let d3_ids: Vec<&str> = d3["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["event_id"].as_str())
+            .collect();
+        assert_eq!(
+            d3_ids,
+            vec!["0002-burst-a"],
+            "same-second capture with smaller event_id must not be skipped"
         );
 
         // Live skill ACL edit (read_events: [public] -> [admin]) changes acl_epoch and

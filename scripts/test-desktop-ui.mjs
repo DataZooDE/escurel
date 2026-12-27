@@ -244,10 +244,11 @@ async function flushMicrotasks(rounds = 8) {
   }
 }
 
-async function bootApp(mockInvoke) {
+async function bootApp(mockInvoke, options = {}) {
   const { root, byId } = parseElementsFromHtml(indexHtmlSource);
   const docListeners = new Map();
   const intervals = [];
+  const clearedIntervals = [];
   const timeouts = [];
 
   const mockDocument = {
@@ -308,9 +309,17 @@ async function bootApp(mockInvoke) {
     },
   };
 
+  const FakeDate = options.now
+    ? class extends Date {
+        static now() {
+          return options.now();
+        }
+      }
+    : Date;
   const context = vm.createContext({
     window: mockWindow,
     document: mockDocument,
+    Date: FakeDate,
     Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
     DOMParser: class {
       parseFromString(str) {
@@ -339,7 +348,9 @@ async function bootApp(mockInvoke) {
       const id = intervals.push({ fn, ms });
       return id;
     },
-    clearInterval: () => {},
+    clearInterval: (id) => {
+      clearedIntervals.push(id);
+    },
     requestAnimationFrame: (fn) => fn(),
   });
 
@@ -353,10 +364,15 @@ async function bootApp(mockInvoke) {
   return {
     byId,
     intervals,
+    clearedIntervals,
     listeners,
     async tickPoll() {
-      for (const iv of intervals) {
-        await iv.fn();
+      const snapshot = intervals.slice();
+      for (let i = 0; i < snapshot.length; i += 1) {
+        const id = i + 1;
+        if (!clearedIntervals.includes(id)) {
+          await snapshot[i].fn();
+        }
       }
       await flushMicrotasks();
     },
@@ -1063,11 +1079,11 @@ async function runTests() {
     console.log("PASS 9: S3 escurel://pair confirmation shows host outside <details>, blocks bait-and-switch, Cancel zero-writes, Connect binds previewId and deduplicates double-tap");
   }
 
-  // 10. Fairyfly 6-state QR pill transitions (ready -> scanned -> paired) and 120s auto-expiry clearing QR
+  // 10. Fairyfly 6-state QR pill transitions (ready -> scanned -> paired) and controllable-clock 120s auto-expiry
   {
     let pollState = "scanned";
     const expFuture = Math.floor(Date.now() / 1000) + 120;
-    const { byId, tickPoll } = await bootApp(async (cmd) => {
+    const { byId, clearedIntervals, tickPoll } = await bootApp(async (cmd) => {
       if (cmd === "get_snapshot") return makeSnapshot();
       if (cmd === "mobile_status_cmd") return { tailscale_serve_active: true, devices: [] };
       if (cmd === "mobile_pair_cmd") {
@@ -1087,6 +1103,7 @@ async function runTests() {
     await byId.get("mobile-generate-qr-btn").click();
     await flushMicrotasks();
     assert.equal(byId.get("mobile-qr-panel").classList.contains("hidden"), false);
+    assert.equal(byId.get("mobile-qr-status-bar").classList.contains("hidden"), false);
     assert.match(byId.get("mobile-qr-state-pill").textContent, /Ready to scan/i);
 
     await tickPoll();
@@ -1096,32 +1113,62 @@ async function runTests() {
     await tickPoll();
     assert.match(byId.get("mobile-qr-state-pill").textContent, /Paired/i);
     assert.equal(byId.get("mobile-qr-panel").classList.contains("hidden"), true);
+    assert.equal(
+      byId.get("mobile-qr-status-bar").classList.contains("hidden"),
+      false,
+      "status bar with Paired pill must stay visible after hiding QR panel"
+    );
     assert.equal(byId.get("mobile-pair-uri-input").value, "");
+    assert.ok(clearedIntervals.length > 0, "pairing completion must call clearInterval");
 
-    // Second QR issued already past TTL auto-expires and clears SVG/URI immediately.
-    const { byId: byId2, tickPoll: tickPoll2 } = await bootApp(async (cmd) => {
-      if (cmd === "get_snapshot") return makeSnapshot();
-      if (cmd === "mobile_status_cmd") return { tailscale_serve_active: true, devices: [] };
-      if (cmd === "mobile_pair_cmd") {
-        return {
-          id: "pair-exp",
-          workspace: "personal",
-          expires_at_unix: Math.floor(Date.now() / 1000) - 5,
-          pair_uri: "escurel://pair?url=https%3A%2F%2Fts.example&workspace=personal&code=exp",
-          qr_svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
-        };
-      }
-      if (cmd === "poll_pair_status_cmd") return { state: "ready" };
-      if (cmd === "mcp_call_cmd") return {};
-      return null;
-    });
+    // Second QR starts fresh at 120s TTL; controllable fake clock advances 60s -> 120s to trigger auto-expiry.
+    let fakeNowMs = 1_700_000_000_000;
+    const {
+      byId: byId2,
+      clearedIntervals: cleared2,
+      tickPoll: tickPoll2,
+    } = await bootApp(
+      async (cmd) => {
+        if (cmd === "get_snapshot") return makeSnapshot();
+        if (cmd === "mobile_status_cmd") return { tailscale_serve_active: true, devices: [] };
+        if (cmd === "mobile_pair_cmd") {
+          return {
+            id: "pair-120s",
+            workspace: "personal",
+            expires_at_unix: Math.floor(fakeNowMs / 1000) + 120,
+            pair_uri: "escurel://pair?url=https%3A%2F%2Fts.example&workspace=personal&code=live120",
+            qr_svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+          };
+        }
+        if (cmd === "poll_pair_status_cmd") return { state: "ready" };
+        if (cmd === "mcp_call_cmd") return {};
+        return null;
+      },
+      { now: () => fakeNowMs }
+    );
     await byId2.get("mobile-generate-qr-btn").click();
     await flushMicrotasks();
+    assert.equal(byId2.get("mobile-qr-panel").classList.contains("hidden"), false);
+    assert.match(byId2.get("mobile-qr-countdown").textContent, /120s/);
+
+    fakeNowMs += 60_000;
+    await tickPoll2();
+    assert.equal(byId2.get("mobile-qr-panel").classList.contains("hidden"), false);
+    assert.match(byId2.get("mobile-qr-countdown").textContent, /60s/);
+
+    fakeNowMs += 60_000;
     await tickPoll2();
     assert.match(byId2.get("mobile-qr-state-pill").textContent, /expired/i);
     assert.equal(byId2.get("mobile-qr-panel").classList.contains("hidden"), true);
+    assert.equal(
+      byId2.get("mobile-qr-status-bar").classList.contains("hidden"),
+      false,
+      "status bar with Expired pill must stay visible after auto-expiry clears QR panel"
+    );
     assert.equal(byId2.get("mobile-pair-uri-input").value, "");
-    console.log("PASS 10: Fairyfly 6-state QR pill advances ready -> scanned -> paired and auto-expires QR at 0s");
+    assert.equal(byId2.get("mobile-qr-svg-host").children.length, 0);
+    assert.ok(cleared2.length > 0, "auto-expiry must call clearInterval");
+    console.log("PASS 10: Fairyfly 6-state QR pill stays visible outside QR panel and 120s countdown auto-expires with clearInterval");
   }
 
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");

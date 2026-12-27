@@ -10316,9 +10316,12 @@
   }
 
   function updateMobileQrStateUi() {
+    const bar = $("mobile-qr-status-bar");
     const pill = $("mobile-qr-state-pill");
     const countdown = $("mobile-qr-countdown");
-    const pState = state.mobilePairState || "ready";
+    const pState = state.mobilePairState || null;
+    if (bar) bar.classList.toggle("hidden", !pState);
+    if (!pState) return;
     const meta = MOBILE_PAIR_STATE_META[pState] || MOBILE_PAIR_STATE_META.ready;
     if (pill) {
       pill.className = meta.cls;
@@ -10362,6 +10365,9 @@
         }
         try {
           const st = await tauriInvoke("poll_pair_status_cmd", { workspace: pairWs, id: pairId });
+          if (!state.mobilePairResult || state.mobilePairResult.id !== pairId) {
+            return;
+          }
           if (st?.state && MOBILE_PAIR_STATE_META[st.state]) {
             state.mobilePairState = st.state;
             if (st.state === "paired") {
@@ -10392,6 +10398,7 @@
     const input = $("mobile-pair-uri-input");
     if (input) input.value = "";
     $("mobile-qr-panel")?.classList.add("hidden");
+    if (!opts?.keepState) updateMobileQrStateUi();
   }
 
   function renderMobileCompanionCard(snap) {
