@@ -1367,10 +1367,23 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
                 }));
             }
             Err(http_client::DeltaError::CursorExpired(msg)) => {
-                let _ = cache.clear_workspace_target(ws, target_id);
+                let Some(new_gen) =
+                    cache.clear_workspace_target_if_gen(expected_gen, ws, target_id)?
+                else {
+                    return Ok(serde_json::json!({
+                        "workspace": ws,
+                        "acl_epoch": 0,
+                        "events": [],
+                        "cached_events": [],
+                        "removed_event_ids": [],
+                        "next_cursor": "",
+                        "has_more": false,
+                        "offline_stale": false,
+                    }));
+                };
                 if !reset_on_expired {
                     reset_on_expired = true;
-                    expected_gen = cache.invalidation_gen();
+                    expected_gen = new_gen;
                     cursor = None;
                     all_new_events.clear();
                     all_removed.clear();
@@ -1423,14 +1436,17 @@ async fn sync_delta_cached_cmd(
     let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
     let tid = target_id.clone();
     let ws = workspace.clone();
-    let (data_dir, base_url, token, remote_refresh_info, initial_gen) =
+    let (data_dir, base_url, token, remote_refresh_info, cache_identity, initial_gen) =
         tauri::async_runtime::spawn_blocking(move || {
             let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-            let initial_gen = read_cache::EncryptedReadCache::open(data_dir.clone())
-                .map(|c| c.invalidation_gen())
-                .unwrap_or(0);
+            // Hold profile_store_lock while snapshotting profile + token + invalidation_gen
+            // (preserving lock order: profile_store_lock -> cache / gen_map).
+            let store_lock = profiles::profile_store_lock(&data_dir);
+            let _sguard = store_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let profiles = cli_bridge::load_remote_gateways(&data_dir)?;
-            let (url, tok, refresh_info) =
+            let (url, tok, refresh_info, cache_id) =
                 match cli_bridge::resolve_gateway_target(&tid, &profiles)? {
                     cli_bridge::GatewayTarget::Local => {
                         let u = cli_bridge::read_server_lock_url(&data_dir)?;
@@ -1440,7 +1456,7 @@ async fn sync_delta_cached_cmd(
                             .map_err(|_| "local token unavailable".to_owned())?
                             .trim()
                             .to_owned();
-                        (u, t, None)
+                        (u, t, None, None)
                     }
                     cli_bridge::GatewayTarget::Remote(p) => {
                         let tf = p
@@ -1451,27 +1467,33 @@ async fn sync_delta_cached_cmd(
                             .trim()
                             .to_owned();
                         let p_store = profiles::ProfileStore::new(data_dir.clone());
-                        let r_info = p_store.load().ok().and_then(|list| {
-                            let rec = list.into_iter().find(|r| r.name == p.name)?;
-                            if rec.refresh_supported {
-                                Some((rec.name, rec.token_id?, tf))
-                            } else {
-                                None
-                            }
-                        });
-                        (p.url, t, r_info)
+                        let (r_info, tid_opt) = p_store
+                            .load()
+                            .ok()
+                            .and_then(|list| {
+                                let rec = list.into_iter().find(|r| r.name == p.name)?;
+                                let tid_opt = rec.token_id.clone();
+                                let ri = if rec.refresh_supported {
+                                    Some((rec.name, rec.token_id?, tf.clone()))
+                                } else {
+                                    None
+                                };
+                                Some((ri, tid_opt))
+                            })
+                            .unwrap_or((None, None));
+                        let cache_id = tid_opt.or(Some(tf));
+                        (p.url, t, r_info, cache_id)
                     }
                 };
-            Ok::<_, String>((data_dir, url, tok, refresh_info, initial_gen))
+            let initial_gen = read_cache::EncryptedReadCache::open(data_dir.clone())
+                .map(|c| c.invalidation_gen())
+                .unwrap_or(0);
+            Ok::<_, String>((data_dir, url, tok, refresh_info, cache_id, initial_gen))
         })
         .await
         .map_err(|e| format!("background task failed: {e}"))??;
 
-    let scoped_target_id = pairing_cache_scope(
-        &target_id,
-        &base_url,
-        remote_refresh_info.as_ref().map(|(_, tid, _)| tid.as_str()),
-    );
+    let scoped_target_id = pairing_cache_scope(&target_id, &base_url, cache_identity.as_deref());
     sync_delta_catchup(SyncDeltaRequest {
         data_dir: &data_dir,
         target_id: &scoped_target_id,

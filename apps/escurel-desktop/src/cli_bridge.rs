@@ -4319,6 +4319,7 @@ pub fn upsert_remote_gateway(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let store = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
     let mut records = store.load()?;
+    let mut wipe_name: Option<String> = None;
     if let Some(existing) = records.iter_mut().find(|p| p.name == valid.name) {
         let same_dest = existing.url == valid.url
             && existing.workspace == valid.workspace
@@ -4334,9 +4335,7 @@ pub fn upsert_remote_gateway(
             existing.hpke_thumbprint = None;
             existing.expires_at_unix = None;
             existing.refresh_supported = false;
-            if let Ok(cache) = crate::read_cache::EncryptedReadCache::open(data_dir.to_path_buf()) {
-                let _ = cache.invalidate_on_revocation(&format!("remote:{}", existing.name));
-            }
+            wipe_name = Some(existing.name.clone());
         }
     } else {
         records.push(crate::profiles::ProfileRecord {
@@ -4355,6 +4354,13 @@ pub fn upsert_remote_gateway(
         });
     }
     store.save(&records)?;
+    // Invalidate cache AFTER saving new profile so concurrent readers never pair
+    // the new invalidation generation with the old profile/token!
+    if let Some(name) = wipe_name
+        && let Ok(cache) = crate::read_cache::EncryptedReadCache::open(data_dir.to_path_buf())
+    {
+        let _ = cache.invalidate_on_revocation(&format!("remote:{name}"));
+    }
     load_remote_gateways(data_dir)
 }
 
@@ -11221,6 +11227,45 @@ sleep 30\n",
                 .get_latest_offline("personal", "remote:other#111122223333", "delta:inbox")
                 .is_none(),
             "removing profile must wipe its cached entries"
+        );
+
+        // Changing token_file at the same URL/workspace also wipes cache after save.
+        upsert_remote_gateway(
+            &data_dir,
+            RemoteGatewayProfile {
+                name: "shared".to_owned(),
+                url: "https://shared.ts.net".to_owned(),
+                workspace: Some("personal".to_owned()),
+                token_file: Some(data_dir.join("a.tok").to_string_lossy().into_owned()),
+            },
+        )
+        .unwrap();
+        cache
+            .put(
+                "personal",
+                "remote:shared#aaaa11112222",
+                "delta:inbox",
+                serde_json::json!([{ "event_id": "evt-acct-a" }]),
+                1,
+                1,
+                None,
+            )
+            .unwrap();
+        upsert_remote_gateway(
+            &data_dir,
+            RemoteGatewayProfile {
+                name: "shared".to_owned(),
+                url: "https://shared.ts.net".to_owned(),
+                workspace: Some("personal".to_owned()),
+                token_file: Some(data_dir.join("b.tok").to_string_lossy().into_owned()),
+            },
+        )
+        .unwrap();
+        assert!(
+            cache
+                .get_latest_offline("personal", "remote:shared#aaaa11112222", "delta:inbox")
+                .is_none(),
+            "changing token_file at same URL/workspace must wipe previous account cache"
         );
     }
 }

@@ -501,6 +501,33 @@ impl EncryptedReadCache {
         Ok(removed)
     }
 
+    /// Remove cached entries for a single `(workspace, target_id)` pair only if
+    /// `invalidation_gen()` still equals `expected_gen`. Returns `Ok(None)` when
+    /// fenced out by a concurrent revocation/profile switch; otherwise bumps the
+    /// generation, clears matching entries, and returns `Ok(Some(new_gen))`.
+    pub fn clear_workspace_target_if_gen(
+        &self,
+        expected_gen: u64,
+        workspace: &str,
+        target_id: &str,
+    ) -> Result<Option<u64>, String> {
+        let _guard = self.lock();
+        if self.invalidation_gen() != expected_gen {
+            return Ok(None);
+        }
+        self.bump_invalidation_gen();
+        let new_gen = self.invalidation_gen();
+        let mut file = self.load_unlocked();
+        let before = file.entries.len();
+        file.entries.retain(|_, rec| {
+            !(rec.workspace == workspace && target_matches_scope(&rec.target_id, target_id))
+        });
+        if file.entries.len() != before {
+            self.save_unlocked(&file)?;
+        }
+        Ok(Some(new_gen))
+    }
+
     /// Remove cached entries for a single `(workspace, target_id)` pair (never wipes other laptops).
     pub fn clear_workspace_target(
         &self,
@@ -673,6 +700,55 @@ mod tests {
             cache
                 .get_latest_offline("personal", "remote:mac#abcdef123456", "delta:inbox")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn clear_workspace_target_if_gen_fences_superseded_and_advances_matching() {
+        let dir = tempdir().unwrap();
+        let cache = EncryptedReadCache::open(dir.path().to_path_buf()).unwrap();
+        let gen0 = cache.invalidation_gen();
+        cache
+            .put(
+                "personal",
+                "remote:mac#aaa",
+                "delta:inbox",
+                json!([{ "event_id": "evt-1" }]),
+                1,
+                1,
+                Some("v1:1:1".to_owned()),
+            )
+            .unwrap();
+        // Matching gen clears target and returns incremented gen.
+        let gen1 = cache
+            .clear_workspace_target_if_gen(gen0, "personal", "remote:mac#aaa")
+            .unwrap()
+            .expect("matching generation must succeed");
+        assert_ne!(gen1, gen0);
+        assert!(
+            cache
+                .get_latest_offline("personal", "remote:mac#aaa", "delta:inbox")
+                .is_none()
+        );
+
+        // Seed again at gen1, then bump via external revocation -> gen0/gen1 must be fenced out!
+        cache
+            .put(
+                "personal",
+                "remote:mac#aaa",
+                "delta:inbox",
+                json!([{ "event_id": "evt-2" }]),
+                1,
+                1,
+                Some("v1:1:2".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(cache.invalidate_on_revocation("remote:mac").unwrap(), 1);
+        assert_eq!(
+            cache
+                .clear_workspace_target_if_gen(gen1, "personal", "remote:mac#aaa")
+                .unwrap(),
+            None
         );
     }
 }
