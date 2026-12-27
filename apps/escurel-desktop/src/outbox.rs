@@ -180,6 +180,14 @@ pub struct FlushReport {
     pub delivered: Vec<DeliveredSummary>,
 }
 
+/// Pinned owner identity and expected workspace for verifying a signed capture receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedTarget {
+    pub owner_node: String,
+    pub signing_pubkey_b64: String,
+    pub expected_workspace: String,
+}
+
 /// Outcome returned by [`ReceiptCaptureSender`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendOutcome {
@@ -771,7 +779,7 @@ impl OutboxStore {
     pub fn flush_with_receipts<S, F>(&self, sender: &S, owner_key_for_target: F) -> FlushReport
     where
         S: ReceiptCaptureSender,
-        F: Fn(&OutboxItem) -> Option<(String, String)>,
+        F: Fn(&OutboxItem) -> Option<PinnedTarget>,
     {
         let mut report = FlushReport::default();
         let snapshot = {
@@ -813,17 +821,16 @@ impl OutboxStore {
 
             let verified = result.and_then(|outcome| {
                 let mut revision = None;
-                if let Some((expected_node, signing_pub)) = owner_key_for_target(&item) {
+                if let Some(pinned) = owner_key_for_target(&item) {
                     let Some(ref rcpt) = outcome.receipt else {
                         return Err("missing signed owner receipt; retaining for retry".to_owned());
                     };
-                    let expected_ws = item.workspace.as_deref().unwrap_or("personal");
                     verify_capture_receipt(
                         rcpt,
-                        &signing_pub,
+                        &pinned.signing_pubkey_b64,
                         &item.event_id,
-                        expected_ws,
-                        Some(&expected_node),
+                        &pinned.expected_workspace,
+                        Some(&pinned.owner_node),
                         item.content_sha256.as_deref(),
                     )?;
                     revision = Some(rcpt.revision);
@@ -1307,7 +1314,11 @@ mod tests {
         let r1 = store.flush_with_receipts(&MissingReceiptSender, |it| {
             assert_eq!(it.target_id.as_deref(), Some("laptop-a"));
             assert_eq!(it.workspace.as_deref(), Some("personal"));
-            Some(("node-a".to_owned(), owner_pub.clone()))
+            Some(PinnedTarget {
+                owner_node: "node-a".to_owned(),
+                signing_pubkey_b64: owner_pub.clone(),
+                expected_workspace: "personal".to_owned(),
+            })
         });
         assert_eq!(r1.sent, 0);
         assert_eq!(r1.remaining, 1);
@@ -1327,7 +1338,11 @@ mod tests {
             }
         }
         let _ = store.flush_with_receipts(&DeniedSender, |_| {
-            Some(("node-a".to_owned(), owner_pub.clone()))
+            Some(PinnedTarget {
+                owner_node: "node-a".to_owned(),
+                signing_pubkey_b64: owner_pub.clone(),
+                expected_workspace: "personal".to_owned(),
+            })
         });
         let after_deny = store.list().unwrap();
         assert_eq!(after_deny[0].delivery_state, DeliveryState::NeedsAttention);
@@ -1360,7 +1375,11 @@ mod tests {
             }
         }
         let r3 = store.flush_with_receipts(&ValidReceiptSender(&owner), |_| {
-            Some(("node-a".to_owned(), owner_pub.clone()))
+            Some(PinnedTarget {
+                owner_node: "node-a".to_owned(),
+                signing_pubkey_b64: owner_pub.clone(),
+                expected_workspace: "personal".to_owned(),
+            })
         });
         assert_eq!(r3.sent, 1);
         assert_eq!(r3.remaining, 0);
@@ -1414,5 +1433,101 @@ mod tests {
             store.quota_status().unwrap().total_bytes,
             src_size + seed_bytes
         );
+    }
+
+    #[test]
+    fn hundred_item_burst_restart_and_lost_response_idempotent_retry() {
+        use crate::device_keys::{DeviceSigningKeypair, sha256_hex};
+        use std::cell::Cell;
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+
+        let dir = tempdir().unwrap();
+        let owner = DeviceSigningKeypair::generate();
+        let owner_pub = owner.public_key_b64();
+        {
+            let store = OutboxStore::new(dir.path().to_path_buf()).unwrap();
+            for i in 0..100 {
+                store
+                    .enqueue_text(TextCapture {
+                        event_id: Some(format!("evt-burst-{i:03}")),
+                        workspace: None, // Relies on pinned profile workspace ("work").
+                        target_id: Some("laptop-w".to_owned()),
+                        title: Some(format!("Burst {i}")),
+                        body: format!("burst payload {i}"),
+                        mime: None,
+                        label_skill: None,
+                        conversation: None,
+                    })
+                    .unwrap();
+            }
+        }
+        // Reopen store to simulate abrupt app restart.
+        let reopened = OutboxStore::new(dir.path().to_path_buf()).unwrap();
+        assert_eq!(reopened.list().unwrap().len(), 100);
+
+        struct FlakyReceiptServer<'a> {
+            owner: &'a DeviceSigningKeypair,
+            stored: Mutex<HashSet<String>>,
+            dropped_once: Cell<bool>,
+        }
+        impl ReceiptCaptureSender for FlakyReceiptServer<'_> {
+            fn send_text(&self, item: &OutboxItem) -> Result<SendOutcome, String> {
+                self.stored.lock().unwrap().insert(item.event_id.clone());
+                if item.event_id == "evt-burst-042" && !self.dropped_once.get() {
+                    self.dropped_once.set(true);
+                    return Ok(SendOutcome {
+                        receipt: None, // Simulated lost HTTP response after server commit!
+                        index_state: None,
+                    });
+                }
+                let sha = sha256_hex(item.body.as_deref().unwrap_or("").as_bytes());
+                Ok(SendOutcome {
+                    receipt: Some(self.owner.sign_test_receipt(
+                        &item.event_id,
+                        "work",
+                        "node-w",
+                        1,
+                        &sha,
+                        1_700_000_000,
+                    )),
+                    index_state: Some("indexed".to_owned()),
+                })
+            }
+            fn send_blob(
+                &self,
+                _item: &OutboxItem,
+                _blob_path: &Path,
+            ) -> Result<SendOutcome, String> {
+                unreachable!()
+            }
+        }
+        let srv = FlakyReceiptServer {
+            owner: &owner,
+            stored: Mutex::new(HashSet::new()),
+            dropped_once: Cell::new(false),
+        };
+        let r1 = reopened.flush_with_receipts(&srv, |_| {
+            Some(PinnedTarget {
+                owner_node: "node-w".to_owned(),
+                signing_pubkey_b64: owner_pub.clone(),
+                expected_workspace: "work".to_owned(),
+            })
+        });
+        assert_eq!(r1.sent, 99);
+        assert_eq!(r1.remaining, 1);
+        assert_eq!(reopened.list().unwrap()[0].event_id, "evt-burst-042");
+
+        // Retry delivers the remaining item idempotently; server holds exactly 100 unique events!
+        let r2 = reopened.flush_with_receipts(&srv, |_| {
+            Some(PinnedTarget {
+                owner_node: "node-w".to_owned(),
+                signing_pubkey_b64: owner_pub.clone(),
+                expected_workspace: "work".to_owned(),
+            })
+        });
+        assert_eq!(r2.sent, 1);
+        assert_eq!(r2.remaining, 0);
+        assert_eq!(srv.stored.lock().unwrap().len(), 100);
     }
 }

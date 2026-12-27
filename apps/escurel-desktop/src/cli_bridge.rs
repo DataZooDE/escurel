@@ -4302,31 +4302,61 @@ pub fn save_remote_gateways(
 }
 
 /// Validate and insert or update a remote gateway profile in `<data_dir>/remote_gateways.json`.
+/// Preserves existing Phase 1 pairing metadata (`token_id`, pinned owner keys, `hpke_*`,
+/// `expires_at_unix`, `refresh_supported`) on all other profiles and when updating the same URL/workspace.
 pub fn upsert_remote_gateway(
     data_dir: &Path,
     profile: RemoteGatewayProfile,
 ) -> Result<Vec<RemoteGatewayProfile>, String> {
     let valid = validate_remote_gateway_profile(profile)?;
-    let mut profiles = load_remote_gateways(data_dir)?;
-    if let Some(existing) = profiles.iter_mut().find(|p| p.name == valid.name) {
-        *existing = valid;
+    let store = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
+    let mut records = store.load()?;
+    if let Some(existing) = records.iter_mut().find(|p| p.name == valid.name) {
+        let same_dest = existing.url == valid.url && existing.workspace == valid.workspace;
+        existing.url = valid.url;
+        existing.workspace = valid.workspace;
+        existing.token_file = valid.token_file;
+        if !same_dest {
+            existing.token_id = None;
+            existing.owner_node = None;
+            existing.owner_signing_pubkey_b64 = None;
+            existing.hpke_public_key_b64 = None;
+            existing.hpke_thumbprint = None;
+            existing.expires_at_unix = None;
+            existing.refresh_supported = false;
+        }
     } else {
-        profiles.push(valid);
+        records.push(crate::profiles::ProfileRecord {
+            name: valid.name,
+            url: valid.url,
+            workspace: valid.workspace,
+            token_file: valid.token_file,
+            label: None,
+            token_id: None,
+            owner_node: None,
+            owner_signing_pubkey_b64: None,
+            hpke_public_key_b64: None,
+            hpke_thumbprint: None,
+            expires_at_unix: None,
+            refresh_supported: false,
+        });
     }
-    save_remote_gateways(data_dir, &profiles)?;
-    Ok(profiles)
+    store.save(&records)?;
+    load_remote_gateways(data_dir)
 }
 
-/// Remove a named remote gateway profile from `<data_dir>/remote_gateways.json`.
+/// Remove a named remote gateway profile from `<data_dir>/remote_gateways.json`,
+/// preserving all Phase 1 metadata on remaining paired profiles.
 pub fn remove_remote_gateway(
     data_dir: &Path,
     name: &str,
 ) -> Result<Vec<RemoteGatewayProfile>, String> {
     let trimmed = name.trim();
-    let mut profiles = load_remote_gateways(data_dir)?;
-    profiles.retain(|p| p.name != trimmed);
-    save_remote_gateways(data_dir, &profiles)?;
-    Ok(profiles)
+    let store = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
+    let mut records = store.load()?;
+    records.retain(|p| p.name != trimmed);
+    store.save(&records)?;
+    load_remote_gateways(data_dir)
 }
 
 /// Resolve a target identifier (`"local"`, `"remote:<name>"`, or `"<name>"`).
@@ -5017,20 +5047,44 @@ impl crate::outbox::CaptureSender for HttpCaptureSender {
 }
 
 impl HttpCaptureSender {
-    /// Look up pinned `(owner_node, owner_signing_pubkey_b64)` for an outbox item's target.
-    #[must_use]
-    pub fn pinned_owner_key(&self, item: &crate::outbox::OutboxItem) -> Option<(String, String)> {
+    fn resolve_remote_profile_name(&self, item: &crate::outbox::OutboxItem) -> Option<String> {
         let desired = item
             .target_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(self.default_target_id.as_str());
-        let name = desired.strip_prefix("remote:")?;
+        if desired.is_empty() || desired == "local" {
+            return None;
+        }
+        Some(
+            desired
+                .strip_prefix("remote:")
+                .unwrap_or(desired)
+                .to_owned(),
+        )
+    }
+
+    /// Look up pinned owner signing key and effective expected workspace for an outbox item's target.
+    #[must_use]
+    pub fn pinned_target(
+        &self,
+        item: &crate::outbox::OutboxItem,
+    ) -> Option<crate::outbox::PinnedTarget> {
+        let name = self.resolve_remote_profile_name(item)?;
         let store = crate::profiles::ProfileStore::new(self.data_dir.clone());
         let profiles = store.load().ok()?;
         let rec = profiles.into_iter().find(|p| p.name == name)?;
-        Some((rec.owner_node?, rec.owner_signing_pubkey_b64?))
+        let expected_workspace = item
+            .workspace
+            .clone()
+            .or(rec.workspace)
+            .unwrap_or_else(|| "personal".to_owned());
+        Some(crate::outbox::PinnedTarget {
+            owner_node: rec.owner_node?,
+            signing_pubkey_b64: rec.owner_signing_pubkey_b64?,
+            expected_workspace,
+        })
     }
 
     fn try_refresh_remote_token(
@@ -5039,13 +5093,7 @@ impl HttpCaptureSender {
         base_url: &str,
         ws: Option<&str>,
     ) -> Option<String> {
-        let desired = item
-            .target_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(self.default_target_id.as_str());
-        let name = desired.strip_prefix("remote:")?;
+        let name = self.resolve_remote_profile_name(item)?;
         let workspace = ws?.trim();
         let store = crate::profiles::ProfileStore::new(self.data_dir.clone());
         let mut profiles = store.load().ok()?;
@@ -8933,6 +8981,84 @@ echo "{\"args\":\"$*\"}"
         let corrupt_dir = TempDir::new().unwrap();
         std::fs::write(corrupt_dir.path().join("remote_gateways.json"), "{bad json").unwrap();
         assert!(save_paired_gateway_profile(corrupt_dir.path(), &pair, "tok").is_err());
+
+        // upsert_remote_gateway / remove_remote_gateway for gateway B must preserve
+        // gateway A's pinned owner signing keys and refresh_supported flag!
+        let p_dir = TempDir::new().unwrap();
+        let pair_a = crate::profiles::PairUri {
+            url: "https://laptop-a.example.com".to_owned(),
+            workspace: "work".to_owned(),
+            code: "code-a".to_owned(),
+            expires_at_unix: Some(4_102_444_800),
+            label: "laptop-a".to_owned(),
+            pairing_id: Some("dev-a".to_owned()),
+        };
+        let ex_a = crate::http_client::PairingExchangeResponse {
+            id: Some("dev-a".to_owned()),
+            label: Some("laptop-a".to_owned()),
+            workspace: "work".to_owned(),
+            role: "device".to_owned(),
+            expires_at_unix: 4_102_444_800,
+            token: "tok-a".to_owned(),
+            refresh_supported: true,
+            owner_node: Some("node-a".to_owned()),
+            owner_signing_pubkey_b64: Some("sig-pub-a".to_owned()),
+            hpke_public_key_b64: Some("hpke-pub-a".to_owned()),
+            hpke_thumbprint: Some("thumb-a".to_owned()),
+        };
+        save_paired_gateway_profile_with_exchange(p_dir.path(), &pair_a, &ex_a).unwrap();
+        upsert_remote_gateway(
+            p_dir.path(),
+            RemoteGatewayProfile {
+                name: "gw-b".to_owned(),
+                url: "https://gw-b.example.com".to_owned(),
+                workspace: Some("team".to_owned()),
+                token_file: None,
+            },
+        )
+        .unwrap();
+        remove_remote_gateway(p_dir.path(), "gw-b").unwrap();
+        let loaded = crate::profiles::ProfileStore::new(p_dir.path().to_path_buf())
+            .load()
+            .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].owner_signing_pubkey_b64.as_deref(),
+            Some("sig-pub-a")
+        );
+        assert_eq!(loaded[0].owner_node.as_deref(), Some("node-a"));
+        assert!(loaded[0].refresh_supported);
+
+        // Bare target name (without "remote:" prefix) still resolves pinned target & "work" workspace!
+        let bare_sender =
+            HttpCaptureSender::new(p_dir.path().to_path_buf(), None, "laptop-a".to_owned());
+        let bare_item = OutboxItem {
+            event_id: "evt-bare".to_owned(),
+            workspace: None,
+            target_id: None,
+            kind: OutboxKind::Text,
+            mime: None,
+            title: None,
+            body: Some("hi".to_owned()),
+            filename: None,
+            blob_path: None,
+            label_skill: None,
+            conversation: None,
+            created_at_ms: 0,
+            attempts: 0,
+            last_error: None,
+            delivery_state: crate::outbox::DeliveryState::SavedLocal,
+            index_state: None,
+            action_label: None,
+            blob_size_bytes: 2,
+            content_sha256: None,
+        };
+        let pinned = bare_sender
+            .pinned_target(&bare_item)
+            .expect("bare name must resolve pinned target");
+        assert_eq!(pinned.owner_node, "node-a");
+        assert_eq!(pinned.signing_pubkey_b64, "sig-pub-a");
+        assert_eq!(pinned.expected_workspace, "work");
 
         #[cfg(unix)]
         {

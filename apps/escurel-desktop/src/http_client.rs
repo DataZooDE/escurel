@@ -670,7 +670,10 @@ impl EscurelHttpClient {
         id: &str,
         bearer: &str,
     ) -> Result<Value, HttpMcpError> {
-        let suffix = format!("/pair/status/{}", id.trim());
+        let trimmed_id = id.trim();
+        validate_workspace_segment(trimmed_id)
+            .map_err(|e| HttpMcpError::msg(format!("invalid pairing id: {e}"), Some(bearer)))?;
+        let suffix = format!("/pair/status/{trimmed_id}");
         let url = build_endpoint_url(base_url, Some(workspace), &suffix, Some(bearer))?;
         let auth_header = build_bearer_header(Some(bearer))?;
         let mut req = self.client.get(&url).header(ACCEPT, "application/json");

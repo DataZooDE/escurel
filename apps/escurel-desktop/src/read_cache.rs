@@ -298,6 +298,24 @@ impl EncryptedReadCache {
         })
     }
 
+    /// Read the most recently cached entry while offline (no live `acl_epoch` available),
+    /// always flagging `is_offline_stale = true` and verifying the AAD tag against its stored epoch.
+    pub fn get_latest_offline(
+        &self,
+        workspace: &str,
+        target_id: &str,
+        key: &str,
+    ) -> Option<CachedEntry> {
+        let epoch = {
+            let _guard = self.lock();
+            self.load_unlocked()
+                .entries
+                .get(&entry_id(workspace, target_id, key))
+                .map(|r| r.acl_epoch)?
+        };
+        self.get_with_freshness(workspace, target_id, key, epoch, false)
+    }
+
     /// Invalidate all cached entries for `(workspace, target_id)` whose `acl_epoch != new_acl_epoch`.
     pub fn invalidate_on_acl_change(
         &self,
@@ -391,6 +409,11 @@ mod tests {
         assert!(hit.is_offline_stale);
         assert_eq!(hit.revision, 42);
         assert_eq!(hit.cursor.as_deref(), Some("v1:1:evt-42"));
+        assert!(
+            cache
+                .get_latest_offline("personal", "laptop-a", "inbox")
+                .is_some_and(|e| e.is_offline_stale && e.revision == 42)
+        );
 
         // Mismatched workspace or ACL epoch returns None.
         assert!(

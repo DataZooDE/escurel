@@ -2349,6 +2349,11 @@ async fn workspace_mcp(
         let (mut parts, body_stream) = resp.into_parts();
         if let Ok(bytes) = axum::body::to_bytes(body_stream, 4 * 1024 * 1024).await {
             if let Ok(mut rpc_val) = serde_json::from_slice::<Value>(&bytes)
+                && rpc_val
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(Value::as_bool)
+                    != Some(true)
                 && let Some(evt_id) = rpc_val
                     .get("result")
                     .and_then(|r| r.get("structuredContent"))
@@ -2611,8 +2616,8 @@ async fn workspace_sync_delta(
     }
 
     let start_idx = if let Some(target_id) = cursor_target {
-        if target_id == "head" {
-            visible.len()
+        if target_id == "start" || target_id == "head" {
+            0
         } else if let Some(pos) = visible.iter().position(|e| e.event_id == target_id) {
             pos + 1
         } else {
@@ -2636,7 +2641,7 @@ async fn workspace_sync_delta(
         .last()
         .map(|e| format!("v1:{acl_epoch}:{}", e.event_id))
         .or(since_cursor)
-        .unwrap_or_else(|| format!("v1:{acl_epoch}:head"));
+        .unwrap_or_else(|| format!("v1:{acl_epoch}:start"));
     let event_json: Vec<Value> = slice.iter().map(crate::mcp::event_to_json).collect();
     (
         StatusCode::OK,
@@ -4288,6 +4293,23 @@ mod tests {
             reqwest::StatusCode::UNAUTHORIZED
         );
 
+        // Sync empty workspace FIRST -> verify returned cursor delivers subsequent arrivals!
+        let empty_delta: Value = client
+            .get(format!("{base}/w/personal/sync/delta?limit=10"))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(empty_delta["events"].as_array().unwrap().len(), 0);
+        let empty_cursor = empty_delta["next_cursor"].as_str().unwrap().to_owned();
+        assert!(
+            empty_cursor.ends_with(":start"),
+            "empty cursor should end with :start: {empty_cursor}"
+        );
+
         // Phone B uploads 3 captures -> each returns a cryptographically verified signed receipt!
         let mut expected_sha = String::new();
         for i in 1..=3 {
@@ -4326,6 +4348,24 @@ mod tests {
         }
         let _ = expected_sha;
 
+        // Poll with the empty-workspace cursor -> MUST deliver all 3 newly arrived captures!
+        let after_empty: Value = client
+            .get(format!(
+                "{base}/w/personal/sync/delta?since_cursor={empty_cursor}&limit=10"
+            ))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            after_empty["events"].as_array().unwrap().len(),
+            3,
+            "empty-workspace cursor must deliver newly arrived events instead of skipping forever"
+        );
+
         // MCP capture_event also returns a cryptographically verified signed owner receipt.
         let mcp_cap: Value = client
             .post(format!("{base}/w/personal/mcp"))
@@ -4363,6 +4403,39 @@ mod tests {
             &sha256_hex("mcp text receipt body"),
         )
         .expect("MCP signed receipt must verify");
+
+        // Error MCP capture_event (isError: true, reserved namespace) must NOT receive a receipt.
+        let mcp_err: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&tok_b)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {
+                    "name": "capture_event",
+                    "arguments": {
+                        "source": "mobile",
+                        "mime": "text/plain",
+                        "body": "should fail",
+                        "label_skill": "escurel:reserved"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            mcp_err.get("error").is_some() || mcp_err["result"]["isError"] == true,
+            "reserved-namespace MCP capture_event must fail: {mcp_err}"
+        );
+        assert!(
+            mcp_err["result"].get("receipt").is_none(),
+            "error MCP capture_event must never attach a signed receipt"
+        );
 
         // Owner captures an admin-only event that Phone B must NOT see in delta sync.
         indexer

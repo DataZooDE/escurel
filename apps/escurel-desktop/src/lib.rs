@@ -1067,7 +1067,7 @@ async fn outbox_flush_cmd(
         let store = OutboxStore::new(data_dir.clone())?;
         let token_override = local_token_override_path();
         let sender = HttpCaptureSender::new(data_dir, token_override, target_id);
-        let report = store.flush_with_receipts(&sender, |it| sender.pinned_owner_key(it));
+        let report = store.flush_with_receipts(&sender, |it| sender.pinned_target(it));
         let summaries: Vec<OutboxSummary> =
             store.list()?.iter().map(OutboxSummary::from_item).collect();
         Ok::<_, String>((report, summaries))
@@ -1109,14 +1109,18 @@ async fn preview_pair_uri_cmd(
         });
     }
     if !preview.is_expired {
-        let _ = async {
-            let client = http_client::EscurelHttpClient::new().ok()?;
-            let _ = client
-                .claim_pairing_code(&claim_url, &claim_ws, &claim_code)
-                .await;
-            Some(())
-        }
-        .await;
+        // Non-blocking best-effort claim with short timeout so the S3 confirmation
+        // modal opens instantaneously even on unreachable/slow hosts.
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                let client = http_client::EscurelHttpClient::new().ok()?;
+                let _ = client
+                    .claim_pairing_code(&claim_url, &claim_ws, &claim_code)
+                    .await;
+                Some(())
+            })
+            .await;
+        });
     }
     Ok(preview)
 }
@@ -1145,6 +1149,23 @@ async fn poll_pair_status_cmd(
         .map_err(|e| e.to_string())
 }
 
+fn merge_delta_events(existing: &[Value], incoming: &[Value]) -> Vec<Value> {
+    let mut merged: Vec<Value> = existing.to_vec();
+    for ev in incoming {
+        let ev_id = ev.get("event_id").and_then(Value::as_str);
+        if let Some(id) = ev_id
+            && let Some(slot) = merged
+                .iter_mut()
+                .find(|m| m.get("event_id").and_then(Value::as_str) == Some(id))
+        {
+            *slot = ev.clone();
+        } else {
+            merged.push(ev.clone());
+        }
+    }
+    merged
+}
+
 #[tauri::command]
 async fn sync_delta_cached_cmd(
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
@@ -1156,54 +1177,114 @@ async fn sync_delta_cached_cmd(
     let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
     let tid = target_id.clone();
     let ws = workspace.clone();
-    let (data_dir, base_url, token) = tauri::async_runtime::spawn_blocking(move || {
-        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-        let profiles = cli_bridge::load_remote_gateways(&data_dir)?;
-        let (url, tok) = match cli_bridge::resolve_gateway_target(&tid, &profiles)? {
-            cli_bridge::GatewayTarget::Local => {
-                let u = cli_bridge::read_server_lock_url(&data_dir)?;
-                let tp = local_token_override_path().unwrap_or_else(|| data_dir.join("token"));
-                let t = std::fs::read_to_string(&tp)
-                    .map_err(|_| "local token unavailable".to_owned())?
-                    .trim()
-                    .to_owned();
-                (u, t)
-            }
-            cli_bridge::GatewayTarget::Remote(p) => {
-                let tf = p
-                    .token_file
-                    .ok_or_else(|| "remote token missing".to_owned())?;
-                let t = std::fs::read_to_string(&tf)
-                    .map_err(|_| "remote token unavailable".to_owned())?
-                    .trim()
-                    .to_owned();
-                (p.url, t)
-            }
-        };
-        Ok::<_, String>((data_dir, url, tok))
-    })
-    .await
-    .map_err(|e| format!("background task failed: {e}"))??;
+    let (data_dir, base_url, token, remote_refresh_info) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+            let profiles = cli_bridge::load_remote_gateways(&data_dir)?;
+            let (url, tok, refresh_info) =
+                match cli_bridge::resolve_gateway_target(&tid, &profiles)? {
+                    cli_bridge::GatewayTarget::Local => {
+                        let u = cli_bridge::read_server_lock_url(&data_dir)?;
+                        let tp =
+                            local_token_override_path().unwrap_or_else(|| data_dir.join("token"));
+                        let t = std::fs::read_to_string(&tp)
+                            .map_err(|_| "local token unavailable".to_owned())?
+                            .trim()
+                            .to_owned();
+                        (u, t, None)
+                    }
+                    cli_bridge::GatewayTarget::Remote(p) => {
+                        let tf = p
+                            .token_file
+                            .ok_or_else(|| "remote token missing".to_owned())?;
+                        let t = std::fs::read_to_string(&tf)
+                            .map_err(|_| "remote token unavailable".to_owned())?
+                            .trim()
+                            .to_owned();
+                        let p_store = profiles::ProfileStore::new(data_dir.clone());
+                        let r_info = p_store.load().ok().and_then(|list| {
+                            let rec = list.into_iter().find(|r| r.name == p.name)?;
+                            if rec.refresh_supported {
+                                Some((rec.name, rec.token_id?, tf))
+                            } else {
+                                None
+                            }
+                        });
+                        (p.url, t, r_info)
+                    }
+                };
+            Ok::<_, String>((data_dir, url, tok, refresh_info))
+        })
+        .await
+        .map_err(|e| format!("background task failed: {e}"))??;
 
     let cache = read_cache::EncryptedReadCache::open(data_dir.clone())?;
     let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
-    match client
-        .fetch_sync_delta(
-            &base_url,
-            &ws,
-            &token,
-            since_cursor.as_deref(),
-            limit.unwrap_or(50),
-        )
-        .await
+    let page_limit = limit.unwrap_or(50);
+    let mut result = client
+        .fetch_sync_delta(&base_url, &ws, &token, since_cursor.as_deref(), page_limit)
+        .await;
+
+    // On 401 (normal 1h key-bound token expiry), attempt device-key refresh FIRST
+    // before treating the target as revoked and wiping its encrypted read cache.
+    if let Err(http_client::DeltaError::Other(ref err)) = result
+        && err.contains("401")
+        && let Some((prof_name, device_id, token_file)) = remote_refresh_info
     {
+        let dd = data_dir.clone();
+        let dev_key_res = tauri::async_runtime::spawn_blocking(move || {
+            let ks = device_keys::FileDeviceKeyStore::new(dd.join("device.key"));
+            device_keys::DeviceSigningKeypair::load_or_create(&ks)
+        })
+        .await
+        .map_err(|e| format!("background task failed: {e}"))?;
+        if let Ok(dev_key) = dev_key_res
+            && let Ok(refreshed) = client
+                .refresh_device_token(&base_url, &ws, &device_id, &dev_key)
+                .await
+            && outbox::write_atomic_0600(Path::new(&token_file), refreshed.token.as_bytes()).is_ok()
+        {
+            let dd2 = data_dir.clone();
+            let new_exp = refreshed.expires_at_unix;
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let p_store = profiles::ProfileStore::new(dd2);
+                if let Ok(mut list) = p_store.load()
+                    && let Some(rec) = list.iter_mut().find(|r| r.name == prof_name)
+                {
+                    rec.expires_at_unix = Some(new_exp);
+                    let _ = p_store.save(&list);
+                }
+            })
+            .await;
+            result = client
+                .fetch_sync_delta(
+                    &base_url,
+                    &ws,
+                    &refreshed.token,
+                    since_cursor.as_deref(),
+                    page_limit,
+                )
+                .await;
+        }
+    }
+
+    match result {
         Ok(delta) => {
             let _ = cache.invalidate_on_acl_change(&ws, &target_id, delta.acl_epoch);
+            let combined_events = if since_cursor.is_some() {
+                let prev = cache
+                    .get_with_freshness(&ws, &target_id, "delta:inbox", delta.acl_epoch, true)
+                    .and_then(|e| e.value.as_array().cloned())
+                    .unwrap_or_default();
+                merge_delta_events(&prev, &delta.events)
+            } else {
+                delta.events.clone()
+            };
             let _ = cache.put(
                 &ws,
                 &target_id,
                 "delta:inbox",
-                serde_json::json!(delta.events),
+                serde_json::json!(combined_events),
                 delta.acl_epoch,
                 delta.acl_epoch,
                 Some(delta.next_cursor.clone()),
@@ -1230,6 +1311,18 @@ async fn sync_delta_cached_cmd(
             if err.contains("401") || err.contains("403") {
                 let _ = cache.invalidate_on_revocation(&target_id);
                 return Err(err);
+            }
+            // Offline / transient network error: serve encrypted local cache with stale marker.
+            if let Some(cached) = cache.get_latest_offline(&ws, &target_id, "delta:inbox") {
+                return Ok(serde_json::json!({
+                    "workspace": ws,
+                    "acl_epoch": cached.acl_epoch,
+                    "events": cached.value,
+                    "next_cursor": cached.cursor,
+                    "has_more": false,
+                    "offline_stale": true,
+                    "cached_at_ms": cached.cached_at_ms,
+                }));
             }
             Err(err)
         }
