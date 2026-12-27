@@ -310,6 +310,21 @@ async fn gateway_link_stop_cmd(app: AppHandle) -> Result<Value, String> {
                 .args(["-TERM", &pid.to_string()])
                 .status();
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid;
+        }
         let _ = std::fs::remove_file(&pid_path);
         true
     } else {
