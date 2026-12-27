@@ -129,9 +129,11 @@ Visible workspace content stays strictly plain Markdown and `blobs/` under
 ### 🎯 Token-efficient MCP & Tool Profiles
 *Guide: [Connecting Claude Code, Claude Desktop, VS Code & MCP](docs/guides/claude-and-mcp.md)*
 
-- **Lean by default:** `personal` exposes **10 core tools under `< 8 KB`** (`list_skills`,
-  `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`,
-  `ingest_upload`, `provenance_ancestry`) so tool definitions don't eat your prompt budget.
+- **Lean by default:** `personal` exposes **18 core tools** (`list_skills`, `list_instances`,
+  `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`,
+  `provenance_ancestry`, `capture_event`, `list_inbox`, `assign_event`, `dismiss_event`,
+  `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft`) so tool definitions don't eat your
+  prompt budget.
 - **Local review gate:** In Solo local mode, `update_page` on instances of `autonomy: review` skills
   holds the write as an open draft for every caller, and `list_skills` returns `open_draft_count`
   whenever drafts are open.
