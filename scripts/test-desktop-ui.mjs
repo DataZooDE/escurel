@@ -1186,6 +1186,48 @@ async function runTests() {
     console.log("PASS 11: offline stale notice uses setToast(\"warning\", ...) with zero showToast references");
   }
 
+  // 12. Mobile vs desktop empty-state copy on Explore / Inbox / Runs / Chat / Inspector
+  {
+    const htmlSource = fs.readFileSync(
+      path.join(repoRoot, "apps/escurel-desktop/ui/index.html"),
+      "utf8"
+    );
+    for (const id of [
+      "explore-stopped-title",
+      "inbox-unavailable-title",
+      "runs-unavailable-title",
+      "chat-unavailable-title",
+      "inspector-unavailable-title",
+    ]) {
+      assert.match(
+        htmlSource,
+        new RegExp(`id="${id}"`),
+        `index.html must expose id="${id}" for mobile empty-state copy`
+      );
+    }
+    assert.match(
+      appJsSource,
+      /if\s*\(state\.platformMobile\)\s*\{\s*if\s*\(stoppedTitle\)\s*\{\s*stoppedTitle\.textContent\s*=\s*"Connect to browse your knowledge base";/,
+      "Explore stopped state must show mobile pairing heading when state.platformMobile is true"
+    );
+    assert.match(
+      appJsSource,
+      /startBtn\.textContent\s*=\s*"Pair & Settings";/,
+      "Explore stopped state button must read 'Pair & Settings' on mobile"
+    );
+    assert.match(
+      appJsSource,
+      /The local background daemon is stopped\. Start it to browse skills, pages, links, and pending drafts for/,
+      "Desktop Explore stopped copy must remain untouched"
+    );
+    assert.match(
+      appJsSource,
+      /startBtn\.textContent\s*=\s*state\.platformMobile\s*\?\s*"Pair & Settings"\s*:\s*"Start Daemon";/,
+      "Workbench empty states must show 'Pair & Settings' on mobile and 'Start Daemon' on desktop"
+    );
+    console.log("PASS 12: mobile empty states show Pair & Settings / pairing copy while desktop keeps daemon copy");
+  }
+
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");
 }
 

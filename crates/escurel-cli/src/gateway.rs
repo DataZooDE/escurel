@@ -2790,8 +2790,30 @@ mod tests {
         );
         // Verify restart durability: fresh FileIngestStore + ForwardingIngestStore (empty RAM maps)
         // over the same directory still allows Carol and rejects Alice.
+        // Under parallel Linux test fork/exec, a transient inherited fd can briefly hold the flock;
+        // retry only in this test while keeping production FileIngestStore strictly fail-closed.
         drop(store);
-        let restarted_inner = Arc::new(FileIngestStore::new(&ingest_dir).unwrap());
+        let mut reopened = None;
+        for attempt in 0..40 {
+            match FileIngestStore::new(&ingest_dir) {
+                Ok(s) => {
+                    reopened = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let transient_lock = msg.contains("is locked by another instance")
+                        || msg.contains("os error 11")
+                        || msg.contains("EAGAIN");
+                    if transient_lock && attempt + 1 < 40 {
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    panic!("reopen FileIngestStore after drop failed: {e}");
+                }
+            }
+        }
+        let restarted_inner = Arc::new(reopened.unwrap());
         let restarted = ForwardingIngestStore {
             inner: restarted_inner,
             staging_root: ingest_dir.join("staging"),
