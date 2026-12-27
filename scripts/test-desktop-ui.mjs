@@ -1186,46 +1186,107 @@ async function runTests() {
     console.log("PASS 11: offline stale notice uses setToast(\"warning\", ...) with zero showToast references");
   }
 
-  // 12. Mobile vs desktop empty-state copy on Explore / Inbox / Runs / Chat / Inspector
+  // 12. Runtime test: mobile vs desktop empty-state copy on Explore / Inbox / Runs / Chat / Inspector
   {
-    const htmlSource = fs.readFileSync(
-      path.join(repoRoot, "apps/escurel-desktop/ui/index.html"),
-      "utf8"
-    );
-    for (const id of [
-      "explore-stopped-title",
-      "inbox-unavailable-title",
-      "runs-unavailable-title",
-      "chat-unavailable-title",
-      "inspector-unavailable-title",
-    ]) {
+    const stoppedSnap = () =>
+      makeSnapshot({
+        status: {
+          ...makeSnapshot().status,
+          running: false,
+          state: "stopped",
+          config_exists: true,
+        },
+        active_target: "local",
+      });
+
+    // 12a. Mobile: unpaired/stopped empty states show pairing copy + Pair & Settings, open pairing sheet, 0 run_up_cmd calls
+    const mobileRunUpCalls = [];
+    const { byId: mById } = await bootApp(async (cmd) => {
+      if (cmd === "platform_info_cmd") return { mobile: true };
+      if (cmd === "get_snapshot") return stoppedSnap();
+      if (cmd === "run_up_cmd") {
+        mobileRunUpCalls.push(cmd);
+        return {};
+      }
+      if (cmd === "mcp_call_cmd") return {};
+      return null;
+    });
+    await flushMicrotasks();
+
+    const viewSpecs = [
+      { id: "explore", titleId: "explore-stopped-title", descId: "explore-stopped-desc", btnId: "explore-start-daemon-btn" },
+      { id: "inbox", titleId: "inbox-unavailable-title", descId: "inbox-unavailable-desc", btnId: "inbox-start-daemon-btn" },
+      { id: "runs", titleId: "runs-unavailable-title", descId: "runs-unavailable-desc", btnId: "runs-start-daemon-btn" },
+      { id: "chat", titleId: "chat-unavailable-title", descId: "chat-unavailable-desc", btnId: "chat-start-daemon-btn" },
+      { id: "inspector", titleId: "inspector-unavailable-title", descId: "inspector-unavailable-desc", btnId: "inspector-start-daemon-btn" },
+    ];
+    for (const v of viewSpecs) {
+      await mById.get(`nav-${v.id}`).click();
+      await flushMicrotasks();
+      assert.doesNotMatch(
+        mById.get(v.titleId).textContent,
+        /daemon|start escurel/i,
+        `mobile ${v.id} title must not leak desktop daemon wording`
+      );
+      assert.doesNotMatch(
+        mById.get(v.descId).textContent,
+        /daemon/i,
+        `mobile ${v.id} description must not leak desktop daemon wording`
+      );
       assert.match(
-        htmlSource,
-        new RegExp(`id="${id}"`),
-        `index.html must expose id="${id}" for mobile empty-state copy`
+        mById.get(v.descId).textContent,
+        /pairing|Cloud Gateway/i,
+        `mobile ${v.id} description must mention pairing or Cloud Gateway`
+      );
+      assert.equal(
+        mById.get(v.btnId).textContent,
+        "Pair & Settings",
+        `mobile ${v.id} button must read 'Pair & Settings'`
+      );
+      // Close modal if already open, then verify clicking the CTA opens modal-mobile-pair without run_up_cmd.
+      mById.get("modal-mobile-pair").classList.add("hidden");
+      await mById.get(v.btnId).click();
+      await flushMicrotasks();
+      assert.equal(
+        mById.get("modal-mobile-pair").classList.contains("hidden"),
+        false,
+        `clicking mobile ${v.id} CTA must open modal-mobile-pair`
+      );
+    }
+    assert.equal(mobileRunUpCalls.length, 0, "mobile CTAs must NEVER invoke run_up_cmd");
+
+    // 12b. Desktop: stopped empty states preserve exact daemon copy and Start Daemon button
+    const { byId: dById } = await bootApp(async (cmd) => {
+      if (cmd === "platform_info_cmd") return { mobile: false };
+      if (cmd === "get_snapshot") return stoppedSnap();
+      if (cmd === "mcp_call_cmd") return {};
+      return null;
+    });
+    await flushMicrotasks();
+
+    for (const v of viewSpecs) {
+      await dById.get(`nav-${v.id}`).click();
+      await flushMicrotasks();
+      assert.match(
+        dById.get(v.descId).textContent,
+        /daemon/i,
+        `desktop ${v.id} description must preserve daemon wording`
+      );
+      assert.equal(
+        dById.get(v.btnId).textContent,
+        "Start Daemon",
+        `desktop ${v.id} button must read 'Start Daemon'`
       );
     }
     assert.match(
-      appJsSource,
-      /if\s*\(state\.platformMobile\)\s*\{\s*if\s*\(stoppedTitle\)\s*\{\s*stoppedTitle\.textContent\s*=\s*"Connect to browse your knowledge base";/,
-      "Explore stopped state must show mobile pairing heading when state.platformMobile is true"
+      dById.get("explore-stopped-title").textContent,
+      /Start Escurel to browse your knowledge base/
     );
     assert.match(
-      appJsSource,
-      /startBtn\.textContent\s*=\s*"Pair & Settings";/,
-      "Explore stopped state button must read 'Pair & Settings' on mobile"
+      dById.get("explore-stopped-desc").textContent,
+      /The local background daemon is stopped\. Start it to browse skills, pages, links, and pending drafts for/
     );
-    assert.match(
-      appJsSource,
-      /The local background daemon is stopped\. Start it to browse skills, pages, links, and pending drafts for/,
-      "Desktop Explore stopped copy must remain untouched"
-    );
-    assert.match(
-      appJsSource,
-      /startBtn\.textContent\s*=\s*state\.platformMobile\s*\?\s*"Pair & Settings"\s*:\s*"Start Daemon";/,
-      "Workbench empty states must show 'Pair & Settings' on mobile and 'Start Daemon' on desktop"
-    );
-    console.log("PASS 12: mobile empty states show Pair & Settings / pairing copy while desktop keeps daemon copy");
+    console.log("PASS 12: runtime bootApp confirms mobile empty states show pairing copy / Pair & Settings (0 run_up_cmd) while desktop keeps daemon copy");
   }
 
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");
