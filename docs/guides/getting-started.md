@@ -191,6 +191,30 @@ escurel restore /path/to/escurel-personal-20261219T120000Z.tar.gz --force
 
 ---
 
+## 5. Pair Mobile Companion & Optional Cloud Gateway
+
+- **Direct LAN / Tailscale pairing:** Generate a single-use QR code with `escurel mobile pair`
+  (add `--url https://<host>` when exposing via Tailscale Serve) and scan it in the Android
+  companion app (`escurel mobile status`, `escurel mobile unpair`).
+- **Cloud Gateway pairing (zero inbound ports):** Open your `escurel-gateway` Console, create a
+  pairing link (`escurel-pair://v2?...`), and run:
+  ```sh
+  escurel gateway pair "escurel-pair://v2?..." --workspace personal
+  escurel gateway link          # maintains outbound WSS relay + automatic HPKE offline-drop drain
+  escurel gateway status
+  escurel gateway unpair
+  ```
+  Verify the **6-digit SAS code** matches between your terminal (or **Desktop Settings → Cloud
+  Gateway**) and the Console before confirming. For a self-hosted gateway with a custom root CA,
+  pass `--ca-bundle /path/to/ca.crt` (TLS verification is never disabled).
+- **Team workspaces & two-person approval:** Add a team workspace (`escurel workspace add
+  team-ops`) and pair with `--workspace team-ops --approval-mode team-four-eyes`. Verified gateway
+  assertions propagate each member's subject (`sub`) and tenant (`tenant_id`) into `escurel-server`
+  so skills configured with `autonomy: review` refuse self-approval (`self_review`) and require a
+  distinct reviewer to run `promote_draft`.
+
+---
+
 ## Next Steps
 
 - **Tour every view of the desktop app:** [Escurel Desktop UI](desktop-ui.md)

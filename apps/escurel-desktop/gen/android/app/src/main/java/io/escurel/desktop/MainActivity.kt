@@ -1,5 +1,8 @@
 package io.escurel.desktop
 
+import java.io.File
+import java.security.KeyStore
+import java.util.Base64
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
@@ -18,6 +21,7 @@ class MainActivity : TauriActivity() {
     )
     super.onCreate(savedInstanceState)
     applySystemBarInsets()
+    exportDebugUserCaBundle()
     ShareIntentHandler.handleIntent(this, intent)
   }
 
@@ -50,5 +54,41 @@ class MainActivity : TauriActivity() {
       WindowInsetsCompat.CONSUMED
     }
     ViewCompat.requestApplyInsets(contentRoot)
+  }
+
+  /**
+   * In DEBUG builds only, exports user-installed CA certificates from AndroidCAStore
+   * into app-private `user-cas.pem` so Rust/rustls verifies the exact same TLS anchors
+   * as Android WebView (release builds stay strictly WebPKI-pinned; verification is never disabled).
+   */
+  private fun exportDebugUserCaBundle() {
+    if (!BuildConfig.DEBUG) return
+    try {
+      val ks = KeyStore.getInstance("AndroidCAStore")
+      ks.load(null, null)
+      val sb = StringBuilder()
+      val aliases = ks.aliases()
+      while (aliases.hasMoreElements()) {
+        val alias = aliases.nextElement()
+        if (!alias.startsWith("user:")) continue
+        val cert = ks.getCertificate(alias) ?: continue
+        val b64 = Base64.getMimeEncoder(64, "\n".toByteArray()).encodeToString(cert.encoded)
+        sb.append("-----BEGIN CERTIFICATE-----\n")
+        sb.append(b64)
+        sb.append("\n-----END CERTIFICATE-----\n")
+      }
+      val outFile = File(filesDir, "user-cas.pem")
+      if (sb.isNotEmpty()) {
+        outFile.writeText(sb.toString())
+        outFile.setReadable(false, false)
+        outFile.setReadable(true, true)
+        outFile.setWritable(false, false)
+        outFile.setWritable(true, true)
+      } else if (outFile.exists()) {
+        outFile.delete()
+      }
+    } catch (_: Exception) {
+      // Leave bundle absent on error (fail closed to WebPKI roots).
+    }
   }
 }

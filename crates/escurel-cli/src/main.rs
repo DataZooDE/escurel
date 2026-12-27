@@ -31,6 +31,7 @@ mod agent;
 mod backup;
 mod connect;
 mod convert;
+mod gateway;
 mod json_file;
 mod kindfix;
 mod local;
@@ -90,6 +91,9 @@ enum CliCommand {
     /// Pair and manage mobile companion devices (`pair | status | unpair`).
     #[command(subcommand)]
     Mobile(mobile::MobileCmd),
+    /// Pair and link this desktop node to an `escurel-gateway` (`pair | link | status | unpair`).
+    #[command(subcommand)]
+    Gateway(gateway::GatewayCmd),
     /// Core CLI commands.
     #[command(flatten)]
     Core(Command),
@@ -269,6 +273,17 @@ async fn run(cli: Cli) -> Result<()> {
         }
         CliCommand::Mobile(cmd) => {
             mobile::cmd_mobile(cmd, cli.workspace.as_deref(), config_path, json_explicit)?;
+            return Ok(());
+        }
+        CliCommand::Gateway(cmd) => {
+            gateway::cmd_gateway(
+                cmd,
+                cli.server.as_deref(),
+                cli.workspace.as_deref(),
+                config_path,
+                json_explicit,
+            )
+            .await?;
             return Ok(());
         }
         CliCommand::Core(cmd) => cmd,

@@ -264,6 +264,112 @@ impl Principal {
     }
 }
 
+pub const GATEWAY_SUBJECT_HEADER: &str = "x-escurel-gateway-subject";
+pub const GATEWAY_TENANT_HEADER: &str = "x-escurel-gateway-tenant";
+pub const GATEWAY_GROUPS_HEADER: &str = "x-escurel-gateway-groups";
+pub const GATEWAY_JTI_HEADER: &str = "x-escurel-gateway-jti";
+
+const MAX_GATEWAY_SUBJECT_BYTES: usize = 256;
+const MAX_GATEWAY_TENANT_BYTES: usize = 128;
+const MAX_GATEWAY_GROUPS_BYTES: usize = 1024;
+const MAX_GATEWAY_JTI_BYTES: usize = 128;
+
+fn has_any_gateway_header(headers: &HeaderMap) -> bool {
+    headers
+        .keys()
+        .any(|k| k.as_str().starts_with("x-escurel-gateway-"))
+}
+
+fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, String> {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(format!("duplicate {name} header"));
+    }
+    let s = first
+        .to_str()
+        .map_err(|_| format!("invalid UTF-8/ASCII in {name} header"))?;
+    Ok(Some(s))
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_gateway_assertion(headers: &HeaderMap) -> Result<Principal, axum::response::Response> {
+    let subject = single_header_str(headers, GATEWAY_SUBJECT_HEADER)
+        .map_err(|m| auth_failure(&m))?
+        .ok_or_else(|| auth_failure("missing x-escurel-gateway-subject header"))?;
+    if subject.is_empty()
+        || subject.len() > MAX_GATEWAY_SUBJECT_BYTES
+        || subject.chars().any(|c| c.is_whitespace() || c.is_control())
+        || matches!(subject, "owner" | "anonymous" | "admin" | "public")
+    {
+        return Err(auth_failure("invalid x-escurel-gateway-subject header"));
+    }
+
+    let tenant_id = single_header_str(headers, GATEWAY_TENANT_HEADER)
+        .map_err(|m| auth_failure(&m))?
+        .ok_or_else(|| auth_failure("missing x-escurel-gateway-tenant header"))?;
+    if tenant_id.is_empty()
+        || tenant_id.len() > MAX_GATEWAY_TENANT_BYTES
+        || !tenant_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(auth_failure("invalid x-escurel-gateway-tenant header"));
+    }
+
+    if let Some(jti) =
+        single_header_str(headers, GATEWAY_JTI_HEADER).map_err(|m| auth_failure(&m))?
+        && (jti.is_empty()
+            || jti.len() > MAX_GATEWAY_JTI_BYTES
+            || jti.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        return Err(auth_failure("invalid x-escurel-gateway-jti header"));
+    }
+
+    let mut groups = Vec::new();
+    if let Some(raw_groups) =
+        single_header_str(headers, GATEWAY_GROUPS_HEADER).map_err(|m| auth_failure(&m))?
+    {
+        if raw_groups.len() > MAX_GATEWAY_GROUPS_BYTES || raw_groups.chars().any(char::is_control) {
+            return Err(auth_failure("invalid x-escurel-gateway-groups header"));
+        }
+        for g in raw_groups
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            // Never permit privilege markers or reserved names via gateway assertion headers.
+            if g.starts_with("escurel:")
+                || matches!(g, "admin" | "owner" | "public" | "anonymous")
+                || g.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                continue;
+            }
+            groups.push(g.to_owned());
+        }
+    }
+
+    Ok(Principal::GatewayUser(Box::new(AuthContext {
+        subject: subject.to_owned(),
+        tenant_id: tenant_id.to_owned(),
+        role: escurel_auth::Role::Agent,
+        operator: false,
+        groups,
+        run: None,
+        actor: None,
+        agent_skill: None,
+        agent: None,
+        bridge_turn: false,
+        service: None,
+        issued_at: None,
+        asker: None,
+        same_person: None,
+        verified_identities: None,
+    })))
+}
+
 /// Run the auth gate and return an explicit non-optional [`Principal`].
 ///
 /// `/mcp`, `/ingest`, `/blob`, `/ws`, and local admin endpoints share this gate
@@ -281,6 +387,11 @@ pub(crate) async fn authenticate(
         }
         None => {
             if state.local_token.is_none() && state.companion_tokens.is_none() {
+                if has_any_gateway_header(headers) {
+                    return Err(auth_failure(
+                        "gateway assertion headers require an authenticated local token",
+                    ));
+                }
                 return Ok(Principal::LocalOwner {
                     authenticated: false,
                 });
@@ -293,6 +404,9 @@ pub(crate) async fn authenticate(
                 .as_ref()
                 .is_some_and(|local_token| local_token.verify(&token))
             {
+                if has_any_gateway_header(headers) {
+                    return parse_gateway_assertion(headers);
+                }
                 return Ok(Principal::LocalOwner {
                     authenticated: true,
                 });
@@ -571,5 +685,169 @@ mod tests {
         assert!(store.revoke(&rec2.id).unwrap());
         let err = super::authenticate(&state, &headers2).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn gateway_assertion_headers_require_local_token_and_enforce_sod() {
+        use std::sync::Arc;
+
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use escurel_local::{
+            CompanionTokenStore, CompanionTokenVerifier, LocalBearerToken, create_dir_0700,
+            default_companion_tokens_path,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        create_dir_0700(&data_dir).unwrap();
+        let local_tok =
+            Arc::new(LocalBearerToken::load_or_generate(None, &data_dir.join("token")).unwrap());
+        let companion_path = default_companion_tokens_path(&data_dir);
+        let cstore = CompanionTokenStore::new(&companion_path);
+        let cverifier = Arc::new(CompanionTokenVerifier::new(&companion_path));
+
+        let cfg = crate::local_mode::test_server_config("team-ops");
+        let mut state = crate::server::build_app_state(&cfg, Arc::new(escurel_obs::Metrics::new()))
+            .await
+            .unwrap();
+        state.local_token = Some(local_tok);
+        state.companion_tokens = Some(cverifier);
+        let local_plain = state.local_token.as_ref().unwrap().expose().to_owned();
+
+        // Valid local token + valid gateway assertion -> non-admin GatewayUser (SoD enforced).
+        let mut h = HeaderMap::new();
+        h.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {local_plain}")).unwrap(),
+        );
+        h.insert(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("alice@acme.test"),
+        );
+        h.insert(
+            super::GATEWAY_TENANT_HEADER,
+            HeaderValue::from_static("t_acme"),
+        );
+        h.insert(
+            super::GATEWAY_GROUPS_HEADER,
+            HeaderValue::from_static("ops,escurel:admin,admin,owner,public,reviewers"),
+        );
+        let p = super::authenticate(&state, &h).await.unwrap();
+        assert_eq!(p.subject(), "alice@acme.test");
+        assert_eq!(p.tenant_id(), "t_acme");
+        assert!(!p.is_admin());
+        assert!(!p.is_operator());
+        assert!(!p.is_single_owner());
+        assert!(!p.is_unauthenticated_dev());
+        let ctx = p.auth_context().expect("GatewayUser AuthContext");
+        assert_eq!(ctx.groups, vec!["ops".to_owned(), "reviewers".to_owned()]);
+        assert!(ctx.run.is_none());
+        assert!(ctx.actor.is_none());
+        assert!(ctx.service.is_none());
+
+        // Missing tenant -> fail closed (401), never degrade to LocalOwner.
+        let mut missing_tenant = HeaderMap::new();
+        missing_tenant.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {local_plain}")).unwrap(),
+        );
+        missing_tenant.insert(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("alice@acme.test"),
+        );
+        assert_eq!(
+            super::authenticate(&state, &missing_tenant)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Reserved subject ("owner") -> fail closed (401).
+        let mut reserved_sub = HeaderMap::new();
+        reserved_sub.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {local_plain}")).unwrap(),
+        );
+        reserved_sub.insert(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("owner"),
+        );
+        reserved_sub.insert(
+            super::GATEWAY_TENANT_HEADER,
+            HeaderValue::from_static("t_acme"),
+        );
+        assert_eq!(
+            super::authenticate(&state, &reserved_sub)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Duplicate subject header -> fail closed (401).
+        let mut dup_sub = HeaderMap::new();
+        dup_sub.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {local_plain}")).unwrap(),
+        );
+        dup_sub.append(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("alice@acme.test"),
+        );
+        dup_sub.append(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("carol@acme.test"),
+        );
+        dup_sub.insert(
+            super::GATEWAY_TENANT_HEADER,
+            HeaderValue::from_static("t_acme"),
+        );
+        assert_eq!(
+            super::authenticate(&state, &dup_sub)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Unauthenticated dev mode + gateway header -> fail closed (401).
+        let mut open_state = state.clone();
+        open_state.local_token = None;
+        open_state.companion_tokens = None;
+        let mut open_h = HeaderMap::new();
+        open_h.insert(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("alice@acme.test"),
+        );
+        open_h.insert(
+            super::GATEWAY_TENANT_HEADER,
+            HeaderValue::from_static("t_acme"),
+        );
+        assert_eq!(
+            super::authenticate(&open_state, &open_h)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Companion token CANNOT spoof gateway subject headers.
+        let (crec, cplain) = cstore.issue("phone", "team-ops").unwrap();
+        let mut ch = HeaderMap::new();
+        ch.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {cplain}")).unwrap(),
+        );
+        ch.insert(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("carol@acme.test"),
+        );
+        ch.insert(
+            super::GATEWAY_TENANT_HEADER,
+            HeaderValue::from_static("t_acme"),
+        );
+        let cp = super::authenticate(&state, &ch).await.unwrap();
+        assert_eq!(cp.subject(), format!("companion:{}", crec.id));
     }
 }

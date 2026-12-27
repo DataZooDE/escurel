@@ -3,6 +3,7 @@
 pub mod cli_bridge;
 pub mod device_keys;
 pub mod federation;
+pub mod gateway_client;
 pub mod http_client;
 pub mod outbox;
 pub mod profiles;
@@ -70,6 +71,309 @@ struct PendingPair {
 
 #[derive(Default)]
 struct PendingPairState(std::sync::Mutex<Option<PendingPair>>);
+
+struct PendingGatewaySas {
+    pairing_id: String,
+    confirm_flag: PathBuf,
+}
+
+#[derive(Default)]
+struct PendingGatewaySasState(std::sync::Mutex<Option<PendingGatewaySas>>);
+
+#[derive(Default)]
+struct PendingGatewayOAuthState(std::sync::Mutex<Option<gateway_client::PkceSession>>);
+
+#[cfg(not(mobile))]
+fn gateway_cli_bin() -> Result<PathBuf, String> {
+    cli_bridge::find_escurel_binary(&ProcessEnv, current_exe_dir().as_deref()).ok_or_else(|| {
+        "Escurel CLI binary not found. Install escurel CLI alongside Escurel Desktop.".to_owned()
+    })
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_status_cmd() -> Result<Value, String> {
+    let bin = gateway_cli_bin()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = std::process::Command::new(&bin)
+            .args(["gateway", "status", "--json"])
+            .output()
+            .map_err(|e| format!("failed to run escurel gateway status: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid gateway status JSON: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_pair_start_cmd(
+    app: AppHandle,
+    uri: String,
+    workspace: Option<String>,
+    approval_mode: Option<String>,
+    ca_bundle: Option<String>,
+) -> Result<Value, String> {
+    let bin = gateway_cli_bin()?;
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let gw_dir = data_dir.join("gateway");
+    std::fs::create_dir_all(&gw_dir).map_err(|e| format!("create gateway dir: {e}"))?;
+    let flag_path = gw_dir.join(format!("confirm-{}.flag", generate_preview_id()));
+    let _ = std::fs::remove_file(&flag_path);
+
+    let mut args = vec![
+        "gateway".to_owned(),
+        "pair".to_owned(),
+        uri.trim().to_owned(),
+        "--json".to_owned(),
+        "--confirm-flag".to_owned(),
+        flag_path.display().to_string(),
+    ];
+    if let Some(ws) = workspace
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--workspace".to_owned());
+        args.push(ws);
+    }
+    if let Some(mode) = approval_mode
+        .map(|s| s.trim().to_owned())
+        .filter(|s| matches!(s.as_str(), "solo-confirm" | "team-four-eyes"))
+    {
+        args.push("--approval-mode".to_owned());
+        args.push(mode);
+    }
+    if let Some(ca) = ca_bundle
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--ca-bundle".to_owned());
+        args.push(ca);
+    }
+
+    let flag_for_state = flag_path.clone();
+    let sas_val = tauri::async_runtime::spawn_blocking(move || {
+        use std::io::{BufRead as _, BufReader};
+        let mut child = std::process::Command::new(&bin)
+            .args(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to launch escurel gateway pair: {e}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "missing stdout from escurel gateway pair".to_owned())?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed reading SAS line: {e}"))?;
+        if n == 0 {
+            let err_msg = child
+                .wait_with_output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                .unwrap_or_default();
+            return Err(if err_msg.is_empty() {
+                "pairing command exited before emitting SAS code".to_owned()
+            } else {
+                err_msg
+            });
+        }
+        let val: Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("invalid SAS event JSON: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok::<Value, String>(val)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let pairing_id = sas_val
+        .get("pairing_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Ok(mut guard) = app.state::<PendingGatewaySasState>().0.lock() {
+        *guard = Some(PendingGatewaySas {
+            pairing_id,
+            confirm_flag: flag_for_state,
+        });
+    }
+    Ok(sas_val)
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_pair_confirm_cmd(app: AppHandle) -> Result<Value, String> {
+    let pending = app
+        .state::<PendingGatewaySasState>()
+        .0
+        .lock()
+        .map_err(|_| "pending gateway pairing lock poisoned".to_owned())?
+        .take()
+        .ok_or_else(|| "No pending cloud gateway pairing to confirm.".to_owned())?;
+    std::fs::write(&pending.confirm_flag, b"confirmed")
+        .map_err(|e| format!("failed to signal SAS confirmation: {e}"))?;
+    Ok(serde_json::json!({
+        "confirmed": true,
+        "pairing_id": pending.pairing_id,
+    }))
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_link_start_cmd(ca_bundle: Option<String>) -> Result<Value, String> {
+    let bin = gateway_cli_bin()?;
+    let mut args = vec!["gateway".to_owned(), "link".to_owned()];
+    if let Some(ca) = ca_bundle
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--ca-bundle".to_owned());
+        args.push(ca);
+    }
+    std::process::Command::new(&bin)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to start escurel gateway link: {e}"))?;
+    Ok(serde_json::json!({ "started": true }))
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_unpair_cmd() -> Result<Value, String> {
+    let bin = gateway_cli_bin()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = std::process::Command::new(&bin)
+            .args(["gateway", "unpair", "--json"])
+            .output()
+            .map_err(|e| format!("failed to run escurel gateway unpair: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid gateway unpair JSON: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Start OAuth 2.1 PKCE login against an `escurel-gateway` using an exact-port RFC 8252
+/// loopback redirect listener (accepted by `escurel-gateway` DCR allowlist).
+#[tauri::command]
+async fn gateway_oauth_start_cmd(
+    app: AppHandle,
+    gateway_url: String,
+    workspace: String,
+    ca_bundle: Option<String>,
+) -> Result<Value, String> {
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir).ok();
+    let ca_override = ca_bundle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let client =
+        gateway_client::build_gateway_http_client(data_dir.as_deref(), ca_override.as_deref())?;
+    let (listener, redirect_uri) = gateway_client::bind_loopback_oauth_listener().await?;
+    let client_id = gateway_client::register_dynamic_client(
+        &client,
+        &gateway_url,
+        "Escurel App",
+        &redirect_uri,
+    )
+    .await?;
+    let session =
+        gateway_client::create_pkce_session(&gateway_url, &workspace, &client_id, &redirect_uri)?;
+    let authorize_url = gateway_client::build_authorize_url(&session);
+    let state_val = session.state.clone();
+    if let Ok(mut guard) = app.state::<PendingGatewayOAuthState>().0.lock() {
+        *guard = Some(session.clone());
+    }
+
+    let app_for_task = app.clone();
+    let ca_for_task = ca_override.clone();
+    let dd_for_task = data_dir.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = async {
+            let code = gateway_client::await_loopback_oauth_callback(
+                listener,
+                &session.state,
+                Duration::from_secs(180),
+            )
+            .await?;
+            let c = gateway_client::build_gateway_http_client(
+                dd_for_task.as_deref(),
+                ca_for_task.as_deref(),
+            )?;
+            let tokens = gateway_client::exchange_auth_code(&c, &session, &code).await?;
+            let dd = dd_for_task
+                .ok_or_else(|| "missing app data directory for OAuth token storage".to_owned())?;
+            let profile_name = format!("gw-{}", session.workspace);
+            let tok_path = dd.join(format!("token-{profile_name}.txt"));
+            outbox::write_atomic_0600(&tok_path, tokens.access_token.as_bytes())?;
+            let store = profiles::ProfileStore::new(dd);
+            let rec = profiles::ProfileRecord {
+                name: profile_name.clone(),
+                url: session.gateway_url.clone(),
+                workspace: Some(session.workspace.clone()),
+                token_file: Some(tok_path.display().to_string()),
+                label: Some(format!("Cloud Gateway ({})", session.workspace)),
+                token_id: None,
+                owner_node: None,
+                owner_signing_pubkey_b64: None,
+                hpke_public_key_b64: None,
+                hpke_thumbprint: None,
+                expires_at_unix: None,
+                refresh_supported: tokens.refresh_token.is_some(),
+            };
+            store.upsert(rec)?;
+            Ok::<String, String>(profile_name)
+        }
+        .await;
+        match result {
+            Ok(name) => {
+                let _ = app_for_task.emit(
+                    "escurel://gateway-oauth-done",
+                    serde_json::json!({ "ok": true, "profile": name }),
+                );
+            }
+            Err(err) => {
+                let _ = app_for_task.emit(
+                    "escurel://gateway-oauth-done",
+                    serde_json::json!({ "ok": false, "error": err }),
+                );
+            }
+        }
+    });
+
+    Ok(serde_json::json!({
+        "authorize_url": authorize_url,
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": state_val,
+    }))
+}
 
 fn generate_preview_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
@@ -560,7 +864,7 @@ async fn mcp_call_cmd(
         #[cfg(mobile)]
         if matches!(target, GatewayTarget::Local) {
             return Err(McpCallError::from(
-                "No desktop paired yet. Scan a pairing QR code or paste an escurel://pair link."
+                "No desktop or Cloud Gateway connected yet. Tap Pair & Settings to pair or sign in."
                     .to_owned(),
             ));
         }
@@ -3603,6 +3907,8 @@ pub fn run() {
         .manage(LocalDataDirCache::default())
         .manage(ActiveTargetState::default())
         .manage(PendingPairState::default())
+        .manage(PendingGatewaySasState::default())
+        .manage(PendingGatewayOAuthState::default())
         .manage(LivePollState::default())
         .manage(WsPushManager::default())
         .plugin(tauri_plugin_opener::init());
@@ -3764,6 +4070,12 @@ pub fn run() {
             preview_pair_uri_cmd,
             cancel_pending_pair_cmd,
             poll_pair_status_cmd,
+            gateway_status_cmd,
+            gateway_pair_start_cmd,
+            gateway_pair_confirm_cmd,
+            gateway_link_start_cmd,
+            gateway_unpair_cmd,
+            gateway_oauth_start_cmd,
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,
@@ -3823,6 +4135,7 @@ pub fn run() {
             preview_pair_uri_cmd,
             cancel_pending_pair_cmd,
             poll_pair_status_cmd,
+            gateway_oauth_start_cmd,
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,

@@ -59,6 +59,7 @@ object ShareIntentHandler {
 
   private sealed class PendingDispatch {
     data class PairUri(val uri: String) : PendingDispatch()
+    data class OAuthCallback(val uri: String) : PendingDispatch()
     data class Share(val payload: JSONObject) : PendingDispatch()
     data class ShareError(val message: String) : PendingDispatch()
   }
@@ -89,6 +90,13 @@ object ShareIntentHandler {
           data.host.equals("pair", ignoreCase = true)
         ) {
           enqueueDispatch(PendingDispatch.PairUri(data.toString()))
+          return
+        }
+        if (data.scheme.equals("escurel", ignoreCase = true) &&
+          data.host.equals("oauth", ignoreCase = true) &&
+          (data.path?.startsWith("/callback") == true)
+        ) {
+          enqueueDispatch(PendingDispatch.OAuthCallback(data.toString()))
           return
         }
         if (data.scheme.equals("content", ignoreCase = true) ||
@@ -410,6 +418,11 @@ object ShareIntentHandler {
       is PendingDispatch.PairUri -> {
         val encoded = JSONObject.quote(item.uri)
         "(function(){try{if(window.__TAURI__&&window.__TAURI__.event){window.__TAURI__.event.emit('escurel://pair-uri',$encoded);}}catch(_){}})();"
+      }
+
+      is PendingDispatch.OAuthCallback -> {
+        val encoded = JSONObject.quote(item.uri)
+        "(function(){try{if(window.__TAURI__&&window.__TAURI__.event){window.__TAURI__.event.emit('escurel://oauth-callback',$encoded);}}catch(_){}})();"
       }
 
       is PendingDispatch.Share -> {
