@@ -4320,7 +4320,9 @@ pub fn upsert_remote_gateway(
     let store = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
     let mut records = store.load()?;
     if let Some(existing) = records.iter_mut().find(|p| p.name == valid.name) {
-        let same_dest = existing.url == valid.url && existing.workspace == valid.workspace;
+        let same_dest = existing.url == valid.url
+            && existing.workspace == valid.workspace
+            && existing.token_file == valid.token_file;
         existing.url = valid.url;
         existing.workspace = valid.workspace;
         existing.token_file = valid.token_file;
@@ -5658,14 +5660,23 @@ pub fn call_mcp_for_target(
                     let _ = cache.invalidate_on_revocation(&target_key);
                 }
             };
-            let _ = ensure_fresh_remote_token(data_dir, &profile.name, workspace, false);
+            if let Err(RefreshError::Rejected(code, msg)) =
+                ensure_fresh_remote_token_typed(data_dir, &profile.name, workspace, None, false)
+            {
+                wipe_cache();
+                return Err(McpCallError {
+                    message: msg,
+                    code: Some("auth_rejected".to_owned()),
+                    status: Some(code),
+                });
+            }
             match call_remote_mcp(profile, workspace, method, params.clone()) {
                 Ok(v) => Ok(v),
                 Err(err) if err.status == Some(403) => {
                     wipe_cache();
                     Err(err)
                 }
-                Err(err) if err.status == Some(401) || err.message.contains("401") => {
+                Err(err) if err.status == Some(401) => {
                     match ensure_fresh_remote_token_typed(
                         data_dir,
                         &profile.name,
@@ -5682,7 +5693,11 @@ pub fn call_mcp_for_target(
                             }
                             retry
                         }
-                        Err(RefreshError::Transport(_)) => Err(err),
+                        Err(RefreshError::Transport(_)) => Err(McpCallError {
+                            message: err.message,
+                            code: Some("refresh_transport".to_owned()),
+                            status: err.status,
+                        }),
                         _ => {
                             wipe_cache();
                             Err(err)

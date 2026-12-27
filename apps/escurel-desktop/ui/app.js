@@ -5374,6 +5374,9 @@
                 }
                 return true;
               });
+              if (String(state.toast?.message || "").startsWith("Offline — showing saved inbox")) {
+                state.toast = null;
+              }
               if (state.notifications.length !== before) renderToasts();
             }
           };

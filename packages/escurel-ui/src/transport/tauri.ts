@@ -288,12 +288,17 @@ export class TauriTransport implements EscurelTransport {
         return online;
       } catch (onlineErr) {
         const errStatus = (onlineErr as { status?: number })?.status;
+        const errCode = (onlineErr as { code?: string })?.code;
         const errMsg =
           onlineErr instanceof Error ? onlineErr.message : String(onlineErr ?? '');
+        const allowRefreshTransportFallback = errCode === 'refresh_transport';
         const isAuthFailure =
-          errStatus === 401 ||
-          errStatus === 403 ||
-          /\b(401|403|unauthorized|forbidden|revoked|tenant_suspended)\b/i.test(errMsg);
+          !allowRefreshTransportFallback &&
+          (errStatus === 401 ||
+            errStatus === 403 ||
+            errCode === 'tenant_suspended' ||
+            errCode === 'auth_rejected' ||
+            /\b(401|403|unauthorized|forbidden|revoked|tenant_suspended)\b/i.test(errMsg));
         if (req.cursor || isAuthFailure) {
           throw onlineErr;
         }

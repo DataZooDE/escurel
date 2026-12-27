@@ -507,27 +507,34 @@ impl EscurelHttpClient {
         if let Some(len) = response.content_length()
             && len > self.config.max_response_bytes as u64
         {
-            return Err(HttpMcpError::msg(
+            return Err(HttpMcpError::with_status(
                 format!(
                     "response body ({len} bytes) exceeds limit ({} bytes)",
                     self.config.max_response_bytes
                 ),
+                None,
+                Some(status.as_u16()),
                 token,
             ));
         }
 
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| HttpMcpError::msg(format!("failed reading HTTP response: {e}"), token))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            HttpMcpError::with_status(
+                format!("failed reading HTTP response: {e}"),
+                None,
+                Some(status.as_u16()),
+                token,
+            )
+        })? {
             if bytes.len().saturating_add(chunk.len()) > self.config.max_response_bytes {
-                return Err(HttpMcpError::msg(
+                return Err(HttpMcpError::with_status(
                     format!(
                         "response body exceeds limit ({} bytes)",
                         self.config.max_response_bytes
                     ),
+                    None,
+                    Some(status.as_u16()),
                     token,
                 ));
             }
@@ -790,6 +797,21 @@ impl EscurelHttpClient {
         let response = req.send().await.map_err(|e| {
             DeltaError::Transport(format!("sync delta request failed: {}", e.without_url()))
         })?;
+        // Classify definitive HTTP 401/403 from response status BEFORE reading body
+        // so a truncated/interrupted auth error body is never downgraded to Transport.
+        match response.status().as_u16() {
+            401 => {
+                return Err(DeltaError::Unauthorized(
+                    "sync delta unauthorized (HTTP 401)".to_owned(),
+                ));
+            }
+            403 => {
+                return Err(DeltaError::Forbidden(
+                    "sync delta forbidden (HTTP 403)".to_owned(),
+                ));
+            }
+            _ => {}
+        }
         let (status, _ct, body) = self
             .read_bounded_text(response, Some(token))
             .await

@@ -1233,6 +1233,7 @@ struct SyncDeltaRequest<'a> {
     remote_refresh_info: Option<(String, String, String)>,
     explicit_cursor: Option<String>,
     page_limit: usize,
+    initial_gen: Option<u64>,
 }
 
 async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> {
@@ -1245,6 +1246,7 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
         remote_refresh_info,
         explicit_cursor,
         page_limit,
+        initial_gen,
     } = req;
     const MAX_CATCHUP_PAGES: usize = 25;
     let delta_mutex = sync_delta_lock(data_dir, target_id);
@@ -1257,6 +1259,7 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
             .get_latest_offline(ws, target_id, "delta:inbox")
             .and_then(|e| e.cursor)
     });
+    let mut expected_gen = initial_gen.unwrap_or_else(|| cache.invalidation_gen());
     let mut reset_on_expired = false;
     let mut all_new_events: Vec<Value> = Vec::new();
     let mut all_removed: Vec<String> = Vec::new();
@@ -1264,7 +1267,6 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
 
     loop {
         pages_fetched += 1;
-        let expected_gen = cache.invalidation_gen();
         let mut result = client
             .fetch_sync_delta(base_url, ws, &token, cursor.as_deref(), page_limit)
             .await;
@@ -1368,6 +1370,7 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
                 let _ = cache.clear_workspace_target(ws, target_id);
                 if !reset_on_expired {
                     reset_on_expired = true;
+                    expected_gen = cache.invalidation_gen();
                     cursor = None;
                     all_new_events.clear();
                     all_removed.clear();
@@ -1420,9 +1423,12 @@ async fn sync_delta_cached_cmd(
     let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
     let tid = target_id.clone();
     let ws = workspace.clone();
-    let (data_dir, base_url, token, remote_refresh_info) =
+    let (data_dir, base_url, token, remote_refresh_info, initial_gen) =
         tauri::async_runtime::spawn_blocking(move || {
             let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+            let initial_gen = read_cache::EncryptedReadCache::open(data_dir.clone())
+                .map(|c| c.invalidation_gen())
+                .unwrap_or(0);
             let profiles = cli_bridge::load_remote_gateways(&data_dir)?;
             let (url, tok, refresh_info) =
                 match cli_bridge::resolve_gateway_target(&tid, &profiles)? {
@@ -1456,7 +1462,7 @@ async fn sync_delta_cached_cmd(
                         (p.url, t, r_info)
                     }
                 };
-            Ok::<_, String>((data_dir, url, tok, refresh_info))
+            Ok::<_, String>((data_dir, url, tok, refresh_info, initial_gen))
         })
         .await
         .map_err(|e| format!("background task failed: {e}"))??;
@@ -1475,6 +1481,7 @@ async fn sync_delta_cached_cmd(
         remote_refresh_info,
         explicit_cursor: since_cursor,
         page_limit: limit.unwrap_or(200).clamp(1, 200),
+        initial_gen: Some(initial_gen),
     })
     .await
 }
@@ -3851,6 +3858,7 @@ mod tests {
             remote_refresh_info: None,
             explicit_cursor: None,
             page_limit: 50,
+            initial_gen: None,
         })
         .await
         .unwrap();
@@ -3872,6 +3880,7 @@ mod tests {
             remote_refresh_info: None,
             explicit_cursor: None,
             page_limit: 50,
+            initial_gen: None,
         })
         .await
         .unwrap();
@@ -3889,6 +3898,7 @@ mod tests {
             remote_refresh_info: None,
             explicit_cursor: None,
             page_limit: 50,
+            initial_gen: None,
         })
         .await;
         assert!(
@@ -4000,6 +4010,7 @@ mod tests {
             )),
             explicit_cursor: None,
             page_limit: 200,
+            initial_gen: None,
         })
         .await;
         assert!(
