@@ -51,7 +51,11 @@ pub struct OwnerTarget {
     pub target_id: String,
     pub label: String,
     pub base_url: String,
+    /// Logical workspace used for UI reporting and cache scoping.
     pub workspace: String,
+    /// Optional workspace prefix used in HTTP MCP routing (`Some(ws)` -> `/w/<ws>/mcp`,
+    /// `None` -> `/mcp` for single-tenant Team gateways without a workspace).
+    pub route_workspace: Option<String>,
     pub bearer_token: Option<String>,
     /// Authoritative ACL epoch sourced from this owner's persisted `delta:inbox`
     /// sync (never a hardcoded constant). When `None`, federation skips reading or
@@ -230,11 +234,11 @@ fn to_raw_ranked_items(rows: Vec<Value>, is_search: bool) -> Vec<RawRankedItem> 
         .collect()
 }
 
-fn normalize_cache_key(is_search: bool, query: &str) -> String {
+fn normalize_cache_key(is_search: bool, query: &str, limit: usize) -> String {
     if is_search {
-        format!("fed:search:{}", query.trim().to_ascii_lowercase())
+        format!("fed:search:{limit}:{}", query.trim().to_ascii_lowercase())
     } else {
-        "fed:inbox".to_owned()
+        format!("fed:inbox:{limit}")
     }
 }
 
@@ -266,9 +270,9 @@ async fn call_owner_with_deadline(
     let mut active_tok = target.bearer_token.clone();
     let call_res = tokio::time::timeout_at(
         deadline,
-        client.mcp_post(
+        client.mcp_post_federated(
             &target.base_url,
-            Some(&target.workspace),
+            target.route_workspace.as_deref(),
             active_tok.as_deref(),
             &rpc_req,
         ),
@@ -320,11 +324,13 @@ async fn call_owner_with_deadline(
 
     let fresh = match rf_join {
         Err(_) => return (Err(OwnerCallFailure::Timeout), active_tok),
-        Ok(Err(_)) => return (Err(OwnerCallFailure::Other), active_tok),
+        Ok(Err(_)) => return (Err(OwnerCallFailure::LocalError), active_tok),
         Ok(Ok(Err(RefreshError::Transport(_)))) => {
             return (Err(OwnerCallFailure::Other), active_tok);
         }
-        Ok(Ok(Err(RefreshError::Local(_)))) => return (Err(OwnerCallFailure::Other), active_tok),
+        Ok(Ok(Err(RefreshError::Local(_)))) => {
+            return (Err(OwnerCallFailure::LocalError), active_tok);
+        }
         Ok(Ok(Err(RefreshError::Rejected(_, _)))) => {
             return (Err(OwnerCallFailure::Revoked), active_tok);
         }
@@ -335,9 +341,9 @@ async fn call_owner_with_deadline(
     active_tok = Some(fresh);
     match tokio::time::timeout_at(
         deadline,
-        client.mcp_post(
+        client.mcp_post_federated(
             &target.base_url,
-            Some(&target.workspace),
+            target.route_workspace.as_deref(),
             active_tok.as_deref(),
             &rpc_req,
         ),
@@ -356,6 +362,7 @@ async fn call_owner_with_deadline(
 enum OwnerCallFailure {
     Timeout,
     Revoked,
+    LocalError,
     Other,
 }
 
@@ -421,19 +428,6 @@ async fn federate_fanout(
         let dd_t = data_dir.to_path_buf();
         handles.push(tokio::spawn(async move {
             let started = Instant::now();
-            let permit_res = tokio::time::timeout_at(deadline, sem_t.acquire_owned()).await;
-            let Ok(Ok(_permit)) = permit_res else {
-                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                return finish_with_cache_fallback(
-                    &cache_t,
-                    &target,
-                    &key_t,
-                    is_search,
-                    OwnerStatus::SlowTimeout,
-                    latency_ms,
-                );
-            };
-            let scope = target.cache_scope();
             // Prefer the generation snapshotted under `profile_store_lock` so a revocation
             // racing between target resolution and fan-out cannot leak stale data into cache.
             let expected_gen = target.initial_gen.or_else(|| {
@@ -441,11 +435,36 @@ async fn federate_fanout(
                     .as_ref()
                     .map(|c| c.target_invalidation_gen(&target.target_id))
             });
+            let permit_res = tokio::time::timeout_at(deadline, sem_t.acquire_owned()).await;
+            let Ok(Ok(_permit)) = permit_res else {
+                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if let (Some(c), Some(eg)) = (cache_t.as_ref(), expected_gen)
+                    && c.target_invalidation_gen(&target.target_id) != eg
+                {
+                    return (
+                        error_report(&target, OwnerStatus::RevokedExcluded, latency_ms),
+                        (target.target_id, false, Vec::new()),
+                        expected_gen,
+                    );
+                }
+                let (r, l) = finish_with_cache_fallback(
+                    &cache_t,
+                    &target,
+                    &key_t,
+                    is_search,
+                    OwnerStatus::SlowTimeout,
+                    latency_ms,
+                );
+                return (r, l, expected_gen);
+            };
+            let scope = target.cache_scope();
 
             // Bounded cursor-paged fetch for `list_inbox` (since server applies limit BEFORE ACL);
             // single call for `search` (`granularity: "page"`).
             const MAX_INBOX_PAGES: usize = 5;
             let mut collected_rows: Vec<Value> = Vec::new();
+            let mut seen_event_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut call_failure: Option<OwnerCallFailure> = None;
             let mut tool_error = false;
             let mut malformed = false;
@@ -486,11 +505,24 @@ async fn federate_fanout(
                             malformed = true;
                             break;
                         };
-                        collected_rows.extend(rows);
-                        pages_fetched += 1;
                         if is_search {
+                            collected_rows.extend(rows);
                             break;
                         }
+                        for row in rows {
+                            let id = row
+                                .get("event_id")
+                                .or_else(|| row.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            if let Some(eid) = id
+                                && !seen_event_ids.insert(eid)
+                            {
+                                continue;
+                            }
+                            collected_rows.push(row);
+                        }
+                        pages_fetched += 1;
                         let sc = val.get("structuredContent").unwrap_or(&val);
                         let has_more = sc.get("has_more").and_then(Value::as_bool).unwrap_or(false);
                         let next_cur = sc
@@ -500,7 +532,8 @@ async fn federate_fanout(
                         if !has_more || collected_rows.len() >= limit {
                             break;
                         }
-                        if pages_fetched >= MAX_INBOX_PAGES || next_cur.is_none() {
+                        let cursor_stuck = next_cur.is_none() || next_cur == cursor;
+                        if pages_fetched >= MAX_INBOX_PAGES || cursor_stuck {
                             inbox_truncated = true;
                             break;
                         }
@@ -518,6 +551,7 @@ async fn federate_fanout(
                 return (
                     error_report(&target, OwnerStatus::RevokedExcluded, latency_ms),
                     (target.target_id, false, Vec::new()),
+                    expected_gen,
                 );
             }
 
@@ -530,11 +564,15 @@ async fn federate_fanout(
                         (
                             error_report(&target, OwnerStatus::RevokedExcluded, latency_ms),
                             (target.target_id, false, Vec::new()),
+                            expected_gen,
                         )
                     }
+                    OwnerCallFailure::LocalError => (
+                        error_report(&target, OwnerStatus::Error, latency_ms),
+                        (target.target_id, false, Vec::new()),
+                        expected_gen,
+                    ),
                     OwnerCallFailure::Timeout => {
-                        // If inbox already collected some pages before timing out, return them
-                        // as partial? Better: fall back to cache only if nothing was fetched.
                         if !collected_rows.is_empty() {
                             let ranked = to_raw_ranked_items(collected_rows, is_search);
                             let report = OwnerReport {
@@ -547,26 +585,30 @@ async fn federate_fanout(
                                 latency_ms,
                                 cached_at_ms: None,
                             };
-                            (report, (target.target_id, false, ranked))
+                            (report, (target.target_id, false, ranked), expected_gen)
                         } else {
-                            finish_with_cache_fallback(
+                            let (r, l) = finish_with_cache_fallback(
                                 &cache_t,
                                 &target,
                                 &key_t,
                                 is_search,
                                 OwnerStatus::SlowTimeout,
                                 latency_ms,
-                            )
+                            );
+                            (r, l, expected_gen)
                         }
                     }
-                    OwnerCallFailure::Other => finish_with_cache_fallback(
-                        &cache_t,
-                        &target,
-                        &key_t,
-                        is_search,
-                        OwnerStatus::Error,
-                        latency_ms,
-                    ),
+                    OwnerCallFailure::Other => {
+                        let (r, l) = finish_with_cache_fallback(
+                            &cache_t,
+                            &target,
+                            &key_t,
+                            is_search,
+                            OwnerStatus::Error,
+                            latency_ms,
+                        );
+                        (r, l, expected_gen)
+                    }
                 };
             }
 
@@ -574,15 +616,16 @@ async fn federate_fanout(
                 return (
                     error_report(&target, OwnerStatus::Error, latency_ms),
                     (target.target_id, false, Vec::new()),
+                    expected_gen,
                 );
             }
 
+            // Never call `invalidate_on_acl_change` from federation using a historical
+            // epoch snapshot — `/sync/delta` owns authoritative epoch invalidation.
             if !inbox_truncated
                 && let (Some(c), Some(eg), Some(ep)) =
                     (cache_t.as_ref(), expected_gen, target.acl_epoch)
-            {
-                let _ = c.invalidate_on_acl_change(&target.workspace, &scope, ep);
-                if let Ok(false) = c.put_if_target_gen(
+                && let Ok(false) = c.put_if_target_gen(
                     eg,
                     &target.workspace,
                     &scope,
@@ -591,12 +634,13 @@ async fn federate_fanout(
                     ep,
                     ep,
                     None,
-                ) {
-                    return (
-                        error_report(&target, OwnerStatus::RevokedExcluded, latency_ms),
-                        (target.target_id, false, Vec::new()),
-                    );
-                }
+                )
+            {
+                return (
+                    error_report(&target, OwnerStatus::RevokedExcluded, latency_ms),
+                    (target.target_id, false, Vec::new()),
+                    expected_gen,
+                );
             }
 
             let ranked = to_raw_ranked_items(collected_rows, is_search);
@@ -615,21 +659,45 @@ async fn federate_fanout(
                 latency_ms,
                 cached_at_ms: None,
             };
-            (report, (target.target_id, false, ranked))
+            (report, (target.target_id, false, ranked), expected_gen)
         }));
     }
 
     let mut owners = initial_owner_errors;
     owners.reserve(handles.len());
     let mut owner_lists = Vec::with_capacity(handles.len());
+    let mut expected_gens: Vec<(String, Option<(u64, u64)>)> = Vec::with_capacity(handles.len());
     for (h, meta) in handles.into_iter().zip(handle_meta.into_iter()) {
         match h.await {
-            Ok((report, list)) => {
+            Ok((report, list, eg)) => {
+                expected_gens.push((meta.target_id.clone(), eg));
                 owners.push(report);
                 owner_lists.push(list);
             }
             Err(_) => {
                 owners.push(error_report(&meta, OwnerStatus::Error, 0));
+            }
+        }
+    }
+    // Final revocation fence right before `rrf_merge` so an early-finishing owner revoked
+    // while a sibling owner was still running cannot slip its rows into the merged response.
+    if let Some(ref c) = cache {
+        for (tid, eg_opt) in expected_gens {
+            if let Some(eg) = eg_opt
+                && c.target_invalidation_gen(&tid) != eg
+            {
+                for r in owners.iter_mut().filter(|o| o.target_id == tid) {
+                    r.status = OwnerStatus::RevokedExcluded;
+                    r.status_label = OwnerStatus::RevokedExcluded.label().to_owned();
+                    r.result_count = 0;
+                    r.cached_at_ms = None;
+                }
+                for (ltid, from_cache, rows) in &mut owner_lists {
+                    if *ltid == tid {
+                        *from_cache = false;
+                        rows.clear();
+                    }
+                }
             }
         }
     }
@@ -707,7 +775,7 @@ pub async fn federate_search_with_errors(
         FanoutOp {
             tool_name: "search",
             tool_args: serde_json::json!({ "q": query, "k": limit, "granularity": "page" }),
-            cache_key: normalize_cache_key(true, query),
+            cache_key: normalize_cache_key(true, query, limit),
             is_search: true,
             limit,
         },
@@ -741,7 +809,7 @@ pub async fn federate_inbox_with_errors(
         FanoutOp {
             tool_name: "list_inbox",
             tool_args: serde_json::json!({ "limit": limit.max(1) }),
-            cache_key: normalize_cache_key(false, ""),
+            cache_key: normalize_cache_key(false, "", limit),
             is_search: false,
             limit,
         },
@@ -911,6 +979,7 @@ mod tests {
             label: "MacBook A".to_owned(),
             base_url: format!("http://{addr_a}"),
             workspace: "personal".to_owned(),
+            route_workspace: Some("personal".to_owned()),
             bearer_token: Some("tok-a".to_owned()),
             acl_epoch: Some(1),
             profile_name: None,
@@ -922,6 +991,7 @@ mod tests {
             label: "Linux B".to_owned(),
             base_url: format!("http://{addr_b}"),
             workspace: "personal".to_owned(),
+            route_workspace: Some("personal".to_owned()),
             bearer_token: Some("tok-b".to_owned()),
             acl_epoch: Some(3),
             profile_name: None,
@@ -933,6 +1003,7 @@ mod tests {
             label: "Old Laptop C".to_owned(),
             base_url: format!("http://{addr_c}"),
             workspace: "personal".to_owned(),
+            route_workspace: Some("personal".to_owned()),
             bearer_token: Some("tok-c".to_owned()),
             acl_epoch: Some(5),
             profile_name: None,
@@ -944,6 +1015,7 @@ mod tests {
             label: "Refusal D".to_owned(),
             base_url: format!("http://{addr_d}"),
             workspace: "personal".to_owned(),
+            route_workspace: Some("personal".to_owned()),
             bearer_token: Some("tok-d".to_owned()),
             acl_epoch: Some(2),
             profile_name: None,
@@ -956,7 +1028,7 @@ mod tests {
             .put(
                 "personal",
                 &tb.cache_scope(),
-                "fed:search:quarterly",
+                "fed:search:10:quarterly",
                 json!([{ "page_id": "doc/beta", "title": "Beta (saved)", "snippet": "cached ok" }]),
                 3,
                 3,
@@ -967,7 +1039,7 @@ mod tests {
             .put(
                 "personal",
                 &tc.cache_scope(),
-                "fed:search:quarterly",
+                "fed:search:10:quarterly",
                 json!([{ "page_id": "doc/secret", "title": "CLASSIFIED", "snippet": "must wipe" }]),
                 5,
                 5,
@@ -978,7 +1050,7 @@ mod tests {
             .put(
                 "personal",
                 &td.cache_scope(),
-                "fed:search:quarterly",
+                "fed:search:10:quarterly",
                 json!([{ "page_id": "doc/keep", "title": "Keep", "snippet": "untouched" }]),
                 2,
                 2,
@@ -1033,18 +1105,18 @@ mod tests {
         // Owner A's cache write MUST NOT be fenced out by Owner C's concurrent 403!
         assert!(
             cache
-                .get_latest_offline("personal", &ta.cache_scope(), "fed:search:quarterly")
+                .get_latest_offline("personal", &ta.cache_scope(), "fed:search:10:quarterly")
                 .is_some(),
             "Owner C revocation must not block Owner A's concurrent cache write"
         );
         // Owner C's cache wiped; Owner D's `isError: true` did NOT overwrite its cache with `[]`.
         assert!(
             cache
-                .get_latest_offline("personal", &tc.cache_scope(), "fed:search:quarterly")
+                .get_latest_offline("personal", &tc.cache_scope(), "fed:search:10:quarterly")
                 .is_none()
         );
         let d_cached = cache
-            .get_latest_offline("personal", &td.cache_scope(), "fed:search:quarterly")
+            .get_latest_offline("personal", &td.cache_scope(), "fed:search:10:quarterly")
             .unwrap();
         assert_eq!(d_cached.value.as_array().unwrap().len(), 1);
 
@@ -1077,6 +1149,7 @@ mod tests {
             label: "Laptop Z".to_owned(),
             base_url: format!("http://{addr_z}"),
             workspace: "personal".to_owned(),
+            route_workspace: Some("personal".to_owned()),
             bearer_token: Some("tok-z".to_owned()),
             acl_epoch: Some(1),
             profile_name: None,
@@ -1087,7 +1160,7 @@ mod tests {
             .put(
                 "personal",
                 &tz.cache_scope(),
-                "fed:inbox",
+                "fed:inbox:20",
                 json!([{ "event_id": "evt-old", "title": "Old secret" }]),
                 1,
                 1,
@@ -1188,6 +1261,7 @@ mod tests {
             label: "One".to_owned(),
             base_url: format!("http://{a1}"),
             workspace: "personal".to_owned(),
+            route_workspace: Some("personal".to_owned()),
             bearer_token: Some("tok-1".to_owned()),
             acl_epoch: None,
             profile_name: None,
@@ -1199,6 +1273,7 @@ mod tests {
             label: "Two".to_owned(),
             base_url: format!("http://{a2}"),
             workspace: "personal".to_owned(),
+            route_workspace: Some("personal".to_owned()),
             bearer_token: Some("tok-2".to_owned()),
             acl_epoch: Some(999),
             profile_name: None,
@@ -1220,7 +1295,7 @@ mod tests {
             .put(
                 "personal",
                 &t2.cache_scope(),
-                "fed:search:q",
+                "fed:search:10:q",
                 json!([{ "page_id": "secret-2" }]),
                 999,
                 999,
@@ -1249,7 +1324,7 @@ mod tests {
         );
         assert!(
             cache
-                .get_latest_offline("personal", &t2.cache_scope(), "fed:search:q")
+                .get_latest_offline("personal", &t2.cache_scope(), "fed:search:10:q")
                 .is_none(),
             "HTTP 401 with stalled body must STILL revoke and wipe cache"
         );
@@ -1298,6 +1373,7 @@ mod tests {
             label: "Paged".to_owned(),
             base_url: format!("http://{addr}"),
             workspace: "personal".to_owned(),
+            route_workspace: None,
             bearer_token: Some("tok-p".to_owned()),
             acl_epoch: Some(7),
             profile_name: None,

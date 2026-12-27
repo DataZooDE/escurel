@@ -884,6 +884,32 @@ impl EscurelHttpClient {
         token: Option<&str>,
         req_body: &Value,
     ) -> Result<Value, HttpMcpError> {
+        self.mcp_post_inner(base_url, workspace, token, req_body, false)
+            .await
+    }
+
+    /// Like [`Self::mcp_post`], classifying HTTP `401`/`403` immediately from response
+    /// headers before reading any body bytes so a stalled error body can never expire a
+    /// federation deadline and masquerade as a cache-eligible timeout.
+    pub async fn mcp_post_federated(
+        &self,
+        base_url: &str,
+        workspace: Option<&str>,
+        token: Option<&str>,
+        req_body: &Value,
+    ) -> Result<Value, HttpMcpError> {
+        self.mcp_post_inner(base_url, workspace, token, req_body, true)
+            .await
+    }
+
+    async fn mcp_post_inner(
+        &self,
+        base_url: &str,
+        workspace: Option<&str>,
+        token: Option<&str>,
+        req_body: &Value,
+        fast_auth_reject: bool,
+    ) -> Result<Value, HttpMcpError> {
         let url = build_endpoint_url(base_url, workspace, "/mcp", token)?;
         let auth_header = build_bearer_header(token)?;
 
@@ -908,11 +934,16 @@ impl EscurelHttpClient {
                 token,
             ));
         }
-        // Classify HTTP 401/403 with a short bounded body-read budget so a slow/stalled
-        // error body can never expire an outer deadline and masquerade as a timeout,
-        // while fast error bodies still preserve redacted JSON-RPC details.
         if matches!(status.as_u16(), 401 | 403) {
             let code = status.as_u16();
+            if fast_auth_reject {
+                return Err(HttpMcpError::with_status(
+                    format!("MCP HTTP {code}"),
+                    None,
+                    Some(code),
+                    token,
+                ));
+            }
             let body_res = tokio::time::timeout(
                 Duration::from_millis(100),
                 self.read_bounded_text(response, token),

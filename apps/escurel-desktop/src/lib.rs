@@ -1468,17 +1468,18 @@ async fn resolve_federation_targets(
             .filter(|s| !s.is_empty());
             match (local_url, local_tok) {
                 (Some(u), Some(tok)) if cli_bridge::is_loopback_http_url(&u) => {
+                    let initial_gen = cache.as_ref().map(|c| c.target_invalidation_gen("local"));
                     let scope = read_cache::pairing_cache_scope("local", &u, None);
                     let real_epoch = cache
                         .as_ref()
                         .and_then(|c| c.get_latest_offline(&ws, &scope, "delta:inbox"))
                         .map(|e| e.acl_epoch);
-                    let initial_gen = cache.as_ref().map(|c| c.target_invalidation_gen("local"));
                     out.push(federation::OwnerTarget {
                         target_id: "local".to_owned(),
                         label: "This device".to_owned(),
                         base_url: u,
                         workspace: ws.clone(),
+                        route_workspace: Some(ws.clone()),
                         bearer_token: Some(tok),
                         acl_epoch: real_epoch,
                         profile_name: None,
@@ -1514,9 +1515,11 @@ async fn resolve_federation_targets(
             let label = rec
                 .and_then(|r| r.label.clone())
                 .unwrap_or_else(|| p.name.clone());
-            let target_ws = p.workspace.clone().unwrap_or_else(|| ws.clone());
-            let validated = cli_bridge::validate_remote_gateway_url(&p.url)
-                .and_then(|v| cli_bridge::normalize_remote_base_and_suffix(&v, Some(&target_ws)));
+            let route_workspace = p.workspace.clone();
+            let target_ws = route_workspace.clone().unwrap_or_else(|| ws.clone());
+            let validated = cli_bridge::validate_remote_gateway_url(&p.url).and_then(|v| {
+                cli_bridge::normalize_remote_base_and_suffix(&v, route_workspace.as_deref())
+            });
             let Ok((base_url, _suffix)) = validated else {
                 errors.push(err_report(tid, label, target_ws));
                 continue;
@@ -1531,17 +1534,18 @@ async fn resolve_federation_targets(
                 .and_then(|r| r.token_id.clone())
                 .or_else(|| p.token_file.clone());
             let profile_name = rec.filter(|r| r.refresh_supported).map(|r| r.name.clone());
+            let initial_gen = cache.as_ref().map(|c| c.target_invalidation_gen(&tid));
             let scope = read_cache::pairing_cache_scope(&tid, &base_url, token_id.as_deref());
             let real_epoch = cache
                 .as_ref()
                 .and_then(|c| c.get_latest_offline(&target_ws, &scope, "delta:inbox"))
                 .map(|e| e.acl_epoch);
-            let initial_gen = cache.as_ref().map(|c| c.target_invalidation_gen(&tid));
             out.push(federation::OwnerTarget {
                 target_id: tid,
                 label,
                 base_url,
                 workspace: target_ws,
+                route_workspace,
                 bearer_token: tok,
                 acl_epoch: real_epoch,
                 profile_name,
@@ -1668,7 +1672,16 @@ async fn sync_delta_cached_cmd(
                             })
                             .unwrap_or((None, None));
                         let cache_id = tid_opt.or(Some(tf));
-                        (p.url, t, r_info, cache_id)
+                        let normalized_url = cli_bridge::validate_remote_gateway_url(&p.url)
+                            .and_then(|v| {
+                                cli_bridge::normalize_remote_base_and_suffix(
+                                    &v,
+                                    p.workspace.as_deref(),
+                                )
+                            })
+                            .map(|(b, _)| b)
+                            .unwrap_or(p.url);
+                        (normalized_url, t, r_info, cache_id)
                     }
                 };
             let initial_gen = read_cache::EncryptedReadCache::open(data_dir.clone())

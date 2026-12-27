@@ -2415,24 +2415,25 @@ async fn workspace_mcp(
                         axum::body::Body::from(bytes),
                     );
                 }
-                // Fail closed (no receipt) when stored row lookup fails or is absent.
+                // Fail closed (withhold receipt) when stored row or authoritative seq lookup fails.
                 let (stored_body, stored_rev) = if let Some(handle) = st.indexer.as_ref() {
                     let idx = handle.current();
                     match idx.get_event(&evt_id).await {
                         Ok(Some(ev)) => {
                             let seq = idx.event_seq(&evt_id).await.ok().flatten().unwrap_or(0);
-                            let wm = if seq > 0 {
-                                u64::try_from(seq).unwrap_or(1)
+                            if seq > 0 {
+                                (Some(ev.body), Some(u64::try_from(seq).unwrap_or(0)))
                             } else {
-                                u64::try_from(idx.max_event_seq().await.unwrap_or(1).max(1))
-                                    .unwrap_or(1)
-                            };
-                            (Some(ev.body), wm)
+                                let max_seq = idx.max_event_seq().await.unwrap_or(0);
+                                let rev =
+                                    (max_seq > 0).then(|| u64::try_from(max_seq).unwrap_or(0));
+                                (Some(ev.body), rev)
+                            }
                         }
-                        Ok(None) | Err(_) => (None, 1),
+                        Ok(None) | Err(_) => (None, None),
                     }
                 } else {
-                    (None, 1)
+                    (None, None)
                 };
                 let Some(stored_text) = stored_body else {
                     return axum::response::Response::from_parts(
@@ -2457,10 +2458,16 @@ async fn workspace_mcp(
                         axum::body::Body::from(serde_json::to_vec(&conflict).unwrap_or_default()),
                     );
                 }
+                let Some(rev) = stored_rev.filter(|&r| r > 0) else {
+                    return axum::response::Response::from_parts(
+                        parts,
+                        axum::body::Body::from(bytes),
+                    );
+                };
                 let receipt = keys.sign_capture_receipt(
                     &evt_id,
                     &workspace,
-                    stored_rev,
+                    rev,
                     &stored_sha,
                     escurel_local::current_unix_secs(),
                 );
@@ -2775,19 +2782,21 @@ async fn workspace_ingest_upload(
         if let Ok(mut json_val) = serde_json::from_slice::<Value>(&bytes)
             && let Some(evt_id) = json_val.get("event_id").and_then(Value::as_str)
         {
-            let rev = if let Some(handle) = st.indexer.as_ref() {
+            // Withhold receipt if authoritative monotonic sequence cannot be determined.
+            let rev_opt = if let Some(handle) = st.indexer.as_ref() {
                 let idx = handle.current();
                 let seq = idx.event_seq(evt_id).await.ok().flatten().unwrap_or(0);
                 if seq > 0 {
-                    u64::try_from(seq).unwrap_or(1)
+                    Some(u64::try_from(seq).unwrap_or(0))
                 } else {
-                    u64::try_from(idx.max_event_seq().await.unwrap_or(1).max(1)).unwrap_or(1)
+                    let max_seq = idx.max_event_seq().await.unwrap_or(0);
+                    (max_seq > 0).then(|| u64::try_from(max_seq).unwrap_or(0))
                 }
             } else {
-                json_val
-                    .get("revision")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1)
+                json_val.get("revision").and_then(Value::as_u64)
+            };
+            let Some(rev) = rev_opt.filter(|&r| r > 0) else {
+                return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
             };
             let receipt = keys.sign_capture_receipt(
                 evt_id,
@@ -5117,13 +5126,22 @@ mod tests {
             op: "capture_event".to_owned(),
             revision: issued_rev,
         };
+        // Recompute live acl_epoch AFTER capture — MUST return Lagged (NOT StaleAcl)!
+        let live_epoch_after_cap = escurel_index::dataset_publisher::compute_dataset_acl_epoch(
+            &idx_a,
+            "oidc:analyst@example.com",
+            &["public".to_owned()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(live_epoch_after_cap, report.acl_epoch);
         assert_eq!(
             check_export_ryow(
                 "personal",
                 "owner-a",
                 report.source_version,
                 report.acl_epoch,
-                report.acl_epoch,
+                live_epoch_after_cap,
                 &receipt,
             ),
             ExportFreshness::Lagged {
@@ -5141,7 +5159,7 @@ mod tests {
                 "owner-a",
                 report_after.source_version,
                 report_after.acl_epoch,
-                report_after.acl_epoch,
+                live_epoch_after_cap,
                 &receipt,
             ),
             ExportFreshness::UpToDate

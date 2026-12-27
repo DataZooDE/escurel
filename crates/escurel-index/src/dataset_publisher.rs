@@ -52,6 +52,8 @@ pub struct DatasetExportReport {
     pub published_at_unix: u64,
     pub instance_count: usize,
     pub event_count: usize,
+    pub events_included: bool,
+    pub events_truncated: bool,
     pub policy_count: usize,
 }
 
@@ -168,13 +170,16 @@ fn validate_output_path(kb_db_path: &Path, out_path: &Path) -> Result<(), Datase
         if resolved_out == *kb_c {
             return Err(DatasetError::UnsafeOutputPath);
         }
-        // Reject kb.duckdb.wal, kb.duckdb.tmp, and any sibling sharing kb's filename prefix.
+        // Reject kb.duckdb.wal, kb.duckdb.tmp, and any sibling sharing kb's filename prefix
+        // (case-insensitive for macOS/Windows filesystems).
         if let (Some(kb_dir), Some(kb_name)) =
             (kb_c.parent(), kb_c.file_name().and_then(|n| n.to_str()))
-            && par_c == kb_dir
-            && (file_name == kb_name || file_name.starts_with(&format!("{kb_name}.")))
         {
-            return Err(DatasetError::UnsafeOutputPath);
+            let file_lc = file_name.to_ascii_lowercase();
+            let kb_lc = kb_name.to_ascii_lowercase();
+            if par_c == kb_dir && (file_lc == kb_lc || file_lc.starts_with(&format!("{kb_lc}."))) {
+                return Err(DatasetError::UnsafeOutputPath);
+            }
         }
     }
     Ok(())
@@ -206,21 +211,22 @@ pub async fn workspace_source_version(indexer: &Indexer) -> Result<u64, DatasetE
     Ok(u64::try_from(max_seq.max(0)).unwrap_or(0))
 }
 
-/// Compute a deterministic ACL epoch covering:
+/// Compute a deterministic **policy** ACL epoch covering:
 /// - audience subject + token groups
-/// - ALL DuckDB `group_members` rows (covering wikilink/referenced-capturer grants)
+/// - ALL DuckDB `group_members` rows (propagating DB errors, never swallowing them)
 /// - tenant-wide `acl_defaults` on the `escurel` meta-skill
 /// - every skill's visibility, `owner_field`, `acl`, and `instance_acl_disabled`
-/// - every per-instance `acl:`, `owner_field`, and `credential` frontmatter value
-/// - every event's ACL-relevant metadata (`event_id`, `label_skill`, `instance_page_id`,
-///   `root_event_id`, `kind`, and `provenance.captured_by`)
+/// - every instance's `(page_id, frontmatter.id)` existence plus `acl:`, `owner_field`, and `credential`
+///
+/// Intentionally excludes append-only new event captures so `check_export_ryow` can
+/// truthfully report `ExportFreshness::Lagged` (not permanently `StaleAcl`) after a write.
 pub async fn compute_dataset_acl_epoch(
     indexer: &Indexer,
     audience_subject: &str,
     audience_groups: &[String],
 ) -> Result<u64, DatasetError> {
     let mut hasher = Sha256::new();
-    hasher.update(b"escurel-dataset-acl-epoch-v3\0");
+    hasher.update(b"escurel-dataset-acl-epoch-v4\0");
     hasher.update(audience_subject.as_bytes());
     hasher.update(b"\0");
 
@@ -231,22 +237,18 @@ pub async fn compute_dataset_acl_epoch(
         hasher.update(g.as_bytes());
         hasher.update(b",");
     }
-    hasher.update(b"\0db_groups:");
-
     hasher.update(b"\0all_db_groups:");
     {
         let conn = indexer.conn.lock().await;
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT group_id, subject FROM group_members ORDER BY group_id, subject")
-            && let Ok(rows) =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        {
-            for row in rows.flatten() {
-                hasher.update(row.0.as_bytes());
-                hasher.update(b"=");
-                hasher.update(row.1.as_bytes());
-                hasher.update(b"\n");
-            }
+        let mut stmt =
+            conn.prepare("SELECT group_id, subject FROM group_members ORDER BY group_id, subject")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (gid, subj) = row?;
+            hasher.update(gid.as_bytes());
+            hasher.update(b"=");
+            hasher.update(subj.as_bytes());
+            hasher.update(b"\n");
         }
     }
     hasher.update(b"\0defaults:");
@@ -279,6 +281,12 @@ pub async fn compute_dataset_acl_epoch(
                 .list_instances_page(&sk.id, None, 500, None, None, None, cursor.as_deref())
                 .await?;
             for inst in rows {
+                hasher.update(inst.page_id.as_bytes());
+                hasher.update(b"#");
+                if let Some(id_val) = inst.frontmatter.get("id") {
+                    hasher.update(id_val.to_string().as_bytes());
+                }
+                hasher.update(b"\n");
                 if let Some(acl_val) = inst.frontmatter.get("acl") {
                     hasher.update(inst.page_id.as_bytes());
                     hasher.update(b"=");
@@ -307,48 +315,59 @@ pub async fn compute_dataset_acl_epoch(
         }
     }
 
-    hasher.update(b"\0ev_acl:");
-    {
-        let filter = EventListFilter {
-            include_system: true,
-            ..EventListFilter::default()
-        };
-        let mut cursor: Option<String> = None;
-        loop {
-            let page = indexer
-                .list_events_filtered_page(&filter, true, 500, cursor.as_deref())
-                .await?;
-            for ev in &page.events {
-                hasher.update(ev.event_id.as_bytes());
-                hasher.update(b"|");
-                hasher.update(ev.label_skill.as_bytes());
-                hasher.update(b"|");
-                if let Some(ref pid) = ev.instance_page_id {
-                    hasher.update(pid.as_bytes());
-                }
-                hasher.update(b"|");
-                if let Some(ref root) = ev.root_event_id {
-                    hasher.update(root.as_bytes());
-                }
-                hasher.update(b"|");
-                hasher.update(format!("{:?}", ev.kind).as_bytes());
-                hasher.update(b"|");
-                if let Some(cb) = captured_by(&ev.provenance) {
-                    hasher.update(cb.as_bytes());
-                }
-                hasher.update(b"\n");
-            }
-            if page.next_cursor.is_none() {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
-    }
-
     let digest = hasher.finalize();
     let mut buf = [0u8; 8];
     buf.copy_from_slice(&digest[..8]);
     Ok(u64::from_be_bytes(buf).max(1))
+}
+
+/// Internal snapshot coherence fingerprint combining page `mutation_epoch` and every
+/// event's ACL-relevant fields so concurrent edits/captures trigger a retry or fail closed.
+async fn compute_export_coherence_fingerprint(
+    indexer: &Indexer,
+) -> Result<(u64, u64), DatasetError> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"escurel-export-coherence-v1\0");
+    let mut_epoch = indexer.mutation_epoch();
+    hasher.update(mut_epoch.to_be_bytes());
+    let filter = EventListFilter {
+        include_system: true,
+        ..EventListFilter::default()
+    };
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = indexer
+            .list_events_filtered_page(&filter, true, 500, cursor.as_deref())
+            .await?;
+        for ev in &page.events {
+            hasher.update(ev.event_id.as_bytes());
+            hasher.update(b"|");
+            hasher.update(ev.label_skill.as_bytes());
+            hasher.update(b"|");
+            if let Some(ref pid) = ev.instance_page_id {
+                hasher.update(pid.as_bytes());
+            }
+            hasher.update(b"|");
+            if let Some(ref root) = ev.root_event_id {
+                hasher.update(root.as_bytes());
+            }
+            hasher.update(b"|");
+            hasher.update(format!("{:?}", ev.kind).as_bytes());
+            hasher.update(b"|");
+            if let Some(cb) = captured_by(&ev.provenance) {
+                hasher.update(cb.as_bytes());
+            }
+            hasher.update(b"\n");
+        }
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    let digest = hasher.finalize();
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&digest[..8]);
+    Ok((mut_epoch, u64::from_be_bytes(buf)))
 }
 
 /// Compare a live write receipt against an analytical export's `(source_version, acl_epoch)`.
@@ -360,6 +379,32 @@ pub fn check_export_ryow(
     exported_source_version: u64,
     exported_acl_epoch: u64,
     current_acl_epoch: u64,
+    receipt: &WriteReceiptRef,
+) -> ExportFreshness {
+    check_export_ryow_with_coverage(
+        exported_workspace,
+        exported_owner_node,
+        exported_source_version,
+        exported_acl_epoch,
+        current_acl_epoch,
+        true,
+        false,
+        receipt,
+    )
+}
+
+/// Like [`check_export_ryow`], additionally refusing to report `UpToDate` for capture
+/// receipts when events were omitted or truncated during export.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn check_export_ryow_with_coverage(
+    exported_workspace: &str,
+    exported_owner_node: &str,
+    exported_source_version: u64,
+    exported_acl_epoch: u64,
+    current_acl_epoch: u64,
+    events_included: bool,
+    events_truncated: bool,
     receipt: &WriteReceiptRef,
 ) -> ExportFreshness {
     if receipt.workspace != exported_workspace || receipt.owner_node != exported_owner_node {
@@ -374,7 +419,9 @@ pub fn check_export_ryow(
             exported_epoch: exported_acl_epoch,
         };
     }
-    if exported_source_version < receipt.revision {
+    if exported_source_version < receipt.revision
+        || (receipt.op == "capture_event" && (!events_included || events_truncated))
+    {
         return ExportFreshness::Lagged {
             required_version: receipt.revision,
             exported_version: exported_source_version,
@@ -429,7 +476,6 @@ pub async fn publish_audience_dataset(
     spec: &DatasetSpec,
 ) -> Result<DatasetExportReport, DatasetError> {
     validate_spec(spec)?;
-    validate_output_path(kb_db_path, out_path)?;
     if spec.workspace != indexer.tenant() {
         return Err(DatasetError::InvalidSpec(format!(
             "workspace mismatch: spec {:?} != indexer tenant {:?}",
@@ -437,6 +483,7 @@ pub async fn publish_audience_dataset(
             indexer.tenant()
         )));
     }
+    validate_output_path(kb_db_path, out_path)?;
 
     // Deduplicate skills while preserving order.
     let mut seen_skills = std::collections::HashSet::new();
@@ -457,9 +504,10 @@ pub async fn publish_audience_dataset(
     let max_per_skill = spec.max_rows_per_skill.min(10_000);
     let max_evts = spec.max_events.min(10_000);
 
-    // Bounded snapshot coherence loop: verify (acl_epoch, source_version) did not drift
-    // across async instance/event scans so exported rows, watermark, and epoch always agree.
-    let (computed_epoch, computed_version, allowed_instances, allowed_events) = {
+    // Bounded snapshot coherence loop: verify (acl_epoch, source_version, coherence_fp)
+    // did not drift across async instance/event scans so exported rows, watermark, and epoch agree.
+    let events_included = spec.include_events && max_evts > 0;
+    let (computed_epoch, computed_version, events_truncated, allowed_instances, allowed_events) = {
         const MAX_ATTEMPTS: usize = 3;
         let mut attempt = 0usize;
         loop {
@@ -468,6 +516,7 @@ pub async fn publish_audience_dataset(
                 compute_dataset_acl_epoch(indexer, &spec.audience_subject, &spec.audience_groups)
                     .await?;
             let version_before = workspace_source_version(indexer).await?;
+            let coherence_before = compute_export_coherence_fingerprint(indexer).await?;
             if spec.acl_epoch != 0 && spec.acl_epoch != epoch_before {
                 return Err(DatasetError::InvalidSpec(format!(
                     "acl_epoch mismatch: caller supplied {}, live computed {epoch_before}",
@@ -530,24 +579,23 @@ pub async fn publish_audience_dataset(
             }
 
             let mut ev_out = Vec::new();
-            if spec.include_events && max_evts > 0 {
+            let mut truncated = false;
+            if events_included {
                 let filter = EventListFilter {
                     include_system: false,
                     ..EventListFilter::default()
                 };
                 let mut cursor: Option<String> = None;
                 let mut readable_target_cache: HashMap<String, bool> = HashMap::new();
-                while ev_out.len() < max_evts {
+                'ev_pages: loop {
+                    // Fetch newest first (`asc = false`) so capped exports retain recent captures.
                     let page = indexer
-                        .list_events_filtered_page(&filter, true, 200, cursor.as_deref())
+                        .list_events_filtered_page(&filter, false, 200, cursor.as_deref())
                         .await?;
                     if page.events.is_empty() {
                         break;
                     }
                     for ev in page.events {
-                        if ev_out.len() >= max_evts {
-                            break;
-                        }
                         if !indexer.may_read_event(&caller, &ev).await? {
                             continue;
                         }
@@ -569,7 +617,15 @@ pub async fn publish_audience_dataset(
                         {
                             continue;
                         }
+                        if ev_out.len() >= max_evts {
+                            truncated = true;
+                            break 'ev_pages;
+                        }
                         ev_out.push(ev);
+                    }
+                    if ev_out.len() >= max_evts && page.next_cursor.is_some() {
+                        truncated = true;
+                        break;
                     }
                     if page.next_cursor.is_none() {
                         break;
@@ -582,8 +638,12 @@ pub async fn publish_audience_dataset(
                 compute_dataset_acl_epoch(indexer, &spec.audience_subject, &spec.audience_groups)
                     .await?;
             let version_after = workspace_source_version(indexer).await?;
-            if epoch_after == epoch_before && version_after == version_before {
-                break (epoch_before, version_before, inst_out, ev_out);
+            let coherence_after = compute_export_coherence_fingerprint(indexer).await?;
+            if epoch_after == epoch_before
+                && version_after == version_before
+                && coherence_after == coherence_before
+            {
+                break (epoch_before, version_before, truncated, inst_out, ev_out);
             }
             if attempt >= MAX_ATTEMPTS {
                 return Err(DatasetError::InvalidSpec(
@@ -629,6 +689,8 @@ pub async fn publish_audience_dataset(
                 published_at_unix UBIGINT NOT NULL,
                 instance_count BIGINT NOT NULL,
                 event_count BIGINT NOT NULL,
+                events_included BOOLEAN NOT NULL,
+                events_truncated BOOLEAN NOT NULL,
                 read_only BOOLEAN NOT NULL,
                 kind VARCHAR NOT NULL
             );
@@ -663,7 +725,7 @@ pub async fn publish_audience_dataset(
         )?;
 
         conn.execute(
-            "INSERT INTO main.dataset_meta VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, true, 'analytical_export')",
+            "INSERT INTO main.dataset_meta VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true, 'analytical_export')",
             duckdb::params![
                 spec.dataset_id,
                 spec.workspace,
@@ -674,6 +736,8 @@ pub async fn publish_audience_dataset(
                 published_at_unix,
                 i64::try_from(allowed_instances.len()).unwrap_or(i64::MAX),
                 i64::try_from(allowed_events.len()).unwrap_or(i64::MAX),
+                events_included,
+                events_truncated,
             ],
         )?;
 
@@ -746,6 +810,8 @@ pub async fn publish_audience_dataset(
         published_at_unix,
         instance_count: allowed_instances.len(),
         event_count: allowed_events.len(),
+        events_included,
+        events_truncated,
         policy_count: policies.len(),
     })
 }
@@ -1200,10 +1266,11 @@ mod tests {
             "group membership change for any subject must invalidate acl_epoch"
         );
 
-        // Capturing an event MUST change acl_epoch!
+        // Append-only new event capture MUST keep policy acl_epoch stable so
+        // `check_export_ryow` reports `Lagged` rather than permanently `StaleAcl`!
         indexer
             .capture_event(NewEvent {
-                event_id: Some("evt-epoch-bump".to_owned()),
+                event_id: Some("evt-epoch-stable".to_owned()),
                 at: Some("2026-12-27T10:10:00Z".to_owned()),
                 source: "mobile".to_owned(),
                 mime: "text/plain".to_owned(),
@@ -1221,9 +1288,31 @@ mod tests {
         let e9 = compute_dataset_acl_epoch(&indexer, "oidc:alice@example.com", &[])
             .await
             .unwrap();
-        assert_ne!(
+        assert_eq!(
             e8, e9,
-            "event ACL metadata change must invalidate acl_epoch"
+            "append-only capture must NOT invalidate policy acl_epoch"
+        );
+        // Omitted or truncated events must NOT falsely report UpToDate for capture receipts.
+        assert_eq!(
+            check_export_ryow_with_coverage(
+                "personal",
+                "node-mac",
+                99,
+                e9,
+                e9,
+                true,
+                true,
+                &WriteReceiptRef {
+                    workspace: "personal".to_owned(),
+                    owner_node: "node-mac".to_owned(),
+                    op: "capture_event".to_owned(),
+                    revision: 50,
+                },
+            ),
+            ExportFreshness::Lagged {
+                required_version: 50,
+                exported_version: 99,
+            }
         );
     }
 
