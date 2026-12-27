@@ -14,7 +14,6 @@ use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use escurel_auth::Role;
 use escurel_index::EventKind;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
@@ -161,11 +160,13 @@ impl McpSessionStore {
 
 /// Canonical session ownership key shared across `POST /mcp` (`initialize`,
 /// `resources/subscribe`, `resources/unsubscribe`) and `GET /mcp` SSE.
-pub(super) fn session_subject(auth_ctx: Option<&escurel_auth::AuthContext>) -> &str {
-    auth_ctx
-        .map(|c| c.subject.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("anonymous")
+pub(super) fn session_subject(principal: &crate::auth_gate::Principal) -> String {
+    let subj = principal.subject();
+    if subj.is_empty() {
+        "anonymous".to_owned()
+    } else {
+        subj
+    }
 }
 
 /// Extract a non-empty `Mcp-Session-Id` header value, if present.
@@ -357,11 +358,11 @@ pub(crate) async fn mcp_sse(
     headers: HeaderMap,
 ) -> axum::response::Response {
     // 1. Auth gate (401/403 before stream starts).
-    let auth_ctx = match crate::auth_gate::authenticate(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let principal = match crate::auth_gate::authenticate(&state, &headers).await {
+        Ok(p) => p,
         Err(resp) => return resp,
     };
-    if let Some(refused) = crate::role_gate::surface_refusal(&state, auth_ctx.as_ref(), "/mcp") {
+    if let Some(refused) = crate::role_gate::surface_refusal(&state, &principal, "/mcp") {
         return refused;
     }
 
@@ -369,14 +370,9 @@ pub(crate) async fn mcp_sse(
     if state
         .tenant_suspended
         .load(std::sync::atomic::Ordering::Relaxed)
-        && auth_ctx
-            .as_ref()
-            .is_some_and(|c| matches!(c.role, Role::Agent))
+        && principal.is_suspended_blocked()
     {
-        let tenant = auth_ctx
-            .as_ref()
-            .map(|c| c.tenant_id.as_str())
-            .unwrap_or("");
+        let tenant = principal.tenant_id();
         return (
             StatusCode::FORBIDDEN,
             axum::Json(json!({
@@ -389,9 +385,9 @@ pub(crate) async fn mcp_sse(
 
     // 3. Optional session ownership check.
     let session_id = session_id_from_headers(&headers);
-    let subject = session_subject(auth_ctx.as_ref());
+    let subject = session_subject(&principal);
     if let Some(sid) = session_id.as_deref()
-        && let Err(err) = state.mcp_sessions.verify_owner(sid, subject)
+        && let Err(err) = state.mcp_sessions.verify_owner(sid, &subject)
     {
         return match err {
             SessionOpError::NotFound => (
@@ -424,7 +420,7 @@ pub(crate) async fn mcp_sse(
         (None, None) => Some(default_inbox_uris()),
     };
 
-    let caller = crate::ws::WsCaller::from_auth_ctx(&state, auth_ctx.as_ref());
+    let caller = crate::ws::WsCaller::from_principal(&state, &principal);
     let events_rx = Some(state.events_tx.subscribe());
     let assigned_rx = Some(state.assigned_tx.subscribe());
 

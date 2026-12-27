@@ -7,13 +7,15 @@ pub mod companion_token;
 pub mod config;
 pub mod fs;
 pub mod lock;
+pub mod pairing;
 pub mod paths;
 pub mod sync_migration;
 pub mod token;
 
 pub use companion_token::{
-    COMPANION_TOKENS_FILE, CompanionTokenError, CompanionTokenRecord, CompanionTokenStore,
-    CompanionTokenSummary, CompanionTokenVerifier, companion_token_store_path,
+    COMPANION_TOKENS_FILE, CompanionRole, CompanionTokenError, CompanionTokenRecord,
+    CompanionTokenStore, CompanionTokenSummary, CompanionTokenVerifier,
+    DEFAULT_COMPANION_TOKEN_TTL_SECS, TokenCheck, companion_token_store_path,
     default_companion_tokens_path,
 };
 pub use config::{
@@ -32,6 +34,11 @@ pub use fs::{
 pub use lock::{
     LocalInstanceLock, LockError, LockState, MaintenanceLockStatus, ServerLockInfo, inspect_lock,
     inspect_maintenance,
+};
+pub use pairing::{
+    DEFAULT_PAIRING_CODE_TTL_SECS, MAX_PAIRING_CODE_TTL_SECS, PAIRING_CODES_FILE,
+    PairingCodeRecord, PairingCodeStore, PairingExchangeError, current_unix_secs,
+    default_pairing_codes_path, pairing_code_store_path,
 };
 pub use paths::{
     DetectedHarness, EnvLookup, FALLBACK_LOCAL_PORT_RANGE, FALLBACK_RUNNER_PORT_RANGE, ProcessEnv,

@@ -1078,6 +1078,8 @@ pub(crate) struct LocalServeConfig {
     pub peer_sync_configs: Vec<PeerSyncWorkerConfig>,
     pub local_token: Option<Arc<LocalBearerToken>>,
     pub companion_tokens: Option<Arc<escurel_local::CompanionTokenVerifier>>,
+    pub companion_token_store: Option<Arc<escurel_local::CompanionTokenStore>>,
+    pub pairing_codes: Option<Arc<escurel_local::PairingCodeStore>>,
     pub recovery_notices: BTreeMap<String, CorruptionRecoveryNotice>,
     pub reembed_outcomes: BTreeMap<String, EmbeddingSpaceOutcome>,
     pub fts_refresh: Option<Duration>,
@@ -1099,6 +1101,8 @@ struct LocalRouterState {
     recovery_notices: Arc<BTreeMap<String, CorruptionRecoveryNotice>>,
     default_workspace: String,
     version: String,
+    companion_token_store: Option<Arc<escurel_local::CompanionTokenStore>>,
+    pairing_codes: Option<Arc<escurel_local::PairingCodeStore>>,
     shutdown_req_tx: Arc<watch::Sender<bool>>,
 }
 
@@ -1284,6 +1288,8 @@ pub(crate) async fn serve_local(
         recovery_notices: Arc::new(config.recovery_notices),
         default_workspace: config.default_workspace.clone(),
         version: config.version.clone(),
+        companion_token_store: config.companion_token_store.clone(),
+        pairing_codes: config.pairing_codes.clone(),
         shutdown_req_tx: Arc::new(shutdown_req_tx),
     };
 
@@ -1307,10 +1313,18 @@ pub(crate) async fn serve_local(
         )
         .route("/blob/{*page_id}", get(default_blob_get))
         .route("/ws", get(default_ws_upgrade))
+        .route(
+            "/pair/exchange",
+            post(default_pair_exchange).layer(DefaultBodyLimit::max(4096)),
+        )
         // Multi-workspace routes (mounted ONLY in ESCUREL_MODE=local).
         .route("/w/{workspace}/healthz", get(workspace_healthz))
         .route("/w/{workspace}/readyz", get(workspace_readyz))
         .route("/w/{workspace}/sync/trigger", post(workspace_sync_trigger))
+        .route(
+            "/w/{workspace}/pair/exchange",
+            post(workspace_pair_exchange).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/w/{workspace}/mcp",
             post(workspace_mcp)
@@ -1460,11 +1474,127 @@ async fn local_shutdown(
         )
             .into_response();
     }
-    if let Err(resp) = crate::auth_gate::authenticate(&local.default_state(), &headers).await {
+    let principal = match crate::auth_gate::authenticate(&local.default_state(), &headers).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = principal.require_local_admin_http("POST /shutdown") {
         return resp;
     }
     local.trigger_shutdown();
     (StatusCode::OK, Json(json!({ "status": "shutting_down" }))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PairExchangeRequest {
+    code: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+async fn default_pair_exchange(
+    State(local): State<LocalRouterState>,
+    body: Result<Json<PairExchangeRequest>, JsonRejection>,
+) -> axum::response::Response {
+    let ws = local.default_workspace.clone();
+    workspace_pair_exchange(State(local), AxumPath(ws), body).await
+}
+
+async fn workspace_pair_exchange(
+    State(local): State<LocalRouterState>,
+    AxumPath(workspace): AxumPath<String>,
+    body: Result<Json<PairExchangeRequest>, JsonRejection>,
+) -> axum::response::Response {
+    if !local.workspaces.contains_key(&workspace) {
+        return workspace_not_found(&workspace);
+    }
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_request",
+                    "message": format!("invalid pairing exchange request: {err}"),
+                })),
+            )
+                .into_response();
+        }
+    };
+    let (Some(pairing_codes), Some(companion_store)) = (
+        local.pairing_codes.as_ref(),
+        local.companion_token_store.as_ref(),
+    ) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "pairing_unavailable",
+                "message": "pairing code exchange is not enabled on this server",
+            })),
+        )
+            .into_response();
+    };
+    match pairing_codes.exchange(
+        &req.code,
+        companion_store,
+        req.label.as_deref(),
+        Some(&workspace),
+    ) {
+        Ok((record, token)) => (
+            StatusCode::OK,
+            Json(json!({
+                "id": record.id,
+                "label": record.label,
+                "workspace": record.workspace,
+                "role": record.role.as_str(),
+                "expires_at_unix": record.expires_at_unix,
+                "token": token,
+            })),
+        )
+            .into_response(),
+        Err(escurel_local::PairingExchangeError::InvalidCode) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "pairing_code_invalid",
+                "message": "pairing code is invalid",
+            })),
+        )
+            .into_response(),
+        Err(escurel_local::PairingExchangeError::Expired) => (
+            StatusCode::GONE,
+            Json(json!({
+                "error": "pairing_code_expired",
+                "message": "pairing code has expired; generate a new QR code on your desktop",
+            })),
+        )
+            .into_response(),
+        Err(escurel_local::PairingExchangeError::AlreadyUsed) => (
+            StatusCode::GONE,
+            Json(json!({
+                "error": "pairing_code_already_used",
+                "message": "pairing code has already been used; generate a new QR code on your desktop",
+            })),
+        )
+            .into_response(),
+        Err(escurel_local::PairingExchangeError::WrongWorkspace { expected, actual }) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "message": format!(
+                    "pairing code is scoped to workspace `{actual}`, not `{expected}`"
+                ),
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": "pairing_exchange_failed",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn local_version(State(local): State<LocalRouterState>) -> impl IntoResponse {
@@ -1516,7 +1646,11 @@ async fn workspace_sync_trigger(
     let Some(st) = local.workspaces.get(&workspace) else {
         return workspace_not_found(&workspace);
     };
-    if let Err(resp) = crate::auth_gate::authenticate(st, &headers).await {
+    let principal = match crate::auth_gate::authenticate(st, &headers).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = principal.require_local_admin_http("POST /sync/trigger") {
         return resp;
     }
 
@@ -2212,6 +2346,10 @@ mod tests {
                 peer_sync_configs: Vec::new(),
                 local_token: Some(local_tok),
                 companion_tokens: Some(verifier),
+                companion_token_store: Some(Arc::new(CompanionTokenStore::new(&companion_path))),
+                pairing_codes: Some(Arc::new(escurel_local::PairingCodeStore::new(
+                    escurel_local::default_pairing_codes_path(&data_dir),
+                ))),
                 recovery_notices: BTreeMap::new(),
                 reembed_outcomes: BTreeMap::new(),
                 fts_refresh: None,
@@ -2325,6 +2463,298 @@ mod tests {
             other => panic!("expected HTTP 401 on revoked WS token, got {other:?}"),
         }
 
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e2e_s2_companion_denied_admin_and_s3_single_use_qr_exchange() {
+        use escurel_local::{
+            CompanionTokenStore, CompanionTokenVerifier, PairingCodeStore, create_dir_0700,
+            default_companion_tokens_path, default_pairing_codes_path,
+        };
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        create_dir_0700(&data_dir).unwrap();
+        let local_tok =
+            Arc::new(LocalBearerToken::load_or_generate(None, &data_dir.join("token")).unwrap());
+        let owner_plain = local_tok.expose().to_owned();
+        let companion_path = default_companion_tokens_path(&data_dir);
+        let companion_store = Arc::new(CompanionTokenStore::new(&companion_path));
+        let verifier = Arc::new(CompanionTokenVerifier::new(&companion_path));
+        let pairing_store = Arc::new(PairingCodeStore::new(default_pairing_codes_path(&data_dir)));
+
+        let mut workspaces = BTreeMap::new();
+        workspaces.insert("personal".to_owned(), test_server_config("personal"));
+        workspaces.insert("work".to_owned(), test_server_config("work"));
+
+        let handle = serve_local(
+            LocalServeConfig {
+                listen: "127.0.0.1:0".to_owned(),
+                prebound_listener: None,
+                version: "test".to_owned(),
+                default_workspace: "personal".to_owned(),
+                workspaces,
+                watch_configs: Vec::new(),
+                peer_sync_configs: Vec::new(),
+                local_token: Some(local_tok),
+                companion_tokens: Some(verifier),
+                companion_token_store: Some(Arc::clone(&companion_store)),
+                pairing_codes: Some(Arc::clone(&pairing_store)),
+                recovery_notices: BTreeMap::new(),
+                reembed_outcomes: BTreeMap::new(),
+                fts_refresh: None,
+                shutdown_drain: Duration::from_secs(2),
+                mcp_max_body_bytes: 1024 * 1024,
+                ingest_max_body_bytes: 4 * 1024 * 1024,
+                metrics_listen: None,
+                demo_dir: None,
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let base = format!("http://{}", handle.local_addr);
+        let ws_base = format!("ws://{}", handle.local_addr);
+        let client = reqwest::Client::new();
+
+        // --- S3: single-use 120s QR pairing code exchange ---
+        let (_p_rec, code) = pairing_store.issue("Joachim's Phone", "personal").unwrap();
+
+        // Wrong workspace exchange denied without consuming code.
+        let wrong_ws = client
+            .post(format!("{base}/w/work/pair/exchange"))
+            .json(&json!({ "code": code }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_ws.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Invalid code denied (401).
+        let invalid = client
+            .post(format!("{base}/w/personal/pair/exchange"))
+            .json(&json!({ "code": "0".repeat(64) }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Valid first exchange succeeds (200) and returns scoped expiring companion token.
+        let ok = client
+            .post(format!("{base}/w/personal/pair/exchange"))
+            .json(&json!({ "code": code, "label": "Pixel 9" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+        let ok_body: Value = ok.json().await.unwrap();
+        let exchanged_token = ok_body["token"].as_str().unwrap().to_owned();
+        assert_eq!(ok_body["workspace"], "personal");
+        assert_eq!(ok_body["role"], "device");
+        assert!(ok_body["expires_at_unix"].as_u64().unwrap() > 0);
+
+        // Reuse (photographed QR) fails cleanly with 410 Gone.
+        let reuse = client
+            .post(format!("{base}/w/personal/pair/exchange"))
+            .json(&json!({ "code": code }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reuse.status(), reqwest::StatusCode::GONE);
+        let reuse_body: Value = reuse.json().await.unwrap();
+        assert_eq!(reuse_body["error"], "pairing_code_already_used");
+
+        // Expired pairing code fails cleanly with 410 Gone.
+        let (_exp_rec, exp_code) = pairing_store
+            .issue_with_ttl_at("Expired Phone", "personal", 120, 1_000)
+            .unwrap();
+        let expired_exch = client
+            .post(format!("{base}/w/personal/pair/exchange"))
+            .json(&json!({ "code": exp_code }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(expired_exch.status(), reqwest::StatusCode::GONE);
+        let exp_body: Value = expired_exch.json().await.unwrap();
+        assert_eq!(exp_body["error"], "pairing_code_expired");
+
+        // --- S2: companion token denied admin on HTTP/MCP/ingest/WS/SSE ---
+        // 1. Denied POST /shutdown (403) and POST /w/personal/sync/trigger (403).
+        let shutdown_res = client
+            .post(format!("{base}/shutdown"))
+            .bearer_auth(&exchanged_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(shutdown_res.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let sync_res = client
+            .post(format!("{base}/w/personal/sync/trigger"))
+            .bearer_auth(&exchanged_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_res.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Denied wrong workspace (403).
+        let wrong_ws_mcp = client
+            .post(format!("{base}/w/work/mcp"))
+            .bearer_auth(&exchanged_token)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_ws_mcp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 3. Denied admin MCP tools (admin_audit, tenant_list) while hidden from tools/list.
+        let list_res: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&exchanged_token)
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tool_names: Vec<&str> = list_res["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            !tool_names.contains(&"purge_page"),
+            "purge_page must be hidden from companion tools/list"
+        );
+        assert!(
+            !tool_names.contains(&"admin_audit"),
+            "admin_audit must be hidden from companion tools/list"
+        );
+        assert!(
+            !tool_names.contains(&"tenant_list"),
+            "tenant_list must be hidden from companion tools/list"
+        );
+
+        let admin_call: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&exchanged_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "purge_page", "arguments": { "page_id": "markdown/instances/note/x.md" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_call["error"]["data"]["code"], "admin_required",
+            "expected admin_required for companion purge_page, got {admin_call}"
+        );
+
+        // Local owner bearer passes the admin gate (fails later with no indexer, never admin_required).
+        let owner_admin_call: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&owner_plain)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": { "name": "purge_page", "arguments": { "page_id": "markdown/instances/note/x.md" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(
+            owner_admin_call["error"]["data"]["code"], "admin_required",
+            "local owner must pass admin gate, got {owner_admin_call}"
+        );
+
+        // 4. Denied expired companion token on HTTP /mcp, /ingest/upload, /ws, and SSE GET /mcp.
+        let (_e_rec, expired_tok) = companion_store
+            .issue_with_ttl_at("Old Phone", "personal", 10, 1_000)
+            .unwrap();
+        let exp_mcp = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&expired_tok)
+            .json(&json!({ "jsonrpc": "2.0", "id": 4, "method": "initialize", "params": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exp_mcp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let exp_sse = client
+            .get(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&expired_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exp_sse.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let exp_ingest = client
+            .post(format!("{base}/w/personal/ingest/upload"))
+            .bearer_auth(&expired_tok)
+            .json(&json!({ "content_type": "text/plain", "bytes_b64": "aGVsbG8=" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exp_ingest.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let mut exp_ws_req = format!("{ws_base}/w/personal/ws")
+            .into_client_request()
+            .unwrap();
+        exp_ws_req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {expired_tok}").parse().unwrap(),
+        );
+        let exp_ws_err = tokio_tungstenite::connect_async(exp_ws_req)
+            .await
+            .unwrap_err();
+        match exp_ws_err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status().as_u16(), 401);
+            }
+            other => panic!("expected 401 for expired WS token, got {other:?}"),
+        }
+
+        // 5. Valid companion token still connects to SSE GET /mcp (200) and WS (101).
+        let sse_ok = client
+            .get(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&exchanged_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_ok.status(), reqwest::StatusCode::OK);
+        drop(sse_ok);
+
+        let mut ws_ok_req = format!("{ws_base}/w/personal/ws")
+            .into_client_request()
+            .unwrap();
+        ws_ok_req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {exchanged_token}").parse().unwrap(),
+        );
+        let (mut ws_stream, ws_resp) = tokio_tungstenite::connect_async(ws_ok_req)
+            .await
+            .expect("valid companion token should open WS");
+        assert_eq!(ws_resp.status().as_u16(), 101);
+        let _ = ws_stream.close(None).await;
+
+        // 6. Local owner bearer CAN shut down cleanly (200).
+        let owner_shutdown = client
+            .post(format!("{base}/shutdown"))
+            .bearer_auth(&owner_plain)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_shutdown.status(), reqwest::StatusCode::OK);
         handle.shutdown().await;
     }
 }

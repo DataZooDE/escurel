@@ -83,8 +83,8 @@ async fn ingest_gate(
     state: &crate::server::AppState,
     headers: &HeaderMap,
 ) -> Result<(std::sync::Arc<Indexer>, IngestCaller), axum::response::Response> {
-    let auth_ctx = crate::auth_gate::authenticate(state, headers).await?;
-    if let Some(refused) = crate::role_gate::surface_refusal(state, auth_ctx.as_ref(), "/ingest") {
+    let principal = crate::auth_gate::authenticate(state, headers).await?;
+    if let Some(refused) = crate::role_gate::surface_refusal(state, &principal, "/ingest") {
         return Err(refused);
     }
     // Dispatch-gate parity (API review B1): the REST intake door gives the
@@ -101,12 +101,12 @@ async fn ingest_gate(
         )
             .into_response());
     }
-    // #247 suspend gate, mirroring `dispatch`: agent-role callers are
+    // #247 suspend gate, mirroring `dispatch`: agent/companion callers are
     // refused while an admin token can still operate (and `resume`).
     if state
         .tenant_suspended
         .load(std::sync::atomic::Ordering::Relaxed)
-        && matches!(auth_ctx.as_ref().map(|c| c.role), Some(Role::Agent))
+        && principal.is_suspended_blocked()
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -117,26 +117,15 @@ async fn ingest_gate(
         )
             .into_response());
     }
-    let subject = auth_ctx
-        .as_ref()
-        .map(|c| c.subject.clone())
-        .unwrap_or_default();
-    // RBAC groups: the admin role value is stripped so it cannot act as a
-    // group. No verifier (dev / on-host mode) → admin bypass below.
-    let groups = crate::auth_gate::rbac_groups(state, auth_ctx.as_ref());
-    let is_admin = match &auth_ctx {
-        Some(c) => matches!(c.role, Role::Admin),
-        None => true,
-    };
-    let actor = auth_ctx.as_ref().and_then(|c| c.actor.clone());
-    let run_id = auth_ctx
-        .as_ref()
-        .and_then(|c| c.run.as_ref().map(|r| r.run_id.clone()));
-    let root_event_id = auth_ctx
-        .as_ref()
-        .and_then(|c| c.run.as_ref().and_then(|r| r.root_event_id.clone()));
-    let agent_skill = auth_ctx.as_ref().and_then(|c| c.agent_skill.clone());
-    if let (Some(quota), Some(ctx)) = (state.quota.as_ref(), auth_ctx.as_ref())
+    let auth_ctx = principal.auth_context();
+    let subject = principal.subject();
+    let groups = crate::auth_gate::rbac_groups(state, &principal);
+    let is_admin = principal.is_admin();
+    let actor = auth_ctx.and_then(|c| c.actor.clone());
+    let run_id = auth_ctx.and_then(|c| c.run.as_ref().map(|r| r.run_id.clone()));
+    let root_event_id = auth_ctx.and_then(|c| c.run.as_ref().and_then(|r| r.root_event_id.clone()));
+    let agent_skill = auth_ctx.and_then(|c| c.agent_skill.clone());
+    if let (Some(quota), Some(ctx)) = (state.quota.as_ref(), auth_ctx)
         && let Err(err) = quota.try_consume(&ctx.tenant_id, Dimension::Writes)
     {
         return Err((
@@ -1981,18 +1970,18 @@ async fn blob_get_inner(
     page_id: &str,
     headers: &HeaderMap,
 ) -> axum::response::Response {
-    let auth_ctx = match crate::auth_gate::authenticate(state, headers).await {
-        Ok(ctx) => ctx,
+    let principal = match crate::auth_gate::authenticate(state, headers).await {
+        Ok(p) => p,
         Err(resp) => return resp,
     };
-    if let Some(refused) = crate::role_gate::surface_refusal(state, auth_ctx.as_ref(), "/blob") {
+    if let Some(refused) = crate::role_gate::surface_refusal(state, &principal, "/blob") {
         return refused;
     }
-    // Suspend gate, mirroring dispatch: agent traffic stops, admin passes.
+    // Suspend gate, mirroring dispatch: agent/companion traffic stops, admin passes.
     if state
         .tenant_suspended
         .load(std::sync::atomic::Ordering::Relaxed)
-        && matches!(auth_ctx.as_ref().map(|c| c.role), Some(Role::Agent))
+        && principal.is_suspended_blocked()
     {
         return (
             StatusCode::FORBIDDEN,
@@ -2000,15 +1989,9 @@ async fn blob_get_inner(
         )
             .into_response();
     }
-    let subject = auth_ctx
-        .as_ref()
-        .map(|c| c.subject.clone())
-        .unwrap_or_default();
-    let groups = crate::auth_gate::rbac_groups(state, auth_ctx.as_ref());
-    let is_admin = match &auth_ctx {
-        Some(c) => matches!(c.role, Role::Admin),
-        None => true,
-    };
+    let subject = principal.subject();
+    let groups = crate::auth_gate::rbac_groups(state, &principal);
+    let is_admin = principal.is_admin();
     let Some(handle) = state.indexer.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,

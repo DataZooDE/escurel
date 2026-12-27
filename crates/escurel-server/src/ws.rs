@@ -48,7 +48,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use escurel_auth::{Role, ServiceRole};
+use escurel_auth::ServiceRole;
 use escurel_crdt::Op;
 use escurel_index::{AclCaller, IndexerHandle};
 use escurel_md::PageKind;
@@ -70,30 +70,24 @@ pub async fn ws_upgrade(
     // Auth gate — only enforced when a verifier is configured.
     // Unconfigured (dev) gateways skip auth and quota entirely;
     // production deployments always wire both.
-    let auth_ctx = match crate::auth_gate::authenticate(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let principal = match crate::auth_gate::authenticate(&state, &headers).await {
+        Ok(p) => p,
         Err(resp) => return resp,
     };
-    if let Some(refused) = crate::role_gate::surface_refusal(&state, auth_ctx.as_ref(), "/ws") {
+    if let Some(refused) = crate::role_gate::surface_refusal(&state, &principal, "/ws") {
         return refused;
     }
 
     // #247 suspend gate — the same rule `POST /mcp` applies, at the same
     // place (BEFORE the upgrade, so the client gets a real status code):
-    // a suspended tenant rejects non-admin callers, while an admin still
-    // connects (to `resume`). Only bites when a verifier is wired; dev /
-    // on-host mode (no auth context) is unaffected, exactly as on HTTP.
+    // a suspended tenant rejects non-admin callers (including companion
+    // devices), while an admin/local owner still connects (to `resume`).
     if state
         .tenant_suspended
         .load(std::sync::atomic::Ordering::Relaxed)
-        && auth_ctx
-            .as_ref()
-            .is_some_and(|c| matches!(c.role, Role::Agent))
+        && principal.is_suspended_blocked()
     {
-        let tenant = auth_ctx
-            .as_ref()
-            .map(|c| c.tenant_id.as_str())
-            .unwrap_or("");
+        let tenant = principal.tenant_id();
         return (
             StatusCode::FORBIDDEN,
             axum::Json(json!({
@@ -116,7 +110,7 @@ pub async fn ws_upgrade(
 
     // Quota gate — debit a session slot. The guard is moved into
     // the upgraded socket task and released on drop.
-    let session_guard = match (state.quota.as_ref(), auth_ctx.as_ref()) {
+    let session_guard = match (state.quota.as_ref(), principal.auth_context()) {
         (Some(q), Some(ctx)) => match q.try_acquire_session(&ctx.tenant_id) {
             Some(g) => Some(g),
             None => return session_cap_response(),
@@ -124,7 +118,7 @@ pub async fn ws_upgrade(
         _ => None,
     };
 
-    let caller = WsCaller::from_auth_ctx(&state, auth_ctx.as_ref());
+    let caller = WsCaller::from_principal(&state, &principal);
 
     ws.on_upgrade(move |socket| handle_socket(socket, state, session_guard, caller))
 }
@@ -145,21 +139,17 @@ pub(crate) struct WsCaller {
 }
 
 impl WsCaller {
-    /// Build a [`WsCaller`] from an authenticated request context (or an
-    /// unauthenticated dev/on-host fallback when no verifier is wired).
-    pub(crate) fn from_auth_ctx(
+    /// Build a [`WsCaller`] from an explicit non-optional [`Principal`].
+    /// `CompanionDevice` and `Anonymous` always get `is_admin = false`.
+    pub(crate) fn from_principal(
         state: &AppState,
-        auth_ctx: Option<&escurel_auth::AuthContext>,
+        principal: &crate::auth_gate::Principal,
     ) -> Self {
-        let tenant_id = auth_ctx
-            .map(|c| c.tenant_id.clone())
-            .unwrap_or_else(|| "default".to_owned());
+        let auth_ctx = principal.auth_context();
         Self {
-            subject: auth_ctx.map(|c| c.subject.clone()).unwrap_or_default(),
-            groups: crate::auth_gate::rbac_groups(state, auth_ctx),
-            // No verifier (dev / on-host mode) → admin bypass, matching the
-            // HTTP and ingest gates exactly.
-            is_admin: auth_ctx.is_none_or(|c| matches!(c.role, Role::Admin)),
+            subject: principal.subject(),
+            groups: crate::auth_gate::rbac_groups(state, principal),
+            is_admin: principal.is_admin(),
             service: auth_ctx.and_then(|c| c.service),
             actor: auth_ctx.and_then(|c| c.actor.clone()),
             run_id: auth_ctx.and_then(|c| c.run.as_ref().map(|r| r.run_id.clone())),
@@ -167,8 +157,8 @@ impl WsCaller {
                 .and_then(|c| c.run.as_ref().and_then(|r| r.root_event_id.clone())),
             agent_skill: auth_ctx.and_then(|c| c.agent_skill.clone()),
             same_person: auth_ctx.and_then(|c| c.same_person.clone()),
-            unauthenticated: auth_ctx.is_none(),
-            tenant_id,
+            unauthenticated: principal.is_unauthenticated_dev(),
+            tenant_id: principal.tenant_id().to_owned(),
         }
     }
 

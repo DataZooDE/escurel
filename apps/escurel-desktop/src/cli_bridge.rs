@@ -4633,18 +4633,23 @@ pub fn sanitize_profile_name(raw: &str) -> String {
     }
 }
 
-/// Persist a parsed `escurel://pair?...` URI into `<data_dir>/tokens/<name>.token` (`0600`)
-/// and `<data_dir>/remote_gateways.json` (`0600`). Returns `(active_target, workspace, metadata)`
-/// with zero bearer tokens.
+/// Persist an exchanged companion bearer token for a parsed `escurel://pair?...` URI
+/// into `<data_dir>/tokens/<name>.token` (`0600`) and `<data_dir>/remote_gateways.json` (`0600`).
+/// Returns `(active_target, workspace, metadata)` with zero bearer tokens.
 pub fn save_paired_gateway_profile(
     data_dir: &Path,
     pair: &crate::profiles::PairUri,
+    companion_token: &str,
 ) -> Result<(String, String, Vec<RemoteGatewayMetadata>), String> {
+    let token = companion_token.trim();
+    if token.is_empty() {
+        return Err("exchanged companion token must not be empty".to_owned());
+    }
     let profile_name = sanitize_profile_name(&pair.label);
     let token_path = data_dir
         .join("tokens")
         .join(format!("{profile_name}.token"));
-    crate::outbox::write_atomic_0600(&token_path, pair.token.as_bytes())?;
+    crate::outbox::write_atomic_0600(&token_path, token.as_bytes())?;
 
     let profile = RemoteGatewayProfile {
         name: profile_name.clone(),
@@ -4858,7 +4863,10 @@ impl crate::outbox::CaptureSender for HttpCaptureSender {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("note");
-        arguments.insert("label_skill".to_owned(), Value::String(label_skill.to_owned()));
+        arguments.insert(
+            "label_skill".to_owned(),
+            Value::String(label_skill.to_owned()),
+        );
         if let Some(conv) = item
             .conversation
             .as_deref()
@@ -8639,12 +8647,13 @@ echo "{\"args\":\"$*\"}"
         let pair = crate::profiles::PairUri {
             url: remote_url.clone(),
             workspace: "team".to_owned(),
-            token: "rem_tok_secret".to_owned(),
+            code: "one_time_code_secret".to_owned(),
+            expires_at_unix: Some(4_102_444_800),
             label: "Phone Profile".to_owned(),
-            token_id: Some("t1".to_owned()),
+            pairing_id: Some("t1".to_owned()),
         };
-        let (active_id, ws, meta) =
-            save_paired_gateway_profile(&data_dir, &pair).expect("save paired profile");
+        let (active_id, ws, meta) = save_paired_gateway_profile(&data_dir, &pair, "rem_tok_secret")
+            .expect("save paired profile");
         assert_eq!(active_id, "remote:phone-profile");
         assert_eq!(ws, "team");
         assert_eq!(meta.len(), 1);

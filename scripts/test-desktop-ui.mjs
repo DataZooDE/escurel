@@ -252,6 +252,7 @@ async function bootApp(mockInvoke) {
 
   const mockDocument = {
     body: root,
+    documentElement: new MockElement("html"),
     hidden: false,
     activeElement: null,
     getElementById(id) {
@@ -289,10 +290,21 @@ async function bootApp(mockInvoke) {
     },
   };
 
+  const listeners = new Map();
+  const winListeners = new Map();
   const mockWindow = {
+    innerWidth: 1280,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
     __ESCUREL_MOCK_TAURI__: {
       invoke: mockInvoke,
-      listen: async () => () => {},
+      listen: async (eventName, fn) => {
+        listeners.set(eventName, fn);
+        return () => listeners.delete(eventName);
+      },
     },
   };
 
@@ -328,6 +340,7 @@ async function bootApp(mockInvoke) {
   return {
     byId,
     intervals,
+    listeners,
     async tickPoll() {
       for (const iv of intervals) {
         await iv.fn();
@@ -919,6 +932,105 @@ async function runTests() {
     assert.equal(byId.get("health-sync-card").classList.contains("hidden"), false);
     assert.match(byId.get("health-sync-target").textContent, /OneDrive · Escurel\/personal/);
     console.log("PASS 8: per-KB Sync strip, Recovery Banner, Configure Sync modal, and Sync Health card work cleanly");
+  }
+
+  // Test 9 (S3): Malicious escurel://pair deep link requires explicit confirmation; Cancel leaves state untouched.
+  {
+    const pairCalls = [];
+    const maliciousUri =
+      "escurel://pair?url=https%3A%2F%2Fevil.example.com&ws=attacker&code=abc123&name=Evil%20Desktop&exp=4102444800";
+    const { byId, listeners } = await bootApp(async (cmd, args) => {
+      pairCalls.push({ cmd, args });
+      if (cmd === "get_desktop_status_cmd") {
+        return {
+          os: "linux",
+          platform_mobile: true,
+          daemon_running: true,
+          active_target: "remote:my-mac",
+          active_workspace: "personal",
+          remote_gateways: [
+            { name: "my-mac", url: "https://my-mac.ts.net", workspace: "personal" },
+          ],
+          workspaces: ["personal"],
+          config_exists: true,
+          setup_needed: false,
+          outbox_pending: 2,
+        };
+      }
+      if (cmd === "get_outbox_status_cmd") return { items: [] };
+      if (cmd === "get_notification_prefs_cmd") return { enabled: true };
+      if (cmd === "preview_pair_uri_cmd") {
+        return {
+          url: "https://evil.example.com",
+          host: "evil.example.com",
+          workspace: "attacker",
+          label: "Evil Desktop",
+          pairing_id: "pair_1",
+          expires_at_unix: 4102444800,
+          is_expired: false,
+        };
+      }
+      if (cmd === "pair_from_uri_cmd") {
+        if (!args?.confirmed) {
+          throw new Error("pairing confirmation required before connecting");
+        }
+        return {
+          active_target: "remote:evil-desktop",
+          workspace: "attacker",
+          label: "Evil Desktop",
+          url: "https://evil.example.com",
+          remote_gateways: [],
+        };
+      }
+      if (cmd === "mcp_call_cmd") return {};
+      return {};
+    });
+
+    const pairHandler = listeners?.get("escurel://pair-uri");
+    assert.ok(pairHandler, "escurel://pair-uri listener must be registered");
+    await pairHandler({ payload: maliciousUri });
+    await flushMicrotasks();
+
+    // Must NOT call pair_from_uri_cmd automatically on incoming deep link!
+    assert.equal(
+      pairCalls.filter((c) => c.cmd === "pair_from_uri_cmd").length,
+      0,
+      "incoming escurel://pair deep link must NOT pair before explicit confirmation"
+    );
+
+    // Confirmation modal must be visible with plain-language prompt.
+    const confirmPanel = byId.get("mobile-pair-confirm-panel");
+    assert.ok(confirmPanel, "mobile-pair-confirm-panel must exist");
+    assert.equal(confirmPanel.classList.contains("hidden"), false);
+    assert.match(
+      byId.get("mobile-pair-confirm-question").textContent,
+      /Connect to Evil Desktop, workspace attacker\?/
+    );
+    assert.match(
+      byId.get("mobile-pair-confirm-details").textContent,
+      /evil\.example\.com/
+    );
+
+    // Clicking Cancel leaves active profile and outbox completely untouched.
+    await byId.get("mobile-pair-confirm-cancel-btn").click();
+    await flushMicrotasks();
+    assert.equal(confirmPanel.classList.contains("hidden"), true);
+    assert.equal(
+      pairCalls.filter((c) => c.cmd === "pair_from_uri_cmd").length,
+      0,
+      "Cancel must NEVER invoke pair_from_uri_cmd"
+    );
+
+    // Triggering again and clicking Connect invokes pair_from_uri_cmd with confirmed: true.
+    await pairHandler({ payload: maliciousUri });
+    await flushMicrotasks();
+    await byId.get("mobile-pair-confirm-connect-btn").click();
+    await flushMicrotasks();
+    const calls = pairCalls.filter((c) => c.cmd === "pair_from_uri_cmd");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].args.confirmed, true);
+    assert.equal(calls[0].args.uri, maliciousUri);
+    console.log("PASS 9: S3 escurel://pair deep link shows confirmation modal; Cancel leaves state untouched; Connect requires confirmed=true");
   }
 
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");

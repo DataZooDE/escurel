@@ -4917,12 +4917,31 @@ impl EscurelConfig {
             None
         };
 
+        let companion_store_path = escurel_local::companion_token_store_path(
+            self.local_token_file.as_deref(),
+            &self.data_dir,
+        );
+        let pairing_codes_path = escurel_local::pairing_code_store_path(
+            self.local_token_file.as_deref(),
+            &self.data_dir,
+        );
         let companion_tokens = if self.auth.is_none() {
             Some(Arc::new(escurel_local::CompanionTokenVerifier::new(
-                escurel_local::companion_token_store_path(
-                    self.local_token_file.as_deref(),
-                    &self.data_dir,
-                ),
+                &companion_store_path,
+            )))
+        } else {
+            None
+        };
+        let companion_token_store = if self.auth.is_none() {
+            Some(Arc::new(escurel_local::CompanionTokenStore::new(
+                &companion_store_path,
+            )))
+        } else {
+            None
+        };
+        let pairing_codes = if self.auth.is_none() {
+            Some(Arc::new(escurel_local::PairingCodeStore::new(
+                &pairing_codes_path,
             )))
         } else {
             None
@@ -5252,6 +5271,8 @@ impl EscurelConfig {
             peer_sync_configs,
             local_token,
             companion_tokens,
+            companion_token_store,
+            pairing_codes,
             recovery_notices: preflight.recovery_notices,
             reembed_outcomes,
             fts_refresh: self.fts_refresh,

@@ -11,8 +11,8 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use escurel_local::{
-    CompanionTokenStore, LocalConfig, LockState, companion_token_store_path, inspect_lock,
-    process_non_empty_env,
+    CompanionTokenStore, DEFAULT_PAIRING_CODE_TTL_SECS, LocalConfig, LockState, PairingCodeStore,
+    companion_token_store_path, inspect_lock, pairing_code_store_path, process_non_empty_env,
 };
 use serde_json::{Value, json};
 
@@ -90,6 +90,10 @@ pub fn cmd_mobile(
         local_token_file.as_deref(),
         &data_dir,
     ));
+    let pairing_store = PairingCodeStore::new(pairing_code_store_path(
+        local_token_file.as_deref(),
+        &data_dir,
+    ));
     let local_port = resolve_local_port(cfg.as_ref(), &data_dir);
     let tailscale = detect_tailscale(local_port);
 
@@ -97,7 +101,7 @@ pub fn cmd_mobile(
         MobileCmd::Pair(args) => {
             let workspace = resolve_workspace(cli_workspace, cfg.as_ref());
             let (value, qr_ascii) =
-                pair_with_store(&store, &args, &workspace, local_port, &tailscale)?;
+                pair_with_store(&pairing_store, &args, &workspace, local_port, &tailscale)?;
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
@@ -213,15 +217,16 @@ pub(crate) fn percent_encode(input: &str) -> String {
 pub(crate) fn build_pair_uri(
     url: &str,
     workspace: &str,
-    token: &str,
+    code: &str,
     label: &str,
     id: &str,
+    expires_at_unix: u64,
 ) -> String {
     format!(
-        "escurel://pair?url={}&ws={}&token={}&name={}&id={}",
+        "escurel://pair?url={}&ws={}&code={}&name={}&id={}&exp={expires_at_unix}",
         percent_encode(url),
         percent_encode(workspace),
-        percent_encode(token),
+        percent_encode(code),
         percent_encode(label),
         percent_encode(id),
     )
@@ -280,7 +285,7 @@ fn detect_tailscale(local_port: u16) -> TailscaleInfo {
 }
 
 pub(crate) fn pair_with_store(
-    store: &CompanionTokenStore,
+    pairing_store: &PairingCodeStore,
     args: &PairArgs,
     workspace: &str,
     local_port: u16,
@@ -294,15 +299,16 @@ pub(crate) fn pair_with_store(
         format!("http://127.0.0.1:{local_port}")
     };
     let url = validate_pairing_url(&candidate_url)?;
-    let (record, plaintext) = store
+    let (record, code) = pairing_store
         .issue(&args.label, workspace)
-        .context("issue companion token")?;
+        .context("issue single-use pairing code")?;
     let pair_uri = build_pair_uri(
         &url,
         &record.workspace,
-        &plaintext,
+        &code,
         &record.label,
         &record.id,
+        record.expires_at_unix,
     );
     let qr_code = qr::QrCode::encode(pair_uri.as_bytes()).context("generate pairing QR code")?;
     let qr_svg = qr_code.to_svg(4, 4);
@@ -313,6 +319,8 @@ pub(crate) fn pair_with_store(
         "label": record.label,
         "workspace": record.workspace,
         "url": url,
+        "ttl_secs": DEFAULT_PAIRING_CODE_TTL_SECS,
+        "expires_at_unix": record.expires_at_unix,
         "tailscale_detected": tailscale.detected,
         "tailscale_serve_active": tailscale.serve_active,
         "tailscale_serve_hint": tailscale.serve_hint,
@@ -1254,10 +1262,12 @@ mod tests {
         let data_dir = tmp.path().join("data");
         create_dir_0700(&data_dir).unwrap();
         let store = CompanionTokenStore::new(default_companion_tokens_path(&data_dir));
+        let pairing_store =
+            PairingCodeStore::new(escurel_local::default_pairing_codes_path(&data_dir));
         let ts = TailscaleInfo::from_parts(Some("host.tail123.ts.net".to_owned()), false, 18420);
 
         let (paired, qr_ascii) = pair_with_store(
-            &store,
+            &pairing_store,
             &PairArgs {
                 url: None,
                 label: "iPhone 15".to_owned(),
@@ -1267,11 +1277,16 @@ mod tests {
             &ts,
         )
         .unwrap();
-        let id = paired["id"].as_str().unwrap().to_owned();
         let pair_uri = paired["pair_uri"].as_str().unwrap();
         assert!(pair_uri.starts_with("escurel://pair?url=https%3A%2F%2Fhost.tail123.ts.net"));
-        assert!(pair_uri.contains("&ws=personal&token="));
+        assert!(
+            !pair_uri.contains("token="),
+            "QR URI must never contain a permanent bearer token: {pair_uri}"
+        );
+        assert!(pair_uri.contains("&ws=personal&code="));
         assert!(pair_uri.contains("&name=iPhone%2015&id="));
+        assert!(pair_uri.contains("&exp="));
+        assert_eq!(paired["ttl_secs"], 120);
         assert_eq!(paired["tailscale_detected"], true);
         assert_eq!(paired["tailscale_serve_active"], false);
         assert_eq!(
@@ -1290,6 +1305,22 @@ mod tests {
             "expected 4-module quiet zone viewBox {expected_viewbox_side}, got {qr_svg}"
         );
         assert!(qr_ascii.contains('█') && qr_ascii.contains('▀'));
+
+        // Extract the single-use code from the QR URI and exchange it once.
+        let code = pair_uri
+            .split('&')
+            .find_map(|p| p.strip_prefix("code="))
+            .unwrap();
+        let (device_rec, _device_tok) = pairing_store
+            .exchange(code, &store, Some("iPhone 15"), Some("personal"))
+            .unwrap();
+        let id = device_rec.id;
+        // Re-exchanging the photographed QR code fails.
+        assert!(
+            pairing_store
+                .exchange(code, &store, None, Some("personal"))
+                .is_err()
+        );
 
         // status omits tokens and hashes completely.
         let status = status_with_store(&store, &ts).unwrap();

@@ -1070,19 +1070,50 @@ async fn outbox_flush_cmd(
 }
 
 #[tauri::command]
+fn preview_pair_uri_cmd(uri: String) -> Result<profiles::PairPreview, String> {
+    let parsed = profiles::parse_pair_uri(&uri)?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    Ok(parsed.preview(now_unix))
+}
+
+#[tauri::command]
 async fn pair_from_uri_cmd(
     app: AppHandle,
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
     target_state: tauri::State<'_, ActiveTargetState>,
     uri: String,
+    confirmed: bool,
 ) -> Result<Value, String> {
+    if !confirmed {
+        return Err("pairing confirmation required before connecting".to_owned());
+    }
     let parsed = profiles::parse_pair_uri(&uri)?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if parsed.preview(now_unix).is_expired {
+        return Err(
+            "This pairing link has expired. Generate a new QR code on your desktop.".to_owned(),
+        );
+    }
+    let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
+    let companion_token = client
+        .exchange_pairing_code(
+            &parsed.url,
+            &parsed.workspace,
+            &parsed.code,
+            Some(&parsed.label),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
     let label = parsed.label.clone();
     let url = parsed.url.clone();
     let (active_id, workspace, meta) = tauri::async_runtime::spawn_blocking(move || {
         let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-        cli_bridge::save_paired_gateway_profile(&data_dir, &parsed)
+        cli_bridge::save_paired_gateway_profile(&data_dir, &parsed, &companion_token)
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))??;
@@ -3080,6 +3111,7 @@ pub fn run() {
             mobile_status_cmd,
             mobile_pair_cmd,
             mobile_unpair_cmd,
+            preview_pair_uri_cmd,
             pair_from_uri_cmd,
             take_pending_send_to_cmd,
             inspect_local_paths_cmd,
@@ -3133,6 +3165,7 @@ pub fn run() {
             outbox_discard_staged_file_cmd,
             outbox_list_cmd,
             outbox_flush_cmd,
+            preview_pair_uri_cmd,
             pair_from_uri_cmd,
         ]);
 

@@ -407,6 +407,58 @@ impl EscurelHttpClient {
         Ok((status, content_type, body))
     }
 
+    /// Exchange a single-use QR pairing code for a scoped, expiring companion bearer token.
+    pub async fn exchange_pairing_code(
+        &self,
+        base_url: &str,
+        workspace: &str,
+        code: &str,
+        label: Option<&str>,
+    ) -> Result<String, HttpMcpError> {
+        let url = build_endpoint_url(base_url, Some(workspace), "/pair/exchange", Some(code))?;
+        let mut payload = Map::new();
+        payload.insert("code".to_owned(), Value::String(code.to_owned()));
+        if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
+            payload.insert("label".to_owned(), Value::String(lbl.to_owned()));
+        }
+        let response = self
+            .client
+            .post(&url)
+            .header(ACCEPT, "application/json")
+            .json(&Value::Object(payload))
+            .send()
+            .await
+            .map_err(|e| {
+                HttpMcpError::msg(format!("pairing exchange request failed: {e}"), Some(code))
+            })?;
+        let (status, _ct, body) = self.read_bounded_text(response, Some(code)).await?;
+        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if !status.is_success() {
+            let msg = parsed
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("pairing code exchange rejected");
+            let err_code = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            return Err(HttpMcpError::new(
+                format!("{msg} (HTTP {})", status.as_u16()),
+                err_code,
+                Some(code),
+            ));
+        }
+        let token = parsed
+            .get("token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                HttpMcpError::msg("pairing exchange response missing token", Some(code))
+            })?;
+        Ok(token.to_owned())
+    }
+
     pub async fn mcp_post(
         &self,
         base_url: &str,

@@ -12,14 +12,15 @@ use serde::{Deserialize, Serialize};
 use crate::http_client::{validate_gateway_url, validate_workspace_segment};
 use crate::outbox::write_atomic_0600;
 
-/// Parsed `escurel://pair?...` deep link payload (token redacted in [`fmt::Debug`]).
+/// Parsed `escurel://pair?...` deep link payload (pairing code redacted in [`fmt::Debug`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairUri {
     pub url: String,
     pub workspace: String,
-    pub token: String,
+    pub code: String,
+    pub expires_at_unix: Option<u64>,
     pub label: String,
-    pub token_id: Option<String>,
+    pub pairing_id: Option<String>,
 }
 
 impl fmt::Debug for PairUri {
@@ -27,10 +28,52 @@ impl fmt::Debug for PairUri {
         f.debug_struct("PairUri")
             .field("url", &self.url)
             .field("workspace", &self.workspace)
-            .field("token", &"[REDACTED]")
+            .field("code", &"[REDACTED]")
+            .field("expires_at_unix", &self.expires_at_unix)
             .field("label", &self.label)
-            .field("token_id", &self.token_id)
+            .field("pairing_id", &self.pairing_id)
             .finish()
+    }
+}
+
+/// Secret-free preview shown in the plain-language pairing confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairPreview {
+    pub url: String,
+    pub host: String,
+    pub workspace: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairing_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<u64>,
+    pub is_expired: bool,
+}
+
+impl PairUri {
+    /// Build a secret-free [`PairPreview`] safe to send to the WebView confirmation modal.
+    #[must_use]
+    pub fn preview(&self, now_unix: u64) -> PairPreview {
+        let host = self
+            .url
+            .split_once("://")
+            .map_or(self.url.as_str(), |(_, rest)| rest)
+            .split('/')
+            .next()
+            .unwrap_or(&self.url)
+            .to_owned();
+        let is_expired = self
+            .expires_at_unix
+            .is_some_and(|exp| exp == 0 || now_unix >= exp);
+        PairPreview {
+            url: self.url.clone(),
+            host,
+            workspace: self.workspace.clone(),
+            label: self.label.clone(),
+            pairing_id: self.pairing_id.clone(),
+            expires_at_unix: self.expires_at_unix,
+            is_expired,
+        }
     }
 }
 
@@ -92,7 +135,8 @@ fn percent_decode_strict(raw: &str) -> Result<String, String> {
     Ok(decoded)
 }
 
-/// Parse and strictly validate an `escurel://pair?url=...&ws=...&token=...&name=...(&id=...)` URI.
+/// Parse and strictly validate an `escurel://pair?url=...&ws=...&code=...&name=...(&id=...&exp=...)` URI.
+/// Legacy permanent bearer `token=` parameters are unconditionally rejected.
 pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
     if raw.chars().any(char::is_control) {
         return Err("pair URI must not contain control characters".to_owned());
@@ -125,6 +169,13 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
         }
     }
 
+    if params.contains_key("token") {
+        return Err(
+            "permanent bearer token pairing links are rejected; generate a fresh single-use QR code on your desktop"
+                .to_owned(),
+        );
+    }
+
     let raw_url = params
         .get("url")
         .map(String::as_str)
@@ -136,23 +187,39 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "pair URI is missing required 'ws' parameter".to_owned())?;
+    if workspace == "*" || workspace.contains('*') {
+        return Err("wildcard workspace grants are forbidden in pair URI".to_owned());
+    }
     validate_workspace_segment(&workspace)?;
 
-    let token = params
-        .get("token")
+    let code = params
+        .get("code")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "pair URI is missing required 'token' parameter".to_owned())?;
-    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("pair URI token must not contain whitespace or control characters".to_owned());
+        .ok_or_else(|| "pair URI is missing required 'code' parameter".to_owned())?;
+    if code.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("pair URI code must not contain whitespace or control characters".to_owned());
     }
+
+    let expires_at_unix = match params
+        .get("exp")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_exp) => Some(
+            raw_exp
+                .parse::<u64>()
+                .map_err(|_| "pair URI 'exp' parameter must be a Unix timestamp".to_owned())?,
+        ),
+        None => None,
+    };
 
     let label = params
         .get("name")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| workspace.clone());
-    let token_id = params
+    let pairing_id = params
         .get("id")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
@@ -160,9 +227,10 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
     Ok(PairUri {
         url,
         workspace,
-        token,
+        code,
+        expires_at_unix,
         label,
-        token_id,
+        pairing_id,
     })
 }
 
@@ -275,42 +343,73 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn parse_pair_uri_requires_single_use_code_and_rejects_permanent_bearer_token() {
+        let legacy_bearer = "escurel://pair?url=https%3A%2F%2Fgw.example.com&ws=personal&token=perm_secret&name=Mac";
+        assert!(
+            parse_pair_uri(legacy_bearer).is_err(),
+            "permanent bearer token= must be rejected in escurel://pair"
+        );
+
+        let valid = "escurel://pair?url=https%3A%2F%2Fgw.example.com%3A8443%2F&ws=team-a&code=one_time_code_1&name=Joachims%20MacBook&id=pair_42&exp=4102444800";
+        let parsed = parse_pair_uri(valid).expect("valid single-use code pair URI");
+        assert_eq!(parsed.url, "https://gw.example.com:8443");
+        assert_eq!(parsed.workspace, "team-a");
+        assert_eq!(parsed.label, "Joachims MacBook");
+        let debug = format!("{parsed:?}");
+        assert!(
+            !debug.contains("one_time_code_1"),
+            "pairing code leaked in Debug: {debug}"
+        );
+    }
+
+    #[test]
     fn parse_valid_pair_uri_with_and_without_id() {
-        let uri = "escurel://pair?url=https%3A%2F%2Fgw.example.com%3A8443%2F&ws=team-a&token=esc_tok_secret_1&name=My%20Work%20Phone&id=tok_42";
+        let uri = "escurel://pair?url=https%3A%2F%2Fgw.example.com%3A8443%2F&ws=team-a&code=esc_code_secret_1&name=My%20Work%20Phone&id=pair_42&exp=4102444800";
         let parsed = parse_pair_uri(uri).expect("valid pair URI");
         assert_eq!(parsed.url, "https://gw.example.com:8443");
         assert_eq!(parsed.workspace, "team-a");
-        assert_eq!(parsed.token, "esc_tok_secret_1");
+        assert_eq!(parsed.code, "esc_code_secret_1");
         assert_eq!(parsed.label, "My Work Phone");
-        assert_eq!(parsed.token_id.as_deref(), Some("tok_42"));
+        assert_eq!(parsed.pairing_id.as_deref(), Some("pair_42"));
+        assert_eq!(parsed.expires_at_unix, Some(4_102_444_800));
+
+        let preview = parsed.preview(1_700_000_000);
+        assert_eq!(preview.host, "gw.example.com:8443");
+        assert!(!preview.is_expired);
+        assert!(parsed.preview(4_102_444_800).is_expired);
+        let preview_json = serde_json::to_string(&preview).unwrap();
+        assert!(!preview_json.contains("esc_code_secret_1"));
 
         let debug = format!("{parsed:?}");
-        assert!(!debug.contains("esc_tok_secret_1"), "token leaked: {debug}");
+        assert!(!debug.contains("esc_code_secret_1"), "code leaked: {debug}");
         assert!(debug.contains("[REDACTED]"));
 
-        let no_id = "escurel://pair?url=http%3A%2F%2F127.0.0.1%3A8787&ws=solo&token=abc+def&name=";
+        let no_id = "escurel://pair?url=http%3A%2F%2F127.0.0.1%3A8787&ws=solo&code=abc+def&name=";
         let parsed2 = parse_pair_uri(no_id).expect("valid loopback URI without id");
         assert_eq!(parsed2.url, "http://127.0.0.1:8787");
         assert_eq!(parsed2.workspace, "solo");
-        assert_eq!(parsed2.token, "abc+def");
+        assert_eq!(parsed2.code, "abc+def");
         assert_eq!(parsed2.label, "solo");
-        assert_eq!(parsed2.token_id, None);
+        assert_eq!(parsed2.pairing_id, None);
     }
 
     #[test]
     fn parse_pair_uri_rejects_invalid_inputs() {
-        assert!(parse_pair_uri("https://pair?url=https://a.com&ws=w&token=t").is_err());
-        assert!(parse_pair_uri("escurel://other?url=https://a.com&ws=w&token=t").is_err());
+        assert!(parse_pair_uri("https://pair?url=https://a.com&ws=w&code=c").is_err());
+        assert!(parse_pair_uri("escurel://other?url=https://a.com&ws=w&code=c").is_err());
         assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w").is_err());
-        assert!(parse_pair_uri("escurel://pair?url=https://a.com&token=t").is_err());
-        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=&token=t").is_err());
-        assert!(parse_pair_uri("escurel://pair?url=http://evil.com&ws=w&token=t").is_err());
-        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&token=t%0Aline").is_err());
-        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&token=t\r\n").is_err());
-        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&token=t#frag").is_err());
-        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&token=t&name=%ZZ").is_err());
-        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=../bad&token=t").is_err());
-        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&token=a&token=b").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=https://a.com&code=c").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=&code=c").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=*&code=c").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=http://evil.com&ws=w&code=c").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&code=c%0Aline").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&code=c\r\n").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&code=c#frag").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&code=c&name=%ZZ").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=../bad&code=c").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&code=a&code=b").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&token=perm").is_err());
+        assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&code=c&exp=abc").is_err());
     }
 
     #[test]

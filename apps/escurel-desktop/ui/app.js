@@ -10447,6 +10447,7 @@
   function openMobilePairSheet() {
     state.mobilePairSheetOpen = true;
     state.mobilePairSheetError = "";
+    state.pendingPairUri = null;
     const input = $("mobile-pair-uri-paste");
     if (input) input.value = "";
     renderMobilePairSheet(state.snapshot);
@@ -10455,18 +10456,44 @@
   function closeMobilePairSheet() {
     state.mobilePairSheetOpen = false;
     state.mobilePairSheetError = "";
+    state.pendingPairUri = null;
+    renderMobilePairSheet(state.snapshot);
+  }
+
+  function cancelPendingPair() {
+    state.pendingPairUri = null;
+    state.mobilePairSheetError = "";
+    state.mobilePairSheetOpen = false;
     renderMobilePairSheet(state.snapshot);
   }
 
   function renderMobilePairSheet(snap) {
     const modal = $("modal-mobile-pair");
     if (!modal) return;
+    const confirmPanel = $("mobile-pair-confirm-panel");
+    const pending = state.pendingPairUri;
+    if (confirmPanel) {
+      confirmPanel.classList.toggle("hidden", !state.mobilePairSheetOpen || !pending);
+    }
     modal.classList.toggle("hidden", !state.mobilePairSheetOpen);
     if (!state.mobilePairSheetOpen) return;
     const errEl = $("mobile-pair-sheet-error");
     if (errEl) {
       errEl.textContent = state.mobilePairSheetError || "";
       errEl.classList.toggle("hidden", !state.mobilePairSheetError);
+    }
+    if (confirmPanel && pending) {
+      const preview = pending.preview || {};
+      const q = $("mobile-pair-confirm-question");
+      if (q) {
+        q.textContent = `Connect to ${preview.label || preview.host || "desktop"}, workspace ${preview.workspace || "personal"}?`;
+      }
+      const meta = $("mobile-pair-confirm-meta");
+      if (meta) {
+        const lines = [`Host: ${preview.host || preview.url || ""}`, `URL: ${preview.url || ""}`];
+        if (preview.pairing_id) lines.push(`Pairing ID: ${preview.pairing_id}`);
+        meta.textContent = lines.join(" · ");
+      }
     }
     const list = $("mobile-pair-sheet-list");
     if (!list) return;
@@ -10492,13 +10519,42 @@
     }
     if (!hasIpc()) return;
     try {
-      const res = await tauriInvoke("pair_from_uri_cmd", { uri });
+      const preview = await tauriInvoke("preview_pair_uri_cmd", { uri });
+      if (preview?.is_expired) {
+        state.pendingPairUri = null;
+        state.mobilePairSheetOpen = true;
+        state.mobilePairSheetError = "This pairing link has expired. Generate a new QR code on your desktop.";
+        renderMobilePairSheet(state.snapshot);
+        return;
+      }
+      state.pendingPairUri = { uri, preview };
+      state.mobilePairSheetOpen = true;
+      state.mobilePairSheetError = "";
+      renderMobilePairSheet(state.snapshot);
+    } catch (err) {
+      state.pendingPairUri = null;
+      state.mobilePairSheetOpen = true;
+      state.mobilePairSheetError = errorText(err);
+      renderMobilePairSheet(state.snapshot);
+    }
+  }
+
+  async function confirmPendingPair() {
+    const pending = state.pendingPairUri;
+    if (!pending || !hasIpc()) return;
+    try {
+      const res = await tauriInvoke("pair_from_uri_cmd", {
+        uri: pending.uri,
+        confirmed: true,
+      });
+      state.pendingPairUri = null;
       state.mobilePairSheetOpen = false;
       state.mobilePairSheetError = "";
       setToast("success", `Connected to ${res?.label || res?.workspace || "desktop"}.`);
       await refresh();
       if (state.platformMobile) setView("inbox");
     } catch (err) {
+      state.pendingPairUri = null;
       state.mobilePairSheetOpen = true;
       state.mobilePairSheetError = errorText(err);
       renderMobilePairSheet(state.snapshot);
@@ -10683,6 +10739,8 @@
     $("mobile-pair-open-btn")?.addEventListener("click", openMobilePairSheet);
     $("mobile-pair-sheet-close-btn")?.addEventListener("click", closeMobilePairSheet);
     $("mobile-pair-sheet-cancel-btn")?.addEventListener("click", closeMobilePairSheet);
+    $("mobile-pair-confirm-cancel-btn")?.addEventListener("click", cancelPendingPair);
+    $("mobile-pair-confirm-connect-btn")?.addEventListener("click", () => void confirmPendingPair());
     $("mobile-scan-qr-btn")?.addEventListener("click", () => void scanPairingQr());
     $("mobile-pair-uri-submit-btn")?.addEventListener("click", () => {
       const uri = $("mobile-pair-uri-paste")?.value || "";

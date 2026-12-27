@@ -14,13 +14,71 @@ use thiserror::Error;
 
 use crate::fs::{create_dir_0700, random_hex, write_secret_0600};
 use crate::lock::utc_rfc3339_now;
+use crate::pairing::current_unix_secs;
 use crate::token::{TokenError, generate_hex_token, verify_token_permissions};
 
 /// Default filename under `<data_dir>` for companion token hashes.
 pub const COMPANION_TOKENS_FILE: &str = "companion-tokens.json";
 
+/// Default companion token lifetime (90 days).
+pub const DEFAULT_COMPANION_TOKEN_TTL_SECS: u64 = 90 * 24 * 60 * 60;
+
 /// Schema version stored in `companion-tokens.json`.
 const COMPANION_STORE_VERSION: u32 = 1;
+
+/// Role granted to a paired companion device. Intentionally non-admin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionRole {
+    /// Standard scoped mobile companion device (capture + read within one workspace; never admin).
+    #[default]
+    Device,
+}
+
+impl CompanionRole {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+        }
+    }
+}
+
+/// Result of checking a candidate companion bearer token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenCheck {
+    Valid(CompanionTokenRecord),
+    Expired,
+    Invalid,
+}
+
+/// Validate an explicit single-workspace grant for a companion token or pairing code.
+/// Unconditionally rejects empty, wildcard (`"*"` or containing `'*'`), path traversal,
+/// whitespace, and control characters.
+pub(crate) fn validate_workspace_grant(workspace: &str) -> Result<&str, CompanionTokenError> {
+    let ws = workspace.trim();
+    if ws.is_empty() {
+        return Err(CompanionTokenError::InvalidInput(
+            "workspace must not be empty",
+        ));
+    }
+    if ws == "*" || ws.contains('*') {
+        return Err(CompanionTokenError::InvalidInput(
+            "wildcard workspace grants are forbidden",
+        ));
+    }
+    if ws == "." || ws == ".." || ws.contains('/') || ws.contains('\\') {
+        return Err(CompanionTokenError::InvalidInput(
+            "workspace must be a single name without path separators",
+        ));
+    }
+    if ws.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CompanionTokenError::InvalidInput(
+            "workspace must not contain whitespace or control characters",
+        ));
+    }
+    Ok(ws)
+}
 
 /// Return `<data_dir>/companion-tokens.json`.
 #[must_use]
@@ -80,6 +138,11 @@ pub struct CompanionTokenRecord {
     pub token_sha256: String,
     pub workspace: String,
     pub created_at_rfc3339: String,
+    /// Unix expiry timestamp (seconds). Missing / `0` in legacy records fails closed as expired.
+    #[serde(default)]
+    pub expires_at_unix: u64,
+    #[serde(default)]
+    pub role: CompanionRole,
 }
 
 impl std::fmt::Debug for CompanionTokenRecord {
@@ -90,6 +153,8 @@ impl std::fmt::Debug for CompanionTokenRecord {
             .field("token_sha256", &"[REDACTED]")
             .field("workspace", &self.workspace)
             .field("created_at_rfc3339", &self.created_at_rfc3339)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("role", &self.role)
             .finish()
     }
 }
@@ -103,14 +168,33 @@ impl CompanionTokenRecord {
             label: self.label.clone(),
             workspace: self.workspace.clone(),
             created_at_rfc3339: self.created_at_rfc3339.clone(),
+            expires_at_unix: self.expires_at_unix,
+            role: self.role,
         }
     }
 
-    /// Return `true` when this token may access `workspace`.
-    /// Empty or `"*"` workspace means unrestricted access across local workspaces.
+    /// Return `true` when this token is explicitly scoped to `workspace`.
+    /// Empty or wildcard (`"*"`) grants are unconditionally rejected.
     #[must_use]
     pub fn allows_workspace(&self, workspace: &str) -> bool {
-        self.workspace.is_empty() || self.workspace == "*" || self.workspace == workspace
+        let Ok(granted) = validate_workspace_grant(&self.workspace) else {
+            return false;
+        };
+        let target = workspace.trim();
+        !target.is_empty() && granted == target
+    }
+
+    /// Return `true` when this token is expired at `now_unix` (seconds).
+    /// A missing or zero `expires_at_unix` is always treated as expired.
+    #[must_use]
+    pub fn is_expired_at(&self, now_unix: u64) -> bool {
+        self.expires_at_unix == 0 || now_unix >= self.expires_at_unix
+    }
+
+    /// Return `true` when this token has expired relative to system time.
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        self.is_expired_at(current_unix_secs())
     }
 }
 
@@ -121,6 +205,10 @@ pub struct CompanionTokenSummary {
     pub label: String,
     pub workspace: String,
     pub created_at_rfc3339: String,
+    #[serde(default)]
+    pub expires_at_unix: u64,
+    #[serde(default)]
+    pub role: CompanionRole,
 }
 
 /// On-disk JSON store for revocable companion tokens.
@@ -140,12 +228,38 @@ impl CompanionTokenStore {
         &self.path
     }
 
-    /// Issue a new 32-byte cryptographic hex token, persist its SHA-256 digest
-    /// atomically (`0600`), and return `(record, plaintext_once)`.
+    /// Issue a new 32-byte cryptographic hex token with default expiry (90 days),
+    /// persist its SHA-256 digest atomically (`0600`), and return `(record, plaintext_once)`.
     pub fn issue(
         &self,
         label: &str,
         workspace: &str,
+    ) -> Result<(CompanionTokenRecord, String), CompanionTokenError> {
+        self.issue_with_ttl_at(
+            label,
+            workspace,
+            DEFAULT_COMPANION_TOKEN_TTL_SECS,
+            current_unix_secs(),
+        )
+    }
+
+    /// Issue a companion token with an explicit TTL in seconds.
+    pub fn issue_with_ttl(
+        &self,
+        label: &str,
+        workspace: &str,
+        ttl_secs: u64,
+    ) -> Result<(CompanionTokenRecord, String), CompanionTokenError> {
+        self.issue_with_ttl_at(label, workspace, ttl_secs, current_unix_secs())
+    }
+
+    /// Issue a companion token with explicit TTL and timestamp (deterministic tests).
+    pub fn issue_with_ttl_at(
+        &self,
+        label: &str,
+        workspace: &str,
+        ttl_secs: u64,
+        now_unix: u64,
     ) -> Result<(CompanionTokenRecord, String), CompanionTokenError> {
         let label = label.trim();
         if label.is_empty() {
@@ -156,10 +270,10 @@ impl CompanionTokenStore {
                 "label must not contain control characters",
             ));
         }
-        let workspace = workspace.trim();
-        if workspace.chars().any(char::is_control) {
+        let workspace = validate_workspace_grant(workspace)?;
+        if ttl_secs == 0 {
             return Err(CompanionTokenError::InvalidInput(
-                "workspace must not contain control characters",
+                "ttl_secs must be greater than zero",
             ));
         }
 
@@ -171,6 +285,8 @@ impl CompanionTokenStore {
             token_sha256: sha256_hex(&plaintext),
             workspace: workspace.to_owned(),
             created_at_rfc3339: utc_rfc3339_now(),
+            expires_at_unix: now_unix.saturating_add(ttl_secs),
+            role: CompanionRole::Device,
         };
         records.push(record.clone());
         self.save_records(&records)?;
@@ -216,11 +332,23 @@ impl CompanionTokenStore {
         Ok(removed)
     }
 
-    /// Verify a candidate bearer token against stored SHA-256 digests in constant time.
+    /// Verify a candidate bearer token against stored SHA-256 digests in constant time,
+    /// rejecting expired tokens.
     #[must_use]
     pub fn verify(&self, candidate: &str) -> Option<CompanionTokenRecord> {
-        let records = self.load_records().ok()?;
-        verify_records(&records, candidate)
+        match self.verify_status(candidate) {
+            TokenCheck::Valid(rec) => Some(rec),
+            TokenCheck::Expired | TokenCheck::Invalid => None,
+        }
+    }
+
+    /// Verify a candidate bearer token and distinguish `Expired` from `Invalid`.
+    #[must_use]
+    pub fn verify_status(&self, candidate: &str) -> TokenCheck {
+        let Ok(records) = self.load_records() else {
+            return TokenCheck::Invalid;
+        };
+        verify_records_at(&records, candidate, current_unix_secs())
     }
 
     fn load_records(&self) -> Result<Vec<CompanionTokenRecord>, CompanionTokenError> {
@@ -291,12 +419,27 @@ impl CompanionTokenVerifier {
     }
 
     /// Verify a candidate bearer token, automatically reloading from disk if
-    /// the backing file changed since the previous check.
+    /// the backing file changed since the previous check. Rejects expired tokens.
     #[must_use]
     pub fn verify(&self, candidate: &str) -> Option<CompanionTokenRecord> {
+        match self.verify_status(candidate) {
+            TokenCheck::Valid(rec) => Some(rec),
+            TokenCheck::Expired | TokenCheck::Invalid => None,
+        }
+    }
+
+    /// Verify a candidate bearer token and distinguish `Expired` from `Invalid`.
+    #[must_use]
+    pub fn verify_status(&self, candidate: &str) -> TokenCheck {
+        self.verify_status_at(candidate, current_unix_secs())
+    }
+
+    /// Deterministic variant of [`Self::verify_status`] accepting `now_unix`.
+    #[must_use]
+    pub fn verify_status_at(&self, candidate: &str, now_unix: u64) -> TokenCheck {
         let candidate = candidate.trim();
         if candidate.is_empty() {
-            return None;
+            return TokenCheck::Invalid;
         }
         let meta = match std::fs::symlink_metadata(&self.path) {
             Ok(meta) => meta,
@@ -305,14 +448,14 @@ impl CompanionTokenVerifier {
                     guard.stamp = None;
                     guard.records.clear();
                 }
-                return None;
+                return TokenCheck::Invalid;
             }
             Err(_) => {
                 if let Ok(mut guard) = self.cache.lock() {
                     guard.stamp = None;
                     guard.records.clear();
                 }
-                return None;
+                return TokenCheck::Invalid;
             }
         };
         if verify_token_permissions(&self.path).is_err() {
@@ -320,7 +463,7 @@ impl CompanionTokenVerifier {
                 guard.stamp = None;
                 guard.records.clear();
             }
-            return None;
+            return TokenCheck::Invalid;
         }
         let current_stamp = file_stamp(&meta);
         let mut guard = self
@@ -336,11 +479,11 @@ impl CompanionTokenVerifier {
                 Err(_) => {
                     guard.stamp = None;
                     guard.records.clear();
-                    return None;
+                    return TokenCheck::Invalid;
                 }
             }
         }
-        verify_records(&guard.records, candidate)
+        verify_records_at(&guard.records, candidate, now_unix)
     }
 }
 
@@ -383,13 +526,14 @@ fn load_records_checked(path: &Path) -> Result<Vec<CompanionTokenRecord>, Compan
     Ok(parsed.tokens)
 }
 
-fn verify_records(
+fn verify_records_at(
     records: &[CompanionTokenRecord],
     candidate: &str,
-) -> Option<CompanionTokenRecord> {
+    now_unix: u64,
+) -> TokenCheck {
     let candidate = candidate.trim();
     if candidate.is_empty() || records.is_empty() {
-        return None;
+        return TokenCheck::Invalid;
     }
     let digest = sha256_hex(candidate);
     let mut matched: Option<CompanionTokenRecord> = None;
@@ -399,7 +543,11 @@ fn verify_records(
             matched = Some(rec.clone());
         }
     }
-    matched
+    match matched {
+        Some(rec) if rec.is_expired_at(now_unix) => TokenCheck::Expired,
+        Some(rec) => TokenCheck::Valid(rec),
+        None => TokenCheck::Invalid,
+    }
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -442,7 +590,7 @@ mod tests {
         assert!(!store.revoke("missing").unwrap());
 
         let (rec1, plain1) = store.issue("iPhone 15", "personal").unwrap();
-        let (rec2, plain2) = store.issue("iPad", "*").unwrap();
+        let (rec2, plain2) = store.issue("iPad", "work").unwrap();
         assert_eq!(plain1.len(), 64);
         assert_eq!(plain2.len(), 64);
         assert_ne!(plain1, plain2);
@@ -481,7 +629,7 @@ mod tests {
 
         let matched2 = store.verify(&plain2).expect("token 2 verifies");
         assert!(matched2.allows_workspace("work"));
-        assert!(matched2.allows_workspace("personal"));
+        assert!(!matched2.allows_workspace("personal"));
 
         // Revoke single token.
         assert!(store.revoke(&rec1.id).unwrap());
@@ -493,6 +641,89 @@ mod tests {
         assert_eq!(store.revoke_all().unwrap(), 1);
         assert!(store.list().unwrap().is_empty());
         assert!(store.verify(&plain2).is_none());
+    }
+
+    #[test]
+    fn rejects_empty_and_wildcard_workspace_grants_unconditionally() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        create_dir_0700(&dir).unwrap();
+        let path = default_companion_tokens_path(&dir);
+        let store = CompanionTokenStore::new(&path);
+
+        // Issuing with empty, whitespace, wildcard, or glob workspace must fail.
+        for bad_ws in ["", "   ", "*", "personal*", "team/sub", "a b"] {
+            assert!(
+                store.issue("Phone", bad_ws).is_err(),
+                "expected issue to reject workspace {bad_ws:?}"
+            );
+        }
+
+        // Even a hand-crafted / tampered record on disk with "" or "*" must be denied.
+        let empty_rec = CompanionTokenRecord {
+            id: "id1".to_owned(),
+            label: "Old".to_owned(),
+            token_sha256: sha256_hex("tok1"),
+            workspace: String::new(),
+            created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
+            expires_at_unix: 4_102_444_800,
+            role: CompanionRole::Device,
+        };
+        let wild_rec = CompanionTokenRecord {
+            id: "id2".to_owned(),
+            label: "Wild".to_owned(),
+            token_sha256: sha256_hex("tok2"),
+            workspace: "*".to_owned(),
+            created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
+            expires_at_unix: 4_102_444_800,
+            role: CompanionRole::Device,
+        };
+        assert!(!empty_rec.allows_workspace("personal"));
+        assert!(!empty_rec.allows_workspace(""));
+        assert!(!wild_rec.allows_workspace("personal"));
+        assert!(!wild_rec.allows_workspace("*"));
+    }
+
+    #[test]
+    fn rejects_expired_companion_token_and_missing_expiry_in_legacy_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        create_dir_0700(&dir).unwrap();
+        let path = default_companion_tokens_path(&dir);
+        let store = CompanionTokenStore::new(&path);
+
+        // Legacy JSON written without expires_at_unix must fail closed as expired.
+        let legacy_plain = "a".repeat(64);
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "tokens": [{
+                "id": "legacy1",
+                "label": "Legacy Phone",
+                "token_sha256": sha256_hex(&legacy_plain),
+                "workspace": "personal",
+                "created_at_rfc3339": "2026-01-01T00:00:00Z"
+            }]
+        });
+        write_secret_0600(&path, &serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+        assert!(
+            store.verify(&legacy_plain).is_none(),
+            "legacy token without expires_at_unix must be rejected as expired"
+        );
+        assert_eq!(store.verify_status(&legacy_plain), TokenCheck::Expired);
+
+        // Explicit TTL expiry enforced deterministically.
+        let (exp_rec, exp_plain) = store
+            .issue_with_ttl_at("Temp Phone", "personal", 60, 1_700_000_000)
+            .unwrap();
+        let verifier = CompanionTokenVerifier::new(&path);
+        assert!(matches!(
+            verifier.verify_status_at(&exp_plain, 1_700_000_059),
+            TokenCheck::Valid(r) if r.id == exp_rec.id
+        ));
+        assert_eq!(
+            verifier.verify_status_at(&exp_plain, 1_700_000_060),
+            TokenCheck::Expired
+        );
     }
 
     #[test]

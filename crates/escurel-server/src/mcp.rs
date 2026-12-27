@@ -34,7 +34,6 @@ use axum::response::IntoResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use escurel_admin::{TenantSpec as AdminTenantSpec, TenantStore, validate_tenant_id};
-use escurel_auth::Role;
 use escurel_crdt::{
     CrdtBackend, Op, Snapshot, Version, hydrate_content, snapshot_bytes_from_markdown,
     three_way_merge,
@@ -239,17 +238,14 @@ pub async fn mcp(
     // a TOOL span on the run's own trace (P3-3), and an OTel parent can
     // only be set on a span that has not started yet.
     let auth = crate::auth_gate::authenticate(&state, &headers).await;
-    match &auth {
-        Ok(Some(ctx)) => {
-            let claimed = ctx.run.as_ref().map(|r| r.run_id.as_str());
-            span.record("run_id", claimed.unwrap_or(run_hint.as_str()));
-        }
-        Ok(None) => {
-            span.record("run_id", run_hint.as_str());
-        }
-        Err(_) => {}
+    if let Ok(principal) = &auth {
+        let claimed = principal
+            .auth_context()
+            .and_then(|ctx| ctx.run.as_ref().map(|r| r.run_id.as_str()));
+        span.record("run_id", claimed.unwrap_or(run_hint.as_str()));
     }
-    if let Ok(Some(ctx)) = &auth
+    if let Ok(principal) = &auth
+        && let Some(ctx) = principal.auth_context()
         && let Some(run) = &ctx.run
     {
         span.record("openinference.span.kind", "TOOL");
@@ -401,7 +397,7 @@ fn is_routine_poll_tool(tool: &str) -> bool {
 async fn mcp_inner(
     state: crate::server::AppState,
     mut req: JsonRpcRequest,
-    auth: Result<Option<escurel_auth::AuthContext>, axum::response::Response>,
+    auth: Result<crate::auth_gate::Principal, axum::response::Response>,
     profile_res: Result<ToolProfile, JsonRpcError>,
     session_id: Option<String>,
 ) -> axum::response::Response {
@@ -422,12 +418,12 @@ async fn mcp_inner(
         return error_response(req.id, -32600, "invalid jsonrpc version");
     }
 
-    // Auth gate — only enforced when a verifier is configured; resolved by
-    // the outer handler (before the span started) and handed in.
-    let auth_ctx = match auth {
-        Ok(ctx) => ctx,
+    // Auth gate — resolved by the outer handler as an explicit non-optional `Principal`.
+    let principal = match auth {
+        Ok(p) => p,
         Err(resp) => return resp,
     };
+    let auth_ctx = principal.auth_context();
 
     let profile = match profile_res {
         Ok(p) => p,
@@ -492,37 +488,25 @@ async fn mcp_inner(
     // inside the tool body, so over-cap returns the
     // `session_cap_reached` JSON-RPC error rather than a
     // `429` from this middleware.
-    if let (Some(quota), Some(ctx)) = (state.quota.as_ref(), auth_ctx.as_ref())
+    if let (Some(quota), Some(ctx)) = (state.quota.as_ref(), auth_ctx)
         && let Some(dim) = dimension_for(&req.method, &req.params)
         && let Err(err) = quota.try_consume(&ctx.tenant_id, dim)
     {
         return quota_response(req.id, &err);
     }
 
-    // Tenant id for tools that consume per-tenant resources
-    // (session slots, in M4.2). Falls back to a deterministic
-    // sentinel when no verifier is wired — dev / on-host mode.
-    let tenant_id = auth_ctx
-        .as_ref()
-        .map(|c| c.tenant_id.clone())
-        .unwrap_or_else(|| "default".to_owned());
+    let tenant_id = principal.tenant_id().to_owned();
+    let role = principal.role();
+    let is_admin = principal.is_admin();
+    let operator = principal.is_operator();
+    let unauthenticated = principal.is_unauthenticated_dev();
 
-    // Caller role for the admin-tool gate. `None` when no verifier
-    // is wired (dev / on-host mode) — the gateway is open, so admin
-    // tools are allowed (the local demo runs without a token).
-    let role = auth_ctx.as_ref().map(|c| c.role);
-    // Operator credential (cross-tenant administration). No verifier = open dev gateway = treated
-    // as an operator, exactly as it is treated as an admin.
-    let operator = auth_ctx.as_ref().is_none_or(|c| c.operator);
-
-    // #247 suspend gate: a suspended tenant rejects non-admin callers so an
-    // operator can still `resume` with an admin token. Only bites when a
-    // verifier is wired (a concrete non-admin role); dev/on-host mode
-    // (`role: None` ⇒ treated as admin elsewhere) is unaffected.
+    // #247 suspend gate: a suspended tenant rejects non-admin callers (including
+    // companion devices) so an admin/local owner can still `resume`.
     if state
         .tenant_suspended
         .load(std::sync::atomic::Ordering::Relaxed)
-        && matches!(role, Some(Role::Agent))
+        && principal.is_suspended_blocked()
     {
         let body = json!({
             "jsonrpc": "2.0",
@@ -536,51 +520,34 @@ async fn mcp_inner(
         return (StatusCode::FORBIDDEN, Json(body)).into_response();
     }
 
-    // Auth-derived audit fields for the `tool.completed` record.
-    // `subject` is the token `sub` claim; `anonymous` in
-    // unauthenticated dev mode.
-    let subject = auth_ctx
-        .as_ref()
-        .map(|c| c.subject.clone())
-        .unwrap_or_else(|| "anonymous".to_owned());
-
-    // RBAC token groups, projected from the JWT `groups_claim`
-    // (escurel-auth). The configured `admin_role_value` (e.g.
-    // `escurel:admin`) is stripped here so it can never act as an ordinary
-    // group name — admin authority comes only from the verified role, never
-    // a header grant. Reserved names (public/owner/admin) are stripped
-    // again inside escurel-index as defence in depth.
-    let token_groups = crate::auth_gate::rbac_groups(&state, auth_ctx.as_ref());
-    // The service-role gate (`ESCUREL_AUTH_ROLE_TOOLS`): `Some` = this token may call only these
-    // tools. Derived from the same verified groups the ACL reads, so a minted child token, which
-    // inherits its parent's groups, inherits the restriction too.
+    let subject = principal.subject();
+    let token_groups = crate::auth_gate::rbac_groups(&state, &principal);
     let restriction = state.role_tools.restriction(&token_groups);
 
     // Who the subject is acting FOR (#510), from the verified `act.sub`: a
     // per-run agent token names the runner that delegated to it. Audit
     // lineage only — never read for an authorization decision.
-    let actor = auth_ctx.as_ref().and_then(|c| c.actor.clone());
+    let actor = auth_ctx.and_then(|c| c.actor.clone());
     // The run this token was minted for (workbench backend P1): a per-run
     // agent bearer names its run; the gateway stamps that lineage onto what
     // the run writes. Never read for an authorization decision.
-    let run = auth_ctx.as_ref().and_then(|c| c.run.clone());
-    let agent_skill = auth_ctx.as_ref().and_then(|c| c.agent_skill.clone());
+    let run = auth_ctx.and_then(|c| c.run.clone());
+    let agent_skill = auth_ctx.and_then(|c| c.agent_skill.clone());
     // The agent profile the token runs as (#823): a NAME, whose scopes the
     // dispatch reads from the agent's own page — never from the token.
-    let agent_claim = auth_ctx.as_ref().and_then(|c| c.agent.clone());
+    let agent_claim = auth_ctx.and_then(|c| c.agent.clone());
     // A chat bridge's token (crew security F2): confined to its turn's calls.
-    let bridge = auth_ctx.as_ref().is_some_and(|c| c.bridge_turn);
+    let bridge = auth_ctx.is_some_and(|c| c.bridge_turn);
     // A minted group-principal turn's asker (#830), for the audit stamp on its captures.
-    let asker = auth_ctx.as_ref().and_then(|c| c.asker.clone());
+    let asker = auth_ctx.and_then(|c| c.asker.clone());
     // The built-in service role (#828) the credential holds for itself.
-    let service = auth_ctx.as_ref().and_then(|c| c.service);
+    let service = auth_ctx.and_then(|c| c.service);
     // When the token was issued: an agent token issued before its agent's `token_epoch` is revoked.
-    let issued_at = auth_ctx.as_ref().and_then(|c| c.issued_at);
+    let issued_at = auth_ctx.and_then(|c| c.issued_at);
     // The person the issuer asserts (`same_person`): turns on separation of duties in review.
-    let same_person = auth_ctx.as_ref().and_then(|c| c.same_person.clone());
+    let same_person = auth_ctx.and_then(|c| c.same_person.clone());
     // The person's verified identities in a remote store: the one four-eyes rule of store proposals.
     let verified_identities = auth_ctx
-        .as_ref()
         .and_then(|c| c.verified_identities.as_deref())
         .and_then(|ids| canonical_claim(&state, ids));
 
@@ -595,10 +562,10 @@ async fn mcp_inner(
     }
 
     let mut minted_session_id: Option<String> = None;
-    let sess_subject = notifications::session_subject(auth_ctx.as_ref());
+    let sess_subject = notifications::session_subject(&principal);
     let result = match req.method.as_str() {
         "initialize" => {
-            minted_session_id = Some(state.mcp_sessions.create_session(sess_subject, &tenant_id));
+            minted_session_id = Some(state.mcp_sessions.create_session(&sess_subject, &tenant_id));
             Ok(initialize_result(&req.params))
         }
         "ping" => Ok(json!({})),
@@ -615,7 +582,7 @@ async fn mcp_inner(
                 Ok(agent_profile) => {
                     let caller = AclCaller {
                         subject: &subject,
-                        is_admin: matches!(role, None | Some(Role::Admin)),
+                        is_admin,
                         token_groups: &token_groups,
                         actor: actor.as_deref(),
                         run_id: run.as_ref().map(|r| r.run_id.as_str()),
@@ -625,7 +592,7 @@ async fn mcp_inner(
                         service,
                         same_person: same_person.as_deref(),
                         verified_identities: verified_identities.as_deref(),
-                        unauthenticated: role.is_none(),
+                        unauthenticated,
                     };
                     ui_resources::read_resource(&state, &caller, &req.params).await
                 }
@@ -635,13 +602,13 @@ async fn mcp_inner(
         "resources/subscribe" => notifications::handle_subscribe(
             &state,
             session_id.as_deref(),
-            sess_subject,
+            &sess_subject,
             &req.params,
         ),
         "resources/unsubscribe" => notifications::handle_unsubscribe(
             &state,
             session_id.as_deref(),
-            sess_subject,
+            &sess_subject,
             &req.params,
         ),
         "tools/list" => match agent_claim.as_deref() {
@@ -713,7 +680,8 @@ async fn mcp_inner(
             let r = std::panic::AssertUnwindSafe(dispatch_tools_call(
                 &state,
                 &tenant_id,
-                role,
+                is_admin,
+                unauthenticated,
                 operator,
                 &subject,
                 &token_groups,
@@ -1050,22 +1018,19 @@ fn dimension_for(method: &str, params: &Value) -> Option<Dimension> {
     })
 }
 
-/// Gate the admin-only MCP tools. The caller's `role` is `None` only
-/// when no OIDC verifier is wired (dev / on-host mode), in which case
-/// the gateway is unauthenticated and everything — including the
-/// admin tools — is open, so the local demo works without a token.
-/// When a verifier *is* configured, the JWT must carry the admin
-/// role; an agent-role caller gets a JSON-RPC error (it never reveals
-/// more than "admin role required").
-fn require_admin(role: Option<Role>) -> Result<(), JsonRpcError> {
-    match role {
-        None | Some(Role::Admin) => Ok(()),
-        Some(_) => Err(JsonRpcError {
+/// Gate the admin-only MCP tools using an explicit `is_admin` flag derived
+/// from [`crate::auth_gate::Principal`]. Missing or companion auth can never
+/// accidentally pass this check.
+fn require_admin(is_admin: bool) -> Result<(), JsonRpcError> {
+    if is_admin {
+        Ok(())
+    } else {
+        Err(JsonRpcError {
             code: -32001,
             message: "admin role required for this tool".to_owned(),
             data: None,
         }
-        .with_code("admin_required", false)),
+        .with_code("admin_required", false))
     }
 }
 
@@ -1498,7 +1463,8 @@ const SHARED_SURFACE_PROBES: &[SharedSurfaceProbe] = &[
 async fn dispatch_tools_call(
     state: &crate::server::AppState,
     tenant_id: &str,
-    role: Option<Role>,
+    is_admin: bool,
+    unauthenticated: bool,
     operator: bool,
     subject: &str,
     token_groups: &[String],
@@ -1576,7 +1542,7 @@ async fn dispatch_tools_call(
     // write policy `update_page` does, so they need the caller too.
     let caller = AclCaller {
         subject,
-        is_admin: matches!(role, None | Some(Role::Admin)),
+        is_admin,
         token_groups,
         actor,
         run_id: run.map(|r| r.run_id.as_str()),
@@ -1586,7 +1552,7 @@ async fn dispatch_tools_call(
         service,
         same_person,
         verified_identities,
-        unauthenticated: role.is_none(),
+        unauthenticated,
     };
     let write_acl = state.write_acl_for(&caller);
 
@@ -1654,7 +1620,7 @@ async fn dispatch_tools_call(
     if schema::admin_scope_tools().contains(params.name.as_str())
         && !schema::service_grants(caller.service, params.name.as_str())
     {
-        require_admin(role)?;
+        require_admin(is_admin)?;
     }
     // The tenant registry spans tenants, so it is the operator's, not a tenant admin's.
     if OPERATOR_TOOLS.contains(&params.name.as_str()) {
