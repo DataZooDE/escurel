@@ -2308,3 +2308,80 @@ fn normalize_escurel_pairing_uri_translates_scheme_and_fails_closed() {
         );
     }
 }
+
+#[test]
+fn vendored_file_enrollment_and_replay_ledger_roundtrip() {
+    use datazoo_link_node::{
+        DEFAULT_MAX_REPLAY_ENTRIES, EnrollmentStore as _, FileEnrollmentStore, FileReplayLedger,
+        ReplayLedger as _,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let enr_path = dir.path().join("enrollment.json");
+    let (_online_signer, mut bundle_v1, enrollment) = make_trust_fixture();
+    let store = FileEnrollmentStore::new(&enr_path, false);
+
+    // Save + overwrite + reload
+    store.save_atomic(&enrollment).expect("save v1");
+    let mut enr_v2 = enrollment.clone();
+    enr_v2.org_name = "Test Org Updated".to_owned();
+    store.save_atomic(&enr_v2).expect("overwrite save");
+    let reloaded = FileEnrollmentStore::new(&enr_path, false)
+        .load()
+        .expect("load")
+        .expect("present");
+    assert_eq!(reloaded.org_name, "Test Org Updated");
+    assert_eq!(reloaded.outpost_privkey_pem, enrollment.outpost_privkey_pem);
+
+    // update_trust_bundle_atomic: v1 -> v2 persists across fresh store; rollback rejected
+    bundle_v1.bundle_version = 2;
+    store
+        .update_trust_bundle_atomic(&bundle_v1)
+        .expect("bundle v2 update");
+    let after_v2 = FileEnrollmentStore::new(&enr_path, false)
+        .load()
+        .expect("reload v2")
+        .expect("present");
+    assert_eq!(after_v2.trust_bundle.bundle_version, 2);
+    assert_eq!(after_v2.outpost_privkey_pem, enrollment.outpost_privkey_pem);
+    let mut rollback = bundle_v1.clone();
+    rollback.bundle_version = 1;
+    assert!(
+        store.update_trust_bundle_atomic(&rollback).is_err(),
+        "rollback bundle version must be rejected"
+    );
+
+    // Wipe + idempotent repeated wipe
+    store.wipe_atomic().expect("wipe 1");
+    assert!(store.load().expect("load after wipe").is_none());
+    store.wipe_atomic().expect("wipe 2 idempotent");
+
+    // FileReplayLedger: reserve + duplicate reject + reopen persistence
+    let replay_path = dir.path().join("replay.json");
+    let ledger =
+        FileReplayLedger::new(&replay_path, DEFAULT_MAX_REPLAY_ENTRIES, None).expect("open ledger");
+    assert!(ledger.reserve_for_scope(
+        "tenant-1:node-1",
+        "https://gw.escurel.test",
+        2,
+        "jti-a",
+        (NOW_S + 120) * 1000
+    ));
+    assert!(!ledger.reserve_for_scope(
+        "tenant-1:node-1",
+        "https://gw.escurel.test",
+        2,
+        "jti-a",
+        (NOW_S + 120) * 1000
+    ));
+    drop(ledger);
+    let reopened = FileReplayLedger::new(&replay_path, DEFAULT_MAX_REPLAY_ENTRIES, None)
+        .expect("reopen ledger");
+    assert!(!reopened.reserve_for_scope(
+        "tenant-1:node-1",
+        "https://gw.escurel.test",
+        2,
+        "jti-a",
+        (NOW_S + 120) * 1000
+    ));
+}

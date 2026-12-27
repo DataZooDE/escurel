@@ -179,8 +179,8 @@ impl EnrollmentStore for InMemoryEnrollmentStore {
 }
 
 /// Crash-safe, inter-process-locked file-backed enrollment store using atomic temp-file write +
-/// `0600` mode + `sync_all` + `rename` + parent-directory `sync_all`. Rejects symlinks and
-/// permissive file permissions on Unix.
+/// `sync_all` + `rename` (with `0600` mode, `O_NOFOLLOW`, and parent-directory `sync_all` on Unix).
+/// Non-Unix callers must store this file inside a private user-profile directory.
 #[derive(Debug)]
 pub struct FileEnrollmentStore {
     path: PathBuf,
@@ -266,16 +266,21 @@ impl EnrollmentStore for FileEnrollmentStore {
 
     fn update_trust_bundle_atomic(&self, bundle: &TrustBundle) -> Result<()> {
         self.with_file_lock(|| {
-            let Some(mut file) = open_private_file_nofollow(&self.path)? else {
-                return Err(LinkError::new(
-                    ErrorCode::IoError,
-                    "enrollment file not found for trust bundle update",
-                ));
+            let raw = {
+                let Some(mut file) = open_private_file_nofollow(&self.path)? else {
+                    return Err(LinkError::new(
+                        ErrorCode::IoError,
+                        "enrollment file not found for trust bundle update",
+                    ));
+                };
+                let mut raw = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut raw).map_err(|e| {
+                    LinkError::new(ErrorCode::IoError, format!("enrollment read failed: {e}"))
+                })?;
+                raw
+                // `file` is dropped here before atomic rename (required on Windows filesystems
+                // without POSIX rename semantics).
             };
-            let mut raw = Vec::new();
-            std::io::Read::read_to_end(&mut file, &mut raw).map_err(|e| {
-                LinkError::new(ErrorCode::IoError, format!("enrollment read failed: {e}"))
-            })?;
             let _ = parse_strict_json(&raw)?;
             let mut cur: CloudEnrollment = serde_json::from_slice(&raw).map_err(|_| {
                 LinkError::new(
@@ -387,8 +392,9 @@ pub(crate) fn open_lock_file_0600(lock_path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Writes `contents` atomically with `0600` permissions (POSIX), `sync_all`, atomic `rename`,
-/// and parent-directory `sync_all`. Safe against mid-write crashes.
+/// Writes `contents` atomically via temp-file write + `file.sync_all()` + `fs::rename`
+/// (with `0600` mode and parent-directory `sync_all()` on Unix; best-effort without directory
+/// fsync on non-Unix). Safe against mid-write crashes.
 pub(crate) fn atomic_write_0600(target: &Path, contents: &[u8]) -> Result<()> {
     let parent = target
         .parent()
@@ -443,12 +449,13 @@ pub(crate) fn atomic_write_0600(target: &Path, contents: &[u8]) -> Result<()> {
 
 /// Flushes the parent directory entry after atomic rename or unlink.
 ///
-/// On Unix, opening the directory and calling `sync_all()` ensures the directory metadata
-/// update is durable across power loss. On Windows, `File::open(dir)` always fails with
-/// `ERROR_ACCESS_DENIED (os error 5)` without `FILE_FLAG_BACKUP_SEMANTICS`, and
-/// `FlushFileBuffers` on a directory handle requires elevated privileges. File contents are
-/// already flushed via `file.sync_all()` before `fs::rename`, and NTFS journals directory
-/// metadata, so non-Unix targets return `Ok(())`.
+/// On Unix, opening the directory and calling `sync_all()` requests directory metadata durability
+/// across power loss. On Windows, `File::open(dir)` fails with `ERROR_ACCESS_DENIED (os error 5)`
+/// without `FILE_FLAG_BACKUP_SEMANTICS`, and flushing a directory handle via `FlushFileBuffers`
+/// requires write access plus `FILE_FLAG_BACKUP_SEMANTICS`. Non-Unix targets skip directory fsync
+/// (best-effort; file contents are flushed via `file.sync_all()` before `fs::rename`, not the
+/// directory entry itself). `0600` modes and `O_NOFOLLOW` are Unix-only, so Windows callers must
+/// store state files inside a private user-profile directory.
 #[cfg(unix)]
 fn sync_parent_dir(parent: &Path) -> Result<()> {
     let dir = File::open(parent).map_err(|e| {

@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
@@ -73,13 +73,15 @@ fn compute_enc_kid(pk: &PublicKey) -> Result<String> {
 }
 
 /// Flush parent directory metadata after atomic rename on Unix.
-/// On Windows, `File::open(dir)` fails with `ERROR_ACCESS_DENIED (os error 5)` without
-/// `FILE_FLAG_BACKUP_SEMANTICS`, and `FlushFileBuffers` on directories requires elevated
-/// privileges; file contents are already `file.sync_all()`'d before `fs::rename` and NTFS journals metadata.
+/// On non-Unix platforms (including Windows), directory `fsync` is skipped (best-effort):
+/// `File::open(dir)` fails without `FILE_FLAG_BACKUP_SEMANTICS`, and `FlushFileBuffers` on a
+/// directory handle requires write access. File contents are already `file.sync_all()`'d before
+/// `fs::rename`, not directory metadata; Unix permission (`0600`) and `O_NOFOLLOW` checks are
+/// Unix-only, so Windows callers should store keypairs inside a private user-profile directory.
 fn sync_parent_dir(parent: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let dir = File::open(parent)
+        let dir = fs::File::open(parent)
             .map_err(|e| DropError::IoError(format!("parent dir open failed: {e}")))?;
         dir.sync_all()
             .map_err(|e| DropError::IoError(format!("parent dir fsync failed: {e}")))?;

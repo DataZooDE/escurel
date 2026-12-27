@@ -445,9 +445,11 @@ fn atomic_write_file_0600(target: &Path, contents: &[u8]) -> Result<()> {
 }
 
 /// Flush parent directory metadata after atomic rename on Unix.
-/// On Windows, `File::open(dir)` fails with `ERROR_ACCESS_DENIED (os error 5)` without
-/// `FILE_FLAG_BACKUP_SEMANTICS`, and `FlushFileBuffers` on directories requires elevated
-/// privileges; file contents are already `sync_all()`'d before rename and NTFS journals metadata.
+/// On non-Unix platforms (including Windows), directory `fsync` is skipped (best-effort):
+/// `File::open(dir)` fails without `FILE_FLAG_BACKUP_SEMANTICS`, and `FlushFileBuffers` on a
+/// directory handle requires write access. File contents are already `sync_all()`'d before
+/// `fs::rename`, not directory metadata; Unix permission (`0600`/`0700`) enforcement is Unix-only,
+/// so Windows callers should store ingest state inside a private user-profile directory.
 fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
