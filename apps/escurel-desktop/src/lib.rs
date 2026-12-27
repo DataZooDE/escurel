@@ -1106,6 +1106,12 @@ async fn preview_pair_uri_cmd(
     uri: String,
 ) -> Result<profiles::PairPreview, String> {
     let parsed = profiles::parse_pair_uri(&uri)?;
+    if parsed.owner_key_thumbprint.is_none() {
+        return Err(
+            "pairing link is missing the desktop owner-key pin; generate a fresh QR code on your desktop"
+                .to_owned(),
+        );
+    }
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -1192,6 +1198,177 @@ fn merge_delta_events(
     merged
 }
 
+struct SyncDeltaRequest<'a> {
+    data_dir: &'a Path,
+    target_id: &'a str,
+    ws: &'a str,
+    base_url: &'a str,
+    initial_token: String,
+    remote_refresh_info: Option<(String, String, String)>,
+    explicit_cursor: Option<String>,
+    page_limit: usize,
+}
+
+async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> {
+    let SyncDeltaRequest {
+        data_dir,
+        target_id,
+        ws,
+        base_url,
+        initial_token,
+        remote_refresh_info,
+        explicit_cursor,
+        page_limit,
+    } = req;
+    const MAX_CATCHUP_PAGES: usize = 25;
+    let cache = read_cache::EncryptedReadCache::open(data_dir.to_path_buf())?;
+    let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
+    let mut token = initial_token;
+    let mut cursor = explicit_cursor.clone().or_else(|| {
+        cache
+            .get_latest_offline(ws, target_id, "delta:inbox")
+            .and_then(|e| e.cursor)
+    });
+    let mut reset_on_expired = false;
+    let mut all_new_events: Vec<Value> = Vec::new();
+    let mut all_removed: Vec<String> = Vec::new();
+    let mut pages_fetched = 0usize;
+
+    loop {
+        pages_fetched += 1;
+        let mut result = client
+            .fetch_sync_delta(base_url, ws, &token, cursor.as_deref(), page_limit)
+            .await;
+
+        // On typed 401 (normal 1h key-bound token expiry), attempt refresh FIRST
+        // only when the profile supports key-bound refresh.
+        let mut refresh_rejected = false;
+        if let Err(http_client::DeltaError::Unauthorized(_)) = result
+            && let Some((ref prof_name, _, _)) = remote_refresh_info
+        {
+            let dd = data_dir.to_path_buf();
+            let ws_r = ws.to_owned();
+            let prof_r = prof_name.clone();
+            let rejected_tok = token.clone();
+            let refresh_res = tauri::async_runtime::spawn_blocking(move || {
+                cli_bridge::ensure_fresh_remote_token_typed(
+                    &dd,
+                    &prof_r,
+                    Some(&ws_r),
+                    Some(&rejected_tok),
+                    true,
+                )
+            })
+            .await
+            .map_err(|e| format!("background task failed: {e}"))?;
+            match refresh_res {
+                Ok(Some(fresh_tok)) => {
+                    token = fresh_tok;
+                    result = client
+                        .fetch_sync_delta(base_url, ws, &token, cursor.as_deref(), page_limit)
+                        .await;
+                }
+                Err(cli_bridge::RefreshError::Rejected(401 | 403, _)) => {
+                    refresh_rejected = true;
+                }
+                _ => {}
+            }
+        }
+
+        match result {
+            Ok(delta) => {
+                let last_acl_epoch = delta.acl_epoch;
+                let _ = cache.invalidate_on_acl_change(ws, target_id, delta.acl_epoch);
+                let prev = if cursor.is_some() {
+                    cache
+                        .get_with_freshness(ws, target_id, "delta:inbox", delta.acl_epoch, true)
+                        .and_then(|e| e.value.as_array().cloned())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let mut merged = merge_delta_events(&prev, &delta.events, &delta.removed_event_ids);
+                if merged.len() > 1000 {
+                    let drop_n = merged.len() - 1000;
+                    merged.drain(0..drop_n);
+                }
+                let _ = cache.put(
+                    ws,
+                    target_id,
+                    "delta:inbox",
+                    serde_json::json!(merged),
+                    delta.acl_epoch,
+                    delta.acl_epoch,
+                    Some(delta.next_cursor.clone()),
+                );
+                let next_cur = delta.next_cursor.clone();
+                let progressed = cursor.as_deref() != Some(next_cur.as_str());
+                all_new_events.extend(delta.events);
+                all_removed.extend(delta.removed_event_ids);
+                let last_cursor = next_cur.clone();
+                let has_more = delta.has_more;
+                if has_more && progressed && pages_fetched < MAX_CATCHUP_PAGES {
+                    cursor = Some(next_cur);
+                    continue;
+                }
+                return Ok(serde_json::json!({
+                    "workspace": delta.workspace,
+                    "acl_epoch": last_acl_epoch,
+                    "events": all_new_events,
+                    "cached_events": merged,
+                    "removed_event_ids": all_removed,
+                    "next_cursor": last_cursor,
+                    "has_more": has_more,
+                    "offline_stale": false,
+                }));
+            }
+            Err(http_client::DeltaError::CursorExpired(msg)) => {
+                let _ = cache.clear_workspace_target(ws, target_id);
+                if !reset_on_expired {
+                    reset_on_expired = true;
+                    cursor = None;
+                    all_new_events.clear();
+                    all_removed.clear();
+                    continue;
+                }
+                return Ok(serde_json::json!({
+                    "cursor_expired": true,
+                    "message": msg,
+                    "events": [],
+                    "offline_stale": false,
+                }));
+            }
+            Err(http_client::DeltaError::Forbidden(err)) => {
+                let _ = cache.invalidate_on_revocation(target_id);
+                return Err(err);
+            }
+            Err(http_client::DeltaError::Unauthorized(err))
+                if refresh_rejected || remote_refresh_info.is_none() =>
+            {
+                let _ = cache.invalidate_on_revocation(target_id);
+                return Err(err);
+            }
+            Err(
+                http_client::DeltaError::Transport(err)
+                | http_client::DeltaError::Unauthorized(err),
+            ) => {
+                if let Some(cached) = cache.get_latest_offline(ws, target_id, "delta:inbox") {
+                    return Ok(serde_json::json!({
+                        "workspace": ws,
+                        "acl_epoch": cached.acl_epoch,
+                        "events": cached.value,
+                        "next_cursor": cached.cursor,
+                        "has_more": false,
+                        "offline_stale": true,
+                        "cached_at_ms": cached.cached_at_ms,
+                    }));
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn sync_delta_cached_cmd(
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
@@ -1244,123 +1421,17 @@ async fn sync_delta_cached_cmd(
         .await
         .map_err(|e| format!("background task failed: {e}"))??;
 
-    let cache = read_cache::EncryptedReadCache::open(data_dir.clone())?;
-    let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
-    let page_limit = limit.unwrap_or(50);
-    let mut result = client
-        .fetch_sync_delta(&base_url, &ws, &token, since_cursor.as_deref(), page_limit)
-        .await;
-
-    // On typed 401 (normal 1h key-bound token expiry), use the shared per-profile
-    // refresh helper FIRST before treating the target as revoked.
-    let mut refresh_rejected = false;
-    if let Err(http_client::DeltaError::Unauthorized(_)) = result
-        && let Some((prof_name, _device_id, _token_file)) = remote_refresh_info
-    {
-        let dd = data_dir.clone();
-        let ws_r = ws.clone();
-        let rejected_tok = token.clone();
-        let refresh_res = tauri::async_runtime::spawn_blocking(move || {
-            cli_bridge::ensure_fresh_remote_token_typed(
-                &dd,
-                &prof_name,
-                Some(&ws_r),
-                Some(&rejected_tok),
-                true,
-            )
-        })
-        .await
-        .map_err(|e| format!("background task failed: {e}"))?;
-        match refresh_res {
-            Ok(Some(fresh_tok)) => {
-                result = client
-                    .fetch_sync_delta(
-                        &base_url,
-                        &ws,
-                        &fresh_tok,
-                        since_cursor.as_deref(),
-                        page_limit,
-                    )
-                    .await;
-            }
-            Err(cli_bridge::RefreshError::Rejected(401 | 403, _)) => {
-                refresh_rejected = true;
-            }
-            _ => {}
-        }
-    }
-
-    match result {
-        Ok(delta) => {
-            let _ = cache.invalidate_on_acl_change(&ws, &target_id, delta.acl_epoch);
-            let combined_events = if since_cursor.is_some() {
-                let prev = cache
-                    .get_with_freshness(&ws, &target_id, "delta:inbox", delta.acl_epoch, true)
-                    .and_then(|e| e.value.as_array().cloned())
-                    .unwrap_or_default();
-                let mut merged = merge_delta_events(&prev, &delta.events, &delta.removed_event_ids);
-                if merged.len() > 1000 {
-                    let drop_n = merged.len() - 1000;
-                    merged.drain(0..drop_n);
-                }
-                merged
-            } else {
-                delta.events.clone()
-            };
-            let _ = cache.put(
-                &ws,
-                &target_id,
-                "delta:inbox",
-                serde_json::json!(combined_events),
-                delta.acl_epoch,
-                delta.acl_epoch,
-                Some(delta.next_cursor.clone()),
-            );
-            Ok(serde_json::json!({
-                "workspace": delta.workspace,
-                "acl_epoch": delta.acl_epoch,
-                "events": delta.events,
-                "removed_event_ids": delta.removed_event_ids,
-                "next_cursor": delta.next_cursor,
-                "has_more": delta.has_more,
-                "offline_stale": false,
-            }))
-        }
-        Err(http_client::DeltaError::CursorExpired(msg)) => {
-            let _ = cache.clear_workspace_target(&ws, &target_id);
-            Ok(serde_json::json!({
-                "cursor_expired": true,
-                "message": msg,
-                "events": [],
-                "offline_stale": false,
-            }))
-        }
-        Err(http_client::DeltaError::Forbidden(err)) => {
-            let _ = cache.invalidate_on_revocation(&target_id);
-            Err(err)
-        }
-        Err(http_client::DeltaError::Unauthorized(err)) if refresh_rejected => {
-            let _ = cache.invalidate_on_revocation(&target_id);
-            Err(err)
-        }
-        Err(
-            http_client::DeltaError::Transport(err) | http_client::DeltaError::Unauthorized(err),
-        ) => {
-            // Offline / transient network or 5xx/429 error: serve encrypted local cache with stale marker.
-            if let Some(cached) = cache.get_latest_offline(&ws, &target_id, "delta:inbox") {
-                return Ok(serde_json::json!({
-                    "workspace": ws,
-                    "acl_epoch": cached.acl_epoch,
-                    "events": cached.value,
-                    "next_cursor": cached.cursor,
-                    "has_more": false,
-                    "offline_stale": true,
-                    "cached_at_ms": cached.cached_at_ms,
-                }));
-            }
-            Err(err)
-        }
-    }
+    sync_delta_catchup(SyncDeltaRequest {
+        data_dir: &data_dir,
+        target_id: &target_id,
+        ws: &ws,
+        base_url: &base_url,
+        initial_token: token,
+        remote_refresh_info,
+        explicit_cursor: since_cursor,
+        page_limit: limit.unwrap_or(50),
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3619,5 +3690,173 @@ mod tests {
             assert!(discard_staged_share_file(tmp.path(), "sym.bin").is_err());
             assert!(outside.exists());
         }
+    }
+
+    #[tokio::test]
+    async fn sync_delta_catchup_saves_all_pages_prunes_removed_and_invalidates_static_401() {
+        use crate::{SyncDeltaRequest, read_cache, sync_delta_catchup};
+        use serde_json::Value;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().to_path_buf();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let reply = |status: &str, body: Value| {
+                let s = body.to_string();
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",
+                    s.len()
+                )
+            };
+            // Request 1: page 1 (events 1..=50, has_more: true)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf).await;
+            let page1: Vec<Value> = (1..=50)
+                .map(|i| serde_json::json!({ "event_id": format!("evt-{i:03}") }))
+                .collect();
+            let _ = s1
+                .write_all(
+                    reply(
+                        "200 OK",
+                        serde_json::json!({
+                            "workspace": "personal",
+                            "acl_epoch": 7,
+                            "events": page1,
+                            "removed_event_ids": [],
+                            "next_cursor": "v1:7:50",
+                            "has_more": true
+                        }),
+                    )
+                    .as_bytes(),
+                )
+                .await;
+
+            // Request 2: page 2 (events 51..=65, has_more: false)
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            let page2: Vec<Value> = (51..=65)
+                .map(|i| serde_json::json!({ "event_id": format!("evt-{i:03}") }))
+                .collect();
+            let _ = s2
+                .write_all(
+                    reply(
+                        "200 OK",
+                        serde_json::json!({
+                            "workspace": "personal",
+                            "acl_epoch": 7,
+                            "events": page2,
+                            "removed_event_ids": [],
+                            "next_cursor": "v1:7:65",
+                            "has_more": false
+                        }),
+                    )
+                    .as_bytes(),
+                )
+                .await;
+
+            // Request 3: incremental sync resuming from persisted v1:7:65 prunes evt-001.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let n3 = s3.read(&mut buf).await.unwrap();
+            let req3 = String::from_utf8_lossy(&buf[..n3]);
+            assert!(
+                req3.contains("since_cursor=v1%3A7%3A65"),
+                "must resume from persisted cursor v1:7:65, got: {req3}"
+            );
+            let _ = s3
+                .write_all(
+                    reply(
+                        "200 OK",
+                        serde_json::json!({
+                            "workspace": "personal",
+                            "acl_epoch": 7,
+                            "events": [],
+                            "removed_event_ids": ["evt-001"],
+                            "next_cursor": "v1:7:65",
+                            "has_more": false
+                        }),
+                    )
+                    .as_bytes(),
+                )
+                .await;
+
+            // Request 4: static-token 401 -> MUST invalidate cache and return Err!
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let _ = s4.read(&mut buf).await;
+            let _ = s4
+                .write_all(
+                    reply(
+                        "401 Unauthorized",
+                        serde_json::json!({ "error": "unauthorized" }),
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let r1 = sync_delta_catchup(SyncDeltaRequest {
+            data_dir: &data_dir,
+            target_id: "remote:mac",
+            ws: "personal",
+            base_url: &base_url,
+            initial_token: "static-tok".to_owned(),
+            remote_refresh_info: None,
+            explicit_cursor: None,
+            page_limit: 50,
+        })
+        .await
+        .unwrap();
+        let cached1 = r1["cached_events"].as_array().unwrap();
+        assert_eq!(
+            cached1.len(),
+            65,
+            "catch-up must save all 65 events across both pages"
+        );
+        assert_eq!(cached1.last().unwrap()["event_id"], "evt-065");
+
+        // Second call with explicit_cursor=None resumes from v1:7:65 and prunes evt-001.
+        let r2 = sync_delta_catchup(SyncDeltaRequest {
+            data_dir: &data_dir,
+            target_id: "remote:mac",
+            ws: "personal",
+            base_url: &base_url,
+            initial_token: "static-tok".to_owned(),
+            remote_refresh_info: None,
+            explicit_cursor: None,
+            page_limit: 50,
+        })
+        .await
+        .unwrap();
+        let cached2 = r2["cached_events"].as_array().unwrap();
+        assert_eq!(cached2.len(), 64);
+        assert!(cached2.iter().all(|e| e["event_id"] != "evt-001"));
+
+        // Static-token 401 must return Err AND wipe cache (never serve stale data!).
+        let r3 = sync_delta_catchup(SyncDeltaRequest {
+            data_dir: &data_dir,
+            target_id: "remote:mac",
+            ws: "personal",
+            base_url: &base_url,
+            initial_token: "static-tok".to_owned(),
+            remote_refresh_info: None,
+            explicit_cursor: None,
+            page_limit: 50,
+        })
+        .await;
+        assert!(
+            r3.is_err(),
+            "static-token 401 must return Err, never stale cache"
+        );
+        let cache = read_cache::EncryptedReadCache::open(data_dir).unwrap();
+        assert!(
+            cache
+                .get_latest_offline("personal", "remote:mac", "delta:inbox")
+                .is_none(),
+            "static-token 401 must wipe cached entries"
+        );
+        srv.await.unwrap();
     }
 }

@@ -5123,7 +5123,7 @@ pub fn ensure_fresh_remote_token_typed(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let store = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
-    let (device_id, token_file, expires_at_unix, workspace, stripped_url) = {
+    let (device_id, token_file, expires_at_unix, workspace, raw_url, stripped_url) = {
         let store_lock = crate::profiles::profile_store_lock(data_dir);
         let _sguard = store_lock
             .lock()
@@ -5147,6 +5147,7 @@ pub fn ensure_fresh_remote_token_typed(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RefreshError::Local("missing workspace for token refresh".to_owned()))?
             .to_owned();
+        let raw_url = rec.url.clone();
         let base_url = validate_remote_gateway_url(&rec.url).map_err(RefreshError::Local)?;
         let stripped = base_url
             .trim_end_matches('/')
@@ -5158,6 +5159,7 @@ pub fn ensure_fresh_remote_token_typed(
             token_file,
             rec.expires_at_unix,
             workspace,
+            raw_url,
             stripped,
         )
     };
@@ -5182,6 +5184,7 @@ pub fn ensure_fresh_remote_token_typed(
     let key_store = crate::device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
     let dev_key = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store)
         .map_err(RefreshError::Local)?;
+    let device_id_for_check = device_id.clone();
     let refreshed = run_http_client_blocking_http(|client| async move {
         client
             .refresh_device_token(&stripped_url, &workspace, &device_id, &dev_key)
@@ -5192,20 +5195,28 @@ pub fn ensure_fresh_remote_token_typed(
         _ => RefreshError::Transport(e.message),
     })?;
 
-    // Write rotated token atomically, then reload ProfileStore under the shared lock and
-    // update ONLY this profile's expires_at_unix so concurrent add/remove edits survive!
-    crate::outbox::write_atomic_0600(Path::new(&token_file), refreshed.token.as_bytes())
-        .map_err(RefreshError::Local)?;
+    // Acquire profile_store_lock BEFORE writing the token file, then verify the
+    // profile's (name, token_id, url, token_file) still match the record that
+    // initiated this refresh so a concurrent re-pair can never be clobbered!
     {
         let store_lock = crate::profiles::profile_store_lock(data_dir);
         let _sguard = store_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut profiles = store.load().map_err(RefreshError::Local)?;
-        if let Some(rec) = profiles.iter_mut().find(|p| p.name == profile_name) {
-            rec.expires_at_unix = Some(refreshed.expires_at_unix);
-            store.save(&profiles).map_err(RefreshError::Local)?;
+        let Some(rec) = profiles.iter_mut().find(|p| p.name == profile_name) else {
+            return Ok(None);
+        };
+        let still_same_pairing = rec.token_id.as_deref() == Some(device_id_for_check.as_str())
+            && rec.url == raw_url
+            && rec.token_file.as_deref() == Some(token_file.as_str());
+        if !still_same_pairing {
+            return Ok(None);
         }
+        crate::outbox::write_atomic_0600(Path::new(&token_file), refreshed.token.as_bytes())
+            .map_err(RefreshError::Local)?;
+        rec.expires_at_unix = Some(refreshed.expires_at_unix);
+        store.save(&profiles).map_err(RefreshError::Local)?;
     }
     Ok(Some(refreshed.token))
 }
@@ -10962,6 +10973,95 @@ sleep 30\n",
         )
         .unwrap_err();
         assert!(matches!(err, RefreshError::Rejected(401, _)));
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn stale_refresh_does_not_overwrite_repaired_profile_with_new_token_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().to_path_buf();
+        let tok_file = data_dir.join("mac.tok");
+        std::fs::write(&tok_file, "old-tok").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dd_srv = data_dir.clone();
+        let tf_srv = tok_file.clone();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf);
+            // Simulate concurrent re-pairing to the SAME profile name with a new token_id & token!
+            let store_lock = crate::profiles::profile_store_lock(&dd_srv);
+            {
+                let _g = store_lock.lock().unwrap();
+                crate::outbox::write_atomic_0600(&tf_srv, b"new-paired-tok").unwrap();
+                let store = crate::profiles::ProfileStore::new(dd_srv.clone());
+                store
+                    .upsert(crate::profiles::ProfileRecord {
+                        name: "mac".to_owned(),
+                        url: format!("http://{addr}"),
+                        workspace: Some("personal".to_owned()),
+                        token_file: Some(tf_srv.to_string_lossy().into_owned()),
+                        label: Some("Mac".to_owned()),
+                        token_id: Some("dev-new".to_owned()),
+                        owner_node: Some("node-2".to_owned()),
+                        owner_signing_pubkey_b64: Some("pub-new".to_owned()),
+                        hpke_public_key_b64: None,
+                        hpke_thumbprint: None,
+                        expires_at_unix: Some(4_102_444_999),
+                        refresh_supported: true,
+                    })
+                    .unwrap();
+            }
+            let body = serde_json::json!({
+                "id": "dev-old",
+                "label": "Phone",
+                "workspace": "personal",
+                "role": "device",
+                "expires_at_unix": 4_102_444_111u64,
+                "token": "stale-refreshed-tok",
+                "refresh_supported": true
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s1.write_all(resp.as_bytes());
+        });
+
+        let store = crate::profiles::ProfileStore::new(data_dir.clone());
+        store
+            .upsert(crate::profiles::ProfileRecord {
+                name: "mac".to_owned(),
+                url: format!("http://{addr}"),
+                workspace: Some("personal".to_owned()),
+                token_file: Some(tok_file.to_string_lossy().into_owned()),
+                label: Some("Mac".to_owned()),
+                token_id: Some("dev-old".to_owned()),
+                owner_node: Some("node-1".to_owned()),
+                owner_signing_pubkey_b64: Some("pub-old".to_owned()),
+                hpke_public_key_b64: None,
+                hpke_thumbprint: None,
+                expires_at_unix: Some(1),
+                refresh_supported: true,
+            })
+            .unwrap();
+
+        let res = ensure_fresh_remote_token_typed(&data_dir, "mac", Some("personal"), None, true)
+            .unwrap();
+        assert_eq!(res, None, "stale refresh must discard itself after re-pair");
+        assert_eq!(
+            std::fs::read_to_string(&tok_file).unwrap().trim(),
+            "new-paired-tok",
+            "new paired token file must NOT be overwritten by stale refresh"
+        );
+        let reloaded = store.load().unwrap();
+        let rec = reloaded.iter().find(|p| p.name == "mac").unwrap();
+        assert_eq!(rec.token_id.as_deref(), Some("dev-new"));
+        assert_eq!(rec.expires_at_unix, Some(4_102_444_999));
         srv.join().unwrap();
     }
 }

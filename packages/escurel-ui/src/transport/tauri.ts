@@ -259,7 +259,7 @@ export class TauriTransport implements EscurelTransport {
         // diagnostics, filters, and Team/Org gateways without `/sync/delta`.
         const online = await this.callTool<EventsPage>('list_inbox', { ...req });
         this.onOfflineStale?.(false);
-        // Opportunistically warm/sync the encrypted offline cache for local-mode paired targets.
+        // Opportunistically catch up the encrypted offline cache (Rust owns persisted cursor).
         if (!req.cursor) {
           void this.invoke('sync_delta_cached_cmd', {
             targetId: this.targetId,
@@ -270,7 +270,13 @@ export class TauriTransport implements EscurelTransport {
         }
         return online;
       } catch (onlineErr) {
-        // Fall back to the encrypted local read cache on offline/transport failures.
+        const errMsg =
+          onlineErr instanceof Error ? onlineErr.message : String(onlineErr ?? '');
+        const isAuthFailure = /\b(401|403|unauthorized|forbidden|revoked)\b/i.test(errMsg);
+        if (req.cursor || isAuthFailure) {
+          throw onlineErr;
+        }
+        // Fall back to the encrypted local read cache on first-page transport failures only.
         try {
           const cached = (await this.invoke('sync_delta_cached_cmd', {
             targetId: this.targetId,
@@ -287,7 +293,19 @@ export class TauriTransport implements EscurelTransport {
           };
           if (cached?.offline_stale) {
             this.onOfflineStale?.(true, cached.cached_at_ms);
-            const events = Array.isArray(cached.events) ? [...cached.events].reverse() : [];
+            let events = Array.isArray(cached.events) ? [...cached.events] : [];
+            if (req.source) {
+              events = events.filter((e) => e.source === req.source);
+            }
+            if (req.label_skill) {
+              events = events.filter((e) => e.label_skill === req.label_skill);
+            }
+            if (!req.oldest_first) {
+              events.reverse();
+            }
+            if (typeof req.limit === 'number' && req.limit > 0) {
+              events = events.slice(0, req.limit);
+            }
             return {
               events,
               next_cursor: cached.next_cursor,

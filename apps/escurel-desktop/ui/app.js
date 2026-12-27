@@ -5358,10 +5358,15 @@
         let el;
         const hasRealTauri = Boolean(window.__TAURI__?.core?.invoke);
         if (viewId === "inbox") {
+          let offlineStaleActive = false;
           const onOfflineStale = (stale, cachedAtMs) => {
             if (stale) {
+              offlineStaleActive = true;
               const when = cachedAtMs ? ` (last updated ${new Date(cachedAtMs).toLocaleTimeString()})` : "";
               setToast("warning", `Offline — showing saved inbox${when}`);
+            } else if (offlineStaleActive) {
+              offlineStaleActive = false;
+              setToast("info", "");
             }
           };
           const activeTargetId = state.snapshot?.active_target || "local";
