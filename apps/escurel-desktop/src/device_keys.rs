@@ -28,6 +28,19 @@ pub struct SignedCaptureReceipt {
     pub signature_b64: String,
 }
 
+impl SignedCaptureReceipt {
+    /// Explicit `(workspace, owner_node, op, revision)` identity for RYOW comparisons.
+    #[must_use]
+    pub fn identity_tuple(&self) -> (&str, &str, &str, u64) {
+        (
+            &self.workspace,
+            &self.owner_node,
+            "capture_event",
+            self.revision,
+        )
+    }
+}
+
 /// Abstract secure key store for a mobile device ES256 secret (OS keychain or `0600` file).
 pub trait DeviceKeyStore: Send + Sync {
     fn load(&self) -> Result<Option<Vec<u8>>, String>;

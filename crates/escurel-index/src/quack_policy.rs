@@ -150,6 +150,42 @@ pub fn scoped_session_policy(
     Ok(rows)
 }
 
+/// Build strictly read-only (`Scan` only, zero `Insert` rows) subject-bound,
+/// glob-free policy rows for curated analytical dataset exports.
+///
+/// # Errors
+/// [`PolicyError`] when `requester_subject` is empty, `entitled_objects` is
+/// empty, or any object is not a bounded glob-free `schema.table`.
+pub fn scoped_readonly_policy(
+    requester_subject: &str,
+    entitled_objects: &[String],
+) -> Result<Vec<PolicyRow>, PolicyError> {
+    if requester_subject.is_empty() {
+        return Err(PolicyError::EmptySubject);
+    }
+    if entitled_objects.is_empty() {
+        return Err(PolicyError::NoEntitledObjects);
+    }
+    for obj in entitled_objects {
+        if !is_qualified_object(obj) {
+            return Err(PolicyError::InvalidObject(obj.clone()));
+        }
+    }
+    let subject = Some(requester_subject.to_owned());
+    Ok(entitled_objects
+        .iter()
+        .map(|obj| PolicyRow {
+            priority: SCOPED_PRIORITY,
+            subject: subject.clone(),
+            any_scope: Vec::new(),
+            actions: vec!["Scan".to_owned()],
+            object_pattern: Some(obj.clone()),
+            column_pattern: None,
+            allow: true,
+        })
+        .collect())
+}
+
 /// Single-quote-escape a value for a SQL string literal (double every `'`).
 /// Object ids are already validated to `[A-Za-z0-9_.-]`, but `subject` and
 /// scopes come from the token, so escape defensively — a delegation `sub` like

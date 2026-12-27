@@ -2,6 +2,7 @@
 
 pub mod cli_bridge;
 pub mod device_keys;
+pub mod federation;
 pub mod http_client;
 pub mod outbox;
 pub mod profiles;

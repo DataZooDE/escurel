@@ -27,6 +27,7 @@ pub mod crdt_history;
 pub mod credential_resolver;
 pub mod creds;
 pub mod cursor;
+pub mod dataset_publisher;
 pub mod drafts;
 pub mod dsn;
 pub mod embedding_space;

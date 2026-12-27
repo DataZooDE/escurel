@@ -87,6 +87,19 @@ pub struct SignedCaptureReceipt {
     pub signature_b64: String,
 }
 
+impl SignedCaptureReceipt {
+    /// Explicit `(workspace, owner_node, op, revision)` identity for RYOW comparisons.
+    #[must_use]
+    pub fn identity_tuple(&self) -> (&str, &str, &str, u64) {
+        (
+            &self.workspace,
+            &self.owner_node,
+            "capture_event",
+            self.revision,
+        )
+    }
+}
+
 /// Persisted enrollment-bound owner key file (`0600`).
 #[derive(Clone, Serialize, Deserialize)]
 struct OwnerKeysFile {
