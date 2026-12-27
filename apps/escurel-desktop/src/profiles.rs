@@ -39,6 +39,8 @@ impl fmt::Debug for PairUri {
 /// Secret-free preview shown in the plain-language pairing confirmation dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairPreview {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_id: Option<String>,
     pub url: String,
     pub host: String,
     pub workspace: String,
@@ -48,6 +50,26 @@ pub struct PairPreview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<u64>,
     pub is_expired: bool,
+}
+
+/// Remove Unicode bidi/format/control characters and cap display label length.
+pub(crate) fn sanitize_pair_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect()
 }
 
 impl PairUri {
@@ -66,6 +88,7 @@ impl PairUri {
             .expires_at_unix
             .is_some_and(|exp| exp == 0 || now_unix >= exp);
         PairPreview {
+            preview_id: None,
             url: self.url.clone(),
             host,
             workspace: self.workspace.clone(),
@@ -216,9 +239,9 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
 
     let label = params
         .get("name")
-        .map(|s| s.trim().to_owned())
+        .map(|s| sanitize_pair_label(s))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| workspace.clone());
+        .unwrap_or_else(|| sanitize_pair_label(&workspace));
     let pairing_id = params
         .get("id")
         .map(|s| s.trim().to_owned())
@@ -410,6 +433,19 @@ mod tests {
         assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&code=a&code=b").is_err());
         assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&token=perm").is_err());
         assert!(parse_pair_uri("escurel://pair?url=https://a.com&ws=w&code=c&exp=abc").is_err());
+    }
+
+    #[test]
+    fn sanitize_pair_label_strips_bidi_and_caps_length() {
+        let evil = "My\u{202E}Laptop\u{200B} ".to_owned() + &"X".repeat(100);
+        let parsed = parse_pair_uri(&format!(
+            "escurel://pair?url=https%3A%2F%2Fgw.example.com&ws=personal&code=abc&name={}",
+            evil.replace(' ', "%20")
+        ))
+        .unwrap();
+        assert!(!parsed.label.contains('\u{202E}'));
+        assert!(!parsed.label.contains('\u{200B}'));
+        assert_eq!(parsed.label.chars().count(), 64);
     }
 
     #[test]

@@ -4633,8 +4633,26 @@ pub fn sanitize_profile_name(raw: &str) -> String {
     }
 }
 
+fn short_endpoint_suffix(url: &str, workspace: &str) -> String {
+    // Deterministic FNV-1a 64-bit hash to disambiguate colliding profile labels
+    // without silently overwriting another desktop's URL/token or redirecting outbox.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in url
+        .trim_end_matches('/')
+        .bytes()
+        .chain(std::iter::once(b'\n'))
+        .chain(workspace.bytes())
+    {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:08x}", h & 0xffff_ffff)
+}
+
 /// Persist an exchanged companion bearer token for a parsed `escurel://pair?...` URI
 /// into `<data_dir>/tokens/<name>.token` (`0600`) and `<data_dir>/remote_gateways.json` (`0600`).
+/// Disambiguates colliding profile names whenever `(url, workspace)` differs so a new
+/// pairing can NEVER silently overwrite another destination's credentials or redirect its outbox.
 /// Returns `(active_target, workspace, metadata)` with zero bearer tokens.
 pub fn save_paired_gateway_profile(
     data_dir: &Path,
@@ -4645,7 +4663,23 @@ pub fn save_paired_gateway_profile(
     if token.is_empty() {
         return Err("exchanged companion token must not be empty".to_owned());
     }
-    let profile_name = sanitize_profile_name(&pair.label);
+    let base_name = sanitize_profile_name(&pair.label);
+    let existing = load_remote_gateways(data_dir).unwrap_or_default();
+    let normalized_url = pair.url.trim_end_matches('/');
+    let profile_name = if let Some(prev) = existing.iter().find(|p| p.name == base_name) {
+        let same_dest = prev.url.trim_end_matches('/') == normalized_url
+            && prev.workspace.as_deref() == Some(pair.workspace.as_str());
+        if same_dest {
+            base_name
+        } else {
+            format!(
+                "{base_name}-{}",
+                short_endpoint_suffix(normalized_url, &pair.workspace)
+            )
+        }
+    } else {
+        base_name
+    };
     let token_path = data_dir
         .join("tokens")
         .join(format!("{profile_name}.token"));
@@ -8659,6 +8693,33 @@ echo "{\"args\":\"$*\"}"
         assert_eq!(meta.len(), 1);
         let meta_json = serde_json::to_string(&meta).unwrap();
         assert!(!meta_json.contains("rem_tok_secret"));
+
+        // Pairing a different destination with the same label MUST NOT overwrite the first profile or hijack its outbox.
+        let colliding = crate::profiles::PairUri {
+            url: "https://other.example.com".to_owned(),
+            workspace: "team".to_owned(),
+            code: "other_code".to_owned(),
+            expires_at_unix: Some(4_102_444_800),
+            label: "Phone Profile".to_owned(),
+            pairing_id: Some("t2".to_owned()),
+        };
+        let (coll_id, _coll_ws, coll_meta) =
+            save_paired_gateway_profile(&data_dir, &colliding, "other_tok_secret")
+                .expect("colliding label disambiguated");
+        assert_ne!(coll_id, active_id);
+        assert_eq!(coll_meta.len(), 2);
+        assert!(
+            coll_meta
+                .iter()
+                .any(|m| m.name == "phone-profile" && m.url == remote_url),
+            "original profile must remain untouched"
+        );
+        assert!(
+            coll_meta
+                .iter()
+                .any(|m| m.name != "phone-profile" && m.url == "https://other.example.com"),
+            "new destination must get its own profile entry"
+        );
 
         #[cfg(unix)]
         {

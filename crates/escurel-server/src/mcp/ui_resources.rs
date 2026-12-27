@@ -136,6 +136,7 @@ pub(super) fn list_resources() -> Value {
 pub(super) async fn read_resource(
     state: &crate::server::AppState,
     caller: &escurel_index::AclCaller<'_>,
+    event_acl: crate::server::EventAclMode,
     params: &Value,
 ) -> Result<Value, JsonRpcError> {
     let uri = params
@@ -169,7 +170,7 @@ pub(super) async fn read_resource(
                 let events = super::tools_write::acl_filter_events(
                     &indexer,
                     caller,
-                    state.event_acl,
+                    event_acl,
                     "resources/read",
                     page.events,
                 )

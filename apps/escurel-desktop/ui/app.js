@@ -10454,6 +10454,7 @@
   }
 
   function closeMobilePairSheet() {
+    state.mobilePairPreviewSeq = (state.mobilePairPreviewSeq || 0) + 1;
     state.mobilePairSheetOpen = false;
     state.mobilePairSheetError = "";
     state.pendingPairUri = null;
@@ -10462,6 +10463,7 @@
 
   function cancelPendingPair() {
     if (state.mobilePairConfirmBusy) return;
+    state.mobilePairPreviewSeq = (state.mobilePairPreviewSeq || 0) + 1;
     state.pendingPairUri = null;
     state.mobilePairSheetError = "";
     state.mobilePairSheetOpen = false;
@@ -10488,6 +10490,10 @@
       const q = $("mobile-pair-confirm-question");
       if (q) {
         q.textContent = `Connect to ${preview.label || preview.host || "desktop"}, workspace ${preview.workspace || "personal"}?`;
+      }
+      const hostEl = $("mobile-pair-confirm-host");
+      if (hostEl) {
+        hostEl.textContent = `Server: ${preview.host || preview.url || ""}`;
       }
       const meta = $("mobile-pair-confirm-meta");
       if (meta) {
@@ -10516,6 +10522,9 @@
   }
 
   async function handleIncomingPairUri(rawUri) {
+    // Ignore incoming deep links while a confirmation is already open or in flight
+    // so a second link cannot bait-and-switch the target at tap time.
+    if (state.pendingPairUri || state.mobilePairConfirmBusy) return;
     const uri = typeof rawUri === "string" ? rawUri.trim() : "";
     if (!uri) {
       state.mobilePairSheetError = "Paste an escurel://pair?... link first.";
@@ -10523,13 +10532,11 @@
       return;
     }
     if (!hasIpc()) return;
+    const seq = (state.mobilePairPreviewSeq || 0) + 1;
+    state.mobilePairPreviewSeq = seq;
     try {
       const preview = await tauriInvoke("preview_pair_uri_cmd", { uri });
-      if (preview?.is_expired) {
-        state.pendingPairUri = null;
-        state.mobilePairSheetOpen = true;
-        state.mobilePairSheetError = "This pairing link has expired. Generate a new QR code on your desktop.";
-        renderMobilePairSheet(state.snapshot);
+      if (state.mobilePairPreviewSeq !== seq || state.pendingPairUri || state.mobilePairConfirmBusy) {
         return;
       }
       state.pendingPairUri = { uri, preview };
@@ -10537,6 +10544,7 @@
       state.mobilePairSheetError = "";
       renderMobilePairSheet(state.snapshot);
     } catch (err) {
+      if (state.mobilePairPreviewSeq !== seq) return;
       state.pendingPairUri = null;
       state.mobilePairSheetOpen = true;
       state.mobilePairSheetError = errorText(err);
@@ -10551,6 +10559,7 @@
     renderMobilePairSheet(state.snapshot);
     try {
       const res = await tauriInvoke("pair_from_uri_cmd", {
+        previewId: pending.preview?.preview_id || null,
         uri: pending.uri,
         confirmed: true,
       });

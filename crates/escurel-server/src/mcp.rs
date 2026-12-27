@@ -488,9 +488,10 @@ async fn mcp_inner(
     // inside the tool body, so over-cap returns the
     // `session_cap_reached` JSON-RPC error rather than a
     // `429` from this middleware.
-    if let (Some(quota), Some(ctx)) = (state.quota.as_ref(), auth_ctx)
+    if let Some(quota) = state.quota.as_ref()
+        && !principal.is_unauthenticated_dev()
         && let Some(dim) = dimension_for(&req.method, &req.params)
-        && let Err(err) = quota.try_consume(&ctx.tenant_id, dim)
+        && let Err(err) = quota.try_consume(principal.tenant_id(), dim)
     {
         return quota_response(req.id, &err);
     }
@@ -498,8 +499,12 @@ async fn mcp_inner(
     let tenant_id = principal.tenant_id().to_owned();
     let role = principal.role();
     let is_admin = principal.is_admin();
+    let is_companion = principal.is_companion();
     let operator = principal.is_operator();
-    let unauthenticated = principal.is_unauthenticated_dev();
+    // Single-owner local host mode has no separate identities for SoD;
+    // CompanionDevice, GatewayUser, and Anonymous are always `false`.
+    let single_owner = principal.is_single_owner();
+    let event_acl = principal.effective_event_acl(state.event_acl);
 
     // #247 suspend gate: a suspended tenant rejects non-admin callers (including
     // companion devices) so an admin/local owner can still `resume`.
@@ -592,9 +597,9 @@ async fn mcp_inner(
                         service,
                         same_person: same_person.as_deref(),
                         verified_identities: verified_identities.as_deref(),
-                        unauthenticated,
+                        unauthenticated: single_owner,
                     };
-                    ui_resources::read_resource(&state, &caller, &req.params).await
+                    ui_resources::read_resource(&state, &caller, event_acl, &req.params).await
                 }
                 Err(e) => Err(e),
             }
@@ -681,7 +686,9 @@ async fn mcp_inner(
                 &state,
                 &tenant_id,
                 is_admin,
-                unauthenticated,
+                is_companion,
+                event_acl,
+                single_owner,
                 operator,
                 &subject,
                 &token_groups,
@@ -1464,6 +1471,8 @@ async fn dispatch_tools_call(
     state: &crate::server::AppState,
     tenant_id: &str,
     is_admin: bool,
+    is_companion: bool,
+    event_acl: crate::server::EventAclMode,
     unauthenticated: bool,
     operator: bool,
     subject: &str,
@@ -1806,12 +1815,12 @@ async fn dispatch_tools_call(
         "get_operation" => tool_get_operation(indexer, caller, params.arguments).await,
         "resolve" => tool_resolve(indexer, &state.egress, caller, params.arguments).await,
         "expand" => tool_expand(state, indexer, caller, params.arguments).await,
-        "fetch_blob" => tool_fetch_blob(indexer, caller, state.event_acl, params.arguments).await,
+        "fetch_blob" => tool_fetch_blob(indexer, caller, event_acl, params.arguments).await,
         "put_run_transcript" => {
             tools_transcript::tool_put_run_transcript(indexer, caller, params.arguments).await
         }
         "ingest_upload" => {
-            ingest::tool_ingest_upload(state, indexer, caller, params.arguments).await
+            ingest::tool_ingest_upload(state, indexer, caller, is_companion, params.arguments).await
         }
         "neighbours" => tool_neighbours(indexer, caller, params.arguments).await,
         "provenance_ancestry" => tool_provenance_ancestry(indexer, caller, params.arguments).await,
@@ -1922,7 +1931,7 @@ async fn dispatch_tools_call(
                 indexer,
                 caller,
                 bridge,
-                state.event_acl,
+                event_acl,
                 write_acl,
                 state.webhook.as_ref(),
                 &state.events_tx,
@@ -1967,7 +1976,7 @@ async fn dispatch_tools_call(
                 indexer,
                 &state.event_claims,
                 caller,
-                state.event_acl,
+                event_acl,
                 params.arguments,
             )
             .await
@@ -2029,22 +2038,14 @@ async fn dispatch_tools_call(
             .await
         }
         "get_run_tool_calls" => {
-            tools_tool_calls::tool_get_run_tool_calls(
-                indexer,
-                caller,
-                state.event_acl,
-                params.arguments,
-            )
-            .await
+            tools_tool_calls::tool_get_run_tool_calls(indexer, caller, event_acl, params.arguments)
+                .await
         }
-        "list_lineage" => {
-            tool_list_lineage(indexer, caller, state.event_acl, params.arguments).await
-        }
+        "list_lineage" => tool_list_lineage(indexer, caller, event_acl, params.arguments).await,
         "list_events" => {
             // A by-id lookup also says who holds the event's claim lease (#818).
             let by_id = params.arguments["event_id"].as_str().map(str::to_owned);
-            let mut listed =
-                tool_list_events(indexer, caller, state.event_acl, params.arguments).await?;
+            let mut listed = tool_list_events(indexer, caller, event_acl, params.arguments).await?;
             if let Some(id) = by_id
                 && listed["events"].as_array().is_some_and(|e| !e.is_empty())
                 && let Some(claim) = tools_runtimes::claim_view(&state.event_claims, &id)
@@ -2068,7 +2069,7 @@ async fn dispatch_tools_call(
             let assigned = tool_assign_event(
                 indexer,
                 caller,
-                state.event_acl,
+                event_acl,
                 &state.assigned_tx,
                 params.arguments,
             )
@@ -2088,7 +2089,7 @@ async fn dispatch_tools_call(
             let dismissed = tool_dismiss_event(
                 indexer,
                 caller,
-                state.event_acl,
+                event_acl,
                 &state.assigned_tx,
                 params.arguments,
             )

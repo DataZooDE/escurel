@@ -282,6 +282,7 @@ impl PairingCodeStore {
             }
         }
 
+        let pairing_id = rec.id.clone();
         let workspace = rec.workspace.clone();
         let label = device_label
             .map(str::trim)
@@ -295,8 +296,40 @@ impl PairingCodeStore {
         prune_records(&mut records, now_unix);
         self.save_records(&records)?;
 
-        let issued = companion_store.issue(&label, &workspace)?;
+        let issued = companion_store.issue_with_id(&pairing_id, &label, &workspace)?;
         Ok(issued)
+    }
+
+    /// Cancel a pending (unconsumed) pairing code matching `id`.
+    pub fn cancel(&self, id: &str) -> Result<bool, PairingExchangeError> {
+        let target = id.trim();
+        if target.is_empty() {
+            return Err(PairingExchangeError::InvalidInput("id must not be empty"));
+        }
+        if std::fs::symlink_metadata(&self.path).is_err() {
+            return Ok(false);
+        }
+        let _guard = self.acquire_guard()?;
+        let mut records = self.load_records()?;
+        let before = records.len();
+        records.retain(|r| r.id != target);
+        if records.len() == before {
+            return Ok(false);
+        }
+        self.save_records(&records)?;
+        Ok(true)
+    }
+
+    /// Cancel all pending pairing codes.
+    pub fn cancel_all(&self) -> Result<usize, PairingExchangeError> {
+        if std::fs::symlink_metadata(&self.path).is_err() {
+            return Ok(0);
+        }
+        let _guard = self.acquire_guard()?;
+        let records = self.load_records()?;
+        let removed = records.len();
+        self.save_records(&[])?;
+        Ok(removed)
     }
 
     fn acquire_guard(&self) -> Result<File, PairingExchangeError> {
@@ -408,6 +441,7 @@ mod tests {
                 t0 + 11,
             )
             .unwrap();
+        assert_eq!(tok_rec.id, rec.id, "exchanged token must reuse pairing id");
         assert_eq!(tok_rec.label, "My iPhone 16");
         assert_eq!(tok_rec.workspace, "personal");
         assert!(companions.verify(&plain_tok).is_some());
@@ -426,5 +460,24 @@ mod tests {
             .exchange_at(&exp_code, &companions, None, Some("personal"), t0 + 120)
             .unwrap_err();
         assert!(matches!(err, PairingExchangeError::Expired));
+
+        // Cancelling a pending code prevents subsequent exchange; cancel_all clears remaining.
+        let (pending_rec, pending_code) = pairing
+            .issue_with_ttl_at("Pending", "personal", DEFAULT_PAIRING_CODE_TTL_SECS, t0)
+            .unwrap();
+        assert!(pairing.cancel(&pending_rec.id).unwrap());
+        assert!(!pairing.cancel(&pending_rec.id).unwrap());
+        assert!(matches!(
+            pairing.exchange_at(&pending_code, &companions, None, Some("personal"), t0 + 5),
+            Err(PairingExchangeError::InvalidCode)
+        ));
+        let (_p2, p2_code) = pairing
+            .issue_with_ttl_at("Pending2", "personal", DEFAULT_PAIRING_CODE_TTL_SECS, t0)
+            .unwrap();
+        assert!(pairing.cancel_all().unwrap() >= 1);
+        assert!(matches!(
+            pairing.exchange_at(&p2_code, &companions, None, Some("personal"), t0 + 5),
+            Err(PairingExchangeError::InvalidCode)
+        ));
     }
 }

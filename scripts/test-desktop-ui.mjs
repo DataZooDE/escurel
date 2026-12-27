@@ -961,6 +961,7 @@ async function runTests() {
       if (cmd === "get_notification_prefs_cmd") return { enabled: true };
       if (cmd === "preview_pair_uri_cmd") {
         return {
+          preview_id: "prev_1",
           url: "https://evil.example.com",
           host: "evil.example.com",
           workspace: "attacker",
@@ -971,7 +972,7 @@ async function runTests() {
         };
       }
       if (cmd === "pair_from_uri_cmd") {
-        if (!args?.confirmed) {
+        if (!args?.confirmed || args?.previewId !== "prev_1") {
           throw new Error("pairing confirmation required before connecting");
         }
         return {
@@ -998,7 +999,7 @@ async function runTests() {
       "incoming escurel://pair deep link must NOT pair before explicit confirmation"
     );
 
-    // Confirmation modal must be visible with plain-language prompt.
+    // Confirmation modal must be visible with plain-language prompt AND visible host OUTSIDE <details>.
     const confirmPanel = byId.get("mobile-pair-confirm-panel");
     assert.ok(confirmPanel, "mobile-pair-confirm-panel must exist");
     assert.equal(confirmPanel.classList.contains("hidden"), false);
@@ -1007,8 +1008,20 @@ async function runTests() {
       /Connect to Evil Desktop, workspace attacker\?/
     );
     assert.match(
-      byId.get("mobile-pair-confirm-details").textContent,
-      /evil\.example\.com/
+      byId.get("mobile-pair-confirm-host").textContent,
+      /evil\.example\.com/,
+      "real destination host must be visible outside collapsed <details>"
+    );
+
+    // Second incoming deep link while confirmation is open MUST be ignored (no bait-and-switch!).
+    const secondUri =
+      "escurel://pair?url=https%3A%2F%2Fbait.example.com&ws=bait&code=xyz&name=Bait&exp=4102444800";
+    await pairHandler({ payload: secondUri });
+    await flushMicrotasks();
+    assert.match(
+      byId.get("mobile-pair-confirm-host").textContent,
+      /evil\.example\.com/,
+      "second deep link must NOT overwrite pending confirmation"
     );
 
     // Clicking Cancel leaves active profile and outbox completely untouched.
@@ -1021,7 +1034,7 @@ async function runTests() {
       "Cancel must NEVER invoke pair_from_uri_cmd"
     );
 
-    // Triggering again and double-clicking Connect invokes pair_from_uri_cmd ONLY once.
+    // Triggering again and double-clicking Connect invokes pair_from_uri_cmd ONLY once with previewId.
     await pairHandler({ payload: maliciousUri });
     await flushMicrotasks();
     const connectBtn = byId.get("mobile-pair-confirm-connect-btn");
@@ -1032,8 +1045,9 @@ async function runTests() {
     const calls = pairCalls.filter((c) => c.cmd === "pair_from_uri_cmd");
     assert.equal(calls.length, 1, "double-clicking Connect must trigger exactly 1 pair_from_uri_cmd call");
     assert.equal(calls[0].args.confirmed, true);
+    assert.equal(calls[0].args.previewId, "prev_1");
     assert.equal(calls[0].args.uri, maliciousUri);
-    console.log("PASS 9: S3 escurel://pair deep link shows confirmation modal; Cancel leaves state untouched; Connect requires confirmed=true and deduplicates double-tap");
+    console.log("PASS 9: S3 escurel://pair confirmation shows host outside <details>, blocks bait-and-switch, Cancel zero-writes, Connect binds previewId and deduplicates double-tap");
   }
 
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");

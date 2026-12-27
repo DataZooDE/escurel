@@ -1103,6 +1103,7 @@ struct LocalRouterState {
     version: String,
     companion_token_store: Option<Arc<escurel_local::CompanionTokenStore>>,
     pairing_codes: Option<Arc<escurel_local::PairingCodeStore>>,
+    pair_exchange_sem: Arc<tokio::sync::Semaphore>,
     shutdown_req_tx: Arc<watch::Sender<bool>>,
 }
 
@@ -1290,6 +1291,7 @@ pub(crate) async fn serve_local(
         version: config.version.clone(),
         companion_token_store: config.companion_token_store.clone(),
         pairing_codes: config.pairing_codes.clone(),
+        pair_exchange_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         shutdown_req_tx: Arc::new(shutdown_req_tx),
     };
 
@@ -1522,8 +1524,8 @@ async fn workspace_pair_exchange(
         }
     };
     let (Some(pairing_codes), Some(companion_store)) = (
-        local.pairing_codes.as_ref(),
-        local.companion_token_store.as_ref(),
+        local.pairing_codes.clone(),
+        local.companion_token_store.clone(),
     ) else {
         return (
             StatusCode::NOT_FOUND,
@@ -1534,13 +1536,30 @@ async fn workspace_pair_exchange(
         )
             .into_response();
     };
-    match pairing_codes.exchange(
-        &req.code,
-        companion_store,
-        req.label.as_deref(),
-        Some(&workspace),
-    ) {
-        Ok((record, token)) => (
+    let Ok(_permit) = local.pair_exchange_sem.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "rate_limited",
+                "message": "too many concurrent pairing exchanges; please retry shortly",
+            })),
+        )
+            .into_response();
+    };
+    let code = req.code;
+    let label = req.label;
+    let ws_expected = workspace.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        pairing_codes.exchange(
+            &code,
+            &companion_store,
+            label.as_deref(),
+            Some(&ws_expected),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok((record, token))) => (
             StatusCode::OK,
             Json(json!({
                 "id": record.id,
@@ -1552,7 +1571,7 @@ async fn workspace_pair_exchange(
             })),
         )
             .into_response(),
-        Err(escurel_local::PairingExchangeError::InvalidCode) => (
+        Ok(Err(escurel_local::PairingExchangeError::InvalidCode)) => (
             StatusCode::UNAUTHORIZED,
             Json(json!({
                 "error": "pairing_code_invalid",
@@ -1560,7 +1579,7 @@ async fn workspace_pair_exchange(
             })),
         )
             .into_response(),
-        Err(escurel_local::PairingExchangeError::Expired) => (
+        Ok(Err(escurel_local::PairingExchangeError::Expired)) => (
             StatusCode::GONE,
             Json(json!({
                 "error": "pairing_code_expired",
@@ -1568,7 +1587,7 @@ async fn workspace_pair_exchange(
             })),
         )
             .into_response(),
-        Err(escurel_local::PairingExchangeError::AlreadyUsed) => (
+        Ok(Err(escurel_local::PairingExchangeError::AlreadyUsed)) => (
             StatusCode::GONE,
             Json(json!({
                 "error": "pairing_code_already_used",
@@ -1576,7 +1595,7 @@ async fn workspace_pair_exchange(
             })),
         )
             .into_response(),
-        Err(escurel_local::PairingExchangeError::WrongWorkspace { expected, actual }) => (
+        Ok(Err(escurel_local::PairingExchangeError::WrongWorkspace { expected, actual })) => (
             StatusCode::FORBIDDEN,
             Json(json!({
                 "error": "forbidden",
@@ -1586,14 +1605,28 @@ async fn workspace_pair_exchange(
             })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "error": "pairing_exchange_failed",
-                "message": err.to_string(),
-            })),
-        )
-            .into_response(),
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "pairing exchange failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "pairing_exchange_failed",
+                    "message": "pairing exchange failed",
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "pairing exchange task panicked");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "pairing_exchange_failed",
+                    "message": "pairing exchange failed",
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1822,7 +1855,15 @@ async fn build_workspace_readyz_entry(
     )
 }
 
-async fn local_aggregate_readyz(State(local): State<LocalRouterState>) -> impl IntoResponse {
+async fn local_aggregate_readyz(
+    State(local): State<LocalRouterState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let default_state = local.default_state();
+    let show_details = crate::auth_gate::authenticate(&default_state, &headers)
+        .await
+        .is_ok_and(|p| p.is_admin());
+
     let mut all_up = true;
     let mut workspaces = serde_json::Map::new();
     for (name, st) in local.workspaces.iter() {
@@ -1830,21 +1871,28 @@ async fn local_aggregate_readyz(State(local): State<LocalRouterState>) -> impl I
         if !ws_up {
             all_up = false;
         }
-        workspaces.insert(name.clone(), Value::Object(entry));
+        if show_details {
+            workspaces.insert(name.clone(), Value::Object(entry));
+        }
     }
     let status = if all_up {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (
-        status,
-        Json(json!({
-            "ready": all_up,
-            "default_workspace": local.default_workspace,
-            "workspaces": Value::Object(workspaces),
-        })),
-    )
+    if show_details {
+        (
+            status,
+            Json(json!({
+                "ready": all_up,
+                "default_workspace": local.default_workspace,
+                "workspaces": Value::Object(workspaces),
+            })),
+        )
+            .into_response()
+    } else {
+        (status, Json(json!({ "ready": all_up }))).into_response()
+    }
 }
 
 async fn workspace_healthz(
@@ -1861,18 +1909,24 @@ async fn workspace_healthz(
 async fn workspace_readyz(
     State(local): State<LocalRouterState>,
     AxumPath(workspace): AxumPath<String>,
+    headers: HeaderMap,
 ) -> axum::response::Response {
     let Some(st) = local.workspaces.get(&workspace) else {
         return workspace_not_found(&workspace);
     };
+    let show_details = crate::auth_gate::authenticate(st, &headers).await.is_ok();
     let (up, mut body) = build_workspace_readyz_entry(&local, &workspace, st).await;
-    body.insert("workspace".to_owned(), json!(workspace));
     let status = if up {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (status, Json(Value::Object(body))).into_response()
+    if show_details {
+        body.insert("workspace".to_owned(), json!(workspace));
+        (status, Json(Value::Object(body))).into_response()
+    } else {
+        (status, Json(json!({ "ready": up }))).into_response()
+    }
 }
 
 async fn default_mcp(
@@ -2511,6 +2565,13 @@ mod tests {
             )
             .await
             .unwrap();
+        indexer
+            .update_page(
+                "markdown/skills/note.md",
+                "---\nkind: skill\nid: note\ndescription: Ordinary notes.\n---\n# note\n",
+            )
+            .await
+            .unwrap();
 
         let crdt_conn = duckdb::Connection::open(dir.path().join("crdt.duckdb")).unwrap();
         Migrator::up(&crdt_conn).unwrap();
@@ -2521,7 +2582,9 @@ mod tests {
         personal_cfg.indexer = Some(IndexerHandle::fixed(Arc::clone(&indexer)));
         personal_cfg.crdt_backend = Some(crdt_backend);
         personal_cfg.write_acl = crate::WriteAclMode::Enforce;
-        personal_cfg.event_acl = crate::EventAclMode::Enforce;
+        // Intentionally leave `event_acl` at the default (`EventAclMode::Off`) to prove
+        // companion devices ALWAYS enforce event ACLs even without ESCUREL_EVENT_ACL=enforce!
+        personal_cfg.event_acl = crate::EventAclMode::Off;
 
         let mut workspaces = BTreeMap::new();
         workspaces.insert("personal".to_owned(), personal_cfg);
@@ -2559,8 +2622,28 @@ mod tests {
         let ws_base = format!("ws://{}", handle.local_addr);
         let client = reqwest::Client::new();
 
+        // --- P1 #9: unauthenticated /readyz & /w/personal/readyz expose minimal { ready } only ---
+        let unauth_readyz: Value = client
+            .get(format!("{base}/readyz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unauth_readyz, json!({ "ready": true }));
+        let unauth_ws_readyz: Value = client
+            .get(format!("{base}/w/personal/readyz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unauth_ws_readyz, json!({ "ready": true }));
+
         // --- S3: single-use 120s QR pairing code exchange ---
-        let (_p_rec, code) = pairing_store.issue("Joachim's Phone", "personal").unwrap();
+        let (p_rec, code) = pairing_store.issue("Joachim's Phone", "personal").unwrap();
 
         // Wrong workspace exchange denied without consuming code.
         let wrong_ws = client
@@ -2590,6 +2673,10 @@ mod tests {
         assert_eq!(ok.status(), reqwest::StatusCode::OK);
         let ok_body: Value = ok.json().await.unwrap();
         let exchanged_token = ok_body["token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            ok_body["id"], p_rec.id,
+            "exchanged token id must match printed pairing id"
+        );
         assert_eq!(ok_body["workspace"], "personal");
         assert_eq!(ok_body["role"], "device");
         assert!(ok_body["expires_at_unix"].as_u64().unwrap() > 0);
@@ -2809,6 +2896,45 @@ mod tests {
             "companion ingest/upload into admin-only skill must be 403"
         );
 
+        // 3c-2. Companion DENIED server-side `source_uri` file:// fetch (P0 #3).
+        let secret_file = dir.path().join("owner_secret.txt");
+        std::fs::write(&secret_file, "top secret owner file").unwrap();
+        let upload_uri = client
+            .post(format!("{base}/w/personal/ingest/upload"))
+            .bearer_auth(&exchanged_token)
+            .json(&json!({
+                "content_type": "text/plain",
+                "source_uri": format!("file://{}", secret_file.display()),
+                "skill": "document"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            upload_uri.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "companion source_uri ingest must be rejected with 403"
+        );
+
+        // 3c-3. Companion DENIED parked upload targeting reserved `escurel:` namespace (P1 #8).
+        let upload_reserved = client
+            .post(format!("{base}/w/personal/ingest/upload"))
+            .bearer_auth(&exchanged_token)
+            .json(&json!({
+                "content_type": "text/plain",
+                "content": "spoofed status",
+                "skill": "escurel:run-status",
+                "park_in_inbox": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            upload_reserved.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "companion parked upload to reserved escurel: skill must be 403"
+        );
+
         // 3d. Companion DENIED reserved system capture (`escurel:run-status`).
         let cap_sys: Value = client
             .post(format!("{base}/w/personal/mcp"))
@@ -2865,6 +2991,52 @@ mod tests {
             .as_str()
             .unwrap_or_else(|| panic!("create_draft should return draft.draft_id, got {draft_res}"))
             .to_owned();
+        // P0 #1: Single local owner CAN promote own draft (no SoD self-review regression).
+        let promote_draft_res: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&owner_plain)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 340,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_draft",
+                    "arguments": {
+                        "target_page_id": "markdown/instances/note/owner-self-promote.md",
+                        "base_sha256": "",
+                        "content": "---\nkind: instance\nid: owner-self-promote\nskill: note\ntitle: Self Promote\n---\n# Self promoted\n"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let self_draft_id = promote_draft_res["result"]["structuredContent"]["draft"]["draft_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let promoted: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&owner_plain)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 341,
+                "method": "tools/call",
+                "params": { "name": "promote_draft", "arguments": { "draft_id": self_draft_id } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            promoted["result"]["structuredContent"]["ok"], true,
+            "local owner must be able to promote own draft (single-owner SoD exemption), got {promoted}"
+        );
         let open_res: Value = client
             .post(format!("{base}/w/personal/mcp"))
             .bearer_auth(&owner_plain)
@@ -3079,6 +3251,50 @@ mod tests {
             .expect("valid companion token should open WS");
         assert_eq!(ws_resp.status().as_u16(), 101);
         let _ = ws_stream.close(None).await;
+
+        // 5b. Live-stream revocation (P0 #4): revoking the companion while WS + SSE are open
+        // closes BOTH streams promptly.
+        let mut live_sse = client
+            .get(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&exchanged_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live_sse.status(), reqwest::StatusCode::OK);
+        let mut live_ws_req = format!("{ws_base}/w/personal/ws")
+            .into_client_request()
+            .unwrap();
+        live_ws_req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {exchanged_token}").parse().unwrap(),
+        );
+        let (mut live_ws, _) = tokio_tungstenite::connect_async(live_ws_req).await.unwrap();
+        live_ws
+            .send(WsMessage::Text(
+                json!({ "type": "hello", "presence_only": true }).to_string(),
+            ))
+            .await
+            .unwrap();
+
+        // Revoke using the exact pairing ID printed by `escurel mobile pair` (P1 #7).
+        assert!(companion_store.revoke(&p_rec.id).unwrap());
+
+        let ws_revoked = tokio::time::timeout(Duration::from_secs(2), live_ws.next())
+            .await
+            .expect("open WS should receive revocation error promptly")
+            .expect("WS error frame present")
+            .unwrap();
+        let ws_revoked_json: Value = serde_json::from_str(ws_revoked.to_text().unwrap()).unwrap();
+        assert_eq!(ws_revoked_json["code"], "unauthorized");
+
+        let sse_closed = tokio::time::timeout(Duration::from_secs(2), live_sse.chunk())
+            .await
+            .expect("open SSE should close promptly after revocation")
+            .unwrap();
+        assert!(
+            sse_closed.is_none(),
+            "open SSE must terminate on revocation, got {sse_closed:?}"
+        );
 
         // 6. Local owner bearer CAN shut down cleanly (200).
         let owner_shutdown = client

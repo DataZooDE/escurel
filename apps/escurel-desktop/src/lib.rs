@@ -59,6 +59,19 @@ struct LocalDataDirCache(std::sync::Mutex<Option<PathBuf>>);
 
 struct ActiveTargetState(std::sync::Mutex<String>);
 
+struct PendingPair {
+    preview_id: String,
+    uri: String,
+    parsed: profiles::PairUri,
+}
+
+#[derive(Default)]
+struct PendingPairState(std::sync::Mutex<Option<PendingPair>>);
+
+fn generate_preview_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
 impl Default for ActiveTargetState {
     fn default() -> Self {
         Self(std::sync::Mutex::new("local".to_owned()))
@@ -1070,12 +1083,25 @@ async fn outbox_flush_cmd(
 }
 
 #[tauri::command]
-fn preview_pair_uri_cmd(uri: String) -> Result<profiles::PairPreview, String> {
+fn preview_pair_uri_cmd(
+    pending_state: tauri::State<'_, PendingPairState>,
+    uri: String,
+) -> Result<profiles::PairPreview, String> {
     let parsed = profiles::parse_pair_uri(&uri)?;
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    Ok(parsed.preview(now_unix))
+    let preview_id = generate_preview_id();
+    let mut preview = parsed.preview(now_unix);
+    preview.preview_id = Some(preview_id.clone());
+    if let Ok(mut guard) = pending_state.0.lock() {
+        *guard = Some(PendingPair {
+            preview_id,
+            uri,
+            parsed,
+        });
+    }
+    Ok(preview)
 }
 
 #[tauri::command]
@@ -1083,21 +1109,29 @@ async fn pair_from_uri_cmd(
     app: AppHandle,
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
     target_state: tauri::State<'_, ActiveTargetState>,
+    pending_state: tauri::State<'_, PendingPairState>,
+    preview_id: String,
     uri: String,
     confirmed: bool,
 ) -> Result<Value, String> {
     if !confirmed {
         return Err("pairing confirmation required before connecting".to_owned());
     }
-    let parsed = profiles::parse_pair_uri(&uri)?;
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    if parsed.preview(now_unix).is_expired {
-        return Err(
-            "This pairing link has expired. Generate a new QR code on your desktop.".to_owned(),
-        );
-    }
+    // Bind confirmation strictly to the immutable previewed URI held in Rust so
+    // a compromised WebView or overlapping deep link cannot swap targets at tap time.
+    let parsed = {
+        let mut guard = pending_state
+            .0
+            .lock()
+            .map_err(|_| "pairing state unavailable".to_owned())?;
+        let Some(pending) = guard.take() else {
+            return Err("no pending pairing preview; scan the QR code again".to_owned());
+        };
+        if pending.preview_id != preview_id || pending.uri != uri {
+            return Err("pairing confirmation did not match the previewed link".to_owned());
+        }
+        pending.parsed
+    };
     let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
     let companion_token = client
         .exchange_pairing_code(
@@ -2953,6 +2987,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(LocalDataDirCache::default())
         .manage(ActiveTargetState::default())
+        .manage(PendingPairState::default())
         .manage(LivePollState::default())
         .manage(WsPushManager::default())
         .plugin(tauri_plugin_opener::init());

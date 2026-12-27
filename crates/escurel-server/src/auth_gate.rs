@@ -104,7 +104,6 @@ pub(crate) enum Principal {
         workspace: String,
         #[allow(dead_code)]
         role: escurel_local::CompanionRole,
-        #[allow(dead_code)]
         expires_at_unix: u64,
     },
     /// Caller authenticated via OIDC / local JWT verifier.
@@ -201,6 +200,47 @@ impl Principal {
                 authenticated: false
             }
         )
+    }
+
+    /// `true` for the single local host owner (authenticated via the `0600` local
+    /// token OR open dev mode), so single-owner SoD exemptions apply while
+    /// `CompanionDevice`, `GatewayUser`, and `Anonymous` remain subject to SoD.
+    #[must_use]
+    pub(crate) fn is_single_owner(&self) -> bool {
+        matches!(self, Self::LocalOwner { .. })
+    }
+
+    /// `true` when this principal is a paired companion device.
+    #[must_use]
+    pub(crate) fn is_companion(&self) -> bool {
+        matches!(self, Self::CompanionDevice { .. })
+    }
+
+    /// Return `(device_id, expires_at_unix)` when this principal is a companion device.
+    #[must_use]
+    pub(crate) fn companion_info(&self) -> Option<(&str, u64)> {
+        match self {
+            Self::CompanionDevice {
+                device_id,
+                expires_at_unix,
+                ..
+            } => Some((device_id.as_str(), *expires_at_unix)),
+            _ => None,
+        }
+    }
+
+    /// Effective event ACL mode for this principal: always `Enforce` for
+    /// companion devices regardless of the global rollout setting.
+    #[must_use]
+    pub(crate) fn effective_event_acl(
+        &self,
+        configured: crate::server::EventAclMode,
+    ) -> crate::server::EventAclMode {
+        if self.is_companion() {
+            crate::server::EventAclMode::Enforce
+        } else {
+            configured
+        }
     }
 
     /// Require admin privilege on local-only HTTP admin endpoints (`/shutdown`, `/sync/trigger`).

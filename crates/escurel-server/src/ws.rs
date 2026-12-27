@@ -108,13 +108,14 @@ pub async fn ws_upgrade(
         return resp;
     }
 
-    // Quota gate — debit a session slot. The guard is moved into
-    // the upgraded socket task and released on drop.
-    let session_guard = match (state.quota.as_ref(), principal.auth_context()) {
-        (Some(q), Some(ctx)) => match q.try_acquire_session(&ctx.tenant_id) {
-            Some(g) => Some(g),
-            None => return session_cap_response(),
-        },
+    // Quota gate — debit a session slot for any tenant-scoped principal (incl. companions).
+    let session_guard = match state.quota.as_ref() {
+        Some(q) if !principal.is_unauthenticated_dev() => {
+            match q.try_acquire_session(principal.tenant_id()) {
+                Some(g) => Some(g),
+                None => return session_cap_response(),
+            }
+        }
         _ => None,
     };
 
@@ -129,6 +130,9 @@ pub(crate) struct WsCaller {
     subject: String,
     groups: Vec<String>,
     is_admin: bool,
+    is_suspended_blocked: bool,
+    companion_device_id: Option<String>,
+    companion_expires_at_unix: Option<u64>,
     service: Option<ServiceRole>,
     actor: Option<String>,
     run_id: Option<String>,
@@ -146,10 +150,17 @@ impl WsCaller {
         principal: &crate::auth_gate::Principal,
     ) -> Self {
         let auth_ctx = principal.auth_context();
+        let (companion_device_id, companion_expires_at_unix) = match principal.companion_info() {
+            Some((id, exp)) => (Some(id.to_owned()), Some(exp)),
+            None => (None, None),
+        };
         Self {
             subject: principal.subject(),
             groups: crate::auth_gate::rbac_groups(state, principal),
             is_admin: principal.is_admin(),
+            is_suspended_blocked: principal.is_suspended_blocked(),
+            companion_device_id,
+            companion_expires_at_unix,
             service: auth_ctx.and_then(|c| c.service),
             actor: auth_ctx.and_then(|c| c.actor.clone()),
             run_id: auth_ctx.and_then(|c| c.run.as_ref().map(|r| r.run_id.clone())),
@@ -160,6 +171,34 @@ impl WsCaller {
             unauthenticated: principal.is_unauthenticated_dev(),
             tenant_id: principal.tenant_id().to_owned(),
         }
+    }
+
+    /// Re-check tenant suspension, companion expiry, and live revocation for an
+    /// already-open WebSocket or SSE stream.
+    pub(crate) fn stream_auth_ok(&self, state: &AppState) -> bool {
+        if self.is_suspended_blocked
+            && state
+                .tenant_suspended
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        if let Some(dev_id) = self.companion_device_id.as_deref() {
+            let now = escurel_local::current_unix_secs();
+            if self
+                .companion_expires_at_unix
+                .is_none_or(|exp| exp == 0 || now >= exp)
+            {
+                return false;
+            }
+            let Some(verifier) = state.companion_tokens.as_ref() else {
+                return false;
+            };
+            if !verifier.is_device_active(dev_id, now) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The verified subject behind this connection; empty on a gateway with
@@ -278,9 +317,22 @@ async fn handle_socket(
     let mut search_epoch: u64 = 0;
     let mut search_tick = tokio::time::interval(std::time::Duration::from_millis(500));
     search_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut auth_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    auth_tick.tick().await;
 
     loop {
+        if !caller.stream_auth_ok(&state) {
+            let _ = send_json(
+                socket,
+                json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+            )
+            .await;
+            close(socket).await;
+            break;
+        }
         let frame = tokio::select! {
+            _ = auth_tick.tick() => continue,
             incoming = next_json(&mut stream) => incoming,
             _ = search_tick.tick(), if search_sub.is_some() => {
                 let Some(handle) = state.indexer.as_ref() else { continue };
@@ -916,14 +968,19 @@ pub(crate) async fn event_push_allowed(
         .requires_private_event_acl(event)
         .await
         .unwrap_or(true);
-    if state.event_acl == crate::server::EventAclMode::Off && !private {
+    let effective_mode = if caller.companion_device_id.is_some() {
+        crate::server::EventAclMode::Enforce
+    } else {
+        state.event_acl
+    };
+    if effective_mode == crate::server::EventAclMode::Off && !private {
         return true;
     }
     let allowed = indexer
         .may_read_event(&caller.acl(), event)
         .await
         .unwrap_or(false);
-    if !allowed && state.event_acl == crate::server::EventAclMode::Log && !private {
+    if !allowed && effective_mode == crate::server::EventAclMode::Log && !private {
         tracing::warn!(
             subject = %caller.subject(), event_id = %event.event_id,
             "event-ACL would withhold this push (log mode) — delivering"
@@ -1075,9 +1132,22 @@ async fn session_loop(
     // the arm would complete instantly forever and starve the socket read.
     let mut peers_open = true;
     let socket = &mut sink;
+    let mut auth_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    auth_tick.tick().await;
 
     loop {
+        if !caller.stream_auth_ok(state) {
+            let _ = send_json(
+                socket,
+                json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+            )
+            .await;
+            close(socket).await;
+            break;
+        }
         let frame = tokio::select! {
+            _ = auth_tick.tick() => continue,
             incoming = next_json(&mut stream) => incoming,
             peer = peers.recv(me), if peers_open => {
                 match peer {
@@ -1140,6 +1210,23 @@ async fn session_loop(
         let frame_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
         match frame_type {
             "op" => {
+                if !may_write_session(state, caller, &page_id, &session_id).await {
+                    if send_json(
+                        socket,
+                        json!({
+                            "type": "error",
+                            "code": "forbidden",
+                            "message": "not permitted to edit this session",
+                            "session": session_id,
+                        }),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 if handle_op(socket, state, caller, &session_id, &frame, me)
                     .await
                     .is_err()
@@ -1175,6 +1262,19 @@ async fn session_loop(
             }
             "close" => {
                 let commit = frame.get("commit").and_then(Value::as_bool).unwrap_or(true);
+                if !commit && !may_write_session(state, caller, &page_id, &session_id).await {
+                    let _ = send_json(
+                        socket,
+                        json!({
+                            "type": "error",
+                            "code": "forbidden",
+                            "message": "not permitted to discard this session",
+                            "session": session_id,
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
                 match state.sessions.close(&session_id, commit).await {
                     Ok(v) => {
                         let _ = send_json(
@@ -1222,6 +1322,35 @@ async fn session_loop(
 /// and returns `Ok(())` so the connection stays open — the
 /// client can retry. `Err` signals a transport write failure
 /// (the socket is dead).
+async fn may_write_session(
+    state: &AppState,
+    caller: &WsCaller,
+    page_id: &str,
+    session_id: &str,
+) -> bool {
+    if caller.is_admin {
+        return true;
+    }
+    let Some(indexer) = state.indexer.as_ref().map(IndexerHandle::current) else {
+        return false;
+    };
+    if let Some(draft_id) = crate::session::draft_id_of_key(page_id) {
+        return matches!(
+            indexer.get_draft(draft_id).await,
+            Ok(Some(d)) if d.author == caller.subject()
+        );
+    }
+    let content = state
+        .sessions
+        .current_content(session_id)
+        .await
+        .unwrap_or_default();
+    indexer
+        .may_write_page(&caller.acl(), page_id, &content)
+        .await
+        .unwrap_or(false)
+}
+
 async fn handle_op<S>(
     socket: &mut S,
     state: &AppState,

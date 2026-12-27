@@ -44,6 +44,9 @@ struct IngestCaller {
     /// RBAC token groups (admin role value already stripped).
     groups: Vec<String>,
     is_admin: bool,
+    /// True for paired mobile companion devices (inline uploads only, no `source_uri`,
+    /// always enforced event/reserved-label ACLs).
+    is_companion: bool,
     /// The token's delegation / run / narrowing claims. An upload is made by whoever presented the
     /// bearer, and a MACHINE (`run_id` / `act` / `skill`) is gated like it is on `update_page`.
     actor: Option<String>,
@@ -121,12 +124,13 @@ async fn ingest_gate(
     let subject = principal.subject();
     let groups = crate::auth_gate::rbac_groups(state, &principal);
     let is_admin = principal.is_admin();
+    let is_companion = principal.is_companion();
     let actor = auth_ctx.and_then(|c| c.actor.clone());
     let run_id = auth_ctx.and_then(|c| c.run.as_ref().map(|r| r.run_id.clone()));
     let root_event_id = auth_ctx.and_then(|c| c.run.as_ref().and_then(|r| r.root_event_id.clone()));
     let agent_skill = auth_ctx.and_then(|c| c.agent_skill.clone());
-    if let (Some(quota), Some(ctx)) = (state.quota.as_ref(), auth_ctx)
-        && let Err(err) = quota.try_consume(&ctx.tenant_id, Dimension::Writes)
+    if let Some(quota) = state.quota.as_ref()
+        && let Err(err) = quota.try_consume(principal.tenant_id(), Dimension::Writes)
     {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
@@ -149,6 +153,7 @@ async fn ingest_gate(
                     subject,
                     groups,
                     is_admin,
+                    is_companion,
                     actor,
                     run_id,
                     root_event_id,
@@ -287,6 +292,7 @@ pub(super) async fn tool_ingest_upload(
     state: &crate::server::AppState,
     indexer: &std::sync::Arc<Indexer>,
     caller: AclCaller<'_>,
+    is_companion: bool,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let req: IngestUploadRequest = parse_args(args, "ingest_upload")?;
@@ -294,6 +300,7 @@ pub(super) async fn tool_ingest_upload(
         subject: caller.subject.to_owned(),
         groups: caller.token_groups.to_vec(),
         is_admin: caller.is_admin,
+        is_companion,
         actor: caller.actor.map(str::to_owned),
         run_id: caller.run_id.map(str::to_owned),
         root_event_id: caller.root_event_id.map(str::to_owned),
@@ -378,6 +385,7 @@ pub(crate) async fn ingest_local_bytes(
         subject: "local-watcher".to_owned(),
         groups: Vec::new(),
         is_admin: true,
+        is_companion: false,
         actor: None,
         run_id: None,
         root_event_id: None,
@@ -488,6 +496,16 @@ async fn deposit_and_ingest(
     } else if let Some(text) = req.content {
         (text.into_bytes(), None)
     } else if let Some(uri) = req.source_uri.as_deref() {
+        if caller.is_companion {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "forbidden",
+                    "message": "companion devices may upload inline content or bytes_b64 only; server-side source_uri fetches are disabled",
+                })),
+            )
+                .into_response();
+        }
         match crate::vfs_ingest::fetch_uri(&state.vfs_ingest, &state.egress, uri, vfs_max_bytes)
             .await
         {
@@ -691,6 +709,17 @@ async fn park_in_inbox_upload(
         .filter(|s| !s.is_empty())
         .unwrap_or("document")
         .to_owned();
+    let acl_check = caller.acl();
+    if label_skill.starts_with("escurel:") && !acl_check.may_keep_books() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "reserved_label_skill",
+                "message": "the `escurel:` label namespace is reserved",
+            })),
+        )
+            .into_response();
+    }
     let requested_title = title.unwrap_or_else(|| blob_id.as_str().to_owned());
 
     if let Some(id) = caller_event_id.as_deref() {

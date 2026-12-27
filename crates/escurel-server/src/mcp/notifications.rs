@@ -435,7 +435,13 @@ pub(crate) async fn mcp_sse(
     };
 
     let stream = futures_util::stream::unfold(sse_state, |mut st| async move {
+        let mut auth_tick = tokio::time::interval(Duration::from_millis(250));
+        auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        auth_tick.tick().await;
         loop {
+            if !st.caller.stream_auth_ok(&st.app) {
+                return None;
+            }
             if let Some(ev) = st.pending.pop_front() {
                 return Some((Ok::<Event, Infallible>(ev), st));
             }
@@ -445,8 +451,10 @@ pub(crate) async fn mcp_sse(
             enum BusMsg {
                 Event(Result<std::sync::Arc<escurel_index::EventInfo>, RecvError>),
                 Assigned(Result<std::sync::Arc<escurel_index::EventInfo>, RecvError>),
+                AuthTick,
             }
             let msg = tokio::select! {
+                _ = auth_tick.tick() => BusMsg::AuthTick,
                 res = async {
                     st.events_rx
                         .as_mut()
@@ -462,7 +470,11 @@ pub(crate) async fn mcp_sse(
                         .await
                 }, if st.assigned_rx.is_some() => BusMsg::Assigned(res),
             };
+            if !st.caller.stream_auth_ok(&st.app) {
+                return None;
+            }
             match msg {
+                BusMsg::AuthTick => continue,
                 BusMsg::Event(Ok(ev)) => {
                     let candidates: &[&str] = if ev.label_skill == "escurel:review" {
                         &[INBOX_PENDING_URI, INBOX_DRAFTS_URI]

@@ -117,7 +117,7 @@ pub fn cmd_mobile(
             }
         }
         MobileCmd::Unpair(args) => {
-            let value = unpair_with_store(&store, &args)?;
+            let value = unpair_with_stores(&store, Some(&pairing_store), &args)?;
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
@@ -344,19 +344,45 @@ pub(crate) fn status_with_store(
     }))
 }
 
-pub(crate) fn unpair_with_store(store: &CompanionTokenStore, args: &UnpairArgs) -> Result<Value> {
+pub(crate) fn unpair_with_stores(
+    store: &CompanionTokenStore,
+    pairing_store: Option<&PairingCodeStore>,
+    args: &UnpairArgs,
+) -> Result<Value> {
     match (args.id.as_deref(), args.all) {
         (Some(_), true) => bail!("specify either a token <id> or --all, not both"),
         (None, false) => bail!("specify a token <id> or --all"),
         (None, true) => {
             let revoked = store.revoke_all().context("revoke all companion tokens")?;
-            Ok(json!({ "revoked_all": true, "revoked_count": revoked }))
+            let cancelled = pairing_store
+                .map(|ps| ps.cancel_all().context("cancel pending pairing codes"))
+                .transpose()?
+                .unwrap_or(0);
+            Ok(json!({
+                "revoked_all": true,
+                "revoked_count": revoked,
+                "cancelled_pairing_codes": cancelled,
+            }))
         }
         (Some(id), false) => {
             let revoked = store.revoke(id).context("revoke companion token")?;
-            Ok(json!({ "id": id, "revoked": revoked }))
+            let cancelled = pairing_store
+                .map(|ps| ps.cancel(id).context("cancel pending pairing code"))
+                .transpose()?
+                .unwrap_or(false);
+            Ok(json!({
+                "id": id,
+                "revoked": revoked || cancelled,
+                "token_revoked": revoked,
+                "pairing_cancelled": cancelled,
+            }))
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn unpair_with_store(store: &CompanionTokenStore, args: &UnpairArgs) -> Result<Value> {
+    unpair_with_stores(store, None, args)
 }
 
 fn print_pair_human(value: &Value, qr_ascii: &str) {
@@ -368,9 +394,9 @@ fn print_pair_human(value: &Value, qr_ascii: &str) {
     let hint = value["tailscale_serve_hint"].as_str().unwrap_or("");
     let pair_uri = value["pair_uri"].as_str().unwrap_or("");
 
-    println!("Paired device: {label} (id: {id})");
-    println!("Workspace:     {workspace}");
-    println!("Gateway URL:   {url}");
+    println!("Waiting for device: {label} (id: {id})");
+    println!("Workspace:          {workspace}");
+    println!("Gateway URL:        {url}");
     if !serve_active {
         println!();
         println!("Tailscale Serve is not active. To expose HTTPS on your tailnet:");
@@ -1311,10 +1337,12 @@ mod tests {
             .split('&')
             .find_map(|p| p.strip_prefix("code="))
             .unwrap();
+        let pairing_id = paired["id"].as_str().unwrap().to_owned();
         let (device_rec, _device_tok) = pairing_store
             .exchange(code, &store, Some("iPhone 15"), Some("personal"))
             .unwrap();
-        let id = device_rec.id;
+        assert_eq!(device_rec.id, pairing_id);
+        let id = pairing_id;
         // Re-exchanging the photographed QR code fails.
         assert!(
             pairing_store
@@ -1328,9 +1356,10 @@ mod tests {
         assert!(!status_str.contains("token_sha256"));
         assert_eq!(status["devices"].as_array().unwrap().len(), 1);
 
-        // unpair revokes immediately.
-        let unpaired = unpair_with_store(
+        // unpair with the exact id printed by `mobile pair` revokes immediately.
+        let unpaired = unpair_with_stores(
             &store,
+            Some(&pairing_store),
             &UnpairArgs {
                 id: Some(id.clone()),
                 all: false,

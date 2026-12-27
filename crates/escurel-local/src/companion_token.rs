@@ -262,6 +262,39 @@ impl CompanionTokenStore {
         ttl_secs: u64,
         now_unix: u64,
     ) -> Result<(CompanionTokenRecord, String), CompanionTokenError> {
+        self.issue_with_id_ttl_at(&random_hex(8), label, workspace, ttl_secs, now_unix)
+    }
+
+    /// Issue a companion token using an explicit device ID (e.g. reused from a
+    /// pairing code so `escurel mobile unpair <id>` works before and after scan).
+    pub(crate) fn issue_with_id(
+        &self,
+        id: &str,
+        label: &str,
+        workspace: &str,
+    ) -> Result<(CompanionTokenRecord, String), CompanionTokenError> {
+        self.issue_with_id_ttl_at(
+            id,
+            label,
+            workspace,
+            DEFAULT_COMPANION_TOKEN_TTL_SECS,
+            current_unix_secs(),
+        )
+    }
+
+    /// Issue a companion token with explicit ID, TTL, and timestamp.
+    pub fn issue_with_id_ttl_at(
+        &self,
+        id: &str,
+        label: &str,
+        workspace: &str,
+        ttl_secs: u64,
+        now_unix: u64,
+    ) -> Result<(CompanionTokenRecord, String), CompanionTokenError> {
+        let id = id.trim();
+        if id.is_empty() || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(CompanionTokenError::InvalidInput("id must not be empty"));
+        }
         let label = label.trim();
         if label.is_empty() {
             return Err(CompanionTokenError::InvalidInput("label must not be empty"));
@@ -283,9 +316,14 @@ impl CompanionTokenStore {
             source,
         })?;
         let mut records = self.load_records()?;
+        if records.iter().any(|r| r.id == id) {
+            return Err(CompanionTokenError::InvalidInput(
+                "companion device id already exists",
+            ));
+        }
         let plaintext = generate_hex_token();
         let record = CompanionTokenRecord {
-            id: random_hex(8),
+            id: id.to_owned(),
             label: label.to_owned(),
             token_sha256: sha256_hex(&plaintext),
             workspace: workspace.to_owned(),
@@ -445,6 +483,53 @@ impl CompanionTokenVerifier {
     #[must_use]
     pub fn verify_status(&self, candidate: &str) -> TokenCheck {
         self.verify_status_at(candidate, current_unix_secs())
+    }
+
+    /// Return `true` when `device_id` is still present, unexpired, and scoped to a
+    /// valid non-wildcard workspace in the backing store (hot-reloading cache).
+    #[must_use]
+    pub fn is_device_active(&self, device_id: &str, now_unix: u64) -> bool {
+        let device_id = device_id.trim();
+        if device_id.is_empty() {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.stamp = None;
+                guard.records.clear();
+            }
+            return false;
+        };
+        if verify_token_permissions(&self.path).is_err() {
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.stamp = None;
+                guard.records.clear();
+            }
+            return false;
+        }
+        let current_stamp = file_stamp(&meta);
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.stamp != Some(current_stamp) {
+            match load_records_checked(&self.path) {
+                Ok(records) => {
+                    guard.stamp = Some(current_stamp);
+                    guard.records = records;
+                }
+                Err(_) => {
+                    guard.stamp = None;
+                    guard.records.clear();
+                    return false;
+                }
+            }
+        }
+        guard.records.iter().any(|r| {
+            r.id == device_id
+                && !r.is_expired_at(now_unix)
+                && validate_workspace_grant(&r.workspace).is_ok()
+        })
     }
 
     /// Deterministic variant of [`Self::verify_status`] accepting `now_unix`.

@@ -448,6 +448,38 @@ impl EscurelHttpClient {
                 Some(code),
             ));
         }
+        let resp_ws = parsed
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if resp_ws != workspace.trim() {
+            return Err(HttpMcpError::msg(
+                "pairing exchange response workspace mismatch",
+                Some(code),
+            ));
+        }
+        let resp_role = parsed
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if resp_role != "device" {
+            return Err(HttpMcpError::msg(
+                "pairing exchange response returned unexpected role",
+                Some(code),
+            ));
+        }
+        let expires_at = parsed
+            .get("expires_at_unix")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if expires_at == 0 {
+            return Err(HttpMcpError::msg(
+                "pairing exchange response missing valid expiry",
+                Some(code),
+            ));
+        }
         let token = parsed
             .get("token")
             .and_then(Value::as_str)
@@ -456,6 +488,12 @@ impl EscurelHttpClient {
             .ok_or_else(|| {
                 HttpMcpError::msg("pairing exchange response missing token", Some(code))
             })?;
+        if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(HttpMcpError::msg(
+                "pairing exchange response returned malformed token",
+                Some(code),
+            ));
+        }
         Ok(token.to_owned())
     }
 
@@ -1076,5 +1114,24 @@ mod tests {
         assert!(err_403.message.contains("403"));
         let req_403 = h_403.await.unwrap();
         assert_eq!(req_403.request_line, "POST /w/work/pair/exchange HTTP/1.1");
+
+        // 200 OK with mismatched workspace / unexpected role / zero expiry / malformed token must be rejected.
+        for bad_payload in [
+            json!({ "workspace": "other", "role": "device", "expires_at_unix": 4_102_444_800u64, "token": "tok" }),
+            json!({ "workspace": "personal", "role": "admin", "expires_at_unix": 4_102_444_800u64, "token": "tok" }),
+            json!({ "workspace": "personal", "role": "device", "expires_at_unix": 0u64, "token": "tok" }),
+            json!({ "workspace": "personal", "role": "device", "expires_at_unix": 4_102_444_800u64, "token": "bad\ntok" }),
+        ] {
+            let body = serde_json::to_vec(&bad_payload).unwrap();
+            let (base_bad, _h_bad) =
+                spawn_mock_server("200 OK", "application/json", &[], body).await;
+            assert!(
+                client
+                    .exchange_pairing_code(&base_bad, "personal", "code_1", None)
+                    .await
+                    .is_err(),
+                "expected exchange_pairing_code to reject {bad_payload}"
+            );
+        }
     }
 }
