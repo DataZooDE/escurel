@@ -1716,6 +1716,7 @@ async fn outbox_flush_cmd(
     app: AppHandle,
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
     target_state: tauri::State<'_, ActiveTargetState>,
+    include_needs_attention: Option<bool>,
 ) -> Result<Value, String> {
     let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
     let target_id = target_state
@@ -1724,12 +1725,15 @@ async fn outbox_flush_cmd(
         .ok()
         .map(|g| g.clone())
         .unwrap_or_else(|| "local".to_owned());
+    let retry_needs_attention = include_needs_attention.unwrap_or(false);
     let (report, summaries) = tauri::async_runtime::spawn_blocking(move || {
         let data_dir = resolve_data_dir_from_cache(cached_dir)?;
         let store = OutboxStore::new(data_dir.clone())?;
         let token_override = local_token_override_path();
         let sender = HttpCaptureSender::new(data_dir, token_override, target_id);
-        let report = store.flush_with_receipts(&sender, |it| sender.pinned_target(it));
+        let report = store.flush_with_receipts_opts(&sender, retry_needs_attention, |it| {
+            sender.pinned_target(it)
+        });
         let summaries: Vec<OutboxSummary> =
             store.list()?.iter().map(OutboxSummary::from_item).collect();
         Ok::<_, String>((report, summaries))

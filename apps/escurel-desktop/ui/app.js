@@ -3874,10 +3874,12 @@
     }
   }
 
-  async function flushOutboxAndRefresh() {
+  async function flushOutboxAndRefresh(includeNeedsAttention = false) {
     if (!hasIpc()) return { delivered: 0, failed: 0, remaining: 0, errors: [] };
     try {
-      const report = await tauriInvoke("outbox_flush_cmd");
+      const report = await tauriInvoke("outbox_flush_cmd", {
+        includeNeedsAttention: Boolean(includeNeedsAttention),
+      });
       await loadOutboxItems();
       const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
       if (inboxEl && typeof inboxEl.refresh === "function") {
@@ -3922,7 +3924,7 @@
       "escurel-review-draft": (detail) => openInExplore("openDraft", detail?.draftId || ""),
       "escurel-open-inbox-draft": (detail) => openInInboxDraft(detail?.draftId || ""),
       "escurel-quick-capture": () => openQuickCaptureModal(),
-      "escurel-outbox-flush": () => void flushOutboxAndRefresh(),
+      "escurel-outbox-flush": () => void flushOutboxAndRefresh(true),
       "escurel-view-skill": (detail) => openInExplore("openSkill", detail?.skill || ""),
       "escurel-show-runs": handleShowRuns,
       "escurel-start-runner": handleStartRunnerEvent,
