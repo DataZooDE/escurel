@@ -143,8 +143,9 @@ pub struct RelayLinkConfig {
     pub max_total_buffered_bytes: usize,
     pub expected_res: String,
     /// Optional explicit allowlist of workspace/resource IDs for multi-workspace nodes.
-    /// When non-empty, each incoming assertion's `res` claim MUST match one entry here and is
-    /// then cryptographically verified via `AssertionVerifyContext::expected_res`.
+    /// When non-empty, takes precedence over `expected_res`: each incoming assertion's `res`
+    /// claim MUST match one non-empty entry here and is then cryptographically verified via
+    /// `AssertionVerifyContext::expected_res`.
     pub allowed_res: Vec<String>,
     /// Optional allowed assertion channels; empty defaults to `["mcp", "quack"]`.
     pub allowed_channels: Vec<String>,
@@ -1574,9 +1575,11 @@ impl RelayLinkClient {
             };
 
             let resolved_res = if !allowed_res.is_empty() {
-                match extract_assertion_res_hint(&req_frame.assertion)
-                    .filter(|cand| allowed_res.iter().any(|a| ct_equals_str(a, cand)))
-                {
+                match extract_assertion_res_hint(&req_frame.assertion).filter(|cand| {
+                    allowed_res
+                        .iter()
+                        .any(|a| !a.is_empty() && ct_equals_str(a, cand))
+                }) {
                     Some(matched) => matched,
                     None => {
                         let _ = sender.send_error(sid, 403, "EPL-AUTH-WRONG-AUDIENCE").await;
@@ -1813,6 +1816,10 @@ async fn handle_confirm_task(
     dispatcher.apply_confirm(claims).await
 }
 
+/// Extracts the unverified `res` claim hint from a compact JWS payload using strict
+/// duplicate-key-rejecting JSON parsing. Only used to pick a candidate from an explicit
+/// `RelayLinkConfig::allowed_res` allowlist before full cryptographic verification via
+/// `AssertionVerifier::verify()`.
 fn extract_assertion_res_hint(token: &str) -> Option<String> {
     let mut parts = token.split('.');
     let _hdr = parts.next()?;
@@ -1822,9 +1829,12 @@ fn extract_assertion_res_hint(token: &str) -> Option<String> {
         return None;
     }
     let raw = datazoo_link_core::b64url_decode(payload_b64).ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    val.get("res")
-        .and_then(serde_json::Value::as_str)
+    let parsed = parse_strict_json(&raw).ok()?;
+    let JsonValue::Object(obj) = parsed else {
+        return None;
+    };
+    obj.get("res")
+        .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
@@ -1955,4 +1965,39 @@ fn make_error_res(stream_id: u64, status: u16, code: &str) -> Frame {
         serde_json::json!({ "error_code": code })
     });
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_jws(payload: &[u8]) -> String {
+        format!(
+            "{}.{}.{}",
+            b64url_encode(br#"{"alg":"ES256"}"#),
+            b64url_encode(payload),
+            b64url_encode(&[0u8; 64])
+        )
+    }
+
+    #[test]
+    fn extract_assertion_res_hint_uses_strict_json_and_rejects_bad_inputs() {
+        assert_eq!(
+            extract_assertion_res_hint(&fake_jws(br#"{"res":"team-ops"}"#)).as_deref(),
+            Some("team-ops")
+        );
+        assert_eq!(extract_assertion_res_hint(&fake_jws(br#"{"res":""}"#)), None);
+        assert_eq!(extract_assertion_res_hint(&fake_jws(br#"{}"#)), None);
+        assert_eq!(
+            extract_assertion_res_hint(&fake_jws(br#"{"res":123}"#)),
+            None
+        );
+        // Duplicate "res" key MUST be rejected (strict JSON parser).
+        assert_eq!(
+            extract_assertion_res_hint(&fake_jws(br#"{"res":"evil","res":"personal"}"#)),
+            None
+        );
+        assert_eq!(extract_assertion_res_hint("a.b"), None);
+        assert_eq!(extract_assertion_res_hint("a.b.c.d"), None);
+    }
 }
