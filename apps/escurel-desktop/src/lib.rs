@@ -1426,6 +1426,119 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
     }
 }
 
+async fn resolve_federation_targets(
+    data_dir: &Path,
+    target_ids: Option<Vec<String>>,
+    workspace: &str,
+) -> Result<Vec<federation::OwnerTarget>, String> {
+    let dd = data_dir.to_path_buf();
+    let ws = workspace.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store_lock = profiles::profile_store_lock(&dd);
+        let _sguard = store_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remote_profiles = cli_bridge::load_remote_gateways(&dd).unwrap_or_default();
+        let stored_records = profiles::ProfileStore::new(dd.clone())
+            .load()
+            .unwrap_or_default();
+        let filter: Option<std::collections::HashSet<String>> =
+            target_ids.map(|ids| ids.into_iter().collect());
+        let mut out = Vec::new();
+        let include_local = filter.as_ref().is_none_or(|f| f.contains("local"));
+        if include_local
+            && let Ok(u) = cli_bridge::read_server_lock_url(&dd)
+            && let Ok(tok) = std::fs::read_to_string(
+                local_token_override_path().unwrap_or_else(|| dd.join("token")),
+            )
+        {
+            out.push(federation::OwnerTarget {
+                target_id: "local".to_owned(),
+                label: "This device".to_owned(),
+                base_url: u,
+                workspace: ws.clone(),
+                bearer_token: Some(tok.trim().to_owned()),
+                acl_epoch: 1,
+                profile_name: None,
+                token_id: None,
+            });
+        }
+        for p in remote_profiles {
+            let tid = format!("remote:{}", p.name);
+            if filter
+                .as_ref()
+                .is_some_and(|f| !f.contains(&tid) && !f.contains(&p.name))
+            {
+                continue;
+            }
+            let rec = stored_records.iter().find(|r| r.name == p.name);
+            let tok = p
+                .token_file
+                .as_deref()
+                .and_then(|tf| std::fs::read_to_string(tf).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let token_id = rec
+                .and_then(|r| r.token_id.clone())
+                .or_else(|| p.token_file.clone());
+            let profile_name = rec.filter(|r| r.refresh_supported).map(|r| r.name.clone());
+            let target_ws = p.workspace.clone().unwrap_or_else(|| ws.clone());
+            out.push(federation::OwnerTarget {
+                target_id: tid,
+                label: rec
+                    .and_then(|r| r.label.clone())
+                    .unwrap_or_else(|| p.name.clone()),
+                base_url: p.url,
+                workspace: target_ws,
+                bearer_token: tok,
+                acl_epoch: 1,
+                profile_name,
+                token_id,
+            });
+        }
+        Ok::<_, String>(out)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn federate_search_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    workspace: String,
+    query: String,
+    target_ids: Option<Vec<String>>,
+    limit: Option<usize>,
+    timeout_ms: Option<u64>,
+) -> Result<federation::FederatedResponse, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let targets = resolve_federation_targets(&data_dir, target_ids, &workspace).await?;
+    let cfg = federation::FederationConfig {
+        per_owner_timeout: Duration::from_millis(timeout_ms.unwrap_or(3_000).clamp(50, 30_000)),
+        ..federation::FederationConfig::default()
+    };
+    Ok(federation::federate_search(&data_dir, &targets, &query, limit.unwrap_or(20), cfg).await)
+}
+
+#[tauri::command]
+async fn federate_inbox_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    workspace: String,
+    target_ids: Option<Vec<String>>,
+    limit: Option<usize>,
+    timeout_ms: Option<u64>,
+) -> Result<federation::FederatedResponse, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let targets = resolve_federation_targets(&data_dir, target_ids, &workspace).await?;
+    let cfg = federation::FederationConfig {
+        per_owner_timeout: Duration::from_millis(timeout_ms.unwrap_or(3_000).clamp(50, 30_000)),
+        ..federation::FederationConfig::default()
+    };
+    Ok(federation::federate_inbox(&data_dir, &targets, limit.unwrap_or(50), cfg).await)
+}
+
 #[tauri::command]
 async fn sync_delta_cached_cmd(
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
@@ -3567,6 +3680,8 @@ pub fn run() {
             cancel_pending_pair_cmd,
             poll_pair_status_cmd,
             sync_delta_cached_cmd,
+            federate_search_cmd,
+            federate_inbox_cmd,
             pair_from_uri_cmd,
             take_pending_send_to_cmd,
             inspect_local_paths_cmd,
@@ -3624,6 +3739,8 @@ pub fn run() {
             cancel_pending_pair_cmd,
             poll_pair_status_cmd,
             sync_delta_cached_cmd,
+            federate_search_cmd,
+            federate_inbox_cmd,
             pair_from_uri_cmd,
         ]);
 

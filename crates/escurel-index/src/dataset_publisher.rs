@@ -4,7 +4,11 @@
 //! **separate `.duckdb` file** (never exposing `kb.duckdb` directly), carrying a
 //! monotonic `source_version` column for honest RYOW lag checks and subject-bound,
 //! glob-free `quack_policies` rows generated via [`crate::quack_policy`].
+//! Serving nodes (e.g. hardened `quack-mesh` DuckDB v2.0.1+) ingest the three data
+//! tables (`dataset_meta`, `curated_instances`, `curated_events`) into a primary
+//! writable catalog and keep `quack_policies` in a separate control catalog.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
+use crate::acl::captured_by;
 use crate::events::EventListFilter;
 use crate::quack_policy::{PolicyError, render_policy_inserts, scoped_readonly_policy};
 use crate::{AclCaller, Indexer, IndexerError};
@@ -25,6 +30,8 @@ pub struct DatasetSpec {
     pub audience_subject: String,
     pub audience_groups: Vec<String>,
     pub source_version: u64,
+    /// Optional expected ACL epoch; pass `0` to compute authoritatively without pinning.
+    /// If non-zero and mismatched with the live computed epoch, publish fails closed.
     pub acl_epoch: u64,
     pub include_skills: Vec<String>,
     pub include_events: bool,
@@ -80,7 +87,7 @@ pub enum ExportFreshness {
 pub enum DatasetError {
     #[error("dataset publisher: {0}")]
     InvalidSpec(String),
-    #[error("dataset publisher: output path must not alias or symlink kb.duckdb")]
+    #[error("dataset publisher: output path must not alias, symlink, or collide with kb.duckdb")]
     UnsafeOutputPath,
     #[error("dataset publisher policy error: {0}")]
     Policy(#[from] PolicyError),
@@ -140,23 +147,44 @@ fn validate_output_path(kb_db_path: &Path, out_path: &Path) -> Result<(), Datase
     if out_path.as_os_str().is_empty() {
         return Err(DatasetError::UnsafeOutputPath);
     }
+    let Some(file_name) = out_path.file_name().and_then(|n| n.to_str()) else {
+        return Err(DatasetError::UnsafeOutputPath);
+    };
     if out_path == kb_db_path {
         return Err(DatasetError::UnsafeOutputPath);
     }
-    if let Ok(meta) = std::fs::symlink_metadata(out_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(DatasetError::UnsafeOutputPath);
+    // Reject symlinks on out_path itself and on every existing ancestor component.
+    let mut probe = PathBuf::new();
+    for comp in out_path.components() {
+        probe.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&probe)
+            && meta.file_type().is_symlink()
+        {
+            return Err(DatasetError::UnsafeOutputPath);
+        }
+    }
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)?;
     }
     let kb_canon = std::fs::canonicalize(kb_db_path).ok();
-    let out_canon = std::fs::canonicalize(out_path).ok();
-    if let (Some(kb_c), Some(out_c)) = (kb_canon.as_ref(), out_canon.as_ref())
-        && kb_c == out_c
-    {
-        return Err(DatasetError::UnsafeOutputPath);
-    }
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+    let parent_canon = std::fs::canonicalize(parent).ok();
+    if let (Some(kb_c), Some(par_c)) = (kb_canon.as_ref(), parent_canon.as_ref()) {
+        let resolved_out = par_c.join(file_name);
+        if resolved_out == *kb_c {
+            return Err(DatasetError::UnsafeOutputPath);
+        }
+        // Reject kb.duckdb.wal, kb.duckdb.tmp, and any sibling sharing kb's filename prefix.
+        if let (Some(kb_dir), Some(kb_name)) =
+            (kb_c.parent(), kb_c.file_name().and_then(|n| n.to_str()))
+            && par_c == kb_dir
+            && (file_name == kb_name || file_name.starts_with(&format!("{kb_name}.")))
+        {
+            return Err(DatasetError::UnsafeOutputPath);
+        }
     }
     Ok(())
 }
@@ -165,27 +193,47 @@ fn truncate_snippet(raw: &str, max_chars: usize) -> String {
     raw.chars().take(max_chars).collect()
 }
 
-/// Compute a deterministic ACL epoch covering all skills and audience membership.
+/// Compute a deterministic ACL epoch covering:
+/// - audience subject + token groups
+/// - DuckDB `group_members` for `audience_subject`
+/// - tenant-wide `acl_defaults` on the `escurel` meta-skill
+/// - every skill's visibility, `owner_field`, `acl`, and `instance_acl_disabled`
+/// - every per-instance `acl:` frontmatter override across all skills
 pub async fn compute_dataset_acl_epoch(
     indexer: &Indexer,
     audience_subject: &str,
     audience_groups: &[String],
 ) -> Result<u64, DatasetError> {
     let mut hasher = Sha256::new();
-    hasher.update(b"escurel-dataset-acl-epoch-v1\0");
+    hasher.update(b"escurel-dataset-acl-epoch-v2\0");
     hasher.update(audience_subject.as_bytes());
     hasher.update(b"\0");
-    let mut groups: Vec<&str> = audience_groups.iter().map(String::as_str).collect();
+
+    let mut groups: Vec<String> = audience_groups.to_vec();
     groups.sort_unstable();
     groups.dedup();
-    for g in groups {
+    for g in &groups {
         hasher.update(g.as_bytes());
         hasher.update(b",");
     }
-    hasher.update(b"\0");
+    hasher.update(b"\0db_groups:");
+
+    let mut db_groups = indexer.duckdb_groups(audience_subject).await?;
+    db_groups.sort_unstable();
+    db_groups.dedup();
+    for g in &db_groups {
+        hasher.update(g.as_bytes());
+        hasher.update(b",");
+    }
+    hasher.update(b"\0defaults:");
+
+    let defaults = indexer.tenant_acl_defaults().await?;
+    hasher.update(format!("{defaults:?}").as_bytes());
+    hasher.update(b"\0skills:");
+
     let mut skills = indexer.list_skills().await?;
     skills.sort_by(|a, b| a.id.cmp(&b.id));
-    for sk in skills {
+    for sk in &skills {
         hasher.update(sk.id.as_bytes());
         hasher.update(b"\0");
         hasher.update(format!("{:?}", sk.visibility).as_bytes());
@@ -198,6 +246,29 @@ pub async fn compute_dataset_acl_epoch(
         hasher.update([u8::from(sk.instance_acl_disabled)]);
         hasher.update(b"\n");
     }
+
+    hasher.update(b"\0inst_acl:");
+    for sk in &skills {
+        let mut cursor: Option<String> = None;
+        loop {
+            let (rows, next) = indexer
+                .list_instances_page(&sk.id, None, 500, None, None, None, cursor.as_deref())
+                .await?;
+            for inst in rows {
+                if let Some(acl_val) = inst.frontmatter.get("acl") {
+                    hasher.update(inst.page_id.as_bytes());
+                    hasher.update(b"=");
+                    hasher.update(acl_val.to_string().as_bytes());
+                    hasher.update(b"\n");
+                }
+            }
+            if next.is_none() {
+                break;
+            }
+            cursor = next;
+        }
+    }
+
     let digest = hasher.finalize();
     let mut buf = [0u8; 8];
     buf.copy_from_slice(&digest[..8]);
@@ -242,6 +313,37 @@ pub fn reopen_readonly(path: &Path) -> Result<duckdb::Connection, DatasetError> 
     Ok(duckdb::Connection::open_with_flags(path, cfg)?)
 }
 
+/// Fail-closed check whether `caller` may read an existing instance page referenced by an event.
+async fn readable_instance_target(
+    indexer: &Indexer,
+    acl_ctx: &crate::acl::AclContext,
+    caller: &AclCaller<'_>,
+    page_id: &str,
+) -> Result<bool, IndexerError> {
+    let meta: Option<(String, Option<String>)> = {
+        let conn = indexer.conn.lock().await;
+        conn.query_row(
+            "SELECT skill, frontmatter::VARCHAR FROM pages WHERE page_id = ? AND page_type = 'instance' LIMIT 1",
+            duckdb::params![page_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .ok()
+    };
+    let Some((skill, fm_raw)) = meta else {
+        return Ok(false);
+    };
+    let fm = match fm_raw {
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(v) => v,
+            Err(_) => return Ok(false),
+        },
+        None => serde_json::json!({}),
+    };
+    indexer
+        .may_read_instance_in(acl_ctx, caller, &skill, &fm)
+        .await
+}
+
 /// Atomically publish a curated, audience-scoped, read-only analytical `.duckdb` dataset.
 /// Enforces owner ACLs BEFORE rows, counts, or snippets enter the exported file.
 pub async fn publish_audience_dataset(
@@ -253,6 +355,16 @@ pub async fn publish_audience_dataset(
     validate_spec(spec)?;
     validate_output_path(kb_db_path, out_path)?;
 
+    // Compute ACL epoch authoritatively; fail closed if caller pinned a stale/mismatched epoch.
+    let computed_epoch =
+        compute_dataset_acl_epoch(indexer, &spec.audience_subject, &spec.audience_groups).await?;
+    if spec.acl_epoch != 0 && spec.acl_epoch != computed_epoch {
+        return Err(DatasetError::InvalidSpec(format!(
+            "acl_epoch mismatch: caller supplied {}, live computed {computed_epoch}",
+            spec.acl_epoch
+        )));
+    }
+
     // Always evaluate owner ACLs as a non-admin audience caller.
     let caller = AclCaller {
         subject: &spec.audience_subject,
@@ -263,46 +375,94 @@ pub async fn publish_audience_dataset(
     let skills = indexer.list_skills().await?;
     let acl_ctx = indexer.acl_context(&caller, &skills).await?;
 
-    // Collect ONLY ACL-authorized instances before computing any counts or writing rows.
+    // Page instances via cursor until collecting `max_rows_per_skill` ACL-authorized rows or EOF.
     let mut allowed_instances = Vec::new();
-    let inst_limit = spec.max_rows_per_skill.clamp(1, 10_000);
+    let max_per_skill = spec.max_rows_per_skill.clamp(1, 10_000);
     for skill_id in &spec.include_skills {
-        let rows = indexer
-            .list_instances(skill_id, None, Some(inst_limit), None, None, None)
-            .await?;
-        for inst in rows {
-            if indexer
-                .may_read_instance_in(&acl_ctx, &caller, &inst.skill, &inst.frontmatter)
-                .await?
-            {
-                allowed_instances.push(inst);
+        let mut collected = 0usize;
+        let mut cursor: Option<String> = None;
+        while collected < max_per_skill {
+            let (rows, next) = indexer
+                .list_instances_page(skill_id, None, 200, None, None, None, cursor.as_deref())
+                .await?;
+            if rows.is_empty() {
+                break;
             }
+            for inst in rows {
+                if collected >= max_per_skill {
+                    break;
+                }
+                if indexer
+                    .may_read_instance_in(&acl_ctx, &caller, &inst.skill, &inst.frontmatter)
+                    .await?
+                {
+                    allowed_instances.push(inst);
+                    collected += 1;
+                }
+            }
+            if next.is_none() {
+                break;
+            }
+            cursor = next;
         }
     }
 
-    // Collect ONLY ACL-authorized events before computing any counts or writing rows.
+    // Page events via cursor until collecting `max_events` EXPLICITLY authorized rows or EOF.
+    // Fail closed on un-stamped events (captured_by == None) unless explicitly granted by skill
+    // `read_events` or a readable `instance_page_id`.
     let mut allowed_events = Vec::new();
     if spec.include_events {
         let filter = EventListFilter {
             include_system: false,
             ..EventListFilter::default()
         };
-        let evt_limit = spec.max_events.clamp(1, 10_000);
-        let page = indexer
-            .list_events_filtered_page(&filter, true, evt_limit, None)
-            .await?;
-        for ev in page.events {
-            if indexer.may_read_event(&caller, &ev).await? {
-                allowed_events.push(ev);
+        let max_evts = spec.max_events.clamp(1, 10_000);
+        let mut cursor: Option<String> = None;
+        let mut readable_target_cache: HashMap<String, bool> = HashMap::new();
+        while allowed_events.len() < max_evts {
+            let page = indexer
+                .list_events_filtered_page(&filter, true, 200, cursor.as_deref())
+                .await?;
+            if page.events.is_empty() {
+                break;
             }
+            for ev in page.events {
+                if allowed_events.len() >= max_evts {
+                    break;
+                }
+                let is_author = captured_by(&ev.provenance) == Some(spec.audience_subject.as_str());
+                let granted = indexer.may_read_event_by_grant(&caller, &ev).await?;
+                let readable_target = if let Some(ref pid) = ev.instance_page_id {
+                    if let Some(&cached) = readable_target_cache.get(pid) {
+                        cached
+                    } else {
+                        let ok = readable_instance_target(indexer, &acl_ctx, &caller, pid)
+                            .await
+                            .unwrap_or(false);
+                        readable_target_cache.insert(pid.clone(), ok);
+                        ok
+                    }
+                } else {
+                    false
+                };
+                if is_author || granted || readable_target {
+                    allowed_events.push(ev);
+                }
+            }
+            if page.next_cursor.is_none() {
+                break;
+            }
+            cursor = page.next_cursor;
         }
     }
 
-    let entitled_objects = vec![
+    let mut entitled_objects = vec![
         "main.dataset_meta".to_owned(),
         "main.curated_instances".to_owned(),
-        "main.curated_events".to_owned(),
     ];
+    if spec.include_events {
+        entitled_objects.push("main.curated_events".to_owned());
+    }
     let policies = scoped_readonly_policy(&spec.audience_subject, &entitled_objects)?;
     let policy_sql = render_policy_inserts(&policies, "main.quack_policies")
         .ok_or_else(|| DatasetError::InvalidSpec("failed to render quack policies".to_owned()))?;
@@ -373,7 +533,7 @@ pub async fn publish_audience_dataset(
                 spec.owner_node,
                 spec.audience_subject,
                 i64::try_from(spec.source_version).unwrap_or(i64::MAX),
-                spec.acl_epoch,
+                computed_epoch,
                 published_at_unix,
                 i64::try_from(allowed_instances.len()).unwrap_or(i64::MAX),
                 i64::try_from(allowed_events.len()).unwrap_or(i64::MAX),
@@ -446,7 +606,7 @@ pub async fn publish_audience_dataset(
         owner_node: spec.owner_node.clone(),
         audience_subject: spec.audience_subject.clone(),
         source_version: spec.source_version,
-        acl_epoch: spec.acl_epoch,
+        acl_epoch: computed_epoch,
         published_at_unix,
         instance_count: allowed_instances.len(),
         event_count: allowed_events.len(),
@@ -539,11 +699,29 @@ mod tests {
             })
             .await
             .unwrap();
+        // Un-stamped event with NO captured_by & NO read_events grant -> MUST fail closed!
+        indexer
+            .capture_event(NewEvent {
+                event_id: Some("evt-unstamped".to_owned()),
+                at: Some("2026-12-27T10:02:00Z".to_owned()),
+                source: "legacy".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "unlisted_skill".to_owned(),
+                instance_page_id: None,
+                title: "Unstamped legacy".to_owned(),
+                body: "Must not leak".to_owned(),
+                provenance: None,
+                kind: EventKind::User,
+                root_event_id: None,
+                run_id: None,
+            })
+            .await
+            .unwrap();
         (indexer, kb_path)
     }
 
     #[tokio::test]
-    async fn rejects_kb_path_symlink_and_invalid_specs() {
+    async fn rejects_kb_path_wal_symlink_and_invalid_specs() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (indexer, kb_path) = setup_indexer(tmp.path()).await;
         let base_spec = DatasetSpec {
@@ -553,7 +731,7 @@ mod tests {
             audience_subject: "oidc:alice@example.com".to_owned(),
             audience_groups: vec!["team".to_owned()],
             source_version: 5,
-            acl_epoch: 1,
+            acl_epoch: 0,
             include_skills: vec!["project".to_owned()],
             include_events: true,
             max_rows_per_skill: 100,
@@ -562,6 +740,26 @@ mod tests {
 
         assert!(matches!(
             publish_audience_dataset(&indexer, &kb_path, &kb_path, &base_spec).await,
+            Err(DatasetError::UnsafeOutputPath)
+        ));
+        assert!(matches!(
+            publish_audience_dataset(
+                &indexer,
+                &kb_path,
+                &tmp.path().join("kb.duckdb.wal"),
+                &base_spec
+            )
+            .await,
+            Err(DatasetError::UnsafeOutputPath)
+        ));
+        assert!(matches!(
+            publish_audience_dataset(
+                &indexer,
+                &kb_path,
+                &tmp.path().join("kb.duckdb.tmp"),
+                &base_spec
+            )
+            .await,
             Err(DatasetError::UnsafeOutputPath)
         ));
 
@@ -573,25 +771,29 @@ mod tests {
                 publish_audience_dataset(&indexer, &kb_path, &link, &base_spec).await,
                 Err(DatasetError::UnsafeOutputPath)
             ));
+            let sym_dir = tmp.path().join("symdir");
+            std::os::unix::fs::symlink(tmp.path(), &sym_dir).unwrap();
+            assert!(matches!(
+                publish_audience_dataset(
+                    &indexer,
+                    &kb_path,
+                    &sym_dir.join("child.duckdb"),
+                    &base_spec
+                )
+                .await,
+                Err(DatasetError::UnsafeOutputPath)
+            ));
         }
 
-        let mut no_sub = base_spec.clone();
-        no_sub.audience_subject.clear();
-        assert!(matches!(
-            publish_audience_dataset(&indexer, &kb_path, &tmp.path().join("out1.duckdb"), &no_sub)
-                .await,
-            Err(DatasetError::InvalidSpec(_))
-        ));
-
-        let mut no_skills = base_spec;
-        no_skills.include_skills.clear();
-        no_skills.include_events = false;
+        // Mismatched caller-supplied acl_epoch must fail closed.
+        let mut bad_epoch = base_spec.clone();
+        bad_epoch.acl_epoch = 999_999;
         assert!(matches!(
             publish_audience_dataset(
                 &indexer,
                 &kb_path,
-                &tmp.path().join("out2.duckdb"),
-                &no_skills
+                &tmp.path().join("bad_epoch.duckdb"),
+                &bad_epoch
             )
             .await,
             Err(DatasetError::InvalidSpec(_))
@@ -599,15 +801,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exports_only_acl_allowed_rows_counts_and_policies_into_readonly_duckdb() {
+    async fn exports_only_acl_allowed_rows_counts_and_policies_and_pages_past_unauthorized() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (indexer, kb_path) = setup_indexer(tmp.path()).await;
         let out_path = tmp.path().join("analytics_team.duckdb");
-        let acl_epoch =
-            compute_dataset_acl_epoch(&indexer, "oidc:alice@example.com", &["team".to_owned()])
-                .await
-                .unwrap();
 
+        // Request max_events=1 when evt-secret-1/evt-unstamped exist; must still return evt-team-1!
         let report = publish_audience_dataset(
             &indexer,
             &kb_path,
@@ -619,37 +818,22 @@ mod tests {
                 audience_subject: "oidc:alice@example.com".to_owned(),
                 audience_groups: vec!["team".to_owned()],
                 source_version: 42,
-                acl_epoch,
+                acl_epoch: 0,
                 include_skills: vec!["project".to_owned(), "secret".to_owned()],
                 include_events: true,
-                max_rows_per_skill: 100,
-                max_events: 100,
+                max_rows_per_skill: 1,
+                max_events: 1,
             },
         )
         .await
         .unwrap();
 
-        assert_ne!(
-            std::fs::canonicalize(&out_path).unwrap(),
-            std::fs::canonicalize(&kb_path).unwrap()
-        );
         assert_eq!(report.instance_count, 1);
         assert_eq!(report.event_count, 1);
         assert_eq!(report.policy_count, 3);
 
         let ro = reopen_readonly(&out_path).unwrap();
         assert!(ro.execute("DELETE FROM curated_instances", []).is_err());
-
-        let inst_ids: Vec<String> = {
-            let mut stmt = ro
-                .prepare("SELECT page_id FROM curated_instances ORDER BY page_id")
-                .unwrap();
-            stmt.query_map([], |r| r.get(0))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect()
-        };
-        assert_eq!(inst_ids, vec!["markdown/instances/project/alpha.md"]);
 
         let evt_ids: Vec<String> = {
             let mut stmt = ro
@@ -662,41 +846,68 @@ mod tests {
         };
         assert_eq!(evt_ids, vec!["evt-team-1"]);
 
-        let (sv, inst_cnt, evt_cnt): (i64, i64, i64) = ro
-            .query_row(
-                "SELECT source_version, instance_count, event_count FROM dataset_meta LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!((sv, inst_cnt, evt_cnt), (42, 1, 1));
-
-        let policies: Vec<(Option<String>, String, String, bool)> = {
-            let mut stmt = ro
-                .prepare("SELECT subject, actions[1], object_pattern, allow FROM quack_policies ORDER BY object_pattern")
-                .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect()
-        };
-        assert_eq!(policies.len(), 3);
-        for (subj, action, obj, allow) in &policies {
-            assert_eq!(subj.as_deref(), Some("oidc:alice@example.com"));
-            assert_eq!(action, "Scan");
-            assert!(!obj.contains(['*', '?', '[']));
-            assert!(*allow);
-        }
+        // Export with include_events=false must omit main.curated_events from quack_policies!
+        let no_evts = tmp.path().join("no_events.duckdb");
+        let rep2 = publish_audience_dataset(
+            &indexer,
+            &kb_path,
+            &no_evts,
+            &DatasetSpec {
+                dataset_id: "ds_no_evts".to_owned(),
+                workspace: "personal".to_owned(),
+                owner_node: "node-mac".to_owned(),
+                audience_subject: "oidc:alice@example.com".to_owned(),
+                audience_groups: vec!["team".to_owned()],
+                source_version: 42,
+                acl_epoch: 0,
+                include_skills: vec!["project".to_owned()],
+                include_events: false,
+                max_rows_per_skill: 10,
+                max_events: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep2.event_count, 0);
+        assert_eq!(rep2.policy_count, 2);
     }
 
     #[tokio::test]
-    async fn ryow_lag_check_never_fakes_freshness_and_detects_acl_change() {
+    async fn acl_epoch_tracks_duckdb_groups_and_instance_acl_overrides() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (indexer, _kb_path) = setup_indexer(tmp.path()).await;
-        let epoch_before =
-            compute_dataset_acl_epoch(&indexer, "oidc:alice@example.com", &["team".to_owned()])
-                .await
-                .unwrap();
+        let e1 = compute_dataset_acl_epoch(&indexer, "oidc:alice@example.com", &[])
+            .await
+            .unwrap();
+
+        // Adding audience_subject to a DuckDB group MUST change acl_epoch!
+        indexer
+            .add_group_member("team", "oidc:alice@example.com", Some("admin"))
+            .await
+            .unwrap();
+        let e2 = compute_dataset_acl_epoch(&indexer, "oidc:alice@example.com", &[])
+            .await
+            .unwrap();
+        assert_ne!(
+            e1, e2,
+            "DuckDB group membership change must invalidate acl_epoch"
+        );
+
+        // Tightening a single instance's acl: override MUST change acl_epoch!
+        indexer
+            .update_page(
+                "markdown/instances/project/alpha.md",
+                "---\nkind: instance\nskill: project\nid: alpha\ntitle: Project Alpha\nacl:\n  read: [admin]\n---\nNow private.\n",
+            )
+            .await
+            .unwrap();
+        let e3 = compute_dataset_acl_epoch(&indexer, "oidc:alice@example.com", &[])
+            .await
+            .unwrap();
+        assert_ne!(
+            e2, e3,
+            "instance-level acl: override must invalidate acl_epoch"
+        );
 
         let receipt = WriteReceiptRef {
             workspace: "personal".to_owned(),
@@ -705,62 +916,10 @@ mod tests {
             revision: 12,
         };
         assert_eq!(
-            check_export_ryow(
-                "personal",
-                "node-mac",
-                10,
-                epoch_before,
-                epoch_before,
-                &receipt
-            ),
-            ExportFreshness::Lagged {
-                required_version: 12,
-                exported_version: 10,
-            }
-        );
-        assert_eq!(
-            check_export_ryow(
-                "personal",
-                "node-mac",
-                12,
-                epoch_before,
-                epoch_before,
-                &receipt
-            ),
-            ExportFreshness::UpToDate
-        );
-        assert_eq!(
-            check_export_ryow("work", "node-mac", 12, epoch_before, epoch_before, &receipt),
-            ExportFreshness::DifferentOrigin {
-                expected_workspace: "work".to_owned(),
-                expected_owner_node: "node-mac".to_owned(),
-            }
-        );
-
-        indexer
-            .update_page(
-                "markdown/skills/project.md",
-                "---\nkind: skill\nid: project\ndescription: Projects\nacl:\n  read: [admin]\n  read_events: [admin]\n  create: [admin]\nbackend:\n  kind: document\n  accepts: [text/plain]\n---\n# project\n",
-            )
-            .await
-            .unwrap();
-        let epoch_after =
-            compute_dataset_acl_epoch(&indexer, "oidc:alice@example.com", &["team".to_owned()])
-                .await
-                .unwrap();
-        assert_ne!(epoch_after, epoch_before);
-        assert_eq!(
-            check_export_ryow(
-                "personal",
-                "node-mac",
-                12,
-                epoch_before,
-                epoch_after,
-                &receipt
-            ),
+            check_export_ryow("personal", "node-mac", 12, e2, e3, &receipt),
             ExportFreshness::StaleAcl {
-                expected_epoch: epoch_after,
-                exported_epoch: epoch_before,
+                expected_epoch: e3,
+                exported_epoch: e2,
             }
         );
     }

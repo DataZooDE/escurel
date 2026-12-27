@@ -1656,7 +1656,7 @@ impl Indexer {
     /// (open read, admin-only writes) which reproduces today's behaviour.
     /// Read fresh on each decision (no caching) so a meta-skill edit takes
     /// effect immediately; a single indexed row lookup.
-    async fn tenant_acl_defaults(&self) -> Result<AclPolicy, IndexerError> {
+    pub(crate) async fn tenant_acl_defaults(&self) -> Result<AclPolicy, IndexerError> {
         let conn = self.conn.lock().await;
         let fm_json: Option<String> = conn
             .query_row(

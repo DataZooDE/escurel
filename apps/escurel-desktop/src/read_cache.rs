@@ -159,6 +159,20 @@ fn cache_gen_map() -> &'static Mutex<HashMap<PathBuf, u64>> {
     GENS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn clear_all_gen_map() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    static CGENS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    CGENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn target_gen_map() -> &'static Mutex<HashMap<(PathBuf, String), u64>> {
+    static TGENS: OnceLock<Mutex<HashMap<(PathBuf, String), u64>>> = OnceLock::new();
+    TGENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn base_target_scope(target_id: &str) -> &str {
+    target_id.split('#').next().unwrap_or(target_id)
+}
+
 fn cache_gen_key(cache_dir: &Path) -> PathBuf {
     std::fs::canonicalize(cache_dir).unwrap_or_else(|_| cache_dir.to_path_buf())
 }
@@ -191,10 +205,117 @@ impl EncryptedReadCache {
         *entry = entry.wrapping_add(1);
     }
 
+    fn bump_clear_all_gen(&self) {
+        let key = cache_gen_key(&self.data_dir.join("cache"));
+        let mut guard = clear_all_gen_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    /// Monotonic invalidation token `(clear_all_gen, target_gen)` for one target scope.
+    /// Revoking another owner bumps only that owner's `target_gen`, never fencing out
+    /// unrelated owners' concurrent writes (while `clear_all` bumps `clear_all_gen`).
+    #[must_use]
+    pub fn target_invalidation_gen(&self, target_id: &str) -> (u64, u64) {
+        let dir = cache_gen_key(&self.data_dir.join("cache"));
+        let global = clear_all_gen_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&dir)
+            .copied()
+            .unwrap_or(0);
+        let base = base_target_scope(target_id).to_owned();
+        let target = target_gen_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(dir, base))
+            .copied()
+            .unwrap_or(0);
+        (global, target)
+    }
+
+    fn bump_target_invalidation_gen(&self, target_id: &str) {
+        let dir = cache_gen_key(&self.data_dir.join("cache"));
+        let base = base_target_scope(target_id).to_owned();
+        let mut guard = target_gen_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry((dir, base)).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    /// Encrypt and insert a cached value only if `(global_gen, target_gen)` for `target_id`
+    /// is unchanged (so another owner's revocation never blocks this owner's concurrent write).
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_if_target_gen(
+        &self,
+        expected_gen: (u64, u64),
+        workspace: &str,
+        target_id: &str,
+        key: &str,
+        value: Value,
+        revision: u64,
+        acl_epoch: u64,
+        cursor: Option<String>,
+    ) -> Result<bool, String> {
+        let cached_at_ms = now_ms();
+        let plain = PlainCacheEntry {
+            value,
+            revision,
+            cached_at_ms,
+            cursor,
+        };
+        let mut buf = serde_json::to_vec(&plain)
+            .map_err(|e| format!("failed to serialize cache entry: {e}"))?;
+        let mut nonce_bytes = [0u8; 12];
+        self.rng
+            .fill(&mut nonce_bytes)
+            .map_err(|_| "failed to generate cache nonce".to_owned())?;
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let aad = entry_aad(workspace, target_id, key, acl_epoch);
+        self.key
+            .seal_in_place_append_tag(nonce, Aad::from(&aad), &mut buf)
+            .map_err(|_| "failed to encrypt cache entry".to_owned())?;
+
+        let _guard = self.lock();
+        if self.target_invalidation_gen(target_id) != expected_gen {
+            return Ok(false);
+        }
+        let mut file = self.load_unlocked();
+        file.entries.insert(
+            entry_id(workspace, target_id, key),
+            EncryptedRecord {
+                workspace: workspace.to_owned(),
+                target_id: target_id.to_owned(),
+                acl_epoch,
+                cached_at_ms,
+                nonce_b64: URL_SAFE_NO_PAD.encode(nonce_bytes),
+                ciphertext_b64: URL_SAFE_NO_PAD.encode(&buf),
+            },
+        );
+        while file.entries.len() > MAX_CACHE_ENTRIES {
+            let oldest = file
+                .entries
+                .iter()
+                .min_by_key(|(_, rec)| rec.cached_at_ms)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                file.entries.remove(&k);
+            } else {
+                break;
+            }
+        }
+        self.save_unlocked(&file)?;
+        Ok(true)
+    }
+
     /// Remove every entry in this cache and bump the invalidation generation.
     pub fn clear_all(&self) -> Result<usize, String> {
         let _guard = self.lock();
         self.bump_invalidation_gen();
+        self.bump_clear_all_gen();
         let mut file = self.load_unlocked();
         let removed = file.entries.len();
         if removed > 0 {
@@ -477,6 +598,7 @@ impl EncryptedReadCache {
     pub fn invalidate_on_revocation(&self, target_id: &str) -> Result<usize, String> {
         let _guard = self.lock();
         self.bump_invalidation_gen();
+        self.bump_target_invalidation_gen(target_id);
         let mut file = self.load_unlocked();
         let before = file.entries.len();
         file.entries
@@ -516,6 +638,7 @@ impl EncryptedReadCache {
             return Ok(None);
         }
         self.bump_invalidation_gen();
+        self.bump_target_invalidation_gen(target_id);
         let new_gen = self.invalidation_gen();
         let mut file = self.load_unlocked();
         let before = file.entries.len();
@@ -536,6 +659,7 @@ impl EncryptedReadCache {
     ) -> Result<usize, String> {
         let _guard = self.lock();
         self.bump_invalidation_gen();
+        self.bump_target_invalidation_gen(target_id);
         let mut file = self.load_unlocked();
         let before = file.entries.len();
         file.entries.retain(|_, rec| {

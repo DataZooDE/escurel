@@ -4851,4 +4851,236 @@ mod tests {
 
         handle.shutdown().await;
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phase6_three_owner_server_federation_and_dataset_export() {
+        use escurel_embed::{Embedder, ZeroEmbedder};
+        use escurel_index::dataset_publisher::{
+            ExportFreshness, WriteReceiptRef, check_export_ryow, publish_audience_dataset,
+            reopen_readonly,
+        };
+        use escurel_index::{Indexer, IndexerHandle, Migrator};
+        use escurel_local::{
+            CompanionTokenStore, CompanionTokenVerifier, create_dir_0700,
+            default_companion_tokens_path,
+        };
+        use escurel_storage::{FsStore, LaneStore};
+
+        async fn boot_owner(
+            root: &std::path::Path,
+            name: &str,
+            public_title: &str,
+            secret_title: &str,
+        ) -> (
+            ServerHandle,
+            Arc<Indexer>,
+            std::path::PathBuf,
+            Arc<CompanionTokenStore>,
+            String,
+        ) {
+            let dir = root.join(name);
+            let data_dir = dir.join("data");
+            create_dir_0700(&data_dir).unwrap();
+            let local_tok = Arc::new(
+                LocalBearerToken::load_or_generate(None, &data_dir.join("token")).unwrap(),
+            );
+            let comp_path = default_companion_tokens_path(&data_dir);
+            let comp_store = Arc::new(CompanionTokenStore::new(&comp_path));
+            let verifier = Arc::new(CompanionTokenVerifier::new(&comp_path));
+            let (_rec, comp_plain) = comp_store
+                .issue_with_ttl("federation", "personal", 3600)
+                .unwrap();
+
+            let kb_path = dir.join("kb.duckdb");
+            let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(dir.join("lane")));
+            let conn = duckdb::Connection::open(&kb_path).unwrap();
+            Migrator::up(&conn).unwrap();
+            let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+            let indexer = Arc::new(Indexer::new(store, embedder, conn, "personal").unwrap());
+            indexer
+                .update_page(
+                    "markdown/skills/note.md",
+                    "---\nkind: skill\nid: note\ndescription: Public notes\nacl:\n  read: [public]\n  read_events: [public]\n  create: [public]\nbackend:\n  kind: document\n  accepts: [text/plain]\n---\n# note\n",
+                )
+                .await
+                .unwrap();
+            indexer
+                .update_page(
+                    "markdown/skills/vault.md",
+                    "---\nkind: skill\nid: vault\ndescription: Admin vault\nacl:\n  read: [admin]\n  read_events: [admin]\n  create: [admin]\nbackend:\n  kind: document\n  accepts: [text/plain]\n---\n# vault\n",
+                )
+                .await
+                .unwrap();
+            indexer
+                .update_page(
+                    "markdown/instances/note/item.md",
+                    &format!(
+                        "---\nkind: instance\nskill: note\nid: item\ntitle: {public_title}\n---\nShared federation keyword quarterly.\n"
+                    ),
+                )
+                .await
+                .unwrap();
+            indexer
+                .update_page(
+                    "markdown/instances/vault/secret.md",
+                    &format!(
+                        "---\nkind: instance\nskill: vault\nid: secret\ntitle: {secret_title}\n---\nConfidential quarterly numbers.\n"
+                    ),
+                )
+                .await
+                .unwrap();
+            indexer.refresh_fts_if_stale().await.unwrap();
+
+            let mut cfg = test_server_config("personal");
+            cfg.indexer = Some(IndexerHandle::fixed(Arc::clone(&indexer)));
+            cfg.write_acl = crate::WriteAclMode::Enforce;
+            cfg.event_acl = crate::EventAclMode::Enforce;
+            let mut workspaces = BTreeMap::new();
+            workspaces.insert("personal".to_owned(), cfg);
+
+            let handle = serve_local(
+                LocalServeConfig {
+                    listen: "127.0.0.1:0".to_owned(),
+                    prebound_listener: None,
+                    version: "test".to_owned(),
+                    default_workspace: "personal".to_owned(),
+                    workspaces,
+                    watch_configs: Vec::new(),
+                    peer_sync_configs: Vec::new(),
+                    local_token: Some(local_tok),
+                    companion_tokens: Some(verifier),
+                    companion_token_store: Some(Arc::clone(&comp_store)),
+                    pairing_codes: None,
+                    allow_legacy_non_pop_exchange: false,
+                    recovery_notices: BTreeMap::new(),
+                    reembed_outcomes: BTreeMap::new(),
+                    fts_refresh: None,
+                    shutdown_drain: Duration::from_secs(2),
+                    mcp_max_body_bytes: 1024 * 1024,
+                    ingest_max_body_bytes: 4 * 1024 * 1024,
+                    metrics_listen: None,
+                    demo_dir: None,
+                },
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            (handle, indexer, kb_path, comp_store, comp_plain)
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (h_a, idx_a, kb_a, _store_a, tok_a) =
+            boot_owner(tmp.path(), "owner-a", "OwnerA Quarterly", "SecretA").await;
+        let (h_b, _idx_b, _kb_b, _store_b, tok_b) =
+            boot_owner(tmp.path(), "owner-b", "OwnerB Quarterly", "SecretB").await;
+        let (h_c, _idx_c, _kb_c, store_c, tok_c) =
+            boot_owner(tmp.path(), "owner-c", "OwnerC Quarterly", "SecretC").await;
+
+        // Revoke Owner C's companion token mid-flight.
+        let list_c = store_c.list().unwrap();
+        assert!(store_c.revoke(&list_c[0].id).unwrap());
+
+        let client = reqwest::Client::new();
+        let search_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "q": "quarterly", "k": 10 } }
+        });
+
+        // Owner A & B return real ACL-filtered hits (`frontmatter_excerpt.title`), ZERO secrets.
+        for (h, tok, pub_title, sec_title) in [
+            (&h_a, &tok_a, "OwnerA Quarterly", "SecretA"),
+            (&h_b, &tok_b, "OwnerB Quarterly", "SecretB"),
+        ] {
+            let resp: Value = client
+                .post(format!("http://{}/w/personal/mcp", h.local_addr))
+                .bearer_auth(tok)
+                .json(&search_body)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let body_str = resp.to_string();
+            assert!(
+                body_str.contains(pub_title) && body_str.contains("frontmatter_excerpt"),
+                "owner search must return public hit with frontmatter_excerpt: {body_str}"
+            );
+            assert!(
+                !body_str.contains(sec_title),
+                "owner ACL must strip admin-only hits BEFORE returning: {body_str}"
+            );
+        }
+
+        // Revoked Owner C returns HTTP 401.
+        let c_status = client
+            .post(format!("http://{}/w/personal/mcp", h_c.local_addr))
+            .bearer_auth(&tok_c)
+            .json(&search_body)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(c_status, reqwest::StatusCode::UNAUTHORIZED);
+
+        // Publish an audience-scoped read-only analytical .duckdb dataset from Owner A.
+        let out_db = tmp.path().join("owner_a_public_analytics.duckdb");
+        let report = publish_audience_dataset(
+            &idx_a,
+            &kb_a,
+            &out_db,
+            &escurel_index::dataset_publisher::DatasetSpec {
+                dataset_id: "owner_a_q4".to_owned(),
+                workspace: "personal".to_owned(),
+                owner_node: "owner-a".to_owned(),
+                audience_subject: "oidc:analyst@example.com".to_owned(),
+                audience_groups: vec!["public".to_owned()],
+                source_version: 7,
+                acl_epoch: 0,
+                include_skills: vec!["note".to_owned(), "vault".to_owned()],
+                include_events: true,
+                max_rows_per_skill: 50,
+                max_events: 50,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.instance_count, 1);
+        let ro = reopen_readonly(&out_db).unwrap();
+        let leaked: i64 = ro
+            .query_row(
+                "SELECT count(*) FROM curated_instances WHERE title LIKE '%Secret%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0, "dataset export must contain ZERO secret rows");
+        let receipt = WriteReceiptRef {
+            workspace: "personal".to_owned(),
+            owner_node: "owner-a".to_owned(),
+            op: "capture_event".to_owned(),
+            revision: 9,
+        };
+        assert_eq!(
+            check_export_ryow(
+                "personal",
+                "owner-a",
+                report.source_version,
+                report.acl_epoch,
+                report.acl_epoch,
+                &receipt,
+            ),
+            ExportFreshness::Lagged {
+                required_version: 9,
+                exported_version: 7,
+            }
+        );
+
+        h_a.shutdown().await;
+        h_b.shutdown().await;
+        h_c.shutdown().await;
+    }
 }
