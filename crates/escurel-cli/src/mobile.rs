@@ -311,15 +311,17 @@ pub(crate) fn pair_with_store(
     let (record, code) = pairing_store
         .issue(&args.label, workspace)
         .context("issue single-use pairing code")?;
-    let owner_key_thumbprint =
-        escurel_local::OwnerKeypair::load_or_create(&escurel_local::default_owner_keys_path(
+    let owner_key_thumbprint = escurel_local::fs::sha256_hex(
+        &escurel_local::OwnerKeypair::load_or_create(&escurel_local::default_owner_keys_path(
             pairing_store
                 .path()
                 .parent()
                 .unwrap_or_else(|| Path::new(".")),
         ))
-        .ok()
-        .map(|k| escurel_local::fs::sha256_hex(&k.public_bundle().signing_public_key_b64));
+        .context("load or create owner signing keys")?
+        .public_bundle()
+        .signing_public_key_b64,
+    );
     let pair_uri = build_pair_uri(
         &url,
         &record.workspace,
@@ -327,7 +329,7 @@ pub(crate) fn pair_with_store(
         &record.label,
         &record.id,
         record.expires_at_unix,
-        owner_key_thumbprint.as_deref(),
+        Some(&owner_key_thumbprint),
     );
     let qr_code = qr::QrCode::encode(pair_uri.as_bytes()).context("generate pairing QR code")?;
     let qr_svg = qr_code.to_svg(4, 4);

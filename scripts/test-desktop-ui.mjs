@@ -1171,6 +1171,21 @@ async function runTests() {
     console.log("PASS 10: Fairyfly 6-state QR pill stays visible outside QR panel and 120s countdown auto-expires with clearInterval");
   }
 
+  // 11. Sanity check: app.js has no undefined showToast() calls (uses setToast("warning", ...))
+  {
+    assert.equal(
+      /\bshowToast\s*\(/.test(appJsSource),
+      false,
+      "app.js must never call undefined showToast()"
+    );
+    assert.match(
+      appJsSource,
+      /setToast\("warning",\s*`Offline — showing saved inbox/,
+      "onOfflineStale must call setToast(\"warning\", ...)"
+    );
+    console.log("PASS 11: offline stale notice uses setToast(\"warning\", ...) with zero showToast references");
+  }
+
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");
 }
 

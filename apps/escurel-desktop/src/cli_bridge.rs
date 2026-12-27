@@ -4770,6 +4770,10 @@ pub fn save_paired_gateway_profile_with_exchange(
     if token.is_empty() {
         return Err("exchanged companion token must not be empty".to_owned());
     }
+    let store_lock = crate::profiles::profile_store_lock(data_dir);
+    let _sguard = store_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Fail closed on corrupt remote_gateways.json rather than overwriting existing profiles/tokens.
     let existing = load_remote_gateways(data_dir)?;
     let profile_name =

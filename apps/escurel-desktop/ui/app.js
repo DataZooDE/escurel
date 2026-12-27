@@ -5361,7 +5361,7 @@
           const onOfflineStale = (stale, cachedAtMs) => {
             if (stale) {
               const when = cachedAtMs ? ` (last updated ${new Date(cachedAtMs).toLocaleTimeString()})` : "";
-              showToast(`Offline — showing saved inbox${when}`, "warn", 6000);
+              setToast("warning", `Offline — showing saved inbox${when}`);
             }
           };
           const activeTargetId = state.snapshot?.active_target || "local";

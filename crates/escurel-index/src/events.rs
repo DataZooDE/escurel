@@ -929,13 +929,13 @@ impl Indexer {
         Ok(out)
     }
 
-    /// Event IDs of `user` events that are no longer in `status = 'inbox'`
-    /// (triaged/processed/dismissed), bounded by `limit`, so delta-sync clients
-    /// can prune stale items from encrypted local caches.
-    pub async fn list_non_inbox_event_ids(
+    /// Non-inbox `user` events (`status != 'inbox'`), bounded by `limit`, so
+    /// delta-sync callers can ACL-filter candidates via `event_push_allowed`
+    /// before exposing `removed_event_ids` to companions.
+    pub async fn list_non_inbox_events(
         &self,
         limit: usize,
-    ) -> Result<Vec<String>, IndexerError> {
+    ) -> Result<Vec<EventInfo>, IndexerError> {
         let cap = limit.clamp(1, EVENTS_MAX_LIMIT);
         let table = self.events_table();
         let tenant = self.events_tenant_scope().map(str::to_owned);
@@ -944,20 +944,29 @@ impl Indexer {
             where_clauses.push("tenant = ?".to_owned());
         }
         let sql = format!(
-            "SELECT event_id FROM {table} WHERE {} ORDER BY COALESCE(seq, 0) DESC LIMIT {}",
+            "SELECT event_id, strftime(timezone('UTC', CAST(at_ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), \
+             source, mime, label_skill, instance_page_id, status, title, body, provenance::VARCHAR, \
+             COALESCE(kind, 'user'), root_event_id, run_id \
+             FROM {table} WHERE {} ORDER BY COALESCE(seq, 0) DESC LIMIT {}",
             where_clauses.join(" AND "),
             cap,
         );
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(&sql)?;
-        let ids: Vec<String> = if let Some(t) = tenant.as_deref() {
-            stmt.query_map([t], |row| row.get(0))?
+        let rows: Vec<EventRow> = if let Some(t) = tenant.as_deref() {
+            stmt.query_map([t], event_row_from_row)?
                 .collect::<duckdb::Result<Vec<_>>>()?
         } else {
-            stmt.query_map([], |row| row.get(0))?
+            stmt.query_map([], event_row_from_row)?
                 .collect::<duckdb::Result<Vec<_>>>()?
         };
-        Ok(ids)
+        drop(stmt);
+        drop(conn);
+        let mut out = Vec::with_capacity(rows.len());
+        for er in rows {
+            out.push(event_from_row(er)?);
+        }
+        Ok(out)
     }
 
     /// An instance's processed `user` event history, oldest first (the

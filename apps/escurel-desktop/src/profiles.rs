@@ -273,12 +273,9 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
         .get("id")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let owner_key_thumbprint = match params
-        .get("ok")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
-        Some(fp) => {
+    let owner_key_thumbprint = match params.get("ok") {
+        Some(raw_fp) => {
+            let fp = raw_fp.trim().to_ascii_lowercase();
             if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(
                     "pair URI 'ok' owner-key thumbprint must be 64 hex characters".to_owned(),
@@ -572,5 +569,8 @@ mod tests {
             "z".repeat(64)
         );
         assert!(parse_pair_uri(&bad_hex).is_err());
+
+        let empty_ok = "escurel://pair?url=https%3A%2F%2Fmac.ts.net&ws=personal&code=c1&ok=";
+        assert!(parse_pair_uri(empty_ok).is_err());
     }
 }

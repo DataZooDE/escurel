@@ -2707,10 +2707,17 @@ async fn workspace_sync_delta(
         format!("v1:{acl_epoch}:{}", last_scanned_seq.unwrap_or(after_seq))
     };
     let removed_event_ids = if after_seq > 0 {
-        indexer
-            .list_non_inbox_event_ids(batch_cap)
+        let candidates = indexer
+            .list_non_inbox_events(batch_cap)
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut allowed_removed = Vec::new();
+        for ev in candidates {
+            if crate::ws::event_push_allowed(ws_state, &caller, &ev).await {
+                allowed_removed.push(ev.event_id);
+            }
+        }
+        allowed_removed
     } else {
         Vec::new()
     };
@@ -4776,8 +4783,10 @@ mod tests {
             "all-filtered batch must advance cursor past hidden rows"
         );
 
-        // Dismissing an event propagates its ID in removed_event_ids on subsequent delta calls.
+        // Dismissing a visible event propagates its ID in removed_event_ids, while
+        // dismissing an admin-only event MUST NOT leak its ID to a companion.
         indexer.dismiss_event("0002-burst-a").await.unwrap();
+        indexer.dismiss_event("evt-p1-secret").await.unwrap();
         let d_after_dismiss: Value = client
             .get(format!(
                 "{base}/w/personal/sync/delta?since_cursor={d_filtered_cursor}&limit=10"
@@ -4797,7 +4806,11 @@ mod tests {
             .collect();
         assert!(
             removed.contains(&"0002-burst-a"),
-            "dismissed event must appear in removed_event_ids: {removed:?}"
+            "dismissed visible event must appear in removed_event_ids: {removed:?}"
+        );
+        assert!(
+            !removed.contains(&"evt-p1-secret"),
+            "dismissed admin-only event ID must NOT leak in removed_event_ids: {removed:?}"
         );
 
         // Live skill ACL edit (read_events: [public] -> [admin]) changes acl_epoch and

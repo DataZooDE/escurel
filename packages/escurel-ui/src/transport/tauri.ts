@@ -254,30 +254,54 @@ export class TauriTransport implements EscurelTransport {
 
   async listInbox(req: ListInboxRequest = {}): Promise<EventsPage> {
     if (this.targetId && this.targetId !== 'local') {
-      const fetchDelta = (cursor?: string) =>
-        this.invoke('sync_delta_cached_cmd', {
-          targetId: this.targetId,
-          workspace: this.workspace,
-          sinceCursor: cursor ?? null,
-          limit: req.limit ?? 50,
-        }) as Promise<{
-          events?: EventsPage['events'];
-          next_cursor?: string;
-          has_more?: boolean;
-          cursor_expired?: boolean;
-          offline_stale?: boolean;
-          cached_at_ms?: number;
-        }>;
-      let res = await fetchDelta(req.cursor);
-      if (res?.cursor_expired) {
-        res = await fetchDelta(undefined);
+      try {
+        // Always try online MCP `list_inbox` first to preserve newest-first ordering,
+        // diagnostics, filters, and Team/Org gateways without `/sync/delta`.
+        const online = await this.callTool<EventsPage>('list_inbox', { ...req });
+        this.onOfflineStale?.(false);
+        // Opportunistically warm/sync the encrypted offline cache for local-mode paired targets.
+        if (!req.cursor) {
+          void this.invoke('sync_delta_cached_cmd', {
+            targetId: this.targetId,
+            workspace: this.workspace,
+            sinceCursor: null,
+            limit: req.limit ?? 50,
+          }).catch(() => {});
+        }
+        return online;
+      } catch (onlineErr) {
+        // Fall back to the encrypted local read cache on offline/transport failures.
+        try {
+          const cached = (await this.invoke('sync_delta_cached_cmd', {
+            targetId: this.targetId,
+            workspace: this.workspace,
+            sinceCursor: null,
+            limit: req.limit ?? 50,
+          })) as {
+            events?: EventsPage['events'];
+            next_cursor?: string;
+            has_more?: boolean;
+            cursor_expired?: boolean;
+            offline_stale?: boolean;
+            cached_at_ms?: number;
+          };
+          if (cached?.offline_stale) {
+            this.onOfflineStale?.(true, cached.cached_at_ms);
+            const events = Array.isArray(cached.events) ? [...cached.events].reverse() : [];
+            return {
+              events,
+              next_cursor: cached.next_cursor,
+              has_more: false,
+            };
+          }
+          if (cached?.cursor_expired) {
+            throw onlineErr;
+          }
+        } catch {
+          // Preserve the original online error if cache is empty/unavailable/revoked.
+        }
+        throw onlineErr;
       }
-      this.onOfflineStale?.(Boolean(res?.offline_stale), res?.cached_at_ms);
-      return {
-        events: Array.isArray(res?.events) ? res.events : [],
-        next_cursor: res?.next_cursor,
-        has_more: Boolean(res?.has_more),
-      };
     }
     this.onOfflineStale?.(false);
     return this.callTool<EventsPage>('list_inbox', { ...req });

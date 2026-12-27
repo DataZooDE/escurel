@@ -640,6 +640,10 @@ async fn clear_remote_gateway_cmd(
         let remaining = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(target_name) => cli_bridge::remove_remote_gateway(&data_dir, target_name)?,
             None => {
+                let store_lock = profiles::profile_store_lock(&data_dir);
+                let _sguard = store_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 cli_bridge::save_remote_gateways(&data_dir, &[])?;
                 Vec::new()
             }
@@ -1403,6 +1407,12 @@ async fn pair_from_uri_cmd(
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))??;
+    let Some(expected_owner_fp) = parsed.owner_key_thumbprint.as_deref() else {
+        return Err(
+            "pairing link is missing the desktop owner-key pin; generate a fresh QR code on your desktop"
+                .to_owned(),
+        );
+    };
     let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
     let exchange_resp = client
         .exchange_pairing_code_with_proof_and_pin(
@@ -1411,7 +1421,7 @@ async fn pair_from_uri_cmd(
             &parsed.code,
             Some(&parsed.label),
             Some(&dev_key),
-            parsed.owner_key_thumbprint.as_deref(),
+            Some(expected_owner_fp),
         )
         .await
         .map_err(|e| e.to_string())?;
