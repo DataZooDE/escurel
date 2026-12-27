@@ -238,9 +238,11 @@ pub fn verify_gateway_owner_receipt_value(
     if content_sha256.len() != 64 {
         return Err("owner receipt invalid content_sha256 length".to_owned());
     }
-    if let Some(exp_sha) = expected_content_sha256
-        && !content_sha256.eq_ignore_ascii_case(exp_sha)
-    {
+    let exp_sha = expected_content_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "owner receipt missing expected content_sha256 binding".to_owned())?;
+    if !content_sha256.eq_ignore_ascii_case(exp_sha) {
         return Err("owner receipt content_sha256 mismatch".to_owned());
     }
     let sig_bytes = URL_SAFE_NO_PAD

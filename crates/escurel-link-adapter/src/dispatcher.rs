@@ -385,7 +385,12 @@ impl EscurelLinkDispatcher {
                         if r.workspace != ctx.verified_res {
                             Err(AdapterError::Forbidden("workspace mismatch".to_owned()))
                         } else {
-                            let subject_check = match r.upload_id.as_deref() {
+                            let resolved_uid = self.ingest.resolve_upload_id(
+                                &r.workspace,
+                                &r.event_id,
+                                r.upload_id.as_deref(),
+                            );
+                            let subject_check = match resolved_uid.as_deref() {
                                 Some(uid) => self
                                     .ingest
                                     .verify_upload_subject(uid, &authz.effective_subject),

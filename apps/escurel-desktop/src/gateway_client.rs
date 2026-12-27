@@ -70,13 +70,18 @@ pub fn gateway_profile_name_for_account(
             .trim()
             .trim_end_matches('/')
             .to_ascii_lowercase(),
-        account_sub.trim().to_ascii_lowercase()
+        account_sub.trim()
     );
     let hash = hex::encode(Sha256::digest(norm.as_bytes()));
     format!("gw-{}-{workspace}", &hash[..10])
 }
 
 static OAUTH_REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Serialize OAuth session reads/writes across refresh, login completion, and pin imports.
+pub async fn lock_oauth_session() -> tokio::sync::MutexGuard<'static, ()> {
+    OAUTH_REFRESH_LOCK.lock().await
+}
 
 /// Generated RFC 7636 PKCE (`S256`) challenge + CSRF state.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -815,7 +820,7 @@ fn cache_stem(event_id: &str, enc_kid: &str, enrollment_gen: u64) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
-fn has_cached_offline_drop(
+pub fn has_cached_offline_drop(
     cache_dir: Option<&Path>,
     target: &OfflineDropTarget,
     event_id: &str,
@@ -827,6 +832,22 @@ fn has_cached_offline_drop(
         ))
         .exists()
     })
+}
+
+/// Return `(expires_at_unix, ciphertext_sha256)` for a cached offline-drop envelope if present.
+pub fn cached_offline_drop_info(
+    cache_dir: Option<&Path>,
+    target: &OfflineDropTarget,
+    event_id: &str,
+) -> Option<(i64, String)> {
+    let dir = cache_dir?;
+    let env_path = dir.join(format!(
+        "{}.envelope.json",
+        cache_stem(event_id, &target.enc_kid, target.enrollment_gen)
+    ));
+    let raw = std::fs::read_to_string(env_path).ok()?;
+    let env: DropEnvelope = serde_json::from_str(&raw).ok()?;
+    Some((env.aad.expires_at_unix, env.ciphertext_sha256))
 }
 
 fn load_or_seal_drop(
@@ -983,13 +1004,17 @@ pub async fn seal_and_upload_offline_drop_cached(
         .await
         .map_err(|e| format!("invalid offline drop begin response: {e}"))?;
     if !begin_status.is_success() {
+        let code = begin_json
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let msg = begin_json
+            .get("message")
+            .or_else(|| begin_json.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
         return Err(format!(
-            "offline drop begin rejected (HTTP {begin_status}): {}",
-            begin_json
-                .get("message")
-                .or_else(|| begin_json.get("error"))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
+            "offline drop begin rejected (HTTP {begin_status} {code}): {msg}"
         ));
     }
     let drop_id = begin_json
@@ -1034,6 +1059,19 @@ pub async fn seal_and_upload_offline_drop_cached(
         if !resp.status().is_success() {
             let st = resp.status();
             let txt = resp.text().await.unwrap_or_default();
+            // Real gateway returns 400 DROP_PART_FAILED when a drop was already committed
+            // while the client slept; treat that cleanly as `on_its_way` so receipt polling completes it.
+            if st.as_u16() == 400
+                && (txt.contains("DROP_PART_FAILED") || txt.contains("already_committed"))
+            {
+                return Ok(OfflineDropCommitResult {
+                    drop_id,
+                    event_id: req.event_id.clone(),
+                    expires_at_unix,
+                    status: "on_its_way".to_owned(),
+                    already_committed: true,
+                });
+            }
             return Err(format!(
                 "offline drop part {} rejected (HTTP {st}): {txt}",
                 part.index

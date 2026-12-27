@@ -11037,7 +11037,8 @@
       try {
         const info = await tauriInvoke("gateway_export_sender_key_cmd");
         const out = $("mobile-gw-sender-key-out");
-        if (out) out.textContent = `escurel gateway add-sender --device-id ${info.device_id} --pubkey-sec1-b64 ${info.pubkey_sec1_b64} --owner-sub <you@org>`;
+        const ownerSub = info.account_sub || "<sign-in-first>";
+        if (out) out.textContent = `escurel gateway add-sender --device-id ${info.device_id} --pubkey-sec1-b64 ${info.pubkey_sec1_b64} --owner-sub ${ownerSub}`;
       } catch (err) {
         state.mobilePairSheetError = String(err);
         renderMobilePairSheet(state.snapshot);

@@ -1155,6 +1155,22 @@ impl ChunkedIngestService {
         self.store.verify_upload_subject(upload_id, subject)
     }
 
+    pub fn resolve_upload_id(
+        &self,
+        workspace: &str,
+        event_id: &str,
+        upload_id: Option<&str>,
+    ) -> Option<String> {
+        if let Some(uid) = upload_id.filter(|s| !s.is_empty()) {
+            return Some(uid.to_owned());
+        }
+        self.sessions.lock().ok().and_then(|g| {
+            g.by_event
+                .get(&(workspace.to_owned(), event_id.to_owned()))
+                .cloned()
+        })
+    }
+
     pub fn with_idle_session_ttl(mut self, ttl: Duration) -> Self {
         self.idle_session_ttl = ttl;
         self

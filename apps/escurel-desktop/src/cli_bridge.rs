@@ -5238,6 +5238,13 @@ pub fn ensure_fresh_remote_token_bound(
             let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
             let stored = crate::gateway_client::StoredOAuthSession::load(&oauth_path)
                 .map_err(RefreshError::Local)?;
+            if let Some(exp_url) = expected_base_url {
+                let norm_exp = exp_url.trim().trim_end_matches('/');
+                let norm_got = stored.gateway_url.trim().trim_end_matches('/');
+                if !norm_got.eq_ignore_ascii_case(norm_exp) {
+                    return Ok(None);
+                }
+            }
             let ca_path = stored.ca_bundle_path.as_deref().map(Path::new);
             let client = crate::gateway_client::build_gateway_http_client(Some(data_dir), ca_path)
                 .map_err(RefreshError::Local)?;
@@ -5632,6 +5639,21 @@ impl HttpCaptureSender {
                     "gateway profile `{name}` missing verified account `sub`; please sign in to Cloud Gateway again"
                 ));
             };
+            let payload_sha = crate::device_keys::sha256_hex(&bytes);
+            if let Some(ref item_sha) = item.content_sha256
+                && !item_sha.trim().is_empty()
+                && !item_sha.eq_ignore_ascii_case(&payload_sha)
+            {
+                return Err(format!(
+                    "staged payload hash mismatch for `{}`; refusing to send",
+                    item.event_id
+                ));
+            }
+            let effective_label_skill = if matches!(item.kind, crate::outbox::OutboxKind::Text) {
+                item.label_skill.clone().or_else(|| Some("note".to_owned()))
+            } else {
+                item.label_skill.clone()
+            };
             let cache_dir = self.data_dir.join("offline_drops");
             let req = crate::gateway_client::OfflineDropRequest {
                 sender_device_id,
@@ -5640,7 +5662,7 @@ impl HttpCaptureSender {
                 filename,
                 mime,
                 bytes,
-                label_skill: item.label_skill.clone(),
+                label_skill: effective_label_skill,
                 ttl_sec: 0,
             };
             let run_fut = async {
@@ -5650,7 +5672,99 @@ impl HttpCaptureSender {
                     Some(&tok_path),
                 )
                 .await?;
-                let outcome = crate::gateway_client::send_capture_with_offline_fallback(
+                let poll_terminal = |tok: &str| {
+                    let client = client.clone();
+                    let target = target.clone();
+                    let ev_id = item.event_id.clone();
+                    let owner_pk = stored.owner_signing_pubkey_b64.clone();
+                    let p_sha = payload_sha.clone();
+                    let cache_dir = cache_dir.clone();
+                    let tok = tok.to_owned();
+                    async move {
+                        let Ok(rcpts_val) =
+                            crate::gateway_client::fetch_drop_receipts(&client, &tok, &target, 0)
+                                .await
+                        else {
+                            return Ok::<_, String>(None);
+                        };
+                        let Some(arr) = rcpts_val.get("receipts").and_then(Value::as_array) else {
+                            return Ok(None);
+                        };
+                        for entry in arr {
+                            let matches_ev = entry
+                                .get("event_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|e| e == ev_id);
+                            if !matches_ev {
+                                continue;
+                            }
+                            let st = entry.get("status").and_then(Value::as_str).unwrap_or("");
+                            if st == "acked"
+                                && let Some(signed) = entry.get("signed_receipt")
+                                && signed.is_object()
+                            {
+                                crate::device_keys::verify_gateway_owner_receipt_value(
+                                    signed,
+                                    owner_pk.as_deref().unwrap_or(""),
+                                    &ev_id,
+                                    &target.workspace,
+                                    &target.node_id,
+                                    Some(p_sha.as_str()),
+                                )?;
+                                crate::gateway_client::clear_cached_offline_drop(
+                                    Some(&cache_dir),
+                                    &target,
+                                    &ev_id,
+                                );
+                                return Ok(Some(Ok(crate::outbox::SendOutcome {
+                                    receipt: None,
+                                    gateway_owner_receipt: Some(signed.clone()),
+                                    index_state: None,
+                                })));
+                            }
+                            if st == "nacked" || st == "expired" {
+                                crate::gateway_client::clear_cached_offline_drop(
+                                    Some(&cache_dir),
+                                    &target,
+                                    &ev_id,
+                                );
+                                let reason = entry
+                                    .get("nack_reason")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(st);
+                                return Ok(Some(Err(format!(
+                                    "offline drop rejected by desktop ({reason}); please retry"
+                                ))));
+                            }
+                        }
+                        Ok(None)
+                    }
+                };
+                // Poll receipts FIRST when a cached offline drop exists (handles acked/nacked
+                // drops that would otherwise hit 409 DROP_NACKED / 400 DROP_PART_FAILED), then
+                // clear locally expired envelopes so they can retry cleanly online!
+                if let Some((expires_at, _)) = crate::gateway_client::cached_offline_drop_info(
+                    Some(&cache_dir),
+                    &target,
+                    &item.event_id,
+                ) {
+                    if let Some(term) = poll_terminal(&access_token).await? {
+                        return term;
+                    }
+                    let now_s = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+                        .unwrap_or(0);
+                    if expires_at <= now_s {
+                        crate::gateway_client::clear_cached_offline_drop(
+                            Some(&cache_dir),
+                            &target,
+                            &item.event_id,
+                        );
+                    }
+                }
+                let outcome = match crate::gateway_client::send_capture_with_offline_fallback(
                     &client,
                     &access_token,
                     &target,
@@ -5658,7 +5772,23 @@ impl HttpCaptureSender {
                     &req,
                     Some(&cache_dir),
                 )
-                .await?;
+                .await
+                {
+                    Ok(o) => o,
+                    Err(e) => {
+                        if let Some(term) = poll_terminal(&access_token).await? {
+                            return term;
+                        }
+                        if e.contains("DROP_NACKED") || e.contains("INVALID_ENVELOPE") {
+                            crate::gateway_client::clear_cached_offline_drop(
+                                Some(&cache_dir),
+                                &target,
+                                &item.event_id,
+                            );
+                        }
+                        return Err(e);
+                    }
+                };
                 match outcome {
                     crate::gateway_client::GatewayCaptureOutcome::Online { body, .. } => {
                         let gw_rcpt = body
@@ -5677,65 +5807,8 @@ impl HttpCaptureSender {
                         })
                     }
                     crate::gateway_client::GatewayCaptureOutcome::OfflineDrop(res) => {
-                        // Poll drop receipts so queued/already-committed drops transition cleanly
-                        // to DeliveredOwner (verified JCS OwnerReceipt) or clear on terminal NACK.
-                        if let Ok(rcpts_val) = crate::gateway_client::fetch_drop_receipts(
-                            &client,
-                            &access_token,
-                            &target,
-                            0,
-                        )
-                        .await
-                            && let Some(arr) = rcpts_val.get("receipts").and_then(Value::as_array)
-                        {
-                            for entry in arr {
-                                let matches_ev = entry
-                                    .get("event_id")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|e| e == item.event_id);
-                                if !matches_ev {
-                                    continue;
-                                }
-                                let st = entry.get("status").and_then(Value::as_str).unwrap_or("");
-                                if st == "acked"
-                                    && let Some(signed) = entry.get("signed_receipt")
-                                    && signed.is_object()
-                                {
-                                    let _ = crate::device_keys::verify_gateway_owner_receipt_value(
-                                        signed,
-                                        stored.owner_signing_pubkey_b64.as_deref().unwrap_or(""),
-                                        &item.event_id,
-                                        &target.workspace,
-                                        &target.node_id,
-                                        item.content_sha256.as_deref(),
-                                    )?;
-                                    crate::gateway_client::clear_cached_offline_drop(
-                                        Some(&cache_dir),
-                                        &target,
-                                        &item.event_id,
-                                    );
-                                    return Ok(crate::outbox::SendOutcome {
-                                        receipt: None,
-                                        gateway_owner_receipt: Some(signed.clone()),
-                                        index_state: None,
-                                    });
-                                }
-                                if st == "nacked" || st == "expired" {
-                                    crate::gateway_client::clear_cached_offline_drop(
-                                        Some(&cache_dir),
-                                        &target,
-                                        &item.event_id,
-                                    );
-                                    let reason = entry
-                                        .get("nack_reason")
-                                        .and_then(Value::as_str)
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or(st);
-                                    return Err(format!(
-                                        "offline drop rejected by desktop ({reason}); please retry"
-                                    ));
-                                }
-                            }
+                        if let Some(term) = poll_terminal(&access_token).await? {
+                            return term;
                         }
                         Err(format!(
                             "on_its_way: queued encrypted offline drop {} (awaiting desktop receipt)",
@@ -5764,10 +5837,19 @@ impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
         item: &crate::outbox::OutboxItem,
     ) -> Result<crate::outbox::SendOutcome, String> {
         let body_bytes = item.body.as_deref().unwrap_or("").as_bytes().to_vec();
-        let filename = item
-            .filename
-            .clone()
-            .unwrap_or_else(|| "note.md".to_owned());
+        let filename = item.filename.clone().unwrap_or_else(|| {
+            if let Some(ref t) = item.title {
+                let safe = crate::http_client::sanitize_filename(t);
+                if !safe.is_empty() && safe != "upload.bin" {
+                    return if safe.ends_with(".md") {
+                        safe
+                    } else {
+                        format!("{safe}.md")
+                    };
+                }
+            }
+            "note.md".to_owned()
+        });
         let mime = item
             .mime
             .clone()

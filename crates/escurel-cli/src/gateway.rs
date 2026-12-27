@@ -1030,9 +1030,7 @@ impl IngestStore for ForwardingIngestStore {
             content_sha256,
             receipt,
         )?;
-        if let Ok(mut g) = self.upload_subjects.lock() {
-            g.remove(upload_id);
-        }
+        // Retain recorded upload subject so idempotent commit replays still enforce caller match.
         Ok(committed)
     }
 
@@ -1785,37 +1783,38 @@ async fn cmd_pair(
         .map_err(|e| anyhow::anyhow!("invalid pairing URI: {e}"))?;
     let workspaces = resolve_workspaces(&args.allow_workspaces, cli_workspace, cfg)?;
     create_dir_0700(&paths.root)?;
-    // Fail closed if a stale/corrupt HPKE key or incompatible enrollment already exists
-    // BEFORE consuming a one-time pairing token.
-    let existing_hpke = if paths.hpke_key().exists() {
-        Some(HpkeKeypair::load_0600(&paths.hpke_key()).map_err(|e| {
-            anyhow::anyhow!(
-                "refusing to consume pairing token with corrupt existing HPKE key {}: {e} (run `escurel gateway unpair` first)",
-                paths.hpke_key().display()
-            )
-        })?)
-    } else {
-        None
-    };
-    if let Ok(Some(existing_enr)) =
-        FileEnrollmentStore::new(paths.enrollment(), args.allow_insecure_loopback).load()
-    {
-        if let Some(ref kp) = existing_hpke
-            && (kp.node_id() != existing_enr.outpost_id
-                || kp.enrollment_gen() != existing_enr.enrollment_gen)
-        {
-            bail!(
-                "refusing to consume pairing token: existing HPKE keypair does not match enrollment ({}, gen={}); run `escurel gateway unpair` first",
-                existing_enr.outpost_id,
-                existing_enr.enrollment_gen
-            );
-        }
-        if args.confirm_flag.is_none() {
-            bail!(
+    // Fail closed unconditionally (even when `--confirm-flag` is passed by Desktop UI)
+    // if an existing/corrupt enrollment or orphaned/corrupt HPKE key exists BEFORE consuming
+    // a one-time pairing token.
+    if paths.enrollment().exists() {
+        match FileEnrollmentStore::new(paths.enrollment(), args.allow_insecure_loopback).load() {
+            Ok(Some(existing_enr)) => bail!(
                 "already enrolled as node `{}` at {}; run `escurel gateway unpair` before re-pairing",
                 existing_enr.outpost_id,
                 existing_enr.gateway_origin
-            );
+            ),
+            Ok(None) => bail!(
+                "enrollment file {} exists; run `escurel gateway unpair` before re-pairing",
+                paths.enrollment().display()
+            ),
+            Err(e) => bail!(
+                "refusing to consume pairing token with unreadable/corrupt enrollment {}: {e} (run `escurel gateway unpair` first)",
+                paths.enrollment().display()
+            ),
+        }
+    }
+    if paths.hpke_key().exists() {
+        match HpkeKeypair::load_0600(&paths.hpke_key()) {
+            Ok(kp) => bail!(
+                "orphaned HPKE key {} exists for node `{}` (gen={}); run `escurel gateway unpair` before pairing",
+                paths.hpke_key().display(),
+                kp.node_id(),
+                kp.enrollment_gen()
+            ),
+            Err(e) => bail!(
+                "refusing to consume pairing token with corrupt existing HPKE key {}: {e} (run `escurel gateway unpair` first)",
+                paths.hpke_key().display()
+            ),
         }
     }
 

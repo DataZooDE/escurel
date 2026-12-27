@@ -437,9 +437,21 @@ async fn gateway_export_sender_key_cmd(app: AppHandle) -> Result<Value, String> 
         "device-{}",
         &device_keys::sha256_hex(pk_b64.as_bytes())[..16]
     );
+    let account_sub = app
+        .state::<ActiveTargetState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.strip_prefix("remote:").map(str::to_owned))
+        .and_then(|pname| {
+            gateway_client::StoredOAuthSession::load(&data_dir.join(format!("oauth-{pname}.json")))
+                .ok()
+        })
+        .and_then(|s| s.account_sub);
     Ok(serde_json::json!({
         "device_id": device_id,
         "pubkey_sec1_b64": sec1_b64,
+        "account_sub": account_sub,
     }))
 }
 
@@ -470,17 +482,26 @@ async fn gateway_import_drop_key_cmd(
             .ok_or_else(|| format!("drop-key descriptor missing `{k}`"))
     };
     let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+    let _oauth_guard = gateway_client::lock_oauth_session().await;
     let mut stored = gateway_client::StoredOAuthSession::load(&oauth_path)?;
     let node_id = req_str("node_id")?;
     let tenant_id = req_str("tenant_id")?;
     let enc_kid = req_str("enc_kid")?;
-    let hpke_pub = req_str("hpke_public_key_b64url")?;
+    let hpke_pub_raw = req_str("hpke_public_key_b64url")?;
     let owner_sig_pk = req_str("owner_signing_pubkey_b64")?;
     let _ = device_keys::parse_p256_public_key_b64(&owner_sig_pk)
         .map_err(|e| format!("invalid owner_signing_pubkey_b64: {e}"))?;
-    let _ = device_keys::parse_p256_public_key_b64(&hpke_pub)
+    let hpke_vk = device_keys::parse_p256_public_key_b64(&hpke_pub_raw)
         .map_err(|e| format!("invalid hpke_public_key_b64url: {e}"))?;
-    if let Some(desc_gw) = val.get("gateway_origin").and_then(Value::as_str)
+    let hpke_pub = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(hpke_vk.to_encoded_point(false).as_bytes())
+    };
+    if let Some(desc_gw) = val
+        .get("gateway_origin")
+        .or_else(|| val.get("gateway_url"))
+        .and_then(Value::as_str)
         && !desc_gw.trim().is_empty()
         && !desc_gw
             .trim()
@@ -488,8 +509,7 @@ async fn gateway_import_drop_key_cmd(
             .eq_ignore_ascii_case(stored.gateway_url.trim().trim_end_matches('/'))
     {
         return Err(
-            "drop-key descriptor gateway_origin does not match this profile's gateway URL"
-                .to_owned(),
+            "drop-key descriptor gateway URL does not match this profile's gateway URL".to_owned(),
         );
     }
     let enrollment_gen = val
@@ -608,6 +628,7 @@ async fn gateway_oauth_start_cmd(
             );
             let tok_path = dd.join(format!("token-{profile_name}.txt"));
             let oauth_path = dd.join(format!("oauth-{profile_name}.json"));
+            let _oauth_guard = gateway_client::lock_oauth_session().await;
             let existing = gateway_client::StoredOAuthSession::load(&oauth_path).ok();
             let now_s = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -626,6 +647,7 @@ async fn gateway_oauth_start_cmd(
                 .and_then(|e| e.owner_signing_pubkey_b64.clone());
             stored.save_0600(&oauth_path)?;
             outbox::write_atomic_0600(&tok_path, tokens.access_token.as_bytes())?;
+            drop(_oauth_guard);
             let store = profiles::ProfileStore::new(dd);
             let prev_rec = store
                 .load()

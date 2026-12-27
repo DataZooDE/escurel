@@ -1813,7 +1813,6 @@ async fn handle_confirm_task(
     dispatcher.apply_confirm(claims).await
 }
 
-/// Strict MCP metadata parser matching C++ `parse_strict_mcp_meta()` (`relay_link_client.cpp:82-135`).
 fn extract_assertion_res_hint(token: &str) -> Option<String> {
     let mut parts = token.split('.');
     let _hdr = parts.next()?;
@@ -1830,6 +1829,7 @@ fn extract_assertion_res_hint(token: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Strict MCP metadata parser matching C++ `parse_strict_mcp_meta()` (`relay_link_client.cpp:82-135`).
 fn parse_strict_mcp_meta(req_frame: &Frame, body: &[u8]) -> std::result::Result<McpCallMeta, ()> {
     if body.is_empty() {
         if req_frame.method == "GET" {
