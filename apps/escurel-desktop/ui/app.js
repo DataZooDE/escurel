@@ -10464,9 +10464,13 @@
   function cancelPendingPair() {
     if (state.mobilePairConfirmBusy) return;
     state.mobilePairPreviewSeq = (state.mobilePairPreviewSeq || 0) + 1;
+    state.mobilePairPreviewInFlight = false;
     state.pendingPairUri = null;
     state.mobilePairSheetError = "";
     state.mobilePairSheetOpen = false;
+    if (hasIpc()) {
+      void tauriInvoke("cancel_pending_pair_cmd").catch(() => {});
+    }
     renderMobilePairSheet(state.snapshot);
   }
 
@@ -10522,9 +10526,11 @@
   }
 
   async function handleIncomingPairUri(rawUri) {
-    // Ignore incoming deep links while a confirmation is already open or in flight
-    // so a second link cannot bait-and-switch the target at tap time.
-    if (state.pendingPairUri || state.mobilePairConfirmBusy) return;
+    // Ignore incoming deep links while a confirmation is already open, previewing,
+    // or in flight so a second link cannot bait-and-switch the target at tap time.
+    if (state.pendingPairUri || state.mobilePairConfirmBusy || state.mobilePairPreviewInFlight) {
+      return;
+    }
     const uri = typeof rawUri === "string" ? rawUri.trim() : "";
     if (!uri) {
       state.mobilePairSheetError = "Paste an escurel://pair?... link first.";
@@ -10534,6 +10540,7 @@
     if (!hasIpc()) return;
     const seq = (state.mobilePairPreviewSeq || 0) + 1;
     state.mobilePairPreviewSeq = seq;
+    state.mobilePairPreviewInFlight = true;
     try {
       const preview = await tauriInvoke("preview_pair_uri_cmd", { uri });
       if (state.mobilePairPreviewSeq !== seq || state.pendingPairUri || state.mobilePairConfirmBusy) {
@@ -10549,6 +10556,10 @@
       state.mobilePairSheetOpen = true;
       state.mobilePairSheetError = errorText(err);
       renderMobilePairSheet(state.snapshot);
+    } finally {
+      if (state.mobilePairPreviewSeq === seq) {
+        state.mobilePairPreviewInFlight = false;
+      }
     }
   }
 

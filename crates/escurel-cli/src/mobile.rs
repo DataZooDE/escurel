@@ -353,11 +353,13 @@ pub(crate) fn unpair_with_stores(
         (Some(_), true) => bail!("specify either a token <id> or --all, not both"),
         (None, false) => bail!("specify a token <id> or --all"),
         (None, true) => {
-            let revoked = store.revoke_all().context("revoke all companion tokens")?;
+            // Cancel pending pairing codes FIRST (serialized by pairing lock behind
+            // any in-flight /pair/exchange) so no fresh token can be minted after revoke.
             let cancelled = pairing_store
                 .map(|ps| ps.cancel_all().context("cancel pending pairing codes"))
                 .transpose()?
                 .unwrap_or(0);
+            let revoked = store.revoke_all().context("revoke all companion tokens")?;
             Ok(json!({
                 "revoked_all": true,
                 "revoked_count": revoked,
@@ -365,11 +367,11 @@ pub(crate) fn unpair_with_stores(
             }))
         }
         (Some(id), false) => {
-            let revoked = store.revoke(id).context("revoke companion token")?;
             let cancelled = pairing_store
                 .map(|ps| ps.cancel(id).context("cancel pending pairing code"))
                 .transpose()?
                 .unwrap_or(false);
+            let revoked = store.revoke(id).context("revoke companion token")?;
             Ok(json!({
                 "id": id,
                 "revoked": revoked || cancelled,

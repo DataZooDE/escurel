@@ -613,6 +613,7 @@ pub(super) async fn hold_if_review_required(
         state,
         indexer,
         AclCaller { ..*caller },
+        state.event_acl,
         write_acl,
         json!({ "target_page_id": page_id, "content": content, "base_sha256": base }),
     )

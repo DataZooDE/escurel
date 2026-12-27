@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use escurel_client::{
-    Client, Edge, ExpandRequest, ListEventsRequest, ListInboxRequest, ListInstancesRequest,
-    ListSkillsRequest, NeighboursRequest, SearchRequest, SecretString, WikilinkParsed,
+    Client, Edge, ExpandRequest, ExposeSecret, ListEventsRequest, ListInboxRequest,
+    ListInstancesRequest, ListSkillsRequest, NeighboursRequest, SearchRequest, SecretString,
+    WikilinkParsed,
 };
 use serde_json::Value;
 use tokio::sync::RwLock;
@@ -380,9 +381,9 @@ impl DataSource {
             return Ok(self.health().await);
         }
 
-        let readyz_body = fetch_readyz_json(&http, &endpoint).await;
+        let readyz_body = fetch_readyz_json(&http, &endpoint, &token).await;
         let root_readyz_body = if gateway_root != endpoint && !gateway_root.is_empty() {
-            fetch_readyz_json(&http, &gateway_root).await
+            fetch_readyz_json(&http, &gateway_root, &token).await
         } else {
             readyz_body.clone()
         };
@@ -609,18 +610,19 @@ impl DataSource {
     }
 
     async fn conflicts(&self) -> anyhow::Result<ScreenData> {
-        let (client, endpoint, http) = {
+        let (client, endpoint, token, http) = {
             let guard = self.inner.read().await;
             (
                 guard.client.clone(),
                 guard.endpoint.clone(),
+                guard.token.clone(),
                 guard.http.clone(),
             )
         };
         let readyz_body = if endpoint.is_empty() {
             None
         } else {
-            fetch_readyz_json(&http, &endpoint).await
+            fetch_readyz_json(&http, &endpoint, &token).await
         };
         let (_, _, _, _, watch_conflicts) = parse_readyz_info(readyz_body.as_ref());
         let rows = scan_conflicts(&client, &watch_conflicts).await?;
@@ -629,9 +631,18 @@ impl DataSource {
     }
 }
 
-async fn fetch_readyz_json(http: &reqwest::Client, endpoint: &str) -> Option<Value> {
+async fn fetch_readyz_json(
+    http: &reqwest::Client,
+    endpoint: &str,
+    token: &SecretString,
+) -> Option<Value> {
     let url = format!("{}/readyz", endpoint.trim_end_matches('/'));
-    let resp = http.get(&url).send().await.ok()?;
+    let mut req = http.get(&url);
+    let tok = token.expose_secret().trim();
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req.send().await.ok()?;
     resp.json::<Value>().await.ok()
 }
 

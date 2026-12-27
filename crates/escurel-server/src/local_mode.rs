@@ -1536,7 +1536,7 @@ async fn workspace_pair_exchange(
         )
             .into_response();
     };
-    let Ok(_permit) = local.pair_exchange_sem.clone().try_acquire_owned() else {
+    let Ok(permit) = local.pair_exchange_sem.clone().try_acquire_owned() else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
@@ -1550,6 +1550,7 @@ async fn workspace_pair_exchange(
     let label = req.label;
     let ws_expected = workspace.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         pairing_codes.exchange(
             &code,
             &companion_store,
@@ -1914,7 +1915,9 @@ async fn workspace_readyz(
     let Some(st) = local.workspaces.get(&workspace) else {
         return workspace_not_found(&workspace);
     };
-    let show_details = crate::auth_gate::authenticate(st, &headers).await.is_ok();
+    let show_details = crate::auth_gate::authenticate(st, &headers)
+        .await
+        .is_ok_and(|p| p.is_admin());
     let (up, mut body) = build_workspace_readyz_entry(&local, &workspace, st).await;
     let status = if up {
         StatusCode::OK
@@ -2641,6 +2644,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauth_ws_readyz, json!({ "ready": true }));
+        let owner_ws_readyz: Value = client
+            .get(format!("{base}/w/personal/readyz"))
+            .bearer_auth(&owner_plain)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(owner_ws_readyz["workspace"], "personal");
 
         // --- S3: single-use 120s QR pairing code exchange ---
         let (p_rec, code) = pairing_store.issue("Joachim's Phone", "personal").unwrap();
@@ -2875,6 +2888,21 @@ mod tests {
         assert!(
             inbox_str.contains("Hello from paired phone"),
             "companion list_inbox should see its public captured event, got {inbox_str}"
+        );
+
+        let comp_ws_readyz: Value = client
+            .get(format!("{base}/w/personal/readyz"))
+            .bearer_auth(&exchanged_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            comp_ws_readyz,
+            json!({ "ready": true }),
+            "companion must only see minimal readyz, never host diagnostics/paths"
         );
 
         // 3c. Companion DENIED admin-only /ingest/upload (`secret_doc` create: [admin]).
@@ -3281,11 +3309,28 @@ mod tests {
 
         let ws_revoked = tokio::time::timeout(Duration::from_secs(2), live_ws.next())
             .await
-            .expect("open WS should receive revocation error promptly")
-            .expect("WS error frame present")
+            .expect("open WS should close or return revocation error promptly")
+            .expect("WS revocation frame present")
             .unwrap();
-        let ws_revoked_json: Value = serde_json::from_str(ws_revoked.to_text().unwrap()).unwrap();
-        assert_eq!(ws_revoked_json["code"], "unauthorized");
+        match ws_revoked {
+            WsMessage::Text(txt) => {
+                let ws_revoked_json: Value = serde_json::from_str(&txt).unwrap();
+                assert_eq!(ws_revoked_json["code"], "unauthorized");
+            }
+            WsMessage::Close(frame) => {
+                let reason = frame
+                    .map(|f| f.reason.to_string())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                assert!(
+                    reason.contains("revoked")
+                        || reason.contains("unauthorized")
+                        || reason.is_empty(),
+                    "unexpected close reason: {reason:?}"
+                );
+            }
+            other => panic!("expected unauthorized Text or Close frame, got {other:?}"),
+        }
 
         let sse_closed = tokio::time::timeout(Duration::from_secs(2), live_sse.chunk())
             .await

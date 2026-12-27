@@ -1105,6 +1105,13 @@ fn preview_pair_uri_cmd(
 }
 
 #[tauri::command]
+fn cancel_pending_pair_cmd(pending_state: tauri::State<'_, PendingPairState>) {
+    if let Ok(mut guard) = pending_state.0.lock() {
+        *guard = None;
+    }
+}
+
+#[tauri::command]
 async fn pair_from_uri_cmd(
     app: AppHandle,
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
@@ -3147,6 +3154,7 @@ pub fn run() {
             mobile_pair_cmd,
             mobile_unpair_cmd,
             preview_pair_uri_cmd,
+            cancel_pending_pair_cmd,
             pair_from_uri_cmd,
             take_pending_send_to_cmd,
             inspect_local_paths_cmd,
@@ -3201,6 +3209,7 @@ pub fn run() {
             outbox_list_cmd,
             outbox_flush_cmd,
             preview_pair_uri_cmd,
+            cancel_pending_pair_cmd,
             pair_from_uri_cmd,
         ]);
 

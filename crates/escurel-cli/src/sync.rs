@@ -1222,13 +1222,14 @@ async fn cmd_sync_status(
     };
     let daemon_running = daemon_url.is_some();
 
+    let bearer = read_local_token(Some(&cfg), &data_dir);
     let readyz_body = if let Some(base) = daemon_url.as_deref() {
         let http = loopback_http_client(Duration::from_secs(2))?;
-        match http
-            .get(format!("{base}/w/{workspace}/readyz"))
-            .send()
-            .await
-        {
+        let mut req = http.get(format!("{base}/w/{workspace}/readyz"));
+        if let Some(tok) = bearer.as_deref() {
+            req = req.bearer_auth(tok);
+        }
+        match req.send().await {
             Ok(resp) => resp.json::<Value>().await.ok(),
             Err(_) => None,
         }
@@ -3065,10 +3066,16 @@ async fn restart_services_after_migration(
         .context("failed to restart escurel-server after sync migration")?;
         restarted_server = true;
         if let Some(url) = up_val["url"].as_str() {
+            let cfg_for_tok = load_config(config_path).ok();
+            let bearer = read_local_token(cfg_for_tok.as_ref(), data_dir);
             let http = loopback_http_client(Duration::from_secs(5))?;
             let readyz_url = format!("{}/w/{workspace}/readyz", url.trim_end_matches('/'));
             for attempt in 0..50 {
-                if let Ok(resp) = http.get(&readyz_url).send().await
+                let mut req = http.get(&readyz_url);
+                if let Some(tok) = bearer.as_deref() {
+                    req = req.bearer_auth(tok);
+                }
+                if let Ok(resp) = req.send().await
                     && let Ok(body) = resp.json::<Value>().await
                 {
                     let is_syncing = body["sync_health"]["state"].as_str() == Some("syncing");

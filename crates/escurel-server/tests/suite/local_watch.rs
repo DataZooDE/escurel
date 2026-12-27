@@ -457,6 +457,7 @@ sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 100 }}
     // Check `/w/personal/readyz` watch summary.
     let ready: Value = http
         .get(&readyz_url)
+        .bearer_auth(token_value)
         .send()
         .await
         .unwrap()
@@ -538,6 +539,7 @@ sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 100 }}
     for _ in 0..60 {
         let body: Value = http
             .get(&readyz_url)
+            .bearer_auth(token_value)
             .send()
             .await
             .unwrap()
@@ -606,6 +608,7 @@ sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 100 }}
     for _ in 0..40 {
         let body: Value = http
             .get(&readyz_url)
+            .bearer_auth(token_value)
             .send()
             .await
             .unwrap()
@@ -734,6 +737,7 @@ sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 80 }}
 
         let ready: Value = http
             .get(format!("{base}/w/personal/readyz"))
+            .bearer_auth(token_value)
             .send()
             .await
             .unwrap()
@@ -838,6 +842,7 @@ sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 80, ignore = ["*
 
     let ready: Value = http
         .get(format!("{base}/w/personal/readyz"))
+        .bearer_auth(token_value)
         .send()
         .await
         .unwrap()
@@ -931,6 +936,7 @@ sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 80 }}
         for _ in 0..60 {
             let body: Value = http
                 .get(&readyz_url)
+                .bearer_auth(token_value)
                 .send()
                 .await
                 .unwrap()
@@ -1088,6 +1094,7 @@ sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 80 }}
     // Both conflicts must appear in `/readyz` with distinct conflict page_ids.
     let ready: Value = http
         .get(&readyz_url)
+        .bearer_auth(token_value)
         .send()
         .await
         .unwrap()
@@ -1183,6 +1190,7 @@ sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 80 }}
 
     let ready: Value = http
         .get(&readyz_url)
+        .bearer_auth(token_value)
         .send()
         .await
         .unwrap()

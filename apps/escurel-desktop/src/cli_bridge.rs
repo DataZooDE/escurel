@@ -4649,6 +4649,39 @@ fn short_endpoint_suffix(url: &str, workspace: &str) -> String {
     format!("{:08x}", h & 0xffff_ffff)
 }
 
+fn resolve_paired_profile_name(
+    existing: &[RemoteGatewayProfile],
+    label: &str,
+    url: &str,
+    workspace: &str,
+) -> String {
+    let base_name = sanitize_profile_name(label);
+    let normalized_url = url.trim_end_matches('/');
+    let same_dest = |p: &RemoteGatewayProfile| {
+        p.url.trim_end_matches('/') == normalized_url && p.workspace.as_deref() == Some(workspace)
+    };
+    let matches_or_unused = |cand: &str| match existing.iter().find(|p| p.name == cand) {
+        None => true,
+        Some(prev) => same_dest(prev),
+    };
+    if matches_or_unused(&base_name) {
+        return base_name;
+    }
+    let suffix = short_endpoint_suffix(normalized_url, workspace);
+    let first = format!("{base_name}-{suffix}");
+    if matches_or_unused(&first) {
+        return first;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base_name}-{suffix}-{n}");
+        if matches_or_unused(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
 /// Persist an exchanged companion bearer token for a parsed `escurel://pair?...` URI
 /// into `<data_dir>/tokens/<name>.token` (`0600`) and `<data_dir>/remote_gateways.json` (`0600`).
 /// Disambiguates colliding profile names whenever `(url, workspace)` differs so a new
@@ -4663,23 +4696,10 @@ pub fn save_paired_gateway_profile(
     if token.is_empty() {
         return Err("exchanged companion token must not be empty".to_owned());
     }
-    let base_name = sanitize_profile_name(&pair.label);
-    let existing = load_remote_gateways(data_dir).unwrap_or_default();
-    let normalized_url = pair.url.trim_end_matches('/');
-    let profile_name = if let Some(prev) = existing.iter().find(|p| p.name == base_name) {
-        let same_dest = prev.url.trim_end_matches('/') == normalized_url
-            && prev.workspace.as_deref() == Some(pair.workspace.as_str());
-        if same_dest {
-            base_name
-        } else {
-            format!(
-                "{base_name}-{}",
-                short_endpoint_suffix(normalized_url, &pair.workspace)
-            )
-        }
-    } else {
-        base_name
-    };
+    // Fail closed on corrupt remote_gateways.json rather than overwriting existing profiles/tokens.
+    let existing = load_remote_gateways(data_dir)?;
+    let profile_name =
+        resolve_paired_profile_name(&existing, &pair.label, &pair.url, &pair.workspace);
     let token_path = data_dir
         .join("tokens")
         .join(format!("{profile_name}.token"));
@@ -5212,19 +5232,36 @@ fn connect_first_loopback(
     None
 }
 
-fn loopback_http_get(host: &str, port: u16, path: &str) -> Option<String> {
+fn loopback_http_get(host: &str, port: u16, path: &str, bearer: Option<&str>) -> Option<String> {
     let timeout = Duration::from_millis(800);
     let addrs = (host, port).to_socket_addrs().ok()?;
     let mut stream = connect_first_loopback(addrs, timeout)?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
-    let req = format!("GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    let auth = match bearer.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("Authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    };
+    let req =
+        format!("GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\n{auth}Connection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
     let mut buf = Vec::new();
     stream.take(256 * 1024).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8(buf).ok()?;
     let (_, body) = text.split_once("\r\n\r\n")?;
     Some(body.to_owned())
+}
+
+fn read_desktop_local_bearer() -> Option<String> {
+    let token_path = std::env::var_os("ESCUREL_LOCAL_TOKEN_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            default_data_dir_for(TargetOs::current(), &ProcessEnv).map(|d| d.join("token"))
+        })?;
+    let raw = std::fs::read_to_string(token_path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Best-effort loopback-only fetch of `/w/<name>/readyz` to populate conflict counts.
@@ -5238,11 +5275,12 @@ pub fn enrich_status_with_readyz(status: &mut DaemonStatus) {
     let Some((host, port)) = parse_loopback_http_host_port(base_url) else {
         return;
     };
+    let bearer = read_desktop_local_bearer();
     let mut total_conflicts = 0usize;
     let mut saw_any = false;
     for ws in &mut status.workspaces {
         let path = format!("/w/{}/readyz", ws.name);
-        if let Some(body) = loopback_http_get(&host, port, &path)
+        if let Some(body) = loopback_http_get(&host, port, &path, bearer.as_deref())
             && let Ok(rz) = parse_readyz_json(&body)
         {
             saw_any = true;
@@ -8720,6 +8758,11 @@ echo "{\"args\":\"$*\"}"
                 .any(|m| m.name != "phone-profile" && m.url == "https://other.example.com"),
             "new destination must get its own profile entry"
         );
+
+        // Corrupt remote_gateways.json must fail closed instead of overwriting existing profiles/tokens.
+        let corrupt_dir = TempDir::new().unwrap();
+        std::fs::write(corrupt_dir.path().join("remote_gateways.json"), "{bad json").unwrap();
+        assert!(save_paired_gateway_profile(corrupt_dir.path(), &pair, "tok").is_err());
 
         #[cfg(unix)]
         {

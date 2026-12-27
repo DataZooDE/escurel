@@ -250,14 +250,42 @@ async fn handle_socket(
     _session_guard: Option<SessionGuard>,
     caller: WsCaller,
 ) {
-    // Wait for the client's hello. Spec: the very first frame
-    // after upgrade is `{ "type": "hello", ... }`. We tolerate
-    // pings and arbitrary control frames before it (the underlying
-    // axum WS handler answers pings transparently).
-    let hello = match next_json(&mut socket).await {
-        Ok(v) => v,
-        Err(stop) => {
+    // Wait for the client's hello under a hard deadline while re-checking live
+    // revocation, expiry, and suspension (P1 #6).
+    let hello = match tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut auth_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+        auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        auth_tick.tick().await;
+        loop {
+            if !caller.stream_auth_ok(&state) {
+                return Err(NextStop::ProtocolError(
+                    "stream authorization revoked or expired".to_owned(),
+                ));
+            }
+            tokio::select! {
+                _ = auth_tick.tick() => continue,
+                frame = next_json(&mut socket) => return frame,
+            }
+        }
+    })
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(stop)) => {
             close_with(&mut socket, stop).await;
+            return;
+        }
+        Err(_) => {
+            let _ = send_json(
+                &mut socket,
+                json!({
+                    "type": "error",
+                    "code": "hello_timeout",
+                    "message": "timed out waiting for hello frame",
+                }),
+            )
+            .await;
+            close(&mut socket).await;
             return;
         }
     };
@@ -335,6 +363,15 @@ async fn handle_socket(
             _ = auth_tick.tick() => continue,
             incoming = next_json(&mut stream) => incoming,
             _ = search_tick.tick(), if search_sub.is_some() => {
+                if !caller.stream_auth_ok(&state) {
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+                    )
+                    .await;
+                    close(socket).await;
+                    break;
+                }
                 let Some(handle) = state.indexer.as_ref() else { continue };
                 let indexer = handle.current();
                 let epoch = indexer.mutation_epoch();
@@ -342,6 +379,12 @@ async fn handle_socket(
                     continue;
                 }
                 search_epoch = epoch;
+                if let Some(q) = state.quota.as_ref()
+                    && !caller.unauthenticated
+                    && q.try_consume(&caller.tenant_id, Dimension::Queries).is_err()
+                {
+                    continue;
+                }
                 let (sub_id, args) = search_sub.as_ref().expect("arm gated");
                 match crate::mcp::ws_search(&state, &indexer, caller.acl(), args.clone()).await {
                     Ok(result) => {
@@ -493,6 +536,16 @@ async fn handle_socket(
                 }
             }
         };
+        // Re-check revocation/expiry/suspension immediately after waking from select! in presence loop.
+        if !caller.stream_auth_ok(&state) {
+            let _ = send_json(
+                socket,
+                json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+            )
+            .await;
+            close(socket).await;
+            break;
+        }
         let frame = match frame {
             Ok(v) => v,
             Err(NextStop::ClientClosed | NextStop::StreamEnded) => break,
@@ -743,6 +796,13 @@ async fn handle_socket(
                     continue;
                 };
                 let indexer = handle.current();
+                if let Some(q) = state.quota.as_ref()
+                    && !caller.unauthenticated
+                    && let Err(err) = q.try_consume(&caller.tenant_id, Dimension::Queries)
+                {
+                    let _ = send_json(socket, quota_error_frame(&sub_id.to_string(), &err)).await;
+                    continue;
+                }
                 search_epoch = indexer.mutation_epoch();
                 match crate::mcp::ws_search(&state, &indexer, caller.acl(), args.clone()).await {
                     Ok(result) => {
@@ -1210,7 +1270,16 @@ async fn session_loop(
         let frame_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
         match frame_type {
             "op" => {
-                if !may_write_session(state, caller, &page_id, &session_id).await {
+                if !caller.stream_auth_ok(state) {
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+                    )
+                    .await;
+                    close(socket).await;
+                    break;
+                }
+                if !may_write_session(state, caller, &page_id).await {
                     if send_json(
                         socket,
                         json!({
@@ -1261,14 +1330,27 @@ async fn session_loop(
                 }
             }
             "close" => {
+                if !caller.stream_auth_ok(state) {
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "error", "code": "unauthorized", "message": "stream authorization revoked or expired" }),
+                    )
+                    .await;
+                    close(socket).await;
+                    break;
+                }
                 let commit = frame.get("commit").and_then(Value::as_bool).unwrap_or(true);
-                if !commit && !may_write_session(state, caller, &page_id, &session_id).await {
+                if !may_write_session(state, caller, &page_id).await {
                     let _ = send_json(
                         socket,
                         json!({
                             "type": "error",
                             "code": "forbidden",
-                            "message": "not permitted to discard this session",
+                            "message": if commit {
+                                "not permitted to close this session"
+                            } else {
+                                "not permitted to discard this session"
+                            },
                             "session": session_id,
                         }),
                     )
@@ -1322,17 +1404,13 @@ async fn session_loop(
 /// and returns `Ok(())` so the connection stays open — the
 /// client can retry. `Err` signals a transport write failure
 /// (the socket is dead).
-async fn may_write_session(
-    state: &AppState,
-    caller: &WsCaller,
-    page_id: &str,
-    session_id: &str,
-) -> bool {
+async fn may_write_session(state: &AppState, caller: &WsCaller, page_id: &str) -> bool {
     if caller.is_admin {
         return true;
     }
     let Some(indexer) = state.indexer.as_ref().map(IndexerHandle::current) else {
-        return false;
+        // Session-only gateway (indexer = None) has no page corpus / ACL to enforce.
+        return true;
     };
     if let Some(draft_id) = crate::session::draft_id_of_key(page_id) {
         return matches!(
@@ -1340,15 +1418,26 @@ async fn may_write_session(
             Ok(Some(d)) if d.author == caller.subject()
         );
     }
-    let content = state
-        .sessions
-        .current_content(session_id)
-        .await
-        .unwrap_or_default();
-    indexer
-        .may_write_page(&caller.acl(), page_id, &content)
-        .await
-        .unwrap_or(false)
+    let acl_caller = caller.acl();
+    let mode = if caller.companion_device_id.is_some() {
+        crate::server::WriteAclMode::Enforce
+    } else {
+        state.write_acl_for(&acl_caller)
+    };
+    if mode == crate::server::WriteAclMode::Off {
+        return true;
+    }
+    // Reuse HTTP's `session_write_allowed` (judges stored page markdown, never
+    // transient mid-edit CRDT text) so WS and HTTP write-ACL parity is exact.
+    let allowed = crate::mcp::session_write_allowed_bool(&indexer, &acl_caller, page_id).await;
+    if !allowed && mode == crate::server::WriteAclMode::Log {
+        tracing::warn!(
+            subject = %caller.subject(), page_id,
+            "write-ACL would deny WS session write/close (log mode) — allowing"
+        );
+        return true;
+    }
+    allowed
 }
 
 async fn handle_op<S>(

@@ -549,11 +549,33 @@ pub(super) async fn tool_create_draft(
     state: &crate::server::AppState,
     indexer: &Indexer,
     caller: AclCaller<'_>,
+    event_acl: crate::server::EventAclMode,
     write_acl: crate::server::WriteAclMode,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let content_given = args.get("content").is_some_and(|c| !c.is_null());
     let mut a: CreateDraftArgs = parse_args(args, "create_draft")?;
+    if let Some(ev_id) = a.event_id.as_deref().filter(|e| !e.trim().is_empty())
+        && let Ok(Some(ev)) = indexer.get_event(ev_id).await
+    {
+        let private = indexer
+            .requires_private_event_acl(&ev)
+            .await
+            .unwrap_or(true);
+        if (event_acl == crate::server::EventAclMode::Enforce || private)
+            && !indexer.may_read_event(&caller, &ev).await.unwrap_or(false)
+        {
+            return Ok(json!({
+                "ok": false,
+                "issues": [{
+                    "severity": "error",
+                    "code": "event_not_found",
+                    "location": "event_id",
+                    "message": format!("no event `{ev_id}`"),
+                }],
+            }));
+        }
+    }
     if caller.run_id.is_none() && state.role_tools.requires_run(caller.token_groups) {
         return Ok(json!({"ok": false, "issues": [{
             "severity": "error", "code": "run_required", "location": "run_id",
@@ -1183,6 +1205,7 @@ pub(super) async fn tool_promote_draft(
     state: &crate::server::AppState,
     indexer: &Indexer,
     caller: AclCaller<'_>,
+    event_acl: crate::server::EventAclMode,
     write_acl: crate::server::WriteAclMode,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
@@ -1533,7 +1556,7 @@ pub(super) async fn tool_promote_draft(
             let assigned = crate::mcp::tools_write::tool_assign_event(
                 indexer,
                 caller,
-                state.event_acl,
+                event_acl,
                 &state.assigned_tx,
                 json!({
                     "event_id": event_id,
@@ -2509,6 +2532,7 @@ pub(super) async fn tool_promote_changeset(
     state: &crate::server::AppState,
     indexer: &Indexer,
     caller: AclCaller<'_>,
+    event_acl: crate::server::EventAclMode,
     write_acl: crate::server::WriteAclMode,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
@@ -2731,7 +2755,7 @@ pub(super) async fn tool_promote_changeset(
         if let Some(human) = &a.decided_by {
             args["decided_by"] = json!(human);
         }
-        let out = tool_promote_draft(state, indexer, caller, write_acl, args).await?;
+        let out = tool_promote_draft(state, indexer, caller, event_acl, write_acl, args).await?;
         let landed = out.get("ok").and_then(Value::as_bool) == Some(true);
         results.push(json!({
             "draft_id": m.draft_id,

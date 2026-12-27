@@ -279,6 +279,7 @@ pack = "personal-kb"
     // Verify `/w/personal/readyz` surfaces `rebuilt_from_corruption`.
     let ready: Value = http
         .get(format!("{reboot_base}/w/personal/readyz"))
+        .bearer_auth(token_value)
         .send()
         .await
         .unwrap()
@@ -549,6 +550,7 @@ reembed_confirm_threshold = {threshold}
     let confirmed_addr = read_listen_addr(&mut confirmed_child);
     let ready: Value = http
         .get(format!("http://{confirmed_addr}/w/personal/readyz"))
+        .bearer_auth(token_value)
         .send()
         .await
         .unwrap()
@@ -904,7 +906,12 @@ impl Hosted {
 }
 
 async fn readyz(base: &str) -> (u16, String, Value) {
-    let resp = reqwest::get(format!("{base}/readyz")).await.unwrap();
+    let resp = reqwest::Client::new()
+        .get(format!("{base}/readyz"))
+        .bearer_auth(HOSTED_TOKEN)
+        .send()
+        .await
+        .unwrap();
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap();
     let json = serde_json::from_str(&text).unwrap();

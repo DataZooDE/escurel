@@ -2966,16 +2966,20 @@ pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
                 .and_then(|s| s.path.as_deref())
                 .map(|p| expand_tilde(p).exists());
 
+            let bearer = read_local_token(Some(c), &data_dir);
             let (ready, retrieval_mode, notices) = if let Some(base) = url.as_deref() {
-                match http.get(format!("{base}/w/{name}/readyz")).send().await {
+                let mut req = http.get(format!("{base}/w/{name}/readyz"));
+                if let Some(tok) = bearer.as_deref() {
+                    req = req.bearer_auth(tok);
+                }
+                match req.send().await {
                     Ok(resp) => {
                         let ok = resp.status().is_success();
                         let body: Value = resp.json().await.unwrap_or(Value::Null);
-                        let semantic = body["components"]["semantic_search"]
+                        let mode = body["components"]["semantic_search"]
                             .as_bool()
-                            .unwrap_or(false);
-                        let mode = if semantic { "hybrid" } else { "fts_only" };
-                        (Some(ok), Some(mode), body["notices"].clone())
+                            .map(|semantic| if semantic { "hybrid" } else { "fts_only" });
+                        (Some(ok), mode, body["notices"].clone())
                     }
                     Err(_) => (Some(false), None, Value::Null),
                 }
@@ -3609,9 +3613,14 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
             let mut embedding_degraded = false;
             let mut fix_hint: Option<String> = None;
 
+            let bearer = read_local_token(Some(c), &data_dir);
             let mut readyz_body_for_sync: Option<Value> = None;
             if let Some(base) = running_url.as_deref() {
-                match http.get(format!("{base}/w/{name}/readyz")).send().await {
+                let mut req = http.get(format!("{base}/w/{name}/readyz"));
+                if let Some(tok) = bearer.as_deref() {
+                    req = req.bearer_auth(tok);
+                }
+                match req.send().await {
                     Ok(resp) => {
                         let ready = resp.status().is_success();
                         let body: Value = resp.json().await.unwrap_or(Value::Null);

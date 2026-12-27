@@ -1849,7 +1849,15 @@ async fn dispatch_tools_call(
             {
                 return Ok(refusal);
             }
-            tool_create_draft(state, indexer, caller, write_acl, params.arguments).await
+            tool_create_draft(
+                state,
+                indexer,
+                caller,
+                event_acl,
+                write_acl,
+                params.arguments,
+            )
+            .await
         }
         "list_drafts" => tool_list_drafts(indexer, caller, params.arguments).await,
         "create_branch" => tool_create_branch(state, indexer, caller, params.arguments).await,
@@ -1862,13 +1870,29 @@ async fn dispatch_tools_call(
         "diff_draft" => tool_diff_draft(indexer, caller, params.arguments).await,
         "list_changesets" => tool_list_changesets(indexer, caller, params.arguments).await,
         "promote_changeset" => {
-            tool_promote_changeset(state, indexer, caller, write_acl, params.arguments).await
+            tool_promote_changeset(
+                state,
+                indexer,
+                caller,
+                event_acl,
+                write_acl,
+                params.arguments,
+            )
+            .await
         }
         "discard_changeset" => {
             tool_discard_changeset(state, indexer, caller, write_acl, params.arguments).await
         }
         "promote_draft" => {
-            tool_promote_draft(state, indexer, caller, write_acl, params.arguments).await
+            tool_promote_draft(
+                state,
+                indexer,
+                caller,
+                event_acl,
+                write_acl,
+                params.arguments,
+            )
+            .await
         }
         "discard_draft" => {
             tool_discard_draft(state, indexer, caller, write_acl, params.arguments).await
@@ -2192,6 +2216,16 @@ struct OpenSessionArgs {
 ///   which also catches a create-owned-by-someone-else. A body that does
 ///   not parse is left to `update_page_as` itself, which refuses it the
 ///   same way it always has.
+pub(crate) async fn session_write_allowed_bool(
+    ix: &Indexer,
+    caller: &AclCaller<'_>,
+    page_id: &str,
+) -> bool {
+    session_write_allowed(ix, caller, page_id, None)
+        .await
+        .unwrap_or(false)
+}
+
 async fn session_write_allowed(
     ix: &Indexer,
     caller: &AclCaller<'_>,

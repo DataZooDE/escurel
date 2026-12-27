@@ -474,9 +474,12 @@ impl EscurelHttpClient {
             .get("expires_at_unix")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if expires_at == 0 {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if expires_at <= now_unix {
             return Err(HttpMcpError::msg(
-                "pairing exchange response missing valid expiry",
+                "pairing exchange response returned missing or expired token",
                 Some(code),
             ));
         }

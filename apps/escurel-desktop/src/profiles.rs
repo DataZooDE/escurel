@@ -52,15 +52,18 @@ pub struct PairPreview {
     pub is_expired: bool,
 }
 
-/// Remove Unicode bidi/format/control characters and cap display label length.
+/// Remove Unicode bidi/format/invisible/control characters and cap display label length.
 pub(crate) fn sanitize_pair_label(raw: &str) -> String {
     raw.chars()
         .filter(|&c| {
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
+                    '\u{00AD}'
+                        | '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2064}'
                         | '\u{2066}'..='\u{2069}'
                         | '\u{FEFF}'
                 )
