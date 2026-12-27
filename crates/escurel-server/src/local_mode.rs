@@ -5131,7 +5131,7 @@ mod tests {
             &idx_a,
             "oidc:analyst@example.com",
             &["public".to_owned()],
-            Some(report.source_version),
+            report.source_version,
         )
         .await
         .unwrap();
@@ -5152,7 +5152,7 @@ mod tests {
                 &idx_a,
                 "oidc:analyst@example.com",
                 &["public".to_owned()],
-                Some(report_after.source_version),
+                report_after.source_version,
             )
             .await
             .unwrap();

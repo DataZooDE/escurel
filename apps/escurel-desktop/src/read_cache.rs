@@ -169,6 +169,13 @@ fn target_gen_map() -> &'static Mutex<HashMap<(PathBuf, String), u64>> {
     TGENS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+type TargetEpochKey = (PathBuf, String, String);
+
+fn target_epoch_map() -> &'static Mutex<HashMap<TargetEpochKey, u64>> {
+    static TEPOCHS: OnceLock<Mutex<HashMap<TargetEpochKey, u64>>> = OnceLock::new();
+    TEPOCHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(crate) fn pairing_cache_scope(target_id: &str, url: &str, token_id: Option<&str>) -> String {
     let material = format!("{target_id}|{url}|{}", token_id.unwrap_or(""));
     let fp = crate::device_keys::sha256_hex(material.as_bytes());
@@ -593,10 +600,20 @@ impl EncryptedReadCache {
                 && rec.acl_epoch != new_acl_epoch)
         });
         let removed = before - file.entries.len();
-        if removed > 0 {
+        let dir = cache_gen_key(&self.data_dir.join("cache"));
+        let base = base_target_scope(target_id).to_owned();
+        let prev_epoch = target_epoch_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((dir, workspace.to_owned(), base), new_acl_epoch);
+        let epoch_changed = prev_epoch.is_some_and(|p| p != new_acl_epoch);
+        if removed > 0 || epoch_changed {
             // Bump only target generation so concurrent federation tasks holding the old
-            // epoch snapshot are fenced out while sync_delta_catchup's own put_if_gen succeeds.
+            // epoch snapshot are fenced out (even if capacity eviction removed entries first)
+            // while sync_delta_catchup's own put_if_gen continues succeeding.
             self.bump_target_invalidation_gen(target_id);
+        }
+        if removed > 0 {
             self.save_unlocked(&file)?;
         }
         Ok(removed)
@@ -932,5 +949,16 @@ mod tests {
                 )
                 .unwrap()
         );
+        // Even with 0 matching entries left (e.g. after capacity eviction), advancing
+        // acl_epoch from 11 -> 12 must STILL bump target_invalidation_gen without touching global_gen.
+        let target_at_11 = cache.target_invalidation_gen("remote:mac");
+        assert_eq!(
+            cache
+                .invalidate_on_acl_change("personal", "remote:mac#aaa", 12)
+                .unwrap(),
+            0
+        );
+        assert_eq!(cache.invalidation_gen(), global_before);
+        assert_ne!(cache.target_invalidation_gen("remote:mac"), target_at_11);
     }
 }

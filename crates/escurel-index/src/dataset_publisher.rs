@@ -218,25 +218,31 @@ pub async fn workspace_source_version(indexer: &Indexer) -> Result<u64, DatasetE
 /// - every skill's visibility, `owner_field`, `acl`, and `instance_acl_disabled`
 /// - every instance's `(page_id, frontmatter.id)` existence plus `acl:`, `owner_field`, and `credential`
 ///
-/// Use [`compute_dataset_acl_epoch_at`] with `Some(report.source_version)` to also include
-/// in-place ACL mutations (`assign_event`) on events `seq <= watermark` while keeping
-/// append-only new captures (`seq > watermark`) out of the epoch so `check_export_ryow`
-/// reports `ExportFreshness::Lagged` rather than permanently `StaleAcl`.
+/// Compute a deterministic ACL epoch at the workspace's current live watermark
+/// (`workspace_source_version`), sharing the exact hash domain as
+/// [`compute_dataset_acl_epoch_at`] so pinning `spec.acl_epoch` from this function
+/// matches `publish_audience_dataset`'s `report.acl_epoch` on an unchanged workspace.
+///
+/// When checking freshness after new captures (`seq > report.source_version`), pass
+/// `report.source_version` directly to [`compute_dataset_acl_epoch_at`] so append-only
+/// writes return `ExportFreshness::Lagged` while in-place `assign_event` re-filings
+/// (`seq <= report.source_version`) return `ExportFreshness::StaleAcl`.
 pub async fn compute_dataset_acl_epoch(
     indexer: &Indexer,
     audience_subject: &str,
     audience_groups: &[String],
 ) -> Result<u64, DatasetError> {
-    compute_dataset_acl_epoch_at(indexer, audience_subject, audience_groups, None).await
+    let watermark = workspace_source_version(indexer).await?;
+    compute_dataset_acl_epoch_at(indexer, audience_subject, audience_groups, watermark).await
 }
 
 /// Watermark-scoped ACL epoch hashing policy state plus event ACL fields strictly for
-/// events with `seq <= max_event_seq` (when `max_event_seq` is `Some`).
+/// events with `seq <= max_event_seq`.
 pub async fn compute_dataset_acl_epoch_at(
     indexer: &Indexer,
     audience_subject: &str,
     audience_groups: &[String],
-    max_event_seq: Option<u64>,
+    max_event_seq: u64,
 ) -> Result<u64, DatasetError> {
     let mut hasher = Sha256::new();
     hasher.update(b"escurel-dataset-acl-epoch-v5\0");
@@ -328,9 +334,9 @@ pub async fn compute_dataset_acl_epoch_at(
         }
     }
 
-    if let Some(max_seq) = max_event_seq {
-        hasher.update(b"\0ev_acl_at:");
-        let max_seq_i64 = i64::try_from(max_seq).unwrap_or(i64::MAX);
+    hasher.update(b"\0ev_acl_at:");
+    {
+        let max_seq_i64 = i64::try_from(max_event_seq).unwrap_or(i64::MAX);
         let filter = EventListFilter {
             include_system: true,
             ..EventListFilter::default()
@@ -582,7 +588,7 @@ pub async fn publish_audience_dataset(
                 indexer,
                 &spec.audience_subject,
                 &spec.audience_groups,
-                Some(version_before),
+                version_before,
             )
             .await?;
             let coherence_before = compute_export_coherence_fingerprint(indexer).await?;
@@ -708,7 +714,7 @@ pub async fn publish_audience_dataset(
                 indexer,
                 &spec.audience_subject,
                 &spec.audience_groups,
-                Some(version_after),
+                version_after,
             )
             .await?;
             let coherence_after = compute_export_coherence_fingerprint(indexer).await?;
@@ -1341,8 +1347,9 @@ mod tests {
             "group membership change for any subject must invalidate acl_epoch"
         );
 
-        // Append-only new event capture MUST keep policy acl_epoch stable so
+        // Append-only new event capture MUST keep epoch at `wm_before` stable so
         // `check_export_ryow` reports `Lagged` rather than permanently `StaleAcl`!
+        let wm_before = workspace_source_version(&indexer).await.unwrap();
         indexer
             .capture_event(NewEvent {
                 event_id: Some("evt-epoch-stable".to_owned()),
@@ -1360,12 +1367,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let e9 = compute_dataset_acl_epoch_at(&indexer, "oidc:alice@example.com", &[], None)
+        let e9 = compute_dataset_acl_epoch_at(&indexer, "oidc:alice@example.com", &[], wm_before)
             .await
             .unwrap();
         assert_eq!(
             e8, e9,
-            "append-only capture must NOT invalidate policy acl_epoch"
+            "append-only capture must NOT invalidate watermark-scoped acl_epoch"
         );
         // Unknown ops on truncated exports MUST also fail closed to Lagged.
         assert_eq!(
@@ -1396,6 +1403,10 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let (indexer, kb_path) = setup_indexer(tmp.path()).await;
         let out_path = tmp.path().join("team_before_assign.duckdb");
+        let pinned_epoch =
+            compute_dataset_acl_epoch(&indexer, "oidc:alice@example.com", &["team".to_owned()])
+                .await
+                .unwrap();
         let report = publish_audience_dataset(
             &indexer,
             &kb_path,
@@ -1407,7 +1418,7 @@ mod tests {
                 audience_subject: "oidc:alice@example.com".to_owned(),
                 audience_groups: vec!["team".to_owned()],
                 source_version: 0,
-                acl_epoch: 0,
+                acl_epoch: pinned_epoch,
                 include_skills: vec!["project".to_owned()],
                 include_events: true,
                 max_rows_per_skill: 100,
@@ -1416,6 +1427,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(report.acl_epoch, pinned_epoch);
 
         // Appending a NEW event keeps epoch at `Some(report.source_version)` stable -> Lagged.
         indexer
@@ -1447,7 +1459,7 @@ mod tests {
             &indexer,
             "oidc:alice@example.com",
             &["team".to_owned()],
-            Some(report.source_version),
+            report.source_version,
         )
         .await
         .unwrap();
@@ -1488,7 +1500,7 @@ mod tests {
             &indexer,
             "oidc:alice@example.com",
             &["team".to_owned()],
-            Some(report.source_version),
+            report.source_version,
         )
         .await
         .unwrap();
