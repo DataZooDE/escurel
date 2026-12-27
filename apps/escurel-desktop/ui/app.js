@@ -5227,15 +5227,33 @@
       mountEl.replaceChildren();
       mountEl.classList.add("hidden");
       stoppedEl.classList.remove("hidden");
-      if (stoppedDesc) {
-        stoppedDesc.textContent =
-          st?.state === "stale"
-            ? `The local daemon needs a restart before browsing "${wsName}".`
-            : `The local background daemon is stopped. Start it to browse skills, pages, links, and pending drafts for "${wsName}".`;
-      }
-      if (startBtn) {
-        startBtn.disabled = state.busy;
-        startBtn.textContent = st?.state === "stale" ? "Restart Daemon" : "Start Daemon";
+      const stoppedTitle = $("explore-stopped-title");
+      if (state.platformMobile) {
+        if (stoppedTitle) {
+          stoppedTitle.textContent = "Connect to browse your knowledge base";
+        }
+        if (stoppedDesc) {
+          stoppedDesc.textContent =
+            "Connect via direct pairing (escurel://pair) or sign in to a Cloud Gateway to browse skills, pages, links, and pending drafts.";
+        }
+        if (startBtn) {
+          startBtn.disabled = state.busy;
+          startBtn.textContent = "Pair & Settings";
+        }
+      } else {
+        if (stoppedTitle) {
+          stoppedTitle.textContent = "Start Escurel to browse your knowledge base";
+        }
+        if (stoppedDesc) {
+          stoppedDesc.textContent =
+            st?.state === "stale"
+              ? `The local daemon needs a restart before browsing "${wsName}".`
+              : `The local background daemon is stopped. Start it to browse skills, pages, links, and pending drafts for "${wsName}".`;
+        }
+        if (startBtn) {
+          startBtn.disabled = state.busy;
+          startBtn.textContent = st?.state === "stale" ? "Restart Daemon" : "Start Daemon";
+        }
       }
       return;
     }
@@ -5315,13 +5333,36 @@
       stoppedEl.classList.remove("hidden");
       if (startBtn) {
         startBtn.disabled = state.busy;
-        startBtn.textContent = state.platformMobile ? "Pair with Desktop" : "Start Daemon";
+        startBtn.textContent = state.platformMobile ? "Pair & Settings" : "Start Daemon";
+      }
+      const titleEl = $(`${viewId}-unavailable-title`);
+      if (titleEl) {
+        titleEl.textContent = state.platformMobile
+          ? "Connect to get started"
+          : "Start Escurel or connect a gateway";
       }
       const descEl = $(`${viewId}-unavailable-desc`);
-      if (descEl && viewId === "inbox") {
-        descEl.textContent = state.platformMobile
-          ? "Connect via direct pairing (escurel://pair) or sign in to a Cloud Gateway to sync your Inbox."
-          : "Inbox & Events needs an active local daemon or remote Team/Org gateway.";
+      if (descEl) {
+        if (state.platformMobile) {
+          const viewLabel =
+            viewId === "inbox"
+              ? "sync your Inbox"
+              : viewId === "runs"
+                ? "view Runs & Harnesses"
+                : viewId === "chat"
+                  ? "open Chat"
+                  : "open Inspector";
+          descEl.textContent = `Connect via direct pairing (escurel://pair) or sign in to a Cloud Gateway to ${viewLabel}.`;
+        } else {
+          descEl.textContent =
+            viewId === "inbox"
+              ? "Inbox & Events needs an active local daemon or remote Team/Org gateway."
+              : viewId === "runs"
+                ? "Runs & Harnesses needs an active local daemon or remote Team/Org gateway."
+                : viewId === "chat"
+                  ? "Chat needs an active local daemon or remote Team/Org gateway."
+                  : "Inspector needs an active local daemon or remote Team/Org gateway.";
+        }
       }
       return;
     }

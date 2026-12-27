@@ -1186,6 +1186,115 @@ async function runTests() {
     console.log("PASS 11: offline stale notice uses setToast(\"warning\", ...) with zero showToast references");
   }
 
+  // 12. Runtime test: mobile vs desktop empty-state copy on Explore / Inbox / Runs / Chat / Inspector
+  {
+    const stoppedSnap = () =>
+      makeSnapshot({
+        status: {
+          ...makeSnapshot().status,
+          running: false,
+          state: "stopped",
+          config_exists: true,
+        },
+        active_target: "local",
+      });
+
+    // 12a. Mobile: unpaired/stopped empty states show pairing copy + Pair & Settings, open pairing sheet, 0 run_up_cmd calls
+    const mobileRunUpCalls = [];
+    const { byId: mById } = await bootApp(async (cmd) => {
+      if (cmd === "platform_info_cmd") return { mobile: true };
+      if (cmd === "get_snapshot") return stoppedSnap();
+      if (cmd === "run_up_cmd") {
+        mobileRunUpCalls.push(cmd);
+        return {};
+      }
+      if (cmd === "mcp_call_cmd") return {};
+      return null;
+    });
+    await flushMicrotasks();
+
+    const viewSpecs = [
+      { id: "explore", titleId: "explore-stopped-title", descId: "explore-stopped-desc", btnId: "explore-start-daemon-btn" },
+      { id: "inbox", titleId: "inbox-unavailable-title", descId: "inbox-unavailable-desc", btnId: "inbox-start-daemon-btn" },
+      { id: "runs", titleId: "runs-unavailable-title", descId: "runs-unavailable-desc", btnId: "runs-start-daemon-btn" },
+      { id: "chat", titleId: "chat-unavailable-title", descId: "chat-unavailable-desc", btnId: "chat-start-daemon-btn" },
+      { id: "inspector", titleId: "inspector-unavailable-title", descId: "inspector-unavailable-desc", btnId: "inspector-start-daemon-btn" },
+    ];
+    for (const v of viewSpecs) {
+      await mById.get(`nav-${v.id}`).click();
+      await flushMicrotasks();
+      assert.equal(
+        mById.get(v.titleId).textContent,
+        v.id === "explore"
+          ? "Connect to browse your knowledge base"
+          : "Connect to get started",
+        `mobile ${v.id} title must match exact pairing heading`
+      );
+      assert.doesNotMatch(
+        mById.get(v.descId).textContent,
+        /daemon/i,
+        `mobile ${v.id} description must not leak desktop daemon wording`
+      );
+      assert.match(
+        mById.get(v.descId).textContent,
+        /pairing|Cloud Gateway/i,
+        `mobile ${v.id} description must mention pairing or Cloud Gateway`
+      );
+      assert.equal(
+        mById.get(v.btnId).textContent,
+        "Pair & Settings",
+        `mobile ${v.id} button must read 'Pair & Settings'`
+      );
+      // Close modal via actual close button so state.mobilePairSheetOpen resets cleanly.
+      await mById.get("mobile-pair-sheet-close-btn").click();
+      await flushMicrotasks();
+      await mById.get(v.btnId).click();
+      await flushMicrotasks();
+      assert.equal(
+        mById.get("modal-mobile-pair").classList.contains("hidden"),
+        false,
+        `clicking mobile ${v.id} CTA must open modal-mobile-pair`
+      );
+    }
+    assert.equal(mobileRunUpCalls.length, 0, "mobile CTAs must NEVER invoke run_up_cmd");
+
+    // 12b. Desktop: stopped empty states preserve exact daemon copy and Start Daemon button
+    const { byId: dById } = await bootApp(async (cmd) => {
+      if (cmd === "platform_info_cmd") return { mobile: false };
+      if (cmd === "get_snapshot") return stoppedSnap();
+      if (cmd === "mcp_call_cmd") return {};
+      return null;
+    });
+    await flushMicrotasks();
+
+    for (const v of viewSpecs) {
+      await dById.get(`nav-${v.id}`).click();
+      await flushMicrotasks();
+      assert.equal(
+        dById.get(v.titleId).textContent,
+        v.id === "explore"
+          ? "Start Escurel to browse your knowledge base"
+          : "Start Escurel or connect a gateway",
+        `desktop ${v.id} title must preserve exact daemon heading`
+      );
+      assert.match(
+        dById.get(v.descId).textContent,
+        /daemon/i,
+        `desktop ${v.id} description must preserve daemon wording`
+      );
+      assert.equal(
+        dById.get(v.btnId).textContent,
+        "Start Daemon",
+        `desktop ${v.id} button must read 'Start Daemon'`
+      );
+    }
+    assert.match(
+      dById.get("explore-stopped-desc").textContent,
+      /The local background daemon is stopped\. Start it to browse skills, pages, links, and pending drafts for/
+    );
+    console.log("PASS 12: runtime bootApp confirms mobile empty states show pairing copy / Pair & Settings (0 run_up_cmd) while desktop keeps daemon copy");
+  }
+
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");
 }
 
