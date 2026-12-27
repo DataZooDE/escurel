@@ -693,6 +693,17 @@ impl EscurelHttpClient {
             .map_err(|e| {
                 HttpMcpError::msg(format!("token refresh failed: {}", e.without_url()), None)
             })?;
+        let status = response.status();
+        // Classify HTTP 401/403 immediately before reading any body bytes so a stalled
+        // error body can never convert a rejection into a cache-eligible transport timeout.
+        if matches!(status.as_u16(), 401 | 403) {
+            return Err(HttpMcpError::with_status(
+                format!("token refresh rejected (HTTP {})", status.as_u16()),
+                None,
+                Some(status.as_u16()),
+                None,
+            ));
+        }
         let (status, _ct, body) = self.read_bounded_text(response, None).await?;
         let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         if !status.is_success() {

@@ -594,6 +594,9 @@ impl EncryptedReadCache {
         });
         let removed = before - file.entries.len();
         if removed > 0 {
+            // Bump only target generation so concurrent federation tasks holding the old
+            // epoch snapshot are fenced out while sync_delta_catchup's own put_if_gen succeeds.
+            self.bump_target_invalidation_gen(target_id);
             self.save_unlocked(&file)?;
         }
         Ok(removed)
@@ -879,6 +882,55 @@ mod tests {
                 .clear_workspace_target_if_gen(gen1, "personal", "remote:mac#aaa")
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn invalidate_on_acl_change_bumps_target_gen_without_bumping_global_gen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = EncryptedReadCache::open(tmp.path().to_path_buf()).unwrap();
+        cache
+            .put(
+                "personal",
+                "remote:mac#aaa",
+                "fed:search:10:q",
+                json!([]),
+                1,
+                10,
+                None,
+            )
+            .unwrap();
+        let global_before = cache.invalidation_gen();
+        let target_before = cache.target_invalidation_gen("remote:mac");
+        assert_eq!(
+            cache
+                .invalidate_on_acl_change("personal", "remote:mac#aaa", 11)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            cache.invalidation_gen(),
+            global_before,
+            "global invalidation_gen must stay unchanged so sync_delta put_if_gen succeeds"
+        );
+        assert_ne!(
+            cache.target_invalidation_gen("remote:mac"),
+            target_before,
+            "target_invalidation_gen must advance to fence stale federation writes"
+        );
+        assert!(
+            !cache
+                .put_if_target_gen(
+                    target_before,
+                    "personal",
+                    "remote:mac#aaa",
+                    "fed:search:10:q",
+                    json!([]),
+                    10,
+                    10,
+                    None,
+                )
+                .unwrap()
         );
     }
 }

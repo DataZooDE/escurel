@@ -5126,24 +5126,18 @@ mod tests {
             op: "capture_event".to_owned(),
             revision: issued_rev,
         };
-        // Recompute live acl_epoch AFTER capture — MUST return Lagged (NOT StaleAcl)!
-        let live_epoch_after_cap = escurel_index::dataset_publisher::compute_dataset_acl_epoch(
+        // Recompute watermark-scoped acl_epoch AFTER capture — MUST return Lagged (NOT StaleAcl)!
+        let live_epoch_after_cap = escurel_index::dataset_publisher::compute_dataset_acl_epoch_at(
             &idx_a,
             "oidc:analyst@example.com",
             &["public".to_owned()],
+            Some(report.source_version),
         )
         .await
         .unwrap();
         assert_eq!(live_epoch_after_cap, report.acl_epoch);
         assert_eq!(
-            check_export_ryow(
-                "personal",
-                "owner-a",
-                report.source_version,
-                report.acl_epoch,
-                live_epoch_after_cap,
-                &receipt,
-            ),
+            check_export_ryow(&report, live_epoch_after_cap, &receipt),
             ExportFreshness::Lagged {
                 required_version: issued_rev,
                 exported_version: report.source_version,
@@ -5153,15 +5147,17 @@ mod tests {
         let report_after = publish_audience_dataset(&idx_a, &kb_a, &out_db, &spec)
             .await
             .unwrap();
+        let live_epoch_after_reexport =
+            escurel_index::dataset_publisher::compute_dataset_acl_epoch_at(
+                &idx_a,
+                "oidc:analyst@example.com",
+                &["public".to_owned()],
+                Some(report_after.source_version),
+            )
+            .await
+            .unwrap();
         assert_eq!(
-            check_export_ryow(
-                "personal",
-                "owner-a",
-                report_after.source_version,
-                report_after.acl_epoch,
-                live_epoch_after_cap,
-                &receipt,
-            ),
+            check_export_ryow(&report_after, live_epoch_after_reexport, &receipt),
             ExportFreshness::UpToDate
         );
 
