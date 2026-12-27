@@ -498,18 +498,26 @@ async fn gateway_import_drop_key_cmd(
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(hpke_vk.to_encoded_point(false).as_bytes())
     };
-    if let Some(desc_gw) = val
-        .get("gateway_origin")
-        .or_else(|| val.get("gateway_url"))
-        .and_then(Value::as_str)
-        && !desc_gw.trim().is_empty()
-        && !desc_gw
-            .trim()
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case(stored.gateway_url.trim().trim_end_matches('/'))
-    {
+    let expected_gw = gateway_client::normalize_gateway_url_key(&stored.gateway_url);
+    let mut saw_url_field = false;
+    for key in ["gateway_origin", "gateway_url"] {
+        if let Some(raw_val) = val.get(key) {
+            let Some(s) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(format!(
+                    "drop-key descriptor field `{key}` must be a non-empty URL string"
+                ));
+            };
+            if gateway_client::normalize_gateway_url_key(s) != expected_gw {
+                return Err(format!(
+                    "drop-key descriptor `{key}` does not match this profile's gateway URL"
+                ));
+            }
+            saw_url_field = true;
+        }
+    }
+    if !saw_url_field {
         return Err(
-            "drop-key descriptor gateway URL does not match this profile's gateway URL".to_owned(),
+            "drop-key descriptor missing `gateway_url` / `gateway_origin` binding".to_owned(),
         );
     }
     let enrollment_gen = val

@@ -404,6 +404,8 @@ fn is_needs_attention_error(err: &str) -> Option<&'static str> {
         Some("File too large")
     } else if lower.contains("403") || lower.contains("acl") || lower.contains("forbidden") {
         Some("Review permissions")
+    } else if lower.contains("offline drop rejected") || lower.contains("drop_nacked") {
+        Some("Review capture")
     } else {
         None
     }

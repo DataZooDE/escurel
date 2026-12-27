@@ -46,13 +46,30 @@ pub fn set_debug_ca_data_dir(data_dir: PathBuf) {
     }
 }
 
+/// Normalize a gateway URL by lowercasing scheme + host ONLY while preserving path case.
+#[must_use]
+pub fn normalize_gateway_url_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let (host, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        format!(
+            "{}://{}{}",
+            scheme.to_ascii_lowercase(),
+            host.to_ascii_lowercase(),
+            path
+        )
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Deterministic, collision-free profile name scoped by gateway origin + workspace.
 #[must_use]
 pub fn gateway_profile_name(gateway_url: &str, workspace: &str) -> String {
-    let norm = gateway_url
-        .trim()
-        .trim_end_matches('/')
-        .to_ascii_lowercase();
+    let norm = normalize_gateway_url_key(gateway_url);
     let hash = hex::encode(Sha256::digest(norm.as_bytes()));
     format!("gw-{}-{workspace}", &hash[..8])
 }
@@ -66,10 +83,7 @@ pub fn gateway_profile_name_for_account(
 ) -> String {
     let norm = format!(
         "{}|{}",
-        gateway_url
-            .trim()
-            .trim_end_matches('/')
-            .to_ascii_lowercase(),
+        normalize_gateway_url_key(gateway_url),
         account_sub.trim()
     );
     let hash = hex::encode(Sha256::digest(norm.as_bytes()));
@@ -1059,10 +1073,10 @@ pub async fn seal_and_upload_offline_drop_cached(
         if !resp.status().is_success() {
             let st = resp.status();
             let txt = resp.text().await.unwrap_or_default();
-            // Real gateway returns 400 DROP_PART_FAILED when a drop was already committed
-            // while the client slept; treat that cleanly as `on_its_way` so receipt polling completes it.
+            // Treat explicit "already committed" responses as `on_its_way` so receipt polling
+            // completes them; propagate all other `DROP_PART_FAILED` errors cleanly.
             if st.as_u16() == 400
-                && (txt.contains("DROP_PART_FAILED") || txt.contains("already_committed"))
+                && (txt.contains("already committed") || txt.contains("already_committed"))
             {
                 return Ok(OfflineDropCommitResult {
                     drop_id,
@@ -1649,5 +1663,67 @@ mod tests {
         .unwrap();
         assert_eq!(inner.sender_sub, "alice@acme.test");
         assert_eq!(plaintext, note);
+    }
+
+    #[tokio::test]
+    async fn drop_part_failed_non_committed_returns_err() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let head = String::from_utf8_lossy(&buf);
+                let (st, body) = if head.contains("/drop/begin") {
+                    (
+                        "200 OK",
+                        r#"{"drop_id":"d1","already_committed":false,"chunk_size_bytes":2097152}"#,
+                    )
+                } else {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":"DROP_PART_FAILED","message":"Drop not found or expired"}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {st}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let kp = escurel_offline_drop::HpkeKeypair::generate("node-1", 1).unwrap();
+        let desc = kp.public_descriptor();
+        let sk = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let client = build_gateway_http_client(None, None).unwrap();
+        let target = OfflineDropTarget {
+            gateway_url: format!("http://{addr}"),
+            tenant_id: "t_acme".to_owned(),
+            node_id: "node-1".to_owned(),
+            enrollment_gen: 1,
+            enc_kid: desc.enc_kid,
+            hpke_public_key_b64url: desc.public_key_b64url,
+            workspace: "personal".to_owned(),
+        };
+        let req = OfflineDropRequest {
+            sender_device_id: "dev-1".to_owned(),
+            sender_sub: "u_alice".to_owned(),
+            event_id: "evt-dpf-1".to_owned(),
+            filename: "n.md".to_owned(),
+            mime: "text/markdown".to_owned(),
+            bytes: b"hello".to_vec(),
+            label_skill: None,
+            ttl_sec: 3600,
+        };
+        let err = seal_and_upload_offline_drop(&client, "tok", &target, &sk, &req)
+            .await
+            .unwrap_err();
+        assert!(err.contains("DROP_PART_FAILED"), "unexpected err: {err}");
+        srv.await.unwrap();
     }
 }

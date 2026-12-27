@@ -395,7 +395,14 @@ impl EscurelLinkDispatcher {
                                     .ingest
                                     .verify_upload_subject(uid, &authz.effective_subject),
                                 None => Ok(()),
-                            };
+                            }
+                            .and_then(|()| {
+                                self.ingest.verify_event_subject(
+                                    &r.workspace,
+                                    &r.event_id,
+                                    &authz.effective_subject,
+                                )
+                            });
                             let now_s = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs() as i64)

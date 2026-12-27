@@ -11037,8 +11037,12 @@
       try {
         const info = await tauriInvoke("gateway_export_sender_key_cmd");
         const out = $("mobile-gw-sender-key-out");
-        const ownerSub = info.account_sub || "<sign-in-first>";
-        if (out) out.textContent = `escurel gateway add-sender --device-id ${info.device_id} --pubkey-sec1-b64 ${info.pubkey_sec1_b64} --owner-sub ${ownerSub}`;
+        const shQuote = (v) => `'${String(v ?? "").replace(/'/g, "'\\''")}'`;
+        if (!info?.account_sub) {
+          if (out) out.textContent = "Sign in to Cloud Gateway first, then click again to generate the add-sender command.";
+        } else if (out) {
+          out.textContent = `escurel gateway add-sender --device-id ${shQuote(info.device_id)} --pubkey-sec1-b64 ${shQuote(info.pubkey_sec1_b64)} --owner-sub ${shQuote(info.account_sub)}`;
+        }
       } catch (err) {
         state.mobilePairSheetError = String(err);
         renderMobilePairSheet(state.snapshot);

@@ -5239,9 +5239,10 @@ pub fn ensure_fresh_remote_token_bound(
             let stored = crate::gateway_client::StoredOAuthSession::load(&oauth_path)
                 .map_err(RefreshError::Local)?;
             if let Some(exp_url) = expected_base_url {
-                let norm_exp = exp_url.trim().trim_end_matches('/');
-                let norm_got = stored.gateway_url.trim().trim_end_matches('/');
-                if !norm_got.eq_ignore_ascii_case(norm_exp) {
+                let norm_exp = crate::gateway_client::normalize_gateway_url_key(exp_url);
+                let norm_got =
+                    crate::gateway_client::normalize_gateway_url_key(&stored.gateway_url);
+                if norm_got != norm_exp {
                     return Ok(None);
                 }
             }
@@ -5734,7 +5735,7 @@ impl HttpCaptureSender {
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or(st);
                                 return Ok(Some(Err(format!(
-                                    "offline drop rejected by desktop ({reason}); please retry"
+                                    "HTTP 409: offline drop rejected by desktop ({reason}); please retry with a fresh capture"
                                 ))));
                             }
                         }
@@ -5831,6 +5832,25 @@ impl HttpCaptureSender {
     }
 }
 
+fn bounded_markdown_filename(title: &str) -> String {
+    let safe = crate::http_client::sanitize_filename(title);
+    if safe.is_empty() || safe == "upload.bin" {
+        return "note.md".to_owned();
+    }
+    let stem = safe.strip_suffix(".md").unwrap_or(&safe);
+    let max_stem = 256 - 3;
+    let mut end = stem.len().min(max_stem);
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = stem[..end].trim_end_matches([' ', '.']);
+    if truncated.is_empty() {
+        "note.md".to_owned()
+    } else {
+        format!("{truncated}.md")
+    }
+}
+
 impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
     fn send_text(
         &self,
@@ -5838,17 +5858,10 @@ impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
     ) -> Result<crate::outbox::SendOutcome, String> {
         let body_bytes = item.body.as_deref().unwrap_or("").as_bytes().to_vec();
         let filename = item.filename.clone().unwrap_or_else(|| {
-            if let Some(ref t) = item.title {
-                let safe = crate::http_client::sanitize_filename(t);
-                if !safe.is_empty() && safe != "upload.bin" {
-                    return if safe.ends_with(".md") {
-                        safe
-                    } else {
-                        format!("{safe}.md")
-                    };
-                }
-            }
-            "note.md".to_owned()
+            item.title
+                .as_deref()
+                .map(bounded_markdown_filename)
+                .unwrap_or_else(|| "note.md".to_owned())
         });
         let mime = item
             .mime
@@ -12050,5 +12063,27 @@ sleep 30\n",
         assert_eq!(rep3.delivered[0].revision, Some(42));
         let _ = base64::engine::general_purpose::STANDARD;
         srv.abort();
+    }
+
+    #[test]
+    fn round5_bounded_markdown_filename_and_url_key_normalization() {
+        let cyrillic = "Привет мир ".repeat(40);
+        let fname = bounded_markdown_filename(&cyrillic);
+        assert!(fname.ends_with(".md"));
+        assert!(fname.len() <= 256, "len={} > 256", fname.len());
+
+        let cjk = "日本語タイトルテスト".repeat(30);
+        let cjk_name = bounded_markdown_filename(&cjk);
+        assert!(cjk_name.ends_with(".md"));
+        assert!(cjk_name.len() <= 256);
+
+        assert_eq!(
+            crate::gateway_client::normalize_gateway_url_key("HTTPS://GW.Example.COM/TeamA/"),
+            "https://gw.example.com/TeamA"
+        );
+        assert_ne!(
+            crate::gateway_client::normalize_gateway_url_key("https://gw.example.com/TeamA"),
+            crate::gateway_client::normalize_gateway_url_key("https://gw.example.com/teama")
+        );
     }
 }

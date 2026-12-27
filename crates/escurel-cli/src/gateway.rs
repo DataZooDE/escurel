@@ -883,6 +883,7 @@ struct ForwardingIngestStore {
     local_token: Option<String>,
     tenant_id: String,
     upload_subjects: Mutex<BTreeMap<String, String>>,
+    event_subjects: Mutex<BTreeMap<(String, String), String>>,
 }
 
 impl IngestStore for ForwardingIngestStore {
@@ -913,6 +914,26 @@ impl IngestStore for ForwardingIngestStore {
         if recorded != trimmed {
             return Err(AdapterError::Forbidden(
                 "ingest commit caller does not match upload initiator".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+    fn verify_event_subject(
+        &self,
+        workspace: &str,
+        event_id: &str,
+        subject: &str,
+    ) -> escurel_link_adapter::Result<()> {
+        let trimmed = subject.trim();
+        let g = self
+            .event_subjects
+            .lock()
+            .map_err(|_| AdapterError::StorageError("event subject map poisoned".to_owned()))?;
+        if let Some(recorded) = g.get(&(workspace.to_owned(), event_id.to_owned()))
+            && recorded != trimmed
+        {
+            return Err(AdapterError::Forbidden(
+                "ingest replay caller does not match original uploader".to_owned(),
             ));
         }
         Ok(())
@@ -1000,6 +1021,7 @@ impl IngestStore for ForwardingIngestStore {
         let fname = filename.to_owned();
         let ctype = mime.to_owned();
         let skill = label_skill.map(str::to_owned);
+        let sub_for_req = sub.clone();
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
                 ingest_to_local_server(
@@ -1008,7 +1030,7 @@ impl IngestStore for ForwardingIngestStore {
                     tok.as_deref(),
                     &tid,
                     &ws,
-                    &sub,
+                    &sub_for_req,
                     &ev,
                     &fname,
                     &ctype,
@@ -1030,7 +1052,11 @@ impl IngestStore for ForwardingIngestStore {
             content_sha256,
             receipt,
         )?;
-        // Retain recorded upload subject so idempotent commit replays still enforce caller match.
+        // Retain recorded upload & event subjects so idempotent commit replays still enforce caller match.
+        if let Ok(mut eg) = self.event_subjects.lock() {
+            eg.entry((workspace.to_owned(), event_id.to_owned()))
+                .or_insert(sub);
+        }
         Ok(committed)
     }
 
@@ -2130,6 +2156,7 @@ async fn cmd_link(
         local_token: local_token.clone(),
         tenant_id: enrollment.tenant_id.clone(),
         upload_subjects: Mutex::new(BTreeMap::new()),
+        event_subjects: Mutex::new(BTreeMap::new()),
     });
     let ingest = Arc::new(
         ChunkedIngestService::new(enrollment.outpost_id.clone(), signer, ingest_store)
@@ -2664,6 +2691,7 @@ mod tests {
             local_token: Some("local-tok".to_owned()),
             tenant_id: "t_acme".to_owned(),
             upload_subjects: Mutex::new(BTreeMap::new()),
+            event_subjects: Mutex::new(BTreeMap::new()),
         };
         let bytes = b"Carol note for team-ops";
         let sha = sha256_hex(bytes);
@@ -2708,5 +2736,16 @@ mod tests {
         assert_eq!(body["skill"], "note");
         assert_eq!(body["park_in_inbox"], true);
         assert_eq!(body["event_id"], "evt-carol-1");
+        // Verify completed event replay rejects a different caller while allowing Carol.
+        assert!(
+            store
+                .verify_event_subject("team-ops", "evt-carol-1", "carol@acme.test")
+                .is_ok()
+        );
+        assert!(
+            store
+                .verify_event_subject("team-ops", "evt-carol-1", "alice@acme.test")
+                .is_err()
+        );
     }
 }

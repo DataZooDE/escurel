@@ -136,6 +136,15 @@ pub trait IngestStore: Send + Sync {
     fn verify_upload_subject(&self, _upload_id: &str, _subject: &str) -> Result<()> {
         Ok(())
     }
+    /// Optional hook verifying a commit replay for `(workspace, event_id)` matches the original uploader.
+    fn verify_event_subject(
+        &self,
+        _workspace: &str,
+        _event_id: &str,
+        _subject: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1153,6 +1162,16 @@ impl ChunkedIngestService {
 
     pub fn verify_upload_subject(&self, upload_id: &str, subject: &str) -> Result<()> {
         self.store.verify_upload_subject(upload_id, subject)
+    }
+
+    pub fn verify_event_subject(
+        &self,
+        workspace: &str,
+        event_id: &str,
+        subject: &str,
+    ) -> Result<()> {
+        self.store
+            .verify_event_subject(workspace, event_id, subject)
     }
 
     pub fn resolve_upload_id(
