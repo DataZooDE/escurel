@@ -10295,8 +10295,65 @@
     }
   }
 
-  function clearMobileQrDisplay() {
+  const MOBILE_PAIR_STATE_META = Object.freeze({
+    ready: { label: "Ready to scan", cls: "pill pill-running" },
+    scanned: { label: "Phone scanned QR — waiting for confirmation…", cls: "pill pill-warning" },
+    confirming: { label: "Confirming connection…", cls: "pill pill-warning" },
+    paired: { label: "Paired ✓", cls: "pill pill-running" },
+    expired: { label: "QR code expired — generate a new one.", cls: "pill pill-stopped" },
+    failed: { label: "Pairing failed — please try again.", cls: "pill pill-stopped" },
+  });
+
+  function stopMobileQrTimer() {
+    if (state.mobilePairCountdownTimer) {
+      clearInterval(state.mobilePairCountdownTimer);
+      state.mobilePairCountdownTimer = null;
+    }
+  }
+
+  function updateMobileQrStateUi() {
+    const pill = $("mobile-qr-state-pill");
+    const countdown = $("mobile-qr-countdown");
+    const pState = state.mobilePairState || "ready";
+    const meta = MOBILE_PAIR_STATE_META[pState] || MOBILE_PAIR_STATE_META.ready;
+    if (pill) {
+      pill.className = meta.cls;
+      pill.textContent = meta.label;
+    }
+    if (countdown) {
+      if (state.mobilePairResult?.expires_at_unix && (pState === "ready" || pState === "scanned" || pState === "confirming")) {
+        const rem = Math.max(0, Math.floor(state.mobilePairResult.expires_at_unix - Date.now() / 1000));
+        countdown.textContent = rem > 0 ? `Expires in ${rem}s` : "Expired";
+      } else {
+        countdown.textContent = "";
+      }
+    }
+  }
+
+  function startMobileQrCountdown(expiresAtUnix) {
+    stopMobileQrTimer();
+    if (!expiresAtUnix) return;
+    const tick = () => {
+      const rem = Math.max(0, Math.floor(expiresAtUnix - Date.now() / 1000));
+      if (rem <= 0 && state.mobilePairResult && state.mobilePairState !== "paired") {
+        state.mobilePairState = "expired";
+        state.mobilePairFeedback = "QR code expired — generate a new one.";
+        state.mobilePairFeedbackKind = "err";
+        clearMobileQrDisplay({ keepState: true });
+        updateMobileQrStateUi();
+        stopMobileQrTimer();
+        return;
+      }
+      updateMobileQrStateUi();
+    };
+    tick();
+    state.mobilePairCountdownTimer = setInterval(tick, 1000);
+  }
+
+  function clearMobileQrDisplay(opts) {
+    stopMobileQrTimer();
     state.mobilePairResult = null;
+    if (!opts?.keepState) state.mobilePairState = null;
     const host = $("mobile-qr-svg-host");
     if (host) host.replaceChildren();
     const input = $("mobile-pair-uri-input");
@@ -10369,6 +10426,7 @@
         qrHost.replaceChildren(svgNode);
         uriInput.value = state.mobilePairResult.pair_uri || "";
         qrPanel.classList.remove("hidden");
+        updateMobileQrStateUi();
       } else {
         qrHost.replaceChildren();
         qrPanel.classList.add("hidden");
@@ -10416,10 +10474,15 @@
     try {
       const res = await tauriInvoke("mobile_pair_cmd", { workspace, url, label });
       state.mobilePairResult = res;
-      state.mobilePairFeedback = `Pairing QR ready for ${label}.`;
+      state.mobilePairState = "ready";
+      const exp = Number(res?.expires_at_unix) || (Math.floor(Date.now() / 1000) + 120);
+      state.mobilePairResult.expires_at_unix = exp;
+      startMobileQrCountdown(exp);
+      state.mobilePairFeedback = `Pairing QR ready for ${label} (expires in 120s).`;
       state.mobilePairFeedbackKind = "ok";
       await loadMobileStatus({ quiet: true });
     } catch (err) {
+      state.mobilePairState = "failed";
       state.mobilePairFeedback = errorText(err);
       state.mobilePairFeedbackKind = "err";
     } finally {

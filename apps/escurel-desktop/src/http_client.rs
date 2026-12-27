@@ -346,6 +346,119 @@ fn build_endpoint_url(
     }
 }
 
+/// Validated response returned by `POST /w/<ws>/pair/exchange` or `/pair/refresh`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingExchangeResponse {
+    pub id: Option<String>,
+    pub label: Option<String>,
+    pub workspace: String,
+    pub role: String,
+    pub expires_at_unix: u64,
+    pub token: String,
+    pub refresh_supported: bool,
+    pub owner_node: Option<String>,
+    pub owner_signing_pubkey_b64: Option<String>,
+    pub hpke_public_key_b64: Option<String>,
+    pub hpke_thumbprint: Option<String>,
+}
+
+/// Response returned by `GET /w/<ws>/sync/delta`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncDeltaResponse {
+    pub workspace: String,
+    pub acl_epoch: u64,
+    pub events: Vec<Value>,
+    pub next_cursor: String,
+    pub has_more: bool,
+}
+
+/// Error returned by [`EscurelHttpClient::fetch_sync_delta`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeltaError {
+    CursorExpired(String),
+    Other(String),
+}
+
+fn validate_pairing_token_response(
+    parsed: &Value,
+    expected_workspace: &str,
+    redact_secret: Option<&str>,
+) -> Result<PairingExchangeResponse, HttpMcpError> {
+    let resp_ws = parsed
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if resp_ws != expected_workspace.trim() {
+        return Err(HttpMcpError::msg(
+            "pairing exchange response workspace mismatch",
+            redact_secret,
+        ));
+    }
+    let resp_role = parsed
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if resp_role != "device" {
+        return Err(HttpMcpError::msg(
+            "pairing exchange response returned unexpected role",
+            redact_secret,
+        ));
+    }
+    let expires_at = parsed
+        .get("expires_at_unix")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if expires_at <= now_unix {
+        return Err(HttpMcpError::msg(
+            "pairing exchange response returned missing or expired token",
+            redact_secret,
+        ));
+    }
+    let token = parsed
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HttpMcpError::msg("pairing exchange response missing token", redact_secret)
+        })?;
+    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(HttpMcpError::msg(
+            "pairing exchange response returned malformed token",
+            redact_secret,
+        ));
+    }
+    let opt_str = |k: &str| {
+        parsed
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Ok(PairingExchangeResponse {
+        id: opt_str("id"),
+        label: opt_str("label"),
+        workspace: resp_ws.to_owned(),
+        role: resp_role.to_owned(),
+        expires_at_unix: expires_at,
+        token: token.to_owned(),
+        refresh_supported: parsed
+            .get("refresh_supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        owner_node: opt_str("owner_node"),
+        owner_signing_pubkey_b64: opt_str("owner_signing_pubkey_b64"),
+        hpke_public_key_b64: opt_str("hpke_public_key_b64"),
+        hpke_thumbprint: opt_str("hpke_thumbprint"),
+    })
+}
+
 impl EscurelHttpClient {
     pub fn new() -> Result<Self, HttpMcpError> {
         Self::with_config(EscurelHttpClientConfig::default())
@@ -415,11 +528,40 @@ impl EscurelHttpClient {
         code: &str,
         label: Option<&str>,
     ) -> Result<String, HttpMcpError> {
+        let resp = self
+            .exchange_pairing_code_with_proof(base_url, workspace, code, label, None)
+            .await?;
+        Ok(resp.token)
+    }
+
+    /// Exchange a single-use QR pairing code with optional ES256 device proof-of-possession.
+    pub async fn exchange_pairing_code_with_proof(
+        &self,
+        base_url: &str,
+        workspace: &str,
+        code: &str,
+        label: Option<&str>,
+        device_key: Option<&crate::device_keys::DeviceSigningKeypair>,
+    ) -> Result<PairingExchangeResponse, HttpMcpError> {
         let url = build_endpoint_url(base_url, Some(workspace), "/pair/exchange", Some(code))?;
         let mut payload = Map::new();
         payload.insert("code".to_owned(), Value::String(code.to_owned()));
         if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
             payload.insert("label".to_owned(), Value::String(lbl.to_owned()));
+        }
+        if let Some(kp) = device_key {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let sig = kp.sign_exchange_proof(code, workspace, now_unix, &nonce);
+            payload.insert(
+                "device_pubkey_b64".to_owned(),
+                Value::String(kp.public_key_b64()),
+            );
+            payload.insert("pop_timestamp_unix".to_owned(), Value::from(now_unix));
+            payload.insert("pop_nonce".to_owned(), Value::String(nonce));
+            payload.insert("pop_signature_b64".to_owned(), Value::String(sig));
         }
         let response = self
             .client
@@ -448,56 +590,120 @@ impl EscurelHttpClient {
                 Some(code),
             ));
         }
-        let resp_ws = parsed
-            .get("workspace")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if resp_ws != workspace.trim() {
-            return Err(HttpMcpError::msg(
-                "pairing exchange response workspace mismatch",
-                Some(code),
-            ));
-        }
-        let resp_role = parsed
-            .get("role")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if resp_role != "device" {
-            return Err(HttpMcpError::msg(
-                "pairing exchange response returned unexpected role",
-                Some(code),
-            ));
-        }
-        let expires_at = parsed
-            .get("expires_at_unix")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        validate_pairing_token_response(&parsed, workspace, Some(code))
+    }
+
+    /// Refresh a key-bound device's short-lived token using an ES256 PoP signature.
+    pub async fn refresh_device_token(
+        &self,
+        base_url: &str,
+        workspace: &str,
+        device_id: &str,
+        device_key: &crate::device_keys::DeviceSigningKeypair,
+    ) -> Result<PairingExchangeResponse, HttpMcpError> {
+        let url = build_endpoint_url(base_url, Some(workspace), "/pair/refresh", None)?;
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        if expires_at <= now_unix {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let sig = device_key.sign_refresh_proof(device_id, workspace, now_unix, &nonce);
+        let payload = serde_json::json!({
+            "device_id": device_id,
+            "timestamp_unix": now_unix,
+            "nonce": nonce,
+            "signature_b64": sig,
+        });
+        let response = self
+            .client
+            .post(&url)
+            .header(ACCEPT, "application/json")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| HttpMcpError::msg(format!("token refresh failed: {e}"), None))?;
+        let (status, _ct, body) = self.read_bounded_text(response, None).await?;
+        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if !status.is_success() {
+            let msg = parsed
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("token refresh rejected");
             return Err(HttpMcpError::msg(
-                "pairing exchange response returned missing or expired token",
-                Some(code),
+                format!("{msg} (HTTP {})", status.as_u16()),
+                None,
             ));
         }
-        let token = parsed
-            .get("token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                HttpMcpError::msg("pairing exchange response missing token", Some(code))
-            })?;
-        if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(HttpMcpError::msg(
-                "pairing exchange response returned malformed token",
-                Some(code),
-            ));
+        validate_pairing_token_response(&parsed, workspace, None)
+    }
+
+    /// Fetch workspace-scoped recoverable delta events (`GET /w/<ws>/sync/delta`).
+    /// Returns [`DeltaError::CursorExpired`] cleanly on HTTP `410`.
+    pub async fn fetch_sync_delta(
+        &self,
+        base_url: &str,
+        workspace: &str,
+        token: &str,
+        since_cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<SyncDeltaResponse, DeltaError> {
+        let mut url = build_endpoint_url(base_url, Some(workspace), "/sync/delta", Some(token))
+            .map_err(|e| DeltaError::Other(e.message))?;
+        url.push_str(&format!("?limit={}", limit.clamp(1, 200)));
+        if let Some(cur) = since_cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("&since_cursor=");
+            url.push_str(cur);
         }
-        Ok(token.to_owned())
+        let auth_header =
+            build_bearer_header(Some(token)).map_err(|e| DeltaError::Other(e.message))?;
+        let mut req = self.client.get(&url).header(ACCEPT, "application/json");
+        if let Some(val) = auth_header {
+            req = req.header(AUTHORIZATION, val);
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|e| DeltaError::Other(format!("sync delta request failed: {e}")))?;
+        let (status, _ct, body) = self
+            .read_bounded_text(response, Some(token))
+            .await
+            .map_err(|e| DeltaError::Other(e.message))?;
+        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if status.as_u16() == 410 {
+            let msg = parsed
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("cursor expired")
+                .to_owned();
+            return Err(DeltaError::CursorExpired(msg));
+        }
+        if !status.is_success() {
+            return Err(DeltaError::Other(format!(
+                "sync delta rejected (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        Ok(SyncDeltaResponse {
+            workspace: parsed
+                .get("workspace")
+                .and_then(Value::as_str)
+                .unwrap_or(workspace)
+                .to_owned(),
+            acl_epoch: parsed.get("acl_epoch").and_then(Value::as_u64).unwrap_or(1),
+            events: parsed
+                .get("events")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            next_cursor: parsed
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            has_more: parsed
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
     }
 
     pub async fn mcp_post(
@@ -1136,5 +1342,73 @@ mod tests {
                 "expected exchange_pairing_code to reject {bad_payload}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_sync_delta_and_refresh_handle_200_and_410_cursor_expired() {
+        let client = EscurelHttpClient::new().unwrap();
+        let dev = crate::device_keys::DeviceSigningKeypair::generate();
+
+        // Key-bound refresh round trip.
+        let rf_body = serde_json::to_vec(&json!({
+            "id": "dev-1",
+            "label": "Pixel 9",
+            "workspace": "personal",
+            "role": "device",
+            "expires_at_unix": 4_102_444_800u64,
+            "token": "fresh_tok",
+            "refresh_supported": true
+        }))
+        .unwrap();
+        let (base_rf, h_rf) = spawn_mock_server("200 OK", "application/json", &[], rf_body).await;
+        let rf = client
+            .refresh_device_token(&base_rf, "personal", "dev-1", &dev)
+            .await
+            .unwrap();
+        assert_eq!(rf.token, "fresh_tok");
+        assert!(rf.refresh_supported);
+        let rf_req = h_rf.await.unwrap();
+        assert_eq!(
+            rf_req.request_line,
+            "POST /w/personal/pair/refresh HTTP/1.1"
+        );
+
+        // Delta sync 200 OK.
+        let d_body = serde_json::to_vec(&json!({
+            "workspace": "personal",
+            "acl_epoch": 3,
+            "events": [{ "event_id": "evt-1" }],
+            "next_cursor": "v1:3:evt-1",
+            "has_more": true
+        }))
+        .unwrap();
+        let (base_d, h_d) = spawn_mock_server("200 OK", "application/json", &[], d_body).await;
+        let delta = client
+            .fetch_sync_delta(&base_d, "personal", "fresh_tok", Some("v1:3:head"), 20)
+            .await
+            .unwrap();
+        assert_eq!(delta.acl_epoch, 3);
+        assert_eq!(delta.events.len(), 1);
+        assert!(delta.has_more);
+        let d_req = h_d.await.unwrap();
+        assert!(
+            d_req
+                .request_line
+                .starts_with("GET /w/personal/sync/delta?limit=20&since_cursor=v1:3:head ")
+        );
+
+        // Delta sync 410 CursorExpired.
+        let exp_body = serde_json::to_vec(&json!({
+            "error": "cursor_expired",
+            "message": "ACL changed since cursor"
+        }))
+        .unwrap();
+        let (base_410, _h_410) =
+            spawn_mock_server("410 Gone", "application/json", &[], exp_body).await;
+        let err = client
+            .fetch_sync_delta(&base_410, "personal", "fresh_tok", Some("v1:1:old"), 20)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DeltaError::CursorExpired(_)));
     }
 }

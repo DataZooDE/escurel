@@ -8659,6 +8659,11 @@ echo "{\"args\":\"$*\"}"
             created_at_ms: 1_700_000_000_000,
             attempts: 0,
             last_error: None,
+            delivery_state: crate::outbox::DeliveryState::SavedLocal,
+            index_state: None,
+            action_label: None,
+            blob_size_bytes: 0,
+            content_sha256: None,
         };
         sender.send_text(&text_item).expect("local text capture");
         h_local.join().unwrap();
@@ -8791,6 +8796,11 @@ echo "{\"args\":\"$*\"}"
             created_at_ms: 1_700_000_000_001,
             attempts: 1,
             last_error: Some("offline".to_owned()),
+            delivery_state: crate::outbox::DeliveryState::SavedLocal,
+            index_state: None,
+            action_label: None,
+            blob_size_bytes: 0,
+            content_sha256: None,
         };
         let summary = OutboxSummary::from_item(&blob_item);
         let summary_json = serde_json::to_string(&summary).unwrap();

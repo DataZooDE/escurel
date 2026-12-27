@@ -22,8 +22,11 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std", "arithmetic"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

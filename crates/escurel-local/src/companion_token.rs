@@ -21,8 +21,14 @@ use crate::token::{TokenError, generate_hex_token, verify_token_permissions};
 /// Default filename under `<data_dir>` for companion token hashes.
 pub const COMPANION_TOKENS_FILE: &str = "companion-tokens.json";
 
-/// Default companion token lifetime (90 days).
+/// Default companion token lifetime (90 days for legacy bearer-only tokens).
 pub const DEFAULT_COMPANION_TOKEN_TTL_SECS: u64 = 90 * 24 * 60 * 60;
+
+/// Short-lived token lifetime for ES256 key-bound companion devices (1 hour).
+pub const SHORT_LIVED_COMPANION_TOKEN_TTL_SECS: u64 = 3600;
+
+/// Maximum number of recent refresh nonces retained per device record.
+const MAX_USED_REFRESH_NONCES: usize = 64;
 
 /// Schema version stored in `companion-tokens.json`.
 const COMPANION_STORE_VERSION: u32 = 1;
@@ -54,16 +60,16 @@ pub enum TokenCheck {
 }
 
 /// Validate an explicit single-workspace grant for a companion token or pairing code.
-/// Unconditionally rejects empty, wildcard (`"*"` or containing `'*'`), path traversal,
+/// Unconditionally rejects empty, wildcard/glob (`*`, `?`, `[`, `]`), path traversal,
 /// whitespace, and control characters.
-pub(crate) fn validate_workspace_grant(workspace: &str) -> Result<&str, CompanionTokenError> {
+pub fn validate_workspace_grant(workspace: &str) -> Result<&str, CompanionTokenError> {
     let ws = workspace.trim();
     if ws.is_empty() {
         return Err(CompanionTokenError::InvalidInput(
             "workspace must not be empty",
         ));
     }
-    if ws == "*" || ws.contains('*') {
+    if ws.contains('*') || ws.contains('?') || ws.contains('[') || ws.contains(']') {
         return Err(CompanionTokenError::InvalidInput(
             "wildcard workspace grants are forbidden",
         ));
@@ -144,6 +150,12 @@ pub struct CompanionTokenRecord {
     pub expires_at_unix: u64,
     #[serde(default)]
     pub role: CompanionRole,
+    /// Optional base64url uncompressed SEC1 P-256 public key bound to this device.
+    #[serde(default)]
+    pub device_pubkey_b64: Option<String>,
+    /// Sliding window of recently used refresh PoP nonces (replay protection).
+    #[serde(default)]
+    pub used_nonces: Vec<String>,
 }
 
 impl std::fmt::Debug for CompanionTokenRecord {
@@ -156,6 +168,7 @@ impl std::fmt::Debug for CompanionTokenRecord {
             .field("created_at_rfc3339", &self.created_at_rfc3339)
             .field("expires_at_unix", &self.expires_at_unix)
             .field("role", &self.role)
+            .field("key_bound", &self.device_pubkey_b64.is_some())
             .finish()
     }
 }
@@ -291,6 +304,40 @@ impl CompanionTokenStore {
         ttl_secs: u64,
         now_unix: u64,
     ) -> Result<(CompanionTokenRecord, String), CompanionTokenError> {
+        self.issue_internal(id, label, workspace, None, ttl_secs, now_unix)
+    }
+
+    /// Issue a short-lived ES256 key-bound companion token.
+    pub fn issue_key_bound_with_id_ttl_at(
+        &self,
+        id: &str,
+        label: &str,
+        workspace: &str,
+        device_pubkey_b64: &str,
+        ttl_secs: u64,
+        now_unix: u64,
+    ) -> Result<(CompanionTokenRecord, String), CompanionTokenError> {
+        crate::device_auth::parse_p256_public_key_b64(device_pubkey_b64)
+            .map_err(|_| CompanionTokenError::InvalidInput("invalid device public key"))?;
+        self.issue_internal(
+            id,
+            label,
+            workspace,
+            Some(device_pubkey_b64.trim().to_owned()),
+            ttl_secs,
+            now_unix,
+        )
+    }
+
+    fn issue_internal(
+        &self,
+        id: &str,
+        label: &str,
+        workspace: &str,
+        device_pubkey_b64: Option<String>,
+        ttl_secs: u64,
+        now_unix: u64,
+    ) -> Result<(CompanionTokenRecord, String), CompanionTokenError> {
         let id = id.trim();
         if id.is_empty() || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(CompanionTokenError::InvalidInput("id must not be empty"));
@@ -330,10 +377,83 @@ impl CompanionTokenStore {
             created_at_rfc3339: utc_rfc3339_now(),
             expires_at_unix: now_unix.saturating_add(ttl_secs),
             role: CompanionRole::Device,
+            device_pubkey_b64,
+            used_nonces: Vec::new(),
         };
         records.push(record.clone());
         self.save_records(&records)?;
         Ok((record, plaintext))
+    }
+
+    /// Refresh a key-bound companion device's short-lived token using an ES256
+    /// proof-of-possession signature. Revoking Phone A never affects Phone B.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_with_proof_at(
+        &self,
+        device_id: &str,
+        workspace: &str,
+        timestamp_unix: u64,
+        nonce: &str,
+        signature_b64: &str,
+        ttl_secs: u64,
+        now_unix: u64,
+    ) -> Result<(CompanionTokenRecord, String), CompanionTokenError> {
+        let device_id = device_id.trim();
+        let workspace = validate_workspace_grant(workspace)?;
+        if device_id.is_empty() || ttl_secs == 0 {
+            return Err(CompanionTokenError::InvalidInput(
+                "invalid refresh parameters",
+            ));
+        }
+        if !path_exists_or_symlink(&self.path) {
+            return Err(CompanionTokenError::InvalidInput(
+                "device is revoked or unknown",
+            ));
+        }
+        let _guard = acquire_guard_lock(&self.path).map_err(|source| CompanionTokenError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        let mut records = self.load_records()?;
+        let Some(rec) = records.iter_mut().find(|r| r.id == device_id) else {
+            return Err(CompanionTokenError::InvalidInput(
+                "device is revoked or unknown",
+            ));
+        };
+        if !rec.allows_workspace(workspace) {
+            return Err(CompanionTokenError::InvalidInput("workspace mismatch"));
+        }
+        let Some(pubkey) = rec.device_pubkey_b64.as_deref() else {
+            return Err(CompanionTokenError::InvalidInput(
+                "device is not key-bound for token refresh",
+            ));
+        };
+        let nonce_trimmed = nonce.trim();
+        if rec.used_nonces.iter().any(|n| n == nonce_trimmed) {
+            return Err(CompanionTokenError::InvalidInput("refresh nonce replayed"));
+        }
+        crate::device_auth::verify_refresh_proof(
+            pubkey,
+            device_id,
+            workspace,
+            timestamp_unix,
+            nonce_trimmed,
+            signature_b64,
+            now_unix,
+        )
+        .map_err(|_| CompanionTokenError::InvalidInput("invalid proof-of-possession"))?;
+
+        let plaintext = generate_hex_token();
+        rec.token_sha256 = sha256_hex(&plaintext);
+        rec.expires_at_unix = now_unix.saturating_add(ttl_secs);
+        rec.used_nonces.push(nonce_trimmed.to_owned());
+        if rec.used_nonces.len() > MAX_USED_REFRESH_NONCES {
+            let overflow = rec.used_nonces.len() - MAX_USED_REFRESH_NONCES;
+            rec.used_nonces.drain(0..overflow);
+        }
+        let updated = rec.clone();
+        self.save_records(&records)?;
+        Ok((updated, plaintext))
     }
 
     /// List all stored companion token records without hashes.
@@ -745,6 +865,8 @@ mod tests {
             created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
             expires_at_unix: 4_102_444_800,
             role: CompanionRole::Device,
+            device_pubkey_b64: None,
+            used_nonces: Vec::new(),
         };
         let wild_rec = CompanionTokenRecord {
             id: "id2".to_owned(),
@@ -754,6 +876,8 @@ mod tests {
             created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
             expires_at_unix: 4_102_444_800,
             role: CompanionRole::Device,
+            device_pubkey_b64: None,
+            used_nonces: Vec::new(),
         };
         assert!(!empty_rec.allows_workspace("personal"));
         assert!(!empty_rec.allows_workspace(""));
@@ -920,5 +1044,109 @@ mod tests {
             companion_token_store_path(Some(Path::new("token")), data_dir),
             PathBuf::from("/tmp/escurel-data/companion-tokens.json")
         );
+    }
+
+    #[test]
+    fn key_bound_refresh_isolates_phone_a_revocation_from_phone_b_and_rejects_glob_chars() {
+        use crate::device_auth::DeviceSigningKeypair;
+
+        // Unified glob validator rejects ?, [, ] in addition to *.
+        assert!(validate_workspace_grant("work?").is_err());
+        assert!(validate_workspace_grant("work[1]").is_err());
+        assert!(validate_workspace_grant("work*").is_err());
+        assert!(validate_workspace_grant("personal").is_ok());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        create_dir_0700(&dir).unwrap();
+        let store = CompanionTokenStore::new(default_companion_tokens_path(&dir));
+        let phone_a = DeviceSigningKeypair::generate();
+        let phone_b = DeviceSigningKeypair::generate();
+        let t0 = 1_700_000_000u64;
+
+        let (rec_a, tok_a1) = store
+            .issue_key_bound_with_id_ttl_at(
+                "phone-a",
+                "Phone A",
+                "personal",
+                &phone_a.public_key_b64(),
+                SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+                t0,
+            )
+            .unwrap();
+        let (rec_b, _tok_b1) = store
+            .issue_key_bound_with_id_ttl_at(
+                "phone-b",
+                "Phone B",
+                "personal",
+                &phone_b.public_key_b64(),
+                SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+                t0,
+            )
+            .unwrap();
+        assert_eq!(rec_a.expires_at_unix, t0 + 3600);
+        assert_eq!(rec_b.expires_at_unix, t0 + 3600);
+
+        // Phone A refreshes with valid PoP -> gets new token, old token invalidated.
+        let sig_a = phone_a.sign_refresh_proof("phone-a", "personal", t0 + 60, "nonce-a1");
+        let (_rec_a2, tok_a2) = store
+            .refresh_with_proof_at(
+                "phone-a",
+                "personal",
+                t0 + 60,
+                "nonce-a1",
+                &sig_a,
+                SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+                t0 + 65,
+            )
+            .unwrap();
+        assert_ne!(tok_a1, tok_a2);
+
+        // Replay of nonce-a1 rejected.
+        assert!(
+            store
+                .refresh_with_proof_at(
+                    "phone-a",
+                    "personal",
+                    t0 + 60,
+                    "nonce-a1",
+                    &sig_a,
+                    SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+                    t0 + 70,
+                )
+                .is_err()
+        );
+
+        // Revoke Phone A -> Phone A refresh fails, Phone B refresh still succeeds!
+        assert!(store.revoke("phone-a").unwrap());
+        let sig_a2 = phone_a.sign_refresh_proof("phone-a", "personal", t0 + 80, "nonce-a2");
+        assert!(
+            store
+                .refresh_with_proof_at(
+                    "phone-a",
+                    "personal",
+                    t0 + 80,
+                    "nonce-a2",
+                    &sig_a2,
+                    SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+                    t0 + 80,
+                )
+                .is_err()
+        );
+
+        let sig_b = phone_b.sign_refresh_proof("phone-b", "personal", t0 + 80, "nonce-b1");
+        let (rec_b2, _tok_b2) = store
+            .refresh_with_proof_at(
+                "phone-b",
+                "personal",
+                t0 + 80,
+                "nonce-b1",
+                &sig_b,
+                SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+                t0 + 80,
+            )
+            .unwrap();
+        assert_eq!(rec_b2.id, "phone-b");
+        assert_eq!(rec_b2.expires_at_unix, t0 + 80 + 3600);
     }
 }

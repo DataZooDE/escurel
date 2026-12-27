@@ -742,6 +742,9 @@ async fn handle_socket(
                                 .filter(|e| event_filter.matches(e))
                             {
                                 if event_push_allowed(&state, &caller, &e).await {
+                                    if close_if_auth_revoked(socket, &state, &caller).await {
+                                        return;
+                                    }
                                     let frame = json!({
                                         "type": "event",
                                         "subscription_id": event_sub_id,

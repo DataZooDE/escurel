@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::companion_token::{
-    CompanionTokenError, CompanionTokenRecord, CompanionTokenStore, validate_workspace_grant,
+    CompanionTokenError, CompanionTokenRecord, CompanionTokenStore,
+    SHORT_LIVED_COMPANION_TOKEN_TTL_SECS, validate_workspace_grant,
 };
 use crate::fs::{acquire_guard_lock, ct_eq, random_hex, sha256_hex, write_secret_0600};
 use crate::token::{TokenError, generate_hex_token, verify_token_permissions};
@@ -105,6 +106,32 @@ struct PairingCodeFile {
     codes: Vec<PairingCodeRecord>,
 }
 
+/// Fairyfly 6-state pairing lifecycle exposed to the desktop UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingState {
+    Ready,
+    Scanned,
+    Confirming,
+    Paired,
+    Expired,
+    Failed,
+}
+
+/// Hash-free status snapshot safe to expose to the admin desktop UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingStatusSnapshot {
+    pub id: String,
+    pub label: String,
+    pub workspace: String,
+    pub state: PairingState,
+    pub created_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub remaining_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_reason: Option<String>,
+}
+
 /// Persisted single-use pairing code record. Only the SHA-256 hex digest is stored.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingCodeRecord {
@@ -115,7 +142,13 @@ pub struct PairingCodeRecord {
     pub created_at_unix: u64,
     pub expires_at_unix: u64,
     #[serde(default)]
+    pub scanned_at_unix: Option<u64>,
+    #[serde(default)]
+    pub confirming_at_unix: Option<u64>,
+    #[serde(default)]
     pub consumed_at_unix: Option<u64>,
+    #[serde(default)]
+    pub failed_reason: Option<String>,
 }
 
 impl std::fmt::Debug for PairingCodeRecord {
@@ -201,7 +234,10 @@ impl PairingCodeStore {
             code_sha256: sha256_hex(&plaintext),
             created_at_unix: now_unix,
             expires_at_unix: now_unix.saturating_add(ttl_secs),
+            scanned_at_unix: None,
+            confirming_at_unix: None,
             consumed_at_unix: None,
+            failed_reason: None,
         };
         records.push(record.clone());
         if records.len() > MAX_STORED_PAIRING_CODES {
@@ -237,6 +273,28 @@ impl PairingCodeStore {
         companion_store: &CompanionTokenStore,
         device_label: Option<&str>,
         expected_workspace: Option<&str>,
+        now_unix: u64,
+    ) -> Result<(CompanionTokenRecord, String), PairingExchangeError> {
+        self.exchange_with_proof_at(
+            code,
+            companion_store,
+            device_label,
+            expected_workspace,
+            None,
+            now_unix,
+        )
+    }
+
+    /// Exchange a single-use pairing code with optional ES256 device proof-of-possession
+    /// `(device_pubkey_b64, pop_timestamp_unix, pop_nonce, pop_signature_b64)`.
+    /// Key-bound exchanges issue a short-lived (1 hour) refreshable device token.
+    pub fn exchange_with_proof_at(
+        &self,
+        code: &str,
+        companion_store: &CompanionTokenStore,
+        device_label: Option<&str>,
+        expected_workspace: Option<&str>,
+        device_pop: Option<(&str, u64, &str, &str)>,
         now_unix: u64,
     ) -> Result<(CompanionTokenRecord, String), PairingExchangeError> {
         let candidate = code.trim();
@@ -282,22 +340,97 @@ impl PairingCodeStore {
             }
         }
 
-        let pairing_id = rec.id.clone();
-        let workspace = rec.workspace.clone();
+        if let Some((pubkey_b64, pop_ts, pop_nonce, pop_sig)) = device_pop {
+            records[idx].confirming_at_unix = Some(now_unix);
+            if let Err(err) = crate::device_auth::verify_exchange_proof(
+                pubkey_b64,
+                &digest,
+                &records[idx].workspace,
+                pop_ts,
+                pop_nonce,
+                pop_sig,
+                now_unix,
+            ) {
+                records[idx].failed_reason = Some(err.to_string());
+                self.save_records(&records)?;
+                return Err(PairingExchangeError::InvalidInput(
+                    "invalid device proof-of-possession",
+                ));
+            }
+        }
+
+        let pairing_id = records[idx].id.clone();
+        let workspace = records[idx].workspace.clone();
         let label = device_label
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-            .unwrap_or(&rec.label)
+            .unwrap_or(&records[idx].label)
             .to_owned();
 
         // Mark consumed and persist BEFORE minting the companion token so a
         // crash or concurrent request can never redeem the same code twice.
         records[idx].consumed_at_unix = Some(now_unix);
+        records[idx].failed_reason = None;
         prune_records(&mut records, now_unix);
         self.save_records(&records)?;
 
-        let issued = companion_store.issue_with_id(&pairing_id, &label, &workspace)?;
+        let issued = if let Some((pubkey_b64, _, _, _)) = device_pop {
+            companion_store.issue_key_bound_with_id_ttl_at(
+                &pairing_id,
+                &label,
+                &workspace,
+                pubkey_b64,
+                SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+                now_unix,
+            )?
+        } else {
+            companion_store.issue_with_id(&pairing_id, &label, &workspace)?
+        };
         Ok(issued)
+    }
+
+    /// Transition a pending pairing code from `Ready` -> `Scanned` without consuming it.
+    pub fn claim(
+        &self,
+        code: &str,
+        now_unix: u64,
+    ) -> Result<PairingStatusSnapshot, PairingExchangeError> {
+        let candidate = code.trim();
+        if candidate.is_empty() || candidate.len() > 256 {
+            return Err(PairingExchangeError::InvalidCode);
+        }
+        let _guard = self.acquire_guard()?;
+        let mut records = self.load_records()?;
+        let digest = sha256_hex(candidate);
+        let mut matched_idx: Option<usize> = None;
+        for (idx, rec) in records.iter().enumerate() {
+            if ct_eq(digest.as_bytes(), rec.code_sha256.as_bytes()) && matched_idx.is_none() {
+                matched_idx = Some(idx);
+            }
+        }
+        let Some(idx) = matched_idx else {
+            return Err(PairingExchangeError::InvalidCode);
+        };
+        if records[idx].consumed_at_unix.is_some() {
+            return Err(PairingExchangeError::AlreadyUsed);
+        }
+        if now_unix >= records[idx].expires_at_unix {
+            return Err(PairingExchangeError::Expired);
+        }
+        if records[idx].scanned_at_unix.is_none() {
+            records[idx].scanned_at_unix = Some(now_unix);
+            self.save_records(&records)?;
+        }
+        Ok(snapshot_for(&records[idx], now_unix))
+    }
+
+    /// Return the current 6-state pairing status snapshot for `id` (never exposes secrets).
+    pub fn status(&self, id: &str, now_unix: u64) -> Option<PairingStatusSnapshot> {
+        let records = self.load_records().ok()?;
+        records
+            .iter()
+            .find(|r| r.id == id.trim())
+            .map(|r| snapshot_for(r, now_unix))
     }
 
     /// Cancel a pending (unconsumed) pairing code matching `id`.
@@ -375,6 +508,33 @@ impl PairingCodeStore {
                 source,
             }
         })
+    }
+}
+
+fn snapshot_for(rec: &PairingCodeRecord, now_unix: u64) -> PairingStatusSnapshot {
+    let remaining_secs = rec.expires_at_unix.saturating_sub(now_unix);
+    let state = if rec.consumed_at_unix.is_some() {
+        PairingState::Paired
+    } else if now_unix >= rec.expires_at_unix {
+        PairingState::Expired
+    } else if rec.failed_reason.is_some() {
+        PairingState::Failed
+    } else if rec.confirming_at_unix.is_some() {
+        PairingState::Confirming
+    } else if rec.scanned_at_unix.is_some() {
+        PairingState::Scanned
+    } else {
+        PairingState::Ready
+    };
+    PairingStatusSnapshot {
+        id: rec.id.clone(),
+        label: rec.label.clone(),
+        workspace: rec.workspace.clone(),
+        state,
+        created_at_unix: rec.created_at_unix,
+        expires_at_unix: rec.expires_at_unix,
+        remaining_secs,
+        failed_reason: rec.failed_reason.clone(),
     }
 }
 
@@ -479,5 +639,79 @@ mod tests {
             pairing.exchange_at(&p2_code, &companions, None, Some("personal"), t0 + 5),
             Err(PairingExchangeError::InvalidCode)
         ));
+    }
+
+    #[test]
+    fn six_state_pairing_lifecycle_and_pop_exchange() {
+        use crate::device_auth::DeviceSigningKeypair;
+        use crate::fs::sha256_hex;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        create_dir_0700(&dir).unwrap();
+        let pairing = PairingCodeStore::new(default_pairing_codes_path(&dir));
+        let companions = CompanionTokenStore::new(default_companion_tokens_path(&dir));
+        let dev = DeviceSigningKeypair::generate();
+        let t0 = 1_700_000_000u64;
+
+        let (rec, code) = pairing
+            .issue_with_ttl_at("Pixel 9", "personal", 120, t0)
+            .unwrap();
+        let st = pairing.status(&rec.id, t0 + 5).unwrap();
+        assert_eq!(st.state, PairingState::Ready);
+        assert_eq!(st.remaining_secs, 115);
+
+        // Claim moves Ready -> Scanned without burning the code.
+        let claimed = pairing.claim(&code, t0 + 10).unwrap();
+        assert_eq!(claimed.id, rec.id);
+        assert_eq!(
+            pairing.status(&rec.id, t0 + 10).unwrap().state,
+            PairingState::Scanned
+        );
+
+        // Bad PoP fails without permanently burning the code unless wrong sig recorded.
+        let bad_sig = dev.sign_exchange_proof("wrong-hash", "personal", t0 + 12, "n1");
+        assert!(
+            pairing
+                .exchange_with_proof_at(
+                    &code,
+                    &companions,
+                    Some("Pixel 9"),
+                    Some("personal"),
+                    Some((&dev.public_key_b64(), t0 + 12, "n1", &bad_sig)),
+                    t0 + 12,
+                )
+                .is_err()
+        );
+
+        // Valid PoP transitions to Paired and issues a short-lived (1h) key-bound token.
+        let good_sig = dev.sign_exchange_proof(&sha256_hex(&code), "personal", t0 + 15, "n2");
+        let (tok_rec, _plain) = pairing
+            .exchange_with_proof_at(
+                &code,
+                &companions,
+                Some("Pixel 9"),
+                Some("personal"),
+                Some((&dev.public_key_b64(), t0 + 15, "n2", &good_sig)),
+                t0 + 15,
+            )
+            .unwrap();
+        assert_eq!(
+            tok_rec.device_pubkey_b64.as_deref(),
+            Some(dev.public_key_b64().as_str())
+        );
+        assert_eq!(tok_rec.expires_at_unix, t0 + 15 + 3600);
+        assert_eq!(
+            pairing.status(&rec.id, t0 + 16).unwrap().state,
+            PairingState::Paired
+        );
+
+        // Unscanned code past TTL reports Expired.
+        let (exp_rec, _exp_code) = pairing
+            .issue_with_ttl_at("Old", "personal", 120, t0)
+            .unwrap();
+        let st_exp = pairing.status(&exp_rec.id, t0 + 120).unwrap();
+        assert_eq!(st_exp.state, PairingState::Expired);
+        assert_eq!(st_exp.remaining_secs, 0);
     }
 }

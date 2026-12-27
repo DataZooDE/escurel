@@ -116,6 +116,18 @@ pub struct ProfileRecord {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_signing_pubkey_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hpke_public_key_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hpke_thumbprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<u64>,
+    #[serde(default)]
+    pub refresh_supported: bool,
 }
 
 /// Atomic disk-backed store for `<data_dir>/remote_gateways.json` (`0600` on Unix).
@@ -464,6 +476,12 @@ mod tests {
             token_file: Some("/tmp/tok".to_owned()),
             label: Some("Work Gateway".to_owned()),
             token_id: Some("id-1".to_owned()),
+            owner_node: None,
+            owner_signing_pubkey_b64: None,
+            hpke_public_key_b64: None,
+            hpke_thumbprint: None,
+            expires_at_unix: None,
+            refresh_supported: false,
         };
         store.upsert(record).unwrap();
 

@@ -1,0 +1,431 @@
+//! Encrypted local read cache for recent inbox events and pinned/recent KB pages
+//! (Android-safe, `#![forbid(unsafe_code)]`).
+//!
+//! Uses `ring::aead::AES_256_GCM` with a random 96-bit nonce per write and AAD
+//! binding `(workspace, target_id, key, acl_epoch)` so ciphertext can never be
+//! transplanted across workspaces or stale ACL epochs. Secret titles/bodies are
+//! never written to disk in plaintext.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::rand::{SecureRandom as _, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::outbox::write_atomic_0600;
+
+const CACHE_FILE: &str = "read-cache.enc.json";
+const CACHE_KEY_FILE: &str = "read-cache.key";
+
+/// Envelope stored on disk: only encrypted records plus non-sensitive metadata
+/// needed to invalidate entries on ACL epoch change or device revocation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EncryptedCacheFile {
+    version: u32,
+    entries: BTreeMap<String, EncryptedRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EncryptedRecord {
+    workspace: String,
+    target_id: String,
+    acl_epoch: u64,
+    nonce_b64: String,
+    ciphertext_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PlainCacheEntry {
+    value: Value,
+    revision: u64,
+    cached_at_ms: u64,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+/// Decrypted cache hit with freshness / offline-stale metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedEntry {
+    pub workspace: String,
+    pub target_id: String,
+    pub key: String,
+    pub value: Value,
+    pub revision: u64,
+    pub cached_at_ms: u64,
+    pub acl_epoch: u64,
+    pub cursor: Option<String>,
+    /// True when the caller is currently disconnected/offline and serving cached data.
+    pub is_offline_stale: bool,
+}
+
+/// AES-256-GCM encrypted local read cache rooted at `<data_dir>/cache/`.
+pub struct EncryptedReadCache {
+    data_dir: PathBuf,
+    key: LessSafeKey,
+    rng: SystemRandom,
+    lock: Mutex<()>,
+}
+
+impl std::fmt::Debug for EncryptedReadCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptedReadCache")
+            .field("data_dir", &self.data_dir)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn entry_id(workspace: &str, target_id: &str, key: &str) -> String {
+    format!("{workspace}\0{target_id}\0{key}")
+}
+
+fn entry_aad(workspace: &str, target_id: &str, key: &str, acl_epoch: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(workspace.len() + target_id.len() + key.len() + 32);
+    out.extend_from_slice(b"escurel-cache-v1\0");
+    out.extend_from_slice(workspace.as_bytes());
+    out.push(0);
+    out.extend_from_slice(target_id.as_bytes());
+    out.push(0);
+    out.extend_from_slice(key.as_bytes());
+    out.push(0);
+    out.extend_from_slice(&acl_epoch.to_be_bytes());
+    out
+}
+
+fn load_or_create_key(path: &Path, rng: &SystemRandom) -> Result<LessSafeKey, String> {
+    let raw_key = if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("read cache key must not be a symlink".to_owned());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err("read cache key permissions are too permissive".to_owned());
+            }
+        }
+        let s =
+            std::fs::read_to_string(path).map_err(|e| format!("failed to read cache key: {e}"))?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(s.trim())
+            .map_err(|_| "invalid cache key encoding".to_owned())?;
+        if bytes.len() != 32 {
+            return Err("invalid cache key length".to_owned());
+        }
+        bytes
+    } else {
+        let mut bytes = vec![0u8; 32];
+        rng.fill(&mut bytes)
+            .map_err(|_| "failed to generate cache key".to_owned())?;
+        let encoded = URL_SAFE_NO_PAD.encode(&bytes);
+        write_atomic_0600(path, format!("{encoded}\n").as_bytes())?;
+        bytes
+    };
+    let unbound = UnboundKey::new(&AES_256_GCM, &raw_key)
+        .map_err(|_| "failed to initialize AES-256-GCM key".to_owned())?;
+    Ok(LessSafeKey::new(unbound))
+}
+
+impl EncryptedReadCache {
+    pub fn open(data_dir: PathBuf) -> Result<Self, String> {
+        let rng = SystemRandom::new();
+        let cache_dir = data_dir.join("cache");
+        let key = load_or_create_key(&cache_dir.join(CACHE_KEY_FILE), &rng)?;
+        Ok(Self {
+            data_dir,
+            key,
+            rng,
+            lock: Mutex::new(()),
+        })
+    }
+
+    #[must_use]
+    pub fn cache_path(&self) -> PathBuf {
+        self.data_dir.join("cache").join(CACHE_FILE)
+    }
+
+    #[must_use]
+    pub fn key_path(&self) -> PathBuf {
+        self.data_dir.join("cache").join(CACHE_KEY_FILE)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn load_unlocked(&self) -> EncryptedCacheFile {
+        let path = self.cache_path();
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return EncryptedCacheFile {
+                version: 1,
+                entries: BTreeMap::new(),
+            };
+        };
+        serde_json::from_str(&raw).unwrap_or(EncryptedCacheFile {
+            version: 1,
+            entries: BTreeMap::new(),
+        })
+    }
+
+    fn save_unlocked(&self, file: &EncryptedCacheFile) -> Result<(), String> {
+        let encoded = serde_json::to_vec(file)
+            .map_err(|e| format!("failed to serialize encrypted cache: {e}"))?;
+        write_atomic_0600(&self.cache_path(), &encoded)
+    }
+
+    /// Encrypt and persist a cached inbox/page value.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put(
+        &self,
+        workspace: &str,
+        target_id: &str,
+        key: &str,
+        value: Value,
+        revision: u64,
+        acl_epoch: u64,
+        cursor: Option<String>,
+    ) -> Result<(), String> {
+        let plain = PlainCacheEntry {
+            value,
+            revision,
+            cached_at_ms: now_ms(),
+            cursor,
+        };
+        let mut buf = serde_json::to_vec(&plain)
+            .map_err(|e| format!("failed to serialize cache entry: {e}"))?;
+        let mut nonce_bytes = [0u8; 12];
+        self.rng
+            .fill(&mut nonce_bytes)
+            .map_err(|_| "failed to generate cache nonce".to_owned())?;
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let aad = entry_aad(workspace, target_id, key, acl_epoch);
+        self.key
+            .seal_in_place_append_tag(nonce, Aad::from(&aad), &mut buf)
+            .map_err(|_| "failed to encrypt cache entry".to_owned())?;
+
+        let _guard = self.lock();
+        let mut file = self.load_unlocked();
+        file.entries.insert(
+            entry_id(workspace, target_id, key),
+            EncryptedRecord {
+                workspace: workspace.to_owned(),
+                target_id: target_id.to_owned(),
+                acl_epoch,
+                nonce_b64: URL_SAFE_NO_PAD.encode(nonce_bytes),
+                ciphertext_b64: URL_SAFE_NO_PAD.encode(&buf),
+            },
+        );
+        self.save_unlocked(&file)
+    }
+
+    /// Read and decrypt a cached entry, returning `None` if missing, tampered, or
+    /// invalidated by an ACL epoch change.
+    pub fn get_with_freshness(
+        &self,
+        workspace: &str,
+        target_id: &str,
+        key: &str,
+        expected_acl_epoch: u64,
+        is_online: bool,
+    ) -> Option<CachedEntry> {
+        let _guard = self.lock();
+        let file = self.load_unlocked();
+        let rec = file.entries.get(&entry_id(workspace, target_id, key))?;
+        if rec.acl_epoch != expected_acl_epoch {
+            return None;
+        }
+        let nonce_raw = URL_SAFE_NO_PAD.decode(&rec.nonce_b64).ok()?;
+        let nonce_arr: [u8; 12] = nonce_raw.try_into().ok()?;
+        let mut buf = URL_SAFE_NO_PAD.decode(&rec.ciphertext_b64).ok()?;
+        let aad = entry_aad(workspace, target_id, key, rec.acl_epoch);
+        let plain_bytes = self
+            .key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_arr),
+                Aad::from(&aad),
+                &mut buf,
+            )
+            .ok()?;
+        let plain: PlainCacheEntry = serde_json::from_slice(plain_bytes).ok()?;
+        Some(CachedEntry {
+            workspace: workspace.to_owned(),
+            target_id: target_id.to_owned(),
+            key: key.to_owned(),
+            value: plain.value,
+            revision: plain.revision,
+            cached_at_ms: plain.cached_at_ms,
+            acl_epoch: rec.acl_epoch,
+            cursor: plain.cursor,
+            is_offline_stale: !is_online,
+        })
+    }
+
+    /// Invalidate all cached entries for `(workspace, target_id)` whose `acl_epoch != new_acl_epoch`.
+    pub fn invalidate_on_acl_change(
+        &self,
+        workspace: &str,
+        target_id: &str,
+        new_acl_epoch: u64,
+    ) -> Result<usize, String> {
+        let _guard = self.lock();
+        let mut file = self.load_unlocked();
+        let before = file.entries.len();
+        file.entries.retain(|_, rec| {
+            !(rec.workspace == workspace
+                && rec.target_id == target_id
+                && rec.acl_epoch != new_acl_epoch)
+        });
+        let removed = before - file.entries.len();
+        if removed > 0 {
+            self.save_unlocked(&file)?;
+        }
+        Ok(removed)
+    }
+
+    /// Invalidate all cached entries belonging to a revoked target device/profile.
+    pub fn invalidate_on_revocation(&self, target_id: &str) -> Result<usize, String> {
+        let _guard = self.lock();
+        let mut file = self.load_unlocked();
+        let before = file.entries.len();
+        file.entries.retain(|_, rec| rec.target_id != target_id);
+        let removed = before - file.entries.len();
+        if removed > 0 {
+            self.save_unlocked(&file)?;
+        }
+        Ok(removed)
+    }
+
+    /// Remove all cached entries for a workspace.
+    pub fn clear_workspace(&self, workspace: &str) -> Result<usize, String> {
+        let _guard = self.lock();
+        let mut file = self.load_unlocked();
+        let before = file.entries.len();
+        file.entries.retain(|_, rec| rec.workspace != workspace);
+        let removed = before - file.entries.len();
+        if removed > 0 {
+            self.save_unlocked(&file)?;
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    #[test]
+    fn encrypted_cache_hides_plaintext_and_invalidates_on_acl_or_revocation() {
+        let dir = tempdir().unwrap();
+        let cache = EncryptedReadCache::open(dir.path().to_path_buf()).unwrap();
+
+        cache
+            .put(
+                "personal",
+                "laptop-a",
+                "inbox",
+                json!({ "title": "TopSecretQuarterlyNumbers" }),
+                42,
+                1,
+                Some("v1:1:evt-42".to_owned()),
+            )
+            .unwrap();
+
+        // Zero plaintext on disk; 0600 permissions.
+        let disk = std::fs::read_to_string(cache.cache_path()).unwrap();
+        assert!(!disk.contains("TopSecretQuarterlyNumbers"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let key_mode = std::fs::metadata(cache.key_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(key_mode, 0o600);
+        }
+
+        // Offline hit flags is_offline_stale = true.
+        let hit = cache
+            .get_with_freshness("personal", "laptop-a", "inbox", 1, false)
+            .unwrap();
+        assert!(hit.is_offline_stale);
+        assert_eq!(hit.revision, 42);
+        assert_eq!(hit.cursor.as_deref(), Some("v1:1:evt-42"));
+
+        // Mismatched workspace or ACL epoch returns None.
+        assert!(
+            cache
+                .get_with_freshness("work", "laptop-a", "inbox", 1, true)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_with_freshness("personal", "laptop-a", "inbox", 2, true)
+                .is_none()
+        );
+
+        // ACL change invalidates stale entries persistently.
+        assert_eq!(
+            cache
+                .invalidate_on_acl_change("personal", "laptop-a", 2)
+                .unwrap(),
+            1
+        );
+        assert!(
+            cache
+                .get_with_freshness("personal", "laptop-a", "inbox", 1, true)
+                .is_none()
+        );
+
+        // Revocation wipes all entries for that target while keeping other targets intact.
+        cache
+            .put(
+                "personal",
+                "laptop-a",
+                "page:1",
+                json!({"v": 1}),
+                1,
+                2,
+                None,
+            )
+            .unwrap();
+        cache
+            .put(
+                "personal",
+                "laptop-b",
+                "page:2",
+                json!({"v": 2}),
+                1,
+                2,
+                None,
+            )
+            .unwrap();
+        assert_eq!(cache.invalidate_on_revocation("laptop-a").unwrap(), 1);
+        assert!(
+            cache
+                .get_with_freshness("personal", "laptop-a", "page:1", 2, true)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_with_freshness("personal", "laptop-b", "page:2", 2, true)
+                .is_some()
+        );
+    }
+}

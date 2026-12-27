@@ -1103,6 +1103,8 @@ struct LocalRouterState {
     version: String,
     companion_token_store: Option<Arc<escurel_local::CompanionTokenStore>>,
     pairing_codes: Option<Arc<escurel_local::PairingCodeStore>>,
+    owner_keys: Option<Arc<escurel_local::OwnerKeypair>>,
+    acl_epochs: Arc<BTreeMap<String, Arc<AtomicU64>>>,
     pair_exchange_sem: Arc<tokio::sync::Semaphore>,
     shutdown_req_tx: Arc<watch::Sender<bool>>,
 }
@@ -1279,6 +1281,25 @@ pub(crate) async fn serve_local(
     let (shutdown_req_tx, mut shutdown_req_rx) = watch::channel(false);
     let shutdown_req_rx_handle = shutdown_req_rx.clone();
 
+    let owner_keys = config.companion_token_store.as_ref().and_then(|store| {
+        let parent = store
+            .path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())?;
+        let key_path = escurel_local::default_owner_keys_path(parent);
+        match escurel_local::OwnerKeypair::load_or_create(&key_path) {
+            Ok(kp) => Some(Arc::new(kp)),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load/create owner keys; receipts disabled");
+                None
+            }
+        }
+    });
+    let acl_epochs: BTreeMap<String, Arc<AtomicU64>> = built_states
+        .keys()
+        .map(|k| (k.clone(), Arc::new(AtomicU64::new(1))))
+        .collect();
+
     let local_state = LocalRouterState {
         workspaces: Arc::new(built_states),
         watch_statuses: Arc::new(watch_statuses),
@@ -1291,6 +1312,8 @@ pub(crate) async fn serve_local(
         version: config.version.clone(),
         companion_token_store: config.companion_token_store.clone(),
         pairing_codes: config.pairing_codes.clone(),
+        owner_keys,
+        acl_epochs: Arc::new(acl_epochs),
         pair_exchange_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         shutdown_req_tx: Arc::new(shutdown_req_tx),
     };
@@ -1319,13 +1342,36 @@ pub(crate) async fn serve_local(
             "/pair/exchange",
             post(default_pair_exchange).layer(DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/pair/claim",
+            post(default_pair_claim).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/pair/refresh",
+            post(default_pair_refresh).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/pair/status/{id}", get(default_pair_status))
+        .route("/sync/delta", get(default_sync_delta))
         // Multi-workspace routes (mounted ONLY in ESCUREL_MODE=local).
         .route("/w/{workspace}/healthz", get(workspace_healthz))
         .route("/w/{workspace}/readyz", get(workspace_readyz))
         .route("/w/{workspace}/sync/trigger", post(workspace_sync_trigger))
+        .route("/w/{workspace}/sync/delta", get(workspace_sync_delta))
         .route(
             "/w/{workspace}/pair/exchange",
             post(workspace_pair_exchange).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/w/{workspace}/pair/claim",
+            post(workspace_pair_claim).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/w/{workspace}/pair/refresh",
+            post(workspace_pair_refresh).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/w/{workspace}/pair/status/{id}",
+            get(workspace_pair_status),
         )
         .route(
             "/w/{workspace}/mcp",
@@ -1492,6 +1538,27 @@ struct PairExchangeRequest {
     code: String,
     #[serde(default)]
     label: Option<String>,
+    #[serde(default)]
+    device_pubkey_b64: Option<String>,
+    #[serde(default)]
+    pop_timestamp_unix: Option<u64>,
+    #[serde(default)]
+    pop_nonce: Option<String>,
+    #[serde(default)]
+    pop_signature_b64: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PairClaimRequest {
+    code: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PairRefreshRequest {
+    device_id: String,
+    timestamp_unix: u64,
+    nonce: String,
+    signature_b64: String,
 }
 
 async fn default_pair_exchange(
@@ -1500,6 +1567,204 @@ async fn default_pair_exchange(
 ) -> axum::response::Response {
     let ws = local.default_workspace.clone();
     workspace_pair_exchange(State(local), AxumPath(ws), body).await
+}
+
+async fn default_pair_claim(
+    State(local): State<LocalRouterState>,
+    body: Result<Json<PairClaimRequest>, JsonRejection>,
+) -> axum::response::Response {
+    let ws = local.default_workspace.clone();
+    workspace_pair_claim(State(local), AxumPath(ws), body).await
+}
+
+async fn workspace_pair_claim(
+    State(local): State<LocalRouterState>,
+    AxumPath(workspace): AxumPath<String>,
+    body: Result<Json<PairClaimRequest>, JsonRejection>,
+) -> axum::response::Response {
+    if !local.workspaces.contains_key(&workspace) {
+        return workspace_not_found(&workspace);
+    }
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_request", "message": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let Some(pairing_codes) = local.pairing_codes.clone() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "pairing_unavailable", "message": "pairing is not enabled" })),
+        )
+            .into_response();
+    };
+    let code = req.code;
+    let res = tokio::task::spawn_blocking(move || {
+        pairing_codes.claim(&code, escurel_local::current_unix_secs())
+    })
+    .await;
+    match res {
+        Ok(Ok(snap)) => (StatusCode::OK, Json(snap)).into_response(),
+        Ok(Err(escurel_local::PairingExchangeError::InvalidCode)) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "pairing_code_invalid", "message": "pairing code is invalid" })),
+        )
+            .into_response(),
+        Ok(Err(escurel_local::PairingExchangeError::Expired)) => (
+            StatusCode::GONE,
+            Json(json!({ "error": "pairing_code_expired", "message": "pairing code has expired" })),
+        )
+            .into_response(),
+        Ok(Err(escurel_local::PairingExchangeError::AlreadyUsed)) => (
+            StatusCode::GONE,
+            Json(json!({ "error": "pairing_code_already_used", "message": "pairing code already used" })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "pairing_claim_failed", "message": "pairing claim failed" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn default_pair_status(
+    State(local): State<LocalRouterState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ws = local.default_workspace.clone();
+    workspace_pair_status(State(local), AxumPath((ws, id)), headers).await
+}
+
+async fn workspace_pair_status(
+    State(local): State<LocalRouterState>,
+    AxumPath((workspace, id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let Some(ws_state) = local.workspaces.get(&workspace) else {
+        return workspace_not_found(&workspace);
+    };
+    let principal = match crate::auth_gate::authenticate(ws_state, &headers).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = principal.require_local_admin_http("GET /pair/status") {
+        return resp;
+    }
+    let Some(pairing_codes) = local.pairing_codes.clone() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "pairing_unavailable" })),
+        )
+            .into_response();
+    };
+    let snap = tokio::task::spawn_blocking(move || {
+        pairing_codes.status(&id, escurel_local::current_unix_secs())
+    })
+    .await
+    .ok()
+    .flatten();
+    match snap {
+        Some(s) => (StatusCode::OK, Json(s)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "not_found", "message": "pairing session not found" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn default_pair_refresh(
+    State(local): State<LocalRouterState>,
+    body: Result<Json<PairRefreshRequest>, JsonRejection>,
+) -> axum::response::Response {
+    let ws = local.default_workspace.clone();
+    workspace_pair_refresh(State(local), AxumPath(ws), body).await
+}
+
+async fn workspace_pair_refresh(
+    State(local): State<LocalRouterState>,
+    AxumPath(workspace): AxumPath<String>,
+    body: Result<Json<PairRefreshRequest>, JsonRejection>,
+) -> axum::response::Response {
+    if !local.workspaces.contains_key(&workspace) {
+        return workspace_not_found(&workspace);
+    }
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_request", "message": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let Some(companion_store) = local.companion_token_store.clone() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "pairing_unavailable" })),
+        )
+            .into_response();
+    };
+    let Ok(permit) = local.pair_exchange_sem.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "rate_limited", "message": "too many concurrent refreshes" })),
+        )
+            .into_response();
+    };
+    let ws_expected = workspace.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        companion_store.refresh_with_proof_at(
+            &req.device_id,
+            &ws_expected,
+            req.timestamp_unix,
+            &req.nonce,
+            &req.signature_b64,
+            escurel_local::SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+            escurel_local::current_unix_secs(),
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok((record, token))) => (
+            StatusCode::OK,
+            Json(json!({
+                "id": record.id,
+                "label": record.label,
+                "workspace": record.workspace,
+                "role": record.role.as_str(),
+                "expires_at_unix": record.expires_at_unix,
+                "token": token,
+            })),
+        )
+            .into_response(),
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            let status = if msg.to_ascii_lowercase().contains("workspace") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            (
+                status,
+                Json(json!({ "error": "refresh_rejected", "message": msg })),
+            )
+                .into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "refresh_failed", "message": "token refresh failed" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn workspace_pair_exchange(
@@ -1548,27 +1813,65 @@ async fn workspace_pair_exchange(
     };
     let code = req.code;
     let label = req.label;
+    let device_pop = if let Some(pk) = req.device_pubkey_b64 {
+        match (req.pop_timestamp_unix, req.pop_nonce, req.pop_signature_b64) {
+            (Some(ts), Some(nonce), Some(sig)) => Some((pk, ts, nonce, sig)),
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "invalid_request",
+                        "message": "device_pubkey_b64 requires pop_timestamp_unix, pop_nonce, and pop_signature_b64",
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+    let refresh_supported = device_pop.is_some();
+    let owner_bundle = local.owner_keys.as_ref().map(|k| k.public_bundle());
     let ws_expected = workspace.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        pairing_codes.exchange(
+        let pop_ref = device_pop
+            .as_ref()
+            .map(|(pk, ts, nonce, sig)| (pk.as_str(), *ts, nonce.as_str(), sig.as_str()));
+        pairing_codes.exchange_with_proof_at(
             &code,
             &companion_store,
             label.as_deref(),
             Some(&ws_expected),
+            pop_ref,
+            escurel_local::current_unix_secs(),
         )
     })
     .await;
     match result {
-        Ok(Ok((record, token))) => (
-            StatusCode::OK,
-            Json(json!({
+        Ok(Ok((record, token))) => {
+            let mut body = json!({
                 "id": record.id,
                 "label": record.label,
                 "workspace": record.workspace,
                 "role": record.role.as_str(),
                 "expires_at_unix": record.expires_at_unix,
                 "token": token,
+                "refresh_supported": refresh_supported,
+            });
+            if let Some(bundle) = owner_bundle {
+                body["owner_node"] = json!(bundle.owner_node);
+                body["owner_signing_pubkey_b64"] = json!(bundle.signing_public_key_b64);
+                body["hpke_public_key_b64"] = json!(bundle.hpke_public_key_b64);
+                body["hpke_thumbprint"] = json!(bundle.hpke_thumbprint);
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Ok(Err(escurel_local::PairingExchangeError::InvalidInput(msg))) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "pop_invalid",
+                "message": msg,
             })),
         )
             .into_response(),
@@ -2006,16 +2309,223 @@ async fn default_ingest_upload(
     workspace_ingest_upload(State(local), AxumPath(ws), headers, body).await
 }
 
+async fn default_sync_delta(
+    State(local): State<LocalRouterState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> axum::response::Response {
+    let ws = local.default_workspace.clone();
+    workspace_sync_delta(State(local), AxumPath(ws), headers, RawQuery(raw_query)).await
+}
+
+fn parse_query_param(raw_query: Option<&str>, name: &str) -> Option<String> {
+    let q = raw_query?;
+    for pair in q.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == name {
+            return Some(v.to_owned());
+        }
+    }
+    None
+}
+
+async fn workspace_sync_delta(
+    State(local): State<LocalRouterState>,
+    AxumPath(workspace): AxumPath<String>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> axum::response::Response {
+    const MAX_DELTA_LIMIT: usize = 200;
+    let Some(ws_state) = local.workspaces.get(&workspace) else {
+        return workspace_not_found(&workspace);
+    };
+    let principal = match crate::auth_gate::authenticate(ws_state, &headers).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Some(refused) = crate::role_gate::surface_refusal(ws_state, &principal, "/sync/delta") {
+        return refused;
+    }
+    if ws_state
+        .tenant_suspended
+        .load(std::sync::atomic::Ordering::Relaxed)
+        && principal.is_suspended_blocked()
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "tenant_suspended", "message": "tenant is suspended" })),
+        )
+            .into_response();
+    }
+    if let Some(q) = ws_state.quota.as_ref()
+        && let Err(err) = q.try_consume(principal.tenant_id(), escurel_quota::Dimension::Queries)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "rate_limited", "message": err.to_string() })),
+        )
+            .into_response();
+    }
+    let Some(handle) = ws_state.indexer.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "indexer_unavailable", "message": "workspace indexer unavailable" })),
+        )
+            .into_response();
+    };
+    let acl_epoch = local
+        .acl_epochs
+        .get(&workspace)
+        .map_or(1, |a| a.load(Ordering::Relaxed));
+    let limit = parse_query_param(raw_query.as_deref(), "limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, MAX_DELTA_LIMIT);
+    let since_cursor = parse_query_param(raw_query.as_deref(), "since_cursor")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let cursor_target = if let Some(ref cur) = since_cursor {
+        let mut parts = cur.splitn(3, ':');
+        let (Some("v1"), Some(ep_str), Some(ev_id)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return (
+                StatusCode::GONE,
+                Json(json!({ "error": "cursor_expired", "message": "cursor format expired; perform snapshot resync" })),
+            )
+                .into_response();
+        };
+        let Ok(ep) = ep_str.parse::<u64>() else {
+            return (
+                StatusCode::GONE,
+                Json(json!({ "error": "cursor_expired", "message": "cursor epoch invalid; perform snapshot resync" })),
+            )
+                .into_response();
+        };
+        if ep != acl_epoch {
+            return (
+                StatusCode::GONE,
+                Json(json!({ "error": "cursor_expired", "message": "ACL changed since cursor; perform snapshot resync" })),
+            )
+                .into_response();
+        }
+        Some(ev_id.to_owned())
+    } else {
+        None
+    };
+
+    let indexer = handle.current();
+    let mut events = match indexer.list_inbox(Some(10_000)).await {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::error!(error = %err, workspace, "sync/delta list_inbox failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "delta_failed", "message": "failed to load delta events" })),
+            )
+                .into_response();
+        }
+    };
+    events.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+
+    let caller = crate::ws::WsCaller::from_principal(ws_state, &principal);
+    let mut visible = Vec::with_capacity(events.len());
+    for ev in events {
+        if crate::ws::event_push_allowed(ws_state, &caller, &ev).await {
+            visible.push(ev);
+        }
+    }
+
+    let start_idx = if let Some(target_id) = cursor_target {
+        if target_id == "head" {
+            visible.len()
+        } else if let Some(pos) = visible.iter().position(|e| e.event_id == target_id) {
+            pos + 1
+        } else {
+            return (
+                StatusCode::GONE,
+                Json(json!({
+                    "error": "cursor_expired",
+                    "message": "cursor no longer in retained history; perform snapshot resync"
+                })),
+            )
+                .into_response();
+        }
+    } else {
+        0
+    };
+
+    let end_idx = start_idx.saturating_add(limit).min(visible.len());
+    let has_more = end_idx < visible.len();
+    let slice = &visible[start_idx..end_idx];
+    let next_cursor = slice
+        .last()
+        .map(|e| format!("v1:{acl_epoch}:{}", e.event_id))
+        .or(since_cursor)
+        .unwrap_or_else(|| format!("v1:{acl_epoch}:head"));
+    let event_json: Vec<Value> = slice.iter().map(crate::mcp::event_to_json).collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "workspace": workspace,
+            "acl_epoch": acl_epoch,
+            "events": event_json,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+        })),
+    )
+        .into_response()
+}
+
 async fn workspace_ingest_upload(
     State(local): State<LocalRouterState>,
     AxumPath(workspace): AxumPath<String>,
     headers: HeaderMap,
     body: Json<IngestUploadRequest>,
 ) -> axum::response::Response {
-    match local.workspaces.get(&workspace) {
-        Some(st) => crate::mcp::ingest_upload(State(st.clone()), headers, body).await,
-        None => workspace_not_found(&workspace),
+    let Some(st) = local.workspaces.get(&workspace) else {
+        return workspace_not_found(&workspace);
+    };
+    let content_sha256 = body.0.content_sha256_hint();
+    let owner_keys = local.owner_keys.clone();
+    let resp = crate::mcp::ingest_upload(State(st.clone()), headers, body).await;
+    if resp.status().is_success()
+        && let (Some(keys), Some(sha)) = (owner_keys, content_sha256)
+    {
+        let (mut parts, body_stream) = resp.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body_stream, 4 * 1024 * 1024).await else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "receipt_error", "message": "failed to read upload response" })),
+            )
+                .into_response();
+        };
+        if let Ok(mut json_val) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(evt_id) = json_val.get("event_id").and_then(Value::as_str)
+        {
+            let rev = json_val
+                .get("revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let receipt = keys.sign_capture_receipt(
+                evt_id,
+                &workspace,
+                rev,
+                &sha,
+                escurel_local::current_unix_secs(),
+            );
+            json_val["receipt"] = serde_json::to_value(receipt).unwrap_or(Value::Null);
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            return axum::response::Response::from_parts(
+                parts,
+                axum::body::Body::from(serde_json::to_vec(&json_val).unwrap_or_default()),
+            );
+        }
+        return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
     }
+    resp
 }
 
 async fn default_blob_get(
@@ -3349,6 +3859,342 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owner_shutdown.status(), reqwest::StatusCode::OK);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phase1_key_bound_pairing_refresh_signed_receipts_and_delta_sync() {
+        use base64::Engine as _;
+        use escurel_embed::{Embedder, ZeroEmbedder};
+        use escurel_index::{Indexer, IndexerHandle, Migrator};
+        use escurel_local::{
+            CompanionTokenStore, CompanionTokenVerifier, DeviceSigningKeypair, PairingCodeStore,
+            SignedCaptureReceipt, create_dir_0700, current_unix_secs,
+            default_companion_tokens_path, default_pairing_codes_path, fs::sha256_hex,
+            verify_capture_receipt,
+        };
+        use escurel_storage::{FsStore, LaneStore};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        create_dir_0700(&data_dir).unwrap();
+        let local_tok =
+            Arc::new(LocalBearerToken::load_or_generate(None, &data_dir.join("token")).unwrap());
+        let owner_plain = local_tok.expose().to_owned();
+
+        let comp_path = default_companion_tokens_path(&data_dir);
+        let companion_store = Arc::new(CompanionTokenStore::new(&comp_path));
+        let verifier = Arc::new(CompanionTokenVerifier::new(&comp_path));
+        let pairing_store = Arc::new(PairingCodeStore::new(default_pairing_codes_path(&data_dir)));
+
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(dir.path().join("lane")));
+        let conn = duckdb::Connection::open(dir.path().join("personal.duckdb")).unwrap();
+        Migrator::up(&conn).unwrap();
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let indexer = Arc::new(Indexer::new(store, embedder, conn, "personal").unwrap());
+        indexer
+            .update_page(
+                "markdown/skills/document.md",
+                "---\nkind: skill\nid: document\ndescription: Public docs.\nacl:\n  create: [public]\n  read: [public]\n  read_events: [public]\nbackend:\n  kind: document\n  accepts: [text/plain]\n---\n# document\n",
+            )
+            .await
+            .unwrap();
+        indexer
+            .update_page(
+                "markdown/skills/secret_doc.md",
+                "---\nkind: skill\nid: secret_doc\ndescription: Admin-only docs.\nacl:\n  create: [admin]\n  read: [admin]\n  read_events: [admin]\nbackend:\n  kind: document\n  accepts: [text/markdown]\n---\n# secret_doc\n",
+            )
+            .await
+            .unwrap();
+
+        let mut personal_cfg = test_server_config("personal");
+        personal_cfg.indexer = Some(IndexerHandle::fixed(Arc::clone(&indexer)));
+        personal_cfg.write_acl = crate::WriteAclMode::Enforce;
+        personal_cfg.event_acl = crate::EventAclMode::Off;
+
+        let mut workspaces = BTreeMap::new();
+        workspaces.insert("personal".to_owned(), personal_cfg);
+        workspaces.insert("work".to_owned(), test_server_config("work"));
+
+        let handle = serve_local(
+            LocalServeConfig {
+                listen: "127.0.0.1:0".to_owned(),
+                prebound_listener: None,
+                version: "test".to_owned(),
+                default_workspace: "personal".to_owned(),
+                workspaces,
+                watch_configs: Vec::new(),
+                peer_sync_configs: Vec::new(),
+                local_token: Some(local_tok),
+                companion_tokens: Some(verifier),
+                companion_token_store: Some(Arc::clone(&companion_store)),
+                pairing_codes: Some(Arc::clone(&pairing_store)),
+                recovery_notices: BTreeMap::new(),
+                reembed_outcomes: BTreeMap::new(),
+                fts_refresh: None,
+                shutdown_drain: Duration::from_secs(2),
+                mcp_max_body_bytes: 1024 * 1024,
+                ingest_max_body_bytes: 4 * 1024 * 1024,
+                metrics_listen: None,
+                demo_dir: None,
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let base = format!("http://{}", handle.local_addr);
+        let client = reqwest::Client::new();
+        let now = current_unix_secs();
+
+        // Pair Phone A (ES256 key-bound) with 6-state claim -> status -> exchange flow.
+        let (rec_a, code_a) = pairing_store.issue("Phone A", "personal").unwrap();
+        let phone_a = DeviceSigningKeypair::generate();
+
+        let claim_resp = client
+            .post(format!("{base}/w/personal/pair/claim"))
+            .json(&json!({ "code": code_a }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(claim_resp.status(), reqwest::StatusCode::OK);
+        let claim_body: Value = claim_resp.json().await.unwrap();
+        assert_eq!(claim_body["state"], "scanned");
+
+        // Admin-only status endpoint; companion/unauth rejected.
+        assert_eq!(
+            client
+                .get(format!("{base}/w/personal/pair/status/{}", rec_a.id))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        let st_body: Value = client
+            .get(format!("{base}/w/personal/pair/status/{}", rec_a.id))
+            .bearer_auth(&owner_plain)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_body["state"], "scanned");
+
+        let sig_a = phone_a.sign_exchange_proof(&sha256_hex(&code_a), "personal", now, "ex-a1");
+        let ex_a: Value = client
+            .post(format!("{base}/w/personal/pair/exchange"))
+            .json(&json!({
+                "code": code_a,
+                "label": "Phone A",
+                "device_pubkey_b64": phone_a.public_key_b64(),
+                "pop_timestamp_unix": now,
+                "pop_nonce": "ex-a1",
+                "pop_signature_b64": sig_a,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ex_a["refresh_supported"], true);
+        let owner_signing_pubkey = ex_a["owner_signing_pubkey_b64"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let hpke_pubkey = ex_a["hpke_public_key_b64"].as_str().unwrap();
+        assert!(!hpke_pubkey.is_empty());
+        assert!(!ex_a["hpke_thumbprint"].as_str().unwrap().is_empty());
+        let tok_a = ex_a["token"].as_str().unwrap().to_owned();
+        let id_a = ex_a["id"].as_str().unwrap().to_owned();
+
+        // Pair Phone B (key-bound).
+        let (_rec_b, code_b) = pairing_store.issue("Phone B", "personal").unwrap();
+        let phone_b = DeviceSigningKeypair::generate();
+        let sig_b = phone_b.sign_exchange_proof(&sha256_hex(&code_b), "personal", now, "ex-b1");
+        let ex_b: Value = client
+            .post(format!("{base}/w/personal/pair/exchange"))
+            .json(&json!({
+                "code": code_b,
+                "label": "Phone B",
+                "device_pubkey_b64": phone_b.public_key_b64(),
+                "pop_timestamp_unix": now,
+                "pop_nonce": "ex-b1",
+                "pop_signature_b64": sig_b,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id_b = ex_b["id"].as_str().unwrap().to_owned();
+
+        // Revoke Phone A -> Phone A refresh rejected (401), Phone B refresh succeeds (200)!
+        assert!(companion_store.revoke(&id_a).unwrap());
+        let rf_a = phone_a.sign_refresh_proof(&id_a, "personal", now, "rf-a1");
+        assert_eq!(
+            client
+                .post(format!("{base}/w/personal/pair/refresh"))
+                .json(&json!({
+                    "device_id": id_a,
+                    "timestamp_unix": now,
+                    "nonce": "rf-a1",
+                    "signature_b64": rf_a,
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        let rf_b = phone_b.sign_refresh_proof(&id_b, "personal", now, "rf-b1");
+        let rf_b_resp = client
+            .post(format!("{base}/w/personal/pair/refresh"))
+            .json(&json!({
+                "device_id": id_b,
+                "timestamp_unix": now,
+                "nonce": "rf-b1",
+                "signature_b64": rf_b,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rf_b_resp.status(), reqwest::StatusCode::OK);
+        let tok_b = rf_b_resp.json::<Value>().await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Revoked Phone A token cannot access /sync/delta.
+        assert_eq!(
+            client
+                .get(format!("{base}/w/personal/sync/delta"))
+                .bearer_auth(&tok_a)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // Phone B uploads 3 captures -> each returns a cryptographically verified signed receipt!
+        let mut expected_sha = String::new();
+        for i in 1..=3 {
+            let raw = format!("hello offline capture {i}");
+            let b64 = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+            expected_sha = sha256_hex(&raw);
+            let evt_id = format!("evt-p1-{i}");
+            let resp = client
+                .post(format!("{base}/w/personal/ingest/upload"))
+                .bearer_auth(&tok_b)
+                .json(&json!({
+                    "event_id": evt_id,
+                    "content_type": "text/plain",
+                    "filename": format!("note-{i}.txt"),
+                    "bytes_b64": b64,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                resp.status().is_success(),
+                "upload {i} failed: {}",
+                resp.status()
+            );
+            let body: Value = resp.json().await.unwrap();
+            let receipt: SignedCaptureReceipt =
+                serde_json::from_value(body["receipt"].clone()).expect("signed receipt present");
+            verify_capture_receipt(
+                &receipt,
+                &owner_signing_pubkey,
+                &evt_id,
+                "personal",
+                &expected_sha,
+            )
+            .expect("signed owner receipt must verify");
+        }
+        let _ = expected_sha;
+
+        // Owner captures an admin-only event that Phone B must NOT see in delta sync.
+        indexer
+            .capture_event(escurel_index::NewEvent {
+                event_id: Some("evt-p1-secret".to_owned()),
+                at: None,
+                source: "email".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "secret_doc".to_owned(),
+                instance_page_id: None,
+                title: "Private owner secret".to_owned(),
+                body: "classified".to_owned(),
+                provenance: Some(json!({ "captured_by": "owner" })),
+                kind: escurel_index::EventKind::User,
+                root_event_id: None,
+                run_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Delta sync: page 1 (limit=2), wrong workspace denied (403), invalid cursor returns 410!
+        assert_eq!(
+            client
+                .get(format!("{base}/w/work/sync/delta"))
+                .bearer_auth(&tok_b)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        let d1_resp = client
+            .get(format!("{base}/w/personal/sync/delta?limit=2"))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(d1_resp.status(), reqwest::StatusCode::OK);
+        let d1: Value = d1_resp.json().await.unwrap();
+        assert_eq!(d1["workspace"], "personal");
+        let items1 = d1["events"].as_array().unwrap();
+        assert_eq!(items1.len(), 2);
+        assert!(items1.iter().all(|e| e["event_id"] != "evt-p1-secret"));
+        let next_cursor = d1["next_cursor"].as_str().unwrap().to_owned();
+
+        let d2: Value = client
+            .get(format!(
+                "{base}/w/personal/sync/delta?since_cursor={next_cursor}&limit=10"
+            ))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let items2 = d2["events"].as_array().unwrap();
+        assert!(
+            items2.iter().all(|e| e["event_id"] != "evt-p1-secret"),
+            "companion delta sync must filter admin-only events"
+        );
+        assert!(items2.iter().any(|e| e["event_id"] == "evt-p1-3"));
+
+        // Stale / wrong-epoch cursor returns deterministic 410 CursorExpired.
+        let expired_cursor = client
+            .get(format!(
+                "{base}/w/personal/sync/delta?since_cursor=v1:999:evt-gone"
+            ))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(expired_cursor.status(), reqwest::StatusCode::GONE);
+        let exp_body: Value = expired_cursor.json().await.unwrap();
+        assert_eq!(exp_body["error"], "cursor_expired");
+
         handle.shutdown().await;
     }
 }

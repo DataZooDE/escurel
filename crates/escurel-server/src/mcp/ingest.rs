@@ -258,6 +258,27 @@ pub(crate) struct IngestUploadRequest {
     park_in_inbox: bool,
 }
 
+impl IngestUploadRequest {
+    /// Compute the SHA-256 hex digest of inline upload bytes/content (when present)
+    /// so local mode can attach a signed durable owner receipt.
+    pub(crate) fn content_sha256_hint(&self) -> Option<String> {
+        use sha2::{Digest as _, Sha256};
+        if let Some(b64) = self.bytes_b64.as_deref() {
+            let trimmed: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(trimmed)
+                .ok()?;
+            let digest = Sha256::digest(&raw);
+            return Some(digest.iter().map(|b| format!("{b:02x}")).collect());
+        }
+        if let Some(content) = self.content.as_deref() {
+            let digest = Sha256::digest(content.as_bytes());
+            return Some(digest.iter().map(|b| format!("{b:02x}")).collect());
+        }
+        None
+    }
+}
+
 pub(crate) async fn ingest_upload(
     State(state): State<crate::server::AppState>,
     headers: HeaderMap,

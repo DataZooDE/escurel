@@ -2794,6 +2794,8 @@ dependencies = [
 name = "escurel-local"
 version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "p256",
  "rand 0.8.6",
  "serde",
  "serde_json",
