@@ -925,6 +925,15 @@ impl IngestStore for ForwardingIngestStore {
         subject: &str,
     ) -> escurel_link_adapter::Result<()> {
         let trimmed = subject.trim();
+        // Durable disk check first so restarts never lose uploader attribution on committed events.
+        if let Some(meta) = self.inner.load_committed_meta(workspace, event_id)? {
+            return match meta.uploader_subject.as_deref() {
+                Some(uploader) if uploader == trimmed => Ok(()),
+                _ => Err(AdapterError::Forbidden(
+                    "ingest replay caller does not match original uploader".to_owned(),
+                )),
+            };
+        }
         let g = self
             .event_subjects
             .lock()
@@ -1041,7 +1050,7 @@ impl IngestStore for ForwardingIngestStore {
             })
         })?;
 
-        let committed = self.inner.commit_staged_atomic(
+        let committed = self.inner.commit_staged_atomic_with_uploader(
             workspace,
             event_id,
             upload_id,
@@ -1051,6 +1060,7 @@ impl IngestStore for ForwardingIngestStore {
             total_parts,
             content_sha256,
             receipt,
+            Some(&sub),
         )?;
         // Retain recorded upload & event subjects so idempotent commit replays still enforce caller match.
         if let Ok(mut eg) = self.event_subjects.lock() {
@@ -2742,8 +2752,28 @@ mod tests {
                 .verify_event_subject("team-ops", "evt-carol-1", "carol@acme.test")
                 .is_ok()
         );
+        // Verify restart durability: fresh FileIngestStore + ForwardingIngestStore (empty RAM maps)
+        // over the same directory still allows Carol and rejects Alice.
+        drop(store);
+        let restarted_inner = Arc::new(FileIngestStore::new(&ingest_dir).unwrap());
+        let restarted = ForwardingIngestStore {
+            inner: restarted_inner,
+            staging_root: ingest_dir.join("staging"),
+            client: build_loopback_reqwest_client(Duration::from_secs(5)).unwrap(),
+            endpoint_resolver: None,
+            local_server_url: format!("http://{addr}"),
+            local_token: Some("local-tok".to_owned()),
+            tenant_id: "t_acme".to_owned(),
+            upload_subjects: Mutex::new(BTreeMap::new()),
+            event_subjects: Mutex::new(BTreeMap::new()),
+        };
         assert!(
-            store
+            restarted
+                .verify_event_subject("team-ops", "evt-carol-1", "carol@acme.test")
+                .is_ok()
+        );
+        assert!(
+            restarted
                 .verify_event_subject("team-ops", "evt-carol-1", "alice@acme.test")
                 .is_err()
         );

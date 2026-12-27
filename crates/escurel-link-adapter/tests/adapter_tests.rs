@@ -2218,6 +2218,7 @@ async fn in_process_recovery_when_blob_and_meta_exist_but_index_not_updated() {
         total_bytes: data.len() as u64,
         content_sha256: sha.clone(),
         receipt: original_receipt.clone(),
+        uploader_subject: None,
     };
     // Simulate: blob + meta renamed on disk, then `sync_dir` failed transiently before updating `index.committed`
     std::fs::write(dir.path().join("blobs").join(format!("{stem}.bin")), &data).unwrap();

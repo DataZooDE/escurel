@@ -93,6 +93,8 @@ pub struct CommittedBlobMeta {
     pub total_bytes: u64,
     pub content_sha256: String,
     pub receipt: OwnerReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploader_subject: Option<String>,
 }
 
 fn is_lower_hex_sha256(s: &str) -> bool {
@@ -128,6 +130,32 @@ pub trait IngestStore: Send + Sync {
         content_sha256: &str,
         receipt: &OwnerReceipt,
     ) -> Result<OwnerReceipt>;
+    #[allow(clippy::too_many_arguments)]
+    fn commit_staged_atomic_with_uploader(
+        &self,
+        workspace: &str,
+        event_id: &str,
+        upload_id: &str,
+        filename: &str,
+        mime: &str,
+        label_skill: Option<&str>,
+        total_parts: u32,
+        content_sha256: &str,
+        receipt: &OwnerReceipt,
+        _uploader_subject: Option<&str>,
+    ) -> Result<OwnerReceipt> {
+        self.commit_staged_atomic(
+            workspace,
+            event_id,
+            upload_id,
+            filename,
+            mime,
+            label_skill,
+            total_parts,
+            content_sha256,
+            receipt,
+        )
+    }
     fn next_revision(&self, workspace: &str) -> Result<u64>;
     /// Optional hook allowing relay adapters to record the verified caller subject
     /// (`TrustDecision.effective_subject`) for an `upload_id` before commit.
@@ -269,7 +297,8 @@ impl IngestStore for InMemoryIngestStore {
         Ok(())
     }
 
-    fn commit_staged_atomic(
+    #[allow(clippy::too_many_arguments)]
+    fn commit_staged_atomic_with_uploader(
         &self,
         workspace: &str,
         event_id: &str,
@@ -280,6 +309,7 @@ impl IngestStore for InMemoryIngestStore {
         total_parts: u32,
         content_sha256: &str,
         receipt: &OwnerReceipt,
+        uploader_subject: Option<&str>,
     ) -> Result<OwnerReceipt> {
         let mut g = self
             .inner
@@ -325,9 +355,36 @@ impl IngestStore for InMemoryIngestStore {
             total_bytes: blob.len() as u64,
             content_sha256: content_sha256.to_owned(),
             receipt: receipt.clone(),
+            uploader_subject: uploader_subject.map(str::to_owned),
         };
         g.committed.insert(key, (meta, blob));
         Ok(receipt.clone())
+    }
+
+    fn commit_staged_atomic(
+        &self,
+        workspace: &str,
+        event_id: &str,
+        upload_id: &str,
+        filename: &str,
+        mime: &str,
+        label_skill: Option<&str>,
+        total_parts: u32,
+        content_sha256: &str,
+        receipt: &OwnerReceipt,
+    ) -> Result<OwnerReceipt> {
+        self.commit_staged_atomic_with_uploader(
+            workspace,
+            event_id,
+            upload_id,
+            filename,
+            mime,
+            label_skill,
+            total_parts,
+            content_sha256,
+            receipt,
+            None,
+        )
     }
 
     fn next_revision(&self, workspace: &str) -> Result<u64> {
@@ -815,7 +872,8 @@ impl IngestStore for FileIngestStore {
         Ok(())
     }
 
-    fn commit_staged_atomic(
+    #[allow(clippy::too_many_arguments)]
+    fn commit_staged_atomic_with_uploader(
         &self,
         workspace: &str,
         event_id: &str,
@@ -826,6 +884,7 @@ impl IngestStore for FileIngestStore {
         total_parts: u32,
         content_sha256: &str,
         receipt: &OwnerReceipt,
+        uploader_subject: Option<&str>,
     ) -> Result<OwnerReceipt> {
         let stage_dir = self.upload_dir(upload_id)?;
         // P1 #2(a): Lock per (workspace, event_id) FIRST so concurrent commits for the same event
@@ -986,6 +1045,7 @@ impl IngestStore for FileIngestStore {
             total_bytes,
             content_sha256: content_sha256.to_owned(),
             receipt: receipt.clone(),
+            uploader_subject: uploader_subject.map(str::to_owned),
         };
         let meta_bytes = serde_json::to_vec(&meta)
             .map_err(|e| AdapterError::StorageError(format!("serialize meta: {e}")))?;
@@ -1007,6 +1067,32 @@ impl IngestStore for FileIngestStore {
         }
         self.remove_staging_dir(upload_id);
         Ok(receipt.clone())
+    }
+
+    fn commit_staged_atomic(
+        &self,
+        workspace: &str,
+        event_id: &str,
+        upload_id: &str,
+        filename: &str,
+        mime: &str,
+        label_skill: Option<&str>,
+        total_parts: u32,
+        content_sha256: &str,
+        receipt: &OwnerReceipt,
+    ) -> Result<OwnerReceipt> {
+        self.commit_staged_atomic_with_uploader(
+            workspace,
+            event_id,
+            upload_id,
+            filename,
+            mime,
+            label_skill,
+            total_parts,
+            content_sha256,
+            receipt,
+            None,
+        )
     }
 
     fn next_revision(&self, workspace: &str) -> Result<u64> {

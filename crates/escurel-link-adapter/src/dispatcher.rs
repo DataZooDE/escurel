@@ -330,14 +330,21 @@ impl EscurelLinkDispatcher {
                         if r.workspace != ctx.verified_res {
                             Err(AdapterError::Forbidden("workspace mismatch".to_owned()))
                         } else {
-                            self.ingest.begin(r).and_then(|resp| {
-                                self.ingest.record_upload_subject(
-                                    &resp.upload_id,
+                            self.ingest
+                                .verify_event_subject(
+                                    &r.workspace,
+                                    &r.event_id,
                                     &authz.effective_subject,
-                                );
-                                serde_json::to_vec(&resp)
-                                    .map_err(|e| AdapterError::StorageError(e.to_string()))
-                            })
+                                )
+                                .and_then(|()| self.ingest.begin(r))
+                                .and_then(|resp| {
+                                    self.ingest.record_upload_subject(
+                                        &resp.upload_id,
+                                        &authz.effective_subject,
+                                    );
+                                    serde_json::to_vec(&resp)
+                                        .map_err(|e| AdapterError::StorageError(e.to_string()))
+                                })
                         }
                     }
                     Err(e) => Err(AdapterError::InvalidRequest(e.to_string())),
