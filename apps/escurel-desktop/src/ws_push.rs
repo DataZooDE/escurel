@@ -226,6 +226,15 @@ pub fn resolve_ws_connection(
             })
         }
         GatewayTarget::Remote(profile) => {
+            if data_dir
+                .join(format!("oauth-{}.json", profile.name))
+                .exists()
+            {
+                return Err(
+                    "direct WebSocket push is unavailable for OAuth Cloud Gateway profiles"
+                        .to_owned(),
+                );
+            }
             let effective_ws = profile
                 .workspace
                 .as_deref()

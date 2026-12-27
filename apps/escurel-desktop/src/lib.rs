@@ -250,18 +250,25 @@ async fn gateway_link_start_cmd(
         args.push("--ca-bundle".to_owned());
         args.push(ca);
     }
-    let child = std::process::Command::new(&bin)
+    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock()
+        && let Some(mut prev) = guard.take()
+    {
+        let _ = prev.kill();
+        let _ = prev.wait();
+    }
+    let mut child = std::process::Command::new(&bin)
         .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to start escurel gateway link: {e}"))?;
+    if let Ok(Some(status)) = child.try_wait() {
+        return Err(format!(
+            "escurel gateway link exited immediately ({status})"
+        ));
+    }
     if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock() {
-        if let Some(mut prev) = guard.take() {
-            let _ = prev.kill();
-            let _ = prev.wait();
-        }
         *guard = Some(child);
     }
     Ok(serde_json::json!({ "started": true }))
@@ -270,11 +277,20 @@ async fn gateway_link_start_cmd(
 #[cfg(not(mobile))]
 #[tauri::command]
 async fn gateway_link_stop_cmd(app: AppHandle) -> Result<Value, String> {
+    let mut tracked_running = false;
     if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock()
         && let Some(mut child) = guard.take()
     {
-        let _ = child.kill();
-        let _ = child.wait();
+        match child.try_wait() {
+            Ok(Some(_)) => {}
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracked_running = true;
+            }
+        }
+    }
+    if tracked_running {
         return Ok(serde_json::json!({ "stopped": true }));
     }
     let cached_dir = app
@@ -325,7 +341,8 @@ async fn gateway_offline_drop_send_cmd(
         .ok()
         .and_then(|g| g.clone());
     let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-    let client = gateway_client::build_gateway_http_client(Some(&data_dir), None)?;
+    let ca_bundle = gateway_client::resolve_profile_ca_bundle_path(&data_dir, &profile_name);
+    let client = gateway_client::build_gateway_http_client(Some(&data_dir), ca_bundle.as_deref())?;
     let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
     let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
     let access_token = gateway_client::ensure_fresh_access_token_with_mirror(
@@ -382,9 +399,16 @@ async fn gateway_drop_receipts_cmd(
         .ok()
         .and_then(|g| g.clone());
     let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-    let client = gateway_client::build_gateway_http_client(Some(&data_dir), None)?;
+    let ca_bundle = gateway_client::resolve_profile_ca_bundle_path(&data_dir, &profile_name);
+    let client = gateway_client::build_gateway_http_client(Some(&data_dir), ca_bundle.as_deref())?;
     let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
-    let access_token = gateway_client::ensure_fresh_access_token(&client, &oauth_path).await?;
+    let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
+    let access_token = gateway_client::ensure_fresh_access_token_with_mirror(
+        &client,
+        &oauth_path,
+        Some(&tok_path),
+    )
+    .await?;
     gateway_client::fetch_drop_receipts(&client, &access_token, &target, since_seq).await
 }
 
@@ -452,6 +476,22 @@ async fn gateway_import_drop_key_cmd(
     let enc_kid = req_str("enc_kid")?;
     let hpke_pub = req_str("hpke_public_key_b64url")?;
     let owner_sig_pk = req_str("owner_signing_pubkey_b64")?;
+    let _ = device_keys::parse_p256_public_key_b64(&owner_sig_pk)
+        .map_err(|e| format!("invalid owner_signing_pubkey_b64: {e}"))?;
+    let _ = device_keys::parse_p256_public_key_b64(&hpke_pub)
+        .map_err(|e| format!("invalid hpke_public_key_b64url: {e}"))?;
+    if let Some(desc_gw) = val.get("gateway_origin").and_then(Value::as_str)
+        && !desc_gw.trim().is_empty()
+        && !desc_gw
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(stored.gateway_url.trim().trim_end_matches('/'))
+    {
+        return Err(
+            "drop-key descriptor gateway_origin does not match this profile's gateway URL"
+                .to_owned(),
+        );
+    }
     let enrollment_gen = val
         .get("enrollment_gen")
         .and_then(Value::as_u64)
@@ -556,35 +596,62 @@ async fn gateway_oauth_start_cmd(
                 ca_for_task.as_deref(),
             )?;
             let tokens = gateway_client::exchange_auth_code(&c, &session, &code).await?;
+            let account_sub =
+                gateway_client::fetch_account_sub(&c, &session.gateway_url, &tokens.access_token)
+                    .await?;
             let dd = dd_for_task
                 .ok_or_else(|| "missing app data directory for OAuth token storage".to_owned())?;
-            let profile_name =
-                gateway_client::gateway_profile_name(&session.gateway_url, &session.workspace);
+            let profile_name = gateway_client::gateway_profile_name_for_account(
+                &session.gateway_url,
+                &account_sub,
+                &session.workspace,
+            );
             let tok_path = dd.join(format!("token-{profile_name}.txt"));
             let oauth_path = dd.join(format!("oauth-{profile_name}.json"));
+            let existing = gateway_client::StoredOAuthSession::load(&oauth_path).ok();
             let now_s = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
                 .unwrap_or(0);
             let mut stored =
                 gateway_client::StoredOAuthSession::from_tokens(&session, &tokens, now_s);
-            stored.ca_bundle_path = ca_for_task.as_ref().map(|p| p.display().to_string());
+            stored.account_sub = Some(account_sub.clone());
+            stored.ca_bundle_path = ca_for_task
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .or_else(|| existing.as_ref().and_then(|e| e.ca_bundle_path.clone()));
+            stored.drop_target = existing.as_ref().and_then(|e| e.drop_target.clone());
+            stored.owner_signing_pubkey_b64 = existing
+                .as_ref()
+                .and_then(|e| e.owner_signing_pubkey_b64.clone());
             stored.save_0600(&oauth_path)?;
             outbox::write_atomic_0600(&tok_path, tokens.access_token.as_bytes())?;
             let store = profiles::ProfileStore::new(dd);
+            let prev_rec = store
+                .load()
+                .ok()
+                .and_then(|list| list.into_iter().find(|r| r.name == profile_name));
             let rec = profiles::ProfileRecord {
                 name: profile_name.clone(),
                 url: session.gateway_url.clone(),
                 workspace: Some(session.workspace.clone()),
                 token_file: Some(tok_path.display().to_string()),
-                label: Some(format!("Cloud Gateway ({})", session.workspace)),
-                token_id: None,
-                owner_node: None,
-                owner_signing_pubkey_b64: None,
-                hpke_public_key_b64: None,
-                hpke_thumbprint: None,
+                label: Some(format!(
+                    "Cloud Gateway ({}, {account_sub})",
+                    session.workspace
+                )),
+                token_id: prev_rec.as_ref().and_then(|r| r.token_id.clone()),
+                owner_node: prev_rec.as_ref().and_then(|r| r.owner_node.clone()),
+                owner_signing_pubkey_b64: prev_rec
+                    .as_ref()
+                    .and_then(|r| r.owner_signing_pubkey_b64.clone())
+                    .or_else(|| stored.owner_signing_pubkey_b64.clone()),
+                hpke_public_key_b64: prev_rec
+                    .as_ref()
+                    .and_then(|r| r.hpke_public_key_b64.clone()),
+                hpke_thumbprint: prev_rec.as_ref().and_then(|r| r.hpke_thumbprint.clone()),
                 expires_at_unix: stored.expires_at_unix.and_then(|v| u64::try_from(v).ok()),
-                refresh_supported: false,
+                refresh_supported: stored.refresh_token.is_some(),
             };
             store.upsert(rec)?;
             if let Ok(mut target_guard) = app_for_task.state::<ActiveTargetState>().0.lock() {
@@ -1772,6 +1839,7 @@ fn pairing_cache_scope(target_id: &str, url: &str, token_id: Option<&str>) -> St
 struct SyncDeltaRequest<'a> {
     data_dir: &'a Path,
     target_id: &'a str,
+    profile_name: Option<&'a str>,
     ws: &'a str,
     base_url: &'a str,
     initial_token: String,
@@ -1785,6 +1853,7 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
     let SyncDeltaRequest {
         data_dir,
         target_id,
+        profile_name,
         ws,
         base_url,
         initial_token,
@@ -1793,11 +1862,24 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
         page_limit,
         initial_gen,
     } = req;
+    // OAuth gateway profiles do not expose direct `/w/{ws}/sync/delta`; avoid guaranteed 404.
+    if let Some(pname) = profile_name
+        && data_dir.join(format!("oauth-{pname}.json")).exists()
+    {
+        return Ok(serde_json::json!({
+            "skipped": true,
+            "reason": "gateway_oauth_profile",
+            "events": [],
+            "removed": [],
+        }));
+    }
     const MAX_CATCHUP_PAGES: usize = 25;
     let delta_mutex = sync_delta_lock(data_dir, target_id);
     let _delta_guard = delta_mutex.lock().await;
     let cache = read_cache::EncryptedReadCache::open(data_dir.to_path_buf())?;
-    let ca_bundle = gateway_client::resolve_profile_ca_bundle_path(data_dir, target_id);
+    let ca_bundle = profile_name
+        .and_then(|p| gateway_client::resolve_profile_ca_bundle_path(data_dir, p))
+        .or_else(|| gateway_client::resolve_debug_ca_bundle_path(Some(data_dir)));
     let client = http_client::EscurelHttpClient::with_config_and_ca(
         http_client::EscurelHttpClientConfig::default(),
         ca_bundle.as_deref(),
@@ -2215,7 +2297,11 @@ async fn sync_delta_cached_cmd(
                                 let rec = list.into_iter().find(|r| r.name == p.name)?;
                                 let tid_opt = rec.token_id.clone();
                                 let ri = if rec.refresh_supported {
-                                    Some((rec.name, rec.token_id?, tf.clone()))
+                                    Some((
+                                        rec.name.clone(),
+                                        rec.token_id.unwrap_or_else(|| rec.name.clone()),
+                                        tf.clone(),
+                                    ))
                                 } else {
                                     None
                                 };
@@ -2244,9 +2330,11 @@ async fn sync_delta_cached_cmd(
         .map_err(|e| format!("background task failed: {e}"))??;
 
     let scoped_target_id = pairing_cache_scope(&target_id, &base_url, cache_identity.as_deref());
+    let bare_profile = target_id.strip_prefix("remote:");
     sync_delta_catchup(SyncDeltaRequest {
         data_dir: &data_dir,
         target_id: &scoped_target_id,
+        profile_name: bare_profile,
         ws: &ws,
         base_url: &base_url,
         initial_token: token,
@@ -4647,6 +4735,7 @@ mod tests {
         let r1 = sync_delta_catchup(SyncDeltaRequest {
             data_dir: &data_dir,
             target_id: "remote:mac",
+            profile_name: None,
             ws: "personal",
             base_url: &base_url,
             initial_token: "static-tok".to_owned(),
@@ -4669,6 +4758,7 @@ mod tests {
         let r2 = sync_delta_catchup(SyncDeltaRequest {
             data_dir: &data_dir,
             target_id: "remote:mac",
+            profile_name: None,
             ws: "personal",
             base_url: &base_url,
             initial_token: "static-tok".to_owned(),
@@ -4687,6 +4777,7 @@ mod tests {
         let r3 = sync_delta_catchup(SyncDeltaRequest {
             data_dir: &data_dir,
             target_id: "remote:mac",
+            profile_name: None,
             ws: "personal",
             base_url: &base_url,
             initial_token: "static-tok".to_owned(),
@@ -4795,6 +4886,7 @@ mod tests {
         let res = sync_delta_catchup(SyncDeltaRequest {
             data_dir: &data_dir,
             target_id: &scoped,
+            profile_name: Some("mac"),
             ws: "personal",
             base_url: &base_url,
             initial_token: "tok-1".to_owned(),

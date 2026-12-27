@@ -634,7 +634,7 @@ fn export_owner_signing_pubkey_b64(enrollment: &CloudEnrollment) -> Result<Strin
     sec1.push(0x04);
     sec1.extend_from_slice(&x);
     sec1.extend_from_slice(&y);
-    Ok(base64::engine::general_purpose::STANDARD.encode(sec1))
+    Ok(b64url_encode(&sec1))
 }
 
 fn pid_is_alive(pid: u32) -> bool {
@@ -851,6 +851,26 @@ impl AuditSink for StderrAuditSink {
     }
 }
 
+#[derive(Clone)]
+struct LocalEndpointResolver {
+    cli_server: Option<String>,
+    cli_workspace: Option<String>,
+    cli_config: Option<PathBuf>,
+}
+
+impl LocalEndpointResolver {
+    fn resolve(&self) -> escurel_link_adapter::Result<(String, Option<String>)> {
+        local::resolve_local_info(
+            self.cli_server.as_deref(),
+            None,
+            self.cli_workspace.as_deref(),
+            self.cli_config.as_deref(),
+        )
+        .map(|info| (info.base_url.trim_end_matches('/').to_owned(), info.token))
+        .map_err(|e| AdapterError::StorageError(format!("resolve live local server: {e}")))
+    }
+}
+
 /// Wraps `FileIngestStore` so every committed chunked ingest is pushed into local
 /// `escurel-server` `/w/{ws}/ingest/upload` **before** persisting/returning the signed receipt,
 /// attributed to the verified caller's `effective_subject`.
@@ -858,20 +878,44 @@ struct ForwardingIngestStore {
     inner: Arc<FileIngestStore>,
     staging_root: PathBuf,
     client: reqwest::Client,
+    endpoint_resolver: Option<LocalEndpointResolver>,
     local_server_url: String,
     local_token: Option<String>,
     tenant_id: String,
-    owner_sub: String,
     upload_subjects: Mutex<BTreeMap<String, String>>,
 }
 
 impl IngestStore for ForwardingIngestStore {
     fn record_upload_subject(&self, upload_id: &str, subject: &str) {
-        if !subject.trim().is_empty()
+        let trimmed = subject.trim();
+        if !trimmed.is_empty()
             && let Ok(mut g) = self.upload_subjects.lock()
         {
-            g.insert(upload_id.to_owned(), subject.trim().to_owned());
+            g.entry(upload_id.to_owned())
+                .or_insert_with(|| trimmed.to_owned());
         }
+    }
+    fn verify_upload_subject(
+        &self,
+        upload_id: &str,
+        subject: &str,
+    ) -> escurel_link_adapter::Result<()> {
+        let trimmed = subject.trim();
+        let g = self
+            .upload_subjects
+            .lock()
+            .map_err(|_| AdapterError::StorageError("upload subject map poisoned".to_owned()))?;
+        let Some(recorded) = g.get(upload_id) else {
+            return Err(AdapterError::Forbidden(
+                "missing verified caller subject for ingest commit".to_owned(),
+            ));
+        };
+        if recorded != trimmed {
+            return Err(AdapterError::Forbidden(
+                "ingest commit caller does not match upload initiator".to_owned(),
+            ));
+        }
+        Ok(())
     }
     fn get_committed(
         &self,
@@ -934,23 +978,24 @@ impl IngestStore for ForwardingIngestStore {
             content.extend_from_slice(&chunk);
         }
         let client = self.client.clone();
-        let url = self.local_server_url.clone();
-        let tok = self.local_token.clone();
+        let (url, tok) = match &self.endpoint_resolver {
+            Some(resolver) => resolver.resolve()?,
+            None => (self.local_server_url.clone(), self.local_token.clone()),
+        };
         let tid = self.tenant_id.clone();
         let ws = workspace.to_owned();
         let sub = self
             .upload_subjects
             .lock()
-            .ok()
-            .and_then(|mut g| g.remove(upload_id))
+            .map_err(|_| AdapterError::StorageError("upload subject map poisoned".to_owned()))?
+            .get(upload_id)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if self.owner_sub.is_empty() {
-                    "gateway-device".to_owned()
-                } else {
-                    self.owner_sub.clone()
-                }
-            });
+            .cloned()
+            .ok_or_else(|| {
+                AdapterError::Forbidden(
+                    "missing verified caller subject for ingest commit".to_owned(),
+                )
+            })?;
         let ev = event_id.to_owned();
         let fname = filename.to_owned();
         let ctype = mime.to_owned();
@@ -974,7 +1019,7 @@ impl IngestStore for ForwardingIngestStore {
             })
         })?;
 
-        self.inner.commit_staged_atomic(
+        let committed = self.inner.commit_staged_atomic(
             workspace,
             event_id,
             upload_id,
@@ -984,7 +1029,11 @@ impl IngestStore for ForwardingIngestStore {
             total_parts,
             content_sha256,
             receipt,
-        )
+        )?;
+        if let Ok(mut g) = self.upload_subjects.lock() {
+            g.remove(upload_id);
+        }
+        Ok(committed)
     }
 
     fn next_revision(&self, workspace: &str) -> escurel_link_adapter::Result<u64> {
@@ -1061,6 +1110,7 @@ struct FileDropCommitSink {
     path: PathBuf,
     inner: Mutex<DropLedgerState>,
     client: reqwest::Client,
+    endpoint_resolver: Option<LocalEndpointResolver>,
     local_server_url: String,
     local_token: Option<String>,
     tenant_id: String,
@@ -1070,6 +1120,7 @@ impl FileDropCommitSink {
     fn open(
         path: PathBuf,
         client: reqwest::Client,
+        endpoint_resolver: Option<LocalEndpointResolver>,
         local_server_url: String,
         local_token: Option<String>,
         tenant_id: String,
@@ -1079,6 +1130,7 @@ impl FileDropCommitSink {
             path,
             inner: Mutex::new(state),
             client,
+            endpoint_resolver,
             local_server_url,
             local_token,
             tenant_id,
@@ -1202,8 +1254,10 @@ impl DropCommitSink for FileDropCommitSink {
         }
 
         let client = self.client.clone();
-        let url = self.local_server_url.clone();
-        let tok = self.local_token.clone();
+        let (url, tok) = match &self.endpoint_resolver {
+            Some(resolver) => resolver.resolve()?,
+            None => (self.local_server_url.clone(), self.local_token.clone()),
+        };
         let tid = self.tenant_id.clone();
         let ws = inner.workspace.clone();
         let sub = inner.sender_sub.clone();
@@ -1252,8 +1306,12 @@ struct ConfiguredSenderDirectory {
 }
 
 impl SenderKeyDirectory for ConfiguredSenderDirectory {
-    fn lookup_device(&self, _tenant: &str, device_id: &str) -> Option<SenderDeviceRecord> {
-        self.devices.get(device_id).cloned()
+    fn lookup_device(
+        &self,
+        _tenant: &str,
+        device_id: &str,
+    ) -> escurel_link_adapter::Result<Option<SenderDeviceRecord>> {
+        Ok(self.devices.get(device_id).cloned())
     }
 }
 
@@ -1495,9 +1553,14 @@ struct ReloadingSenderDirectory {
 }
 
 impl SenderKeyDirectory for ReloadingSenderDirectory {
-    fn lookup_device(&self, _tenant: &str, device_id: &str) -> Option<SenderDeviceRecord> {
-        let dir = load_sender_keys_from_path(&self.path).ok()?;
-        dir.devices.get(device_id).cloned()
+    fn lookup_device(
+        &self,
+        _tenant: &str,
+        device_id: &str,
+    ) -> escurel_link_adapter::Result<Option<SenderDeviceRecord>> {
+        let dir = load_sender_keys_from_path(&self.path)
+            .map_err(|e| AdapterError::StorageError(format!("reload sender keys: {e}")))?;
+        Ok(dir.devices.get(device_id).cloned())
     }
 }
 
@@ -1722,14 +1785,38 @@ async fn cmd_pair(
         .map_err(|e| anyhow::anyhow!("invalid pairing URI: {e}"))?;
     let workspaces = resolve_workspaces(&args.allow_workspaces, cli_workspace, cfg)?;
     create_dir_0700(&paths.root)?;
-    // Fail closed if a stale/corrupt HPKE key already exists BEFORE consuming a one-time pairing token.
-    if paths.hpke_key().exists() {
-        HpkeKeypair::load_0600(&paths.hpke_key()).map_err(|e| {
+    // Fail closed if a stale/corrupt HPKE key or incompatible enrollment already exists
+    // BEFORE consuming a one-time pairing token.
+    let existing_hpke = if paths.hpke_key().exists() {
+        Some(HpkeKeypair::load_0600(&paths.hpke_key()).map_err(|e| {
             anyhow::anyhow!(
                 "refusing to consume pairing token with corrupt existing HPKE key {}: {e} (run `escurel gateway unpair` first)",
                 paths.hpke_key().display()
             )
-        })?;
+        })?)
+    } else {
+        None
+    };
+    if let Ok(Some(existing_enr)) =
+        FileEnrollmentStore::new(paths.enrollment(), args.allow_insecure_loopback).load()
+    {
+        if let Some(ref kp) = existing_hpke
+            && (kp.node_id() != existing_enr.outpost_id
+                || kp.enrollment_gen() != existing_enr.enrollment_gen)
+        {
+            bail!(
+                "refusing to consume pairing token: existing HPKE keypair does not match enrollment ({}, gen={}); run `escurel gateway unpair` first",
+                existing_enr.outpost_id,
+                existing_enr.enrollment_gen
+            );
+        }
+        if args.confirm_flag.is_none() {
+            bail!(
+                "already enrolled as node `{}` at {}; run `escurel gateway unpair` before re-pairing",
+                existing_enr.outpost_id,
+                existing_enr.gateway_origin
+            );
+        }
     }
 
     let proxy = parse_proxy(args.proxy.as_deref())?;
@@ -1973,10 +2060,16 @@ async fn cmd_link(
     let acl = Arc::new(LocalAclChecker {
         allowed: allowed_ws.clone(),
     });
+    let endpoint_resolver = LocalEndpointResolver {
+        cli_server: cli_server.map(str::to_owned),
+        cli_workspace: cli_workspace.map(str::to_owned),
+        cli_config: cli_config.map(Path::to_path_buf),
+    };
     let rev_store = Arc::new(FileRevocationStore::open(paths.revocations())?);
     let commit_sink = Arc::new(FileDropCommitSink::open(
         paths.drop_ledger(),
         local_client.clone(),
+        Some(endpoint_resolver.clone()),
         local_server_url.clone(),
         local_token.clone(),
         enrollment.tenant_id.clone(),
@@ -2033,10 +2126,10 @@ async fn cmd_link(
         inner: file_ingest,
         staging_root: ingest_dir.join("staging"),
         client: local_client.clone(),
+        endpoint_resolver: Some(endpoint_resolver),
         local_server_url: local_server_url.clone(),
         local_token: local_token.clone(),
         tenant_id: enrollment.tenant_id.clone(),
-        owner_sub: enrollment.owner_sub.clone(),
         upload_subjects: Mutex::new(BTreeMap::new()),
     });
     let ingest = Arc::new(
@@ -2473,7 +2566,10 @@ mod tests {
         .unwrap();
         let dir = load_sender_keys(&paths).unwrap();
         assert_eq!(
-            dir.lookup_device("t_acme", "pixel9").unwrap().owner_sub,
+            dir.lookup_device("t_acme", "pixel9")
+                .unwrap()
+                .unwrap()
+                .owner_sub,
             "alice@acme.test"
         );
         // Corrupt file fails closed!
@@ -2563,10 +2659,10 @@ mod tests {
             inner: file_ingest,
             staging_root: ingest_dir.join("staging"),
             client: build_loopback_reqwest_client(Duration::from_secs(5)).unwrap(),
+            endpoint_resolver: None,
             local_server_url: format!("http://{addr}"),
             local_token: Some("local-tok".to_owned()),
             tenant_id: "t_acme".to_owned(),
-            owner_sub: "alice@acme.test".to_owned(),
             upload_subjects: Mutex::new(BTreeMap::new()),
         };
         let bytes = b"Carol note for team-ops";

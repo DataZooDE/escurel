@@ -385,14 +385,22 @@ impl EscurelLinkDispatcher {
                         if r.workspace != ctx.verified_res {
                             Err(AdapterError::Forbidden("workspace mismatch".to_owned()))
                         } else {
+                            let subject_check = match r.upload_id.as_deref() {
+                                Some(uid) => self
+                                    .ingest
+                                    .verify_upload_subject(uid, &authz.effective_subject),
+                                None => Ok(()),
+                            };
                             let now_s = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs() as i64)
                                 .unwrap_or(0);
-                            self.ingest.commit(r, now_s).and_then(|resp| {
-                                serde_json::to_vec(&resp)
-                                    .map_err(|e| AdapterError::StorageError(e.to_string()))
-                            })
+                            subject_check
+                                .and_then(|()| self.ingest.commit(r, now_s))
+                                .and_then(|resp| {
+                                    serde_json::to_vec(&resp)
+                                        .map_err(|e| AdapterError::StorageError(e.to_string()))
+                                })
                         }
                     }
                     Err(e) => Err(AdapterError::InvalidRequest(e.to_string())),

@@ -5369,7 +5369,12 @@ mod tests {
         .await;
         let bob_text = bob_resp.to_string();
         assert!(
-            !bob_text.contains("self_review") && bob_resp.get("error").is_none(),
+            !bob_text.contains("self_review")
+                && bob_resp.get("error").is_none()
+                && bob_resp
+                    .pointer("/result/isError")
+                    .and_then(|v| v.as_bool())
+                    != Some(true),
             "expected bob promote_draft success, got: {bob_text}"
         );
 

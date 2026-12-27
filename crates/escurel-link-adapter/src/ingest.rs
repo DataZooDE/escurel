@@ -132,6 +132,10 @@ pub trait IngestStore: Send + Sync {
     /// Optional hook allowing relay adapters to record the verified caller subject
     /// (`TrustDecision.effective_subject`) for an `upload_id` before commit.
     fn record_upload_subject(&self, _upload_id: &str, _subject: &str) {}
+    /// Optional hook verifying the commit caller matches the subject that began `upload_id`.
+    fn verify_upload_subject(&self, _upload_id: &str, _subject: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1145,6 +1149,10 @@ impl ChunkedIngestService {
 
     pub fn record_upload_subject(&self, upload_id: &str, subject: &str) {
         self.store.record_upload_subject(upload_id, subject);
+    }
+
+    pub fn verify_upload_subject(&self, upload_id: &str, subject: &str) -> Result<()> {
+        self.store.verify_upload_subject(upload_id, subject)
     }
 
     pub fn with_idle_session_ttl(mut self, ttl: Duration) -> Self {

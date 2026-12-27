@@ -166,8 +166,12 @@ impl RevocationStore for InMemoryRevocationStore {
 }
 
 /// Directory binding `(tenant, device_id)` -> `(verifying_key, owner_sub)`.
+///
+/// Returning `Ok(None)` means the device is not yet registered locally (retryable so
+/// a 2nd device added via `add-sender` isn't permanently NACKed); `Err(_)` signals a
+/// transient directory read/parse error (also retryable).
 pub trait SenderKeyDirectory: Send + Sync {
-    fn lookup_device(&self, tenant: &str, device_id: &str) -> Option<SenderDeviceRecord>;
+    fn lookup_device(&self, tenant: &str, device_id: &str) -> Result<Option<SenderDeviceRecord>>;
 }
 
 pub trait DropCommitSink: Send + Sync {
@@ -410,15 +414,30 @@ impl OfflineDropDrainer {
                 );
                 continue;
             }
-            let Some(sender_rec) = self
+            let sender_rec = match self
                 .sender_keys
                 .lookup_device(&self.tenant, &env.aad.sender_device_id)
-            else {
-                outcomes.push(
-                    self.nack_item(&item.drop_id, &event_id, NackReason::KeyMismatch)
-                        .await,
-                );
-                continue;
+            {
+                Ok(Some(rec)) => rec,
+                Ok(None) => {
+                    outcomes.push(DrainOutcome::RetryableError {
+                        drop_id: item.drop_id,
+                        event_id,
+                        message: format!(
+                            "sender device `{}` not yet registered; run `escurel gateway add-sender`",
+                            env.aad.sender_device_id
+                        ),
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    outcomes.push(DrainOutcome::RetryableError {
+                        drop_id: item.drop_id,
+                        event_id,
+                        message: format!("sender device directory lookup failed: {e}"),
+                    });
+                    continue;
+                }
             };
             // Pre-check authoritative owner subject revocation too!
             if self

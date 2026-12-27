@@ -202,6 +202,8 @@ pub enum PinPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendOutcome {
     pub receipt: Option<SignedCaptureReceipt>,
+    /// Optional gateway JCS-signed `OwnerReceipt` verified against the pinned enrollment key.
+    pub gateway_owner_receipt: Option<Value>,
     pub index_state: Option<String>,
 }
 
@@ -920,18 +922,29 @@ impl OutboxStore {
             let verified = result.and_then(|outcome| {
                 let mut revision = None;
                 if let PinPolicy::Pinned(pinned) = policy {
-                    let Some(ref rcpt) = outcome.receipt else {
+                    if let Some(ref gw_rcpt) = outcome.gateway_owner_receipt {
+                        let rev = crate::device_keys::verify_gateway_owner_receipt_value(
+                            gw_rcpt,
+                            &pinned.signing_pubkey_b64,
+                            &item.event_id,
+                            &pinned.expected_workspace,
+                            &pinned.owner_node,
+                            item.content_sha256.as_deref(),
+                        )?;
+                        revision = Some(rev);
+                    } else if let Some(ref rcpt) = outcome.receipt {
+                        verify_capture_receipt(
+                            rcpt,
+                            &pinned.signing_pubkey_b64,
+                            &item.event_id,
+                            &pinned.expected_workspace,
+                            Some(&pinned.owner_node),
+                            item.content_sha256.as_deref(),
+                        )?;
+                        revision = Some(rcpt.revision);
+                    } else {
                         return Err("missing signed owner receipt; retaining for retry".to_owned());
-                    };
-                    verify_capture_receipt(
-                        rcpt,
-                        &pinned.signing_pubkey_b64,
-                        &item.event_id,
-                        &pinned.expected_workspace,
-                        Some(&pinned.owner_node),
-                        item.content_sha256.as_deref(),
-                    )?;
-                    revision = Some(rcpt.revision);
+                    }
                 }
                 Ok((revision, outcome.index_state))
             });
@@ -1420,6 +1433,7 @@ mod tests {
             fn send_text(&self, _item: &OutboxItem) -> Result<SendOutcome, String> {
                 Ok(SendOutcome {
                     receipt: None,
+                    gateway_owner_receipt: None,
                     index_state: Some("updating".to_owned()),
                 })
             }
@@ -1430,6 +1444,7 @@ mod tests {
             ) -> Result<SendOutcome, String> {
                 Ok(SendOutcome {
                     receipt: None,
+                    gateway_owner_receipt: None,
                     index_state: None,
                 })
             }
@@ -1486,6 +1501,7 @@ mod tests {
                         &sha,
                         1_700_000_000,
                     )),
+                    gateway_owner_receipt: None,
                     index_state: Some("updating".to_owned()),
                 })
             }
@@ -1608,6 +1624,7 @@ mod tests {
                     self.dropped_once.set(true);
                     return Ok(SendOutcome {
                         receipt: None, // Simulated lost HTTP response after server commit!
+                        gateway_owner_receipt: None,
                         index_state: None,
                     });
                 }
@@ -1621,6 +1638,7 @@ mod tests {
                         &sha,
                         1_700_000_000,
                     )),
+                    gateway_owner_receipt: None,
                     index_state: Some("indexed".to_owned()),
                 })
             }

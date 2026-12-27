@@ -1308,13 +1308,18 @@ impl DropGatewayClient for MockDropGateway {
 
 struct MockKeyDir(HashMap<(String, String), (VerifyingKey, String)>);
 impl SenderKeyDirectory for MockKeyDir {
-    fn lookup_device(&self, tenant: &str, device_id: &str) -> Option<SenderDeviceRecord> {
-        self.0
+    fn lookup_device(
+        &self,
+        tenant: &str,
+        device_id: &str,
+    ) -> escurel_link_adapter::Result<Option<SenderDeviceRecord>> {
+        Ok(self
+            .0
             .get(&(tenant.to_owned(), device_id.to_owned()))
             .map(|(vk, sub)| SenderDeviceRecord {
                 verifying_key: *vk,
                 owner_sub: sub.clone(),
-            })
+            }))
     }
 }
 

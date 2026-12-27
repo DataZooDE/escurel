@@ -32,7 +32,7 @@ use sha2::{Digest as _, Sha256};
 use crate::http_client::{validate_gateway_url, validate_workspace_segment};
 use crate::outbox::write_atomic_0600;
 
-pub const DEFAULT_OAUTH_SCOPE: &str = "mcp drop";
+pub const DEFAULT_OAUTH_SCOPE: &str = "mcp ingest drop";
 const MAX_OAUTH_HEADER_BYTES: usize = 16 * 1024;
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
 
@@ -145,6 +145,8 @@ pub struct StoredOAuthSession {
     pub drop_target: Option<OfflineDropTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_signing_pubkey_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_sub: Option<String>,
 }
 
 impl StoredOAuthSession {
@@ -163,6 +165,7 @@ impl StoredOAuthSession {
             ca_bundle_path: None,
             drop_target: None,
             owner_signing_pubkey_b64: None,
+            account_sub: None,
         }
     }
 
@@ -701,17 +704,94 @@ pub async fn ensure_fresh_access_token(
     ensure_fresh_access_token_with_mirror(client, session_path, None).await
 }
 
+/// Extract the verified account `sub` from `GET /api/me`, falling back to JWT `sub` claim.
+/// Fails closed if neither yields a non-empty subject string.
+pub async fn fetch_account_sub(
+    client: &reqwest::Client,
+    gateway_url: &str,
+    access_token: &str,
+) -> Result<String, String> {
+    let clean_gw = validate_gateway_url(gateway_url)?;
+    let url = format!("{clean_gw}/api/me");
+    let bearer = HeaderValue::from_str(&format!("Bearer {}", access_token.trim()))
+        .map_err(|_| "access token contains invalid HTTP header characters".to_owned())?;
+    if let Ok(resp) = client.get(&url).header(AUTHORIZATION, bearer).send().await
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<Value>().await
+        && let Some(sub) = val
+            .get("sub")
+            .or_else(|| val.get("user").and_then(|u| u.get("sub")))
+            .or_else(|| val.get("email"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Ok(sub.to_owned());
+    }
+    let parts: Vec<&str> = access_token.trim().split('.').collect();
+    if parts.len() == 3
+        && let Ok(raw) = URL_SAFE_NO_PAD.decode(parts[1])
+        && let Ok(claims) = serde_json::from_slice::<Value>(&raw)
+        && let Some(sub) = claims
+            .get("sub")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Ok(sub.to_owned());
+    }
+    Err("could not determine authenticated gateway account subject (`sub`)".to_owned())
+}
+
+/// Remove cached offline-drop envelope and part files once a drop reaches a terminal receipt state.
+pub fn clear_cached_offline_drop(
+    cache_dir: Option<&Path>,
+    target: &OfflineDropTarget,
+    event_id: &str,
+) {
+    let Some(dir) = cache_dir else {
+        return;
+    };
+    let stem = cache_stem(event_id, &target.enc_kid, target.enrollment_gen);
+    let prefix = format!("{stem}.");
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with(&prefix)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 pub async fn ensure_fresh_access_token_with_mirror(
     client: &reqwest::Client,
     session_path: &Path,
     token_file_mirror: Option<&Path>,
 ) -> Result<String, String> {
+    ensure_fresh_access_token_with_mirror_opts(client, session_path, token_file_mirror, false, None)
+        .await
+}
+
+pub async fn ensure_fresh_access_token_with_mirror_opts(
+    client: &reqwest::Client,
+    session_path: &Path,
+    token_file_mirror: Option<&Path>,
+    force_refresh: bool,
+    rejected_token: Option<&str>,
+) -> Result<String, String> {
     let _guard = OAUTH_REFRESH_LOCK.lock().await;
     let mut stored = StoredOAuthSession::load(session_path)?;
     let now_s = now_unix_s();
-    if stored.needs_refresh(now_s) {
+    let should_refresh = stored.needs_refresh(now_s)
+        || (force_refresh
+            && rejected_token.is_none_or(|rej| rej.trim() == stored.access_token.trim()));
+    if should_refresh {
         let Some(ref rt) = stored.refresh_token else {
-            return Err("Cloud Gateway session expired; please sign in again.".to_owned());
+            return Err(
+                "OAuth refresh rejected: session expired; please sign in again.".to_owned(),
+            );
         };
         let refreshed =
             refresh_oauth_token(client, &stored.gateway_url, &stored.client_id, rt).await?;
@@ -723,9 +803,9 @@ pub async fn ensure_fresh_access_token_with_mirror(
             .expires_in
             .map(|secs| now_s.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX)));
         stored.save_0600(session_path)?;
-        if let Some(mirror) = token_file_mirror {
-            write_atomic_0600(mirror, stored.access_token.as_bytes())?;
-        }
+    }
+    if let Some(mirror) = token_file_mirror {
+        write_atomic_0600(mirror, stored.access_token.as_bytes())?;
     }
     Ok(stored.access_token)
 }
@@ -1037,8 +1117,8 @@ pub async fn send_capture_with_offline_fallback(
     let bearer = HeaderValue::from_str(&format!("Bearer {}", access_token.trim()))
         .map_err(|_| "access token contains invalid HTTP header characters".to_owned())?;
 
-    let is_text = req.mime.starts_with("text/") && std::str::from_utf8(&req.bytes).is_ok();
-    if !is_text {
+    let is_empty_text = req.bytes.is_empty() && req.mime.starts_with("text/");
+    if !is_empty_text {
         let begin_url = format!(
             "{clean_gw}/n/{}/w/{}/ingest/begin",
             pct_encode(&target.node_id),
@@ -1046,11 +1126,11 @@ pub async fn send_capture_with_offline_fallback(
         );
         let sha_hex = hex::encode(Sha256::digest(&req.bytes));
         let mut begin_body = json!({
+            "workspace": target.workspace,
             "event_id": req.event_id,
             "filename": req.filename,
             "mime": req.mime,
-            "total_bytes": req.bytes.len(),
-            "total_parts": 1,
+            "total_size_bytes": req.bytes.len() as u64,
             "content_sha256": sha_hex,
         });
         if let Some(ref sk) = req.label_skill {
@@ -1087,44 +1167,70 @@ pub async fn send_capture_with_offline_fallback(
                 "gateway ingest begin rejected (HTTP {status}): {text}"
             ));
         }
+        if parsed.get("already_committed").and_then(Value::as_bool) == Some(true) {
+            return Ok(GatewayCaptureOutcome::Online {
+                status,
+                body: parsed,
+            });
+        }
         let upload_id = parsed
             .get("upload_id")
             .and_then(Value::as_str)
             .ok_or_else(|| "gateway ingest begin missing upload_id".to_owned())?;
-        let part_url = format!(
-            "{clean_gw}/n/{}/w/{}/ingest/{}/part/0",
-            pct_encode(&target.node_id),
-            pct_encode(&target.workspace),
-            pct_encode(upload_id),
-        );
-        let p_resp = client
-            .put(&part_url)
-            .header(AUTHORIZATION, bearer.clone())
-            .header(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            )
-            .header("x-content-sha256", &sha_hex)
-            .body(req.bytes.clone())
-            .send()
-            .await
-            .map_err(|e| format!("gateway ingest part failed: {e}"))?;
-        if !p_resp.status().is_success() {
-            let st = p_resp.status().as_u16();
-            let pt = p_resp.text().await.unwrap_or_default();
-            if is_node_offline_error(Some(st), None, &pt) {
-                let drop_res = seal_and_upload_offline_drop_cached(
-                    client,
-                    access_token,
-                    target,
-                    sender_signing_key,
-                    req,
-                    cache_dir,
+        let chunk_size = parsed
+            .get("chunk_size_bytes")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0 && v <= 2 << 20)
+            .unwrap_or(2 << 20);
+        let next_part = parsed
+            .get("next_part")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let total_parts = req.bytes.len().div_ceil(chunk_size).max(1);
+        for part_idx in next_part..total_parts {
+            let start = part_idx * chunk_size;
+            let end = (start + chunk_size).min(req.bytes.len());
+            let slice = &req.bytes[start..end];
+            let part_sha = hex::encode(Sha256::digest(slice));
+            let part_url = format!(
+                "{clean_gw}/n/{}/w/{}/ingest/{}/part/{part_idx}",
+                pct_encode(&target.node_id),
+                pct_encode(&target.workspace),
+                pct_encode(upload_id),
+            );
+            let p_resp = client
+                .put(&part_url)
+                .header(AUTHORIZATION, bearer.clone())
+                .header(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
                 )
-                .await?;
-                return Ok(GatewayCaptureOutcome::OfflineDrop(drop_res));
+                .header("x-content-sha256", &part_sha)
+                .body(slice.to_vec())
+                .send()
+                .await
+                .map_err(|e| format!("gateway ingest part {part_idx} failed: {e}"))?;
+            if !p_resp.status().is_success() {
+                let st = p_resp.status().as_u16();
+                let pt = p_resp.text().await.unwrap_or_default();
+                if is_node_offline_error(Some(st), None, &pt) {
+                    let drop_res = seal_and_upload_offline_drop_cached(
+                        client,
+                        access_token,
+                        target,
+                        sender_signing_key,
+                        req,
+                        cache_dir,
+                    )
+                    .await?;
+                    return Ok(GatewayCaptureOutcome::OfflineDrop(drop_res));
+                }
+                return Err(format!(
+                    "gateway ingest part {part_idx} rejected (HTTP {st}): {pt}"
+                ));
             }
-            return Err(format!("gateway ingest part rejected (HTTP {st}): {pt}"));
         }
         let commit_url = format!(
             "{clean_gw}/n/{}/w/{}/ingest/{}/commit",
@@ -1139,7 +1245,7 @@ pub async fn send_capture_with_offline_fallback(
                 "workspace": target.workspace,
                 "event_id": req.event_id,
                 "upload_id": upload_id,
-                "total_parts": 1,
+                "total_parts": total_parts as u32,
                 "content_sha256": sha_hex,
             }))
             .send()
@@ -1384,7 +1490,11 @@ mod tests {
                     buf.extend_from_slice(&tmp[..n]);
                 }
                 let body = buf[header_end..header_end + content_len].to_vec();
-                let (status_line, resp_json) = if head.contains("/mcp ") {
+                let (status_line, resp_json) = if head.contains("/ingest/begin") {
+                    let val: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(val["workspace"], "personal");
+                    assert!(val["total_size_bytes"].is_u64());
+                    assert!(val.get("total_bytes").is_none());
                     (
                         "HTTP/1.1 503 Service Unavailable",
                         json!({ "error": "NODE_OFFLINE", "message": "Desktop offline" }),

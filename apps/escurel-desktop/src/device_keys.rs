@@ -179,10 +179,12 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect::<String>()
 }
 
-/// Parse an uncompressed 65-byte SEC1 P-256 verifying key (base64url no-pad).
+/// Parse an uncompressed 65-byte SEC1 P-256 verifying key (base64url no-pad or standard base64).
 pub fn parse_p256_public_key_b64(pubkey_b64: &str) -> Result<VerifyingKey, String> {
+    let trimmed = pubkey_b64.trim();
     let raw = URL_SAFE_NO_PAD
-        .decode(pubkey_b64.trim())
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(trimmed))
         .map_err(|_| "invalid public key encoding".to_owned())?;
     if raw.len() != 65 || raw[0] != 0x04 {
         return Err("invalid public key length or prefix".to_owned());
@@ -190,6 +192,79 @@ pub fn parse_p256_public_key_b64(pubkey_b64: &str) -> Result<VerifyingKey, Strin
     let point =
         EncodedPoint::from_bytes(&raw).map_err(|_| "invalid P-256 public key point".to_owned())?;
     VerifyingKey::from_encoded_point(&point).map_err(|_| "invalid P-256 verifying key".to_owned())
+}
+
+/// Verify a gateway/adapter JCS-signed `OwnerReceipt` (`{ event_id, workspace, owner_node,
+/// revision, content_sha256, issued_at_unix, sig }`) against the pinned enrollment key.
+pub fn verify_gateway_owner_receipt_value(
+    receipt: &serde_json::Value,
+    signing_public_key_b64: &str,
+    expected_event_id: &str,
+    expected_workspace: &str,
+    expected_owner_node: &str,
+    expected_content_sha256: Option<&str>,
+) -> Result<u64, String> {
+    let req_str = |k: &str| -> Result<&str, String> {
+        receipt
+            .get(k)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("owner receipt missing `{k}`"))
+    };
+    let event_id = req_str("event_id")?;
+    let workspace = req_str("workspace")?;
+    let owner_node = req_str("owner_node")?;
+    let content_sha256 = req_str("content_sha256")?;
+    let sig_b64 = req_str("sig")?;
+    let revision = receipt
+        .get("revision")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "owner receipt missing `revision`".to_owned())?;
+    let issued_at_unix = receipt
+        .get("issued_at_unix")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&ts| ts > 0)
+        .ok_or_else(|| "owner receipt missing valid `issued_at_unix`".to_owned())?;
+
+    if event_id != expected_event_id {
+        return Err("owner receipt event_id mismatch".to_owned());
+    }
+    if workspace != expected_workspace {
+        return Err("owner receipt workspace mismatch".to_owned());
+    }
+    if owner_node != expected_owner_node {
+        return Err("owner receipt owner_node mismatch".to_owned());
+    }
+    if content_sha256.len() != 64 {
+        return Err("owner receipt invalid content_sha256 length".to_owned());
+    }
+    if let Some(exp_sha) = expected_content_sha256
+        && !content_sha256.eq_ignore_ascii_case(exp_sha)
+    {
+        return Err("owner receipt content_sha256 mismatch".to_owned());
+    }
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64.trim())
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()))
+        .map_err(|_| "owner receipt invalid signature encoding".to_owned())?;
+    if sig_bytes.len() != 64 {
+        return Err("owner receipt signature must be 64 bytes".to_owned());
+    }
+    let signature = Signature::from_slice(&sig_bytes)
+        .map_err(|_| "owner receipt invalid ES256 signature".to_owned())?;
+    let vk = parse_p256_public_key_b64(signing_public_key_b64)?;
+    let canon = format!(
+        "{{\"content_sha256\":{},\"event_id\":{},\"issued_at_unix\":{},\"owner_node\":{},\"revision\":{},\"workspace\":{}}}",
+        serde_json::to_string(content_sha256).map_err(|e| e.to_string())?,
+        serde_json::to_string(event_id).map_err(|e| e.to_string())?,
+        issued_at_unix,
+        serde_json::to_string(owner_node).map_err(|e| e.to_string())?,
+        revision,
+        serde_json::to_string(workspace).map_err(|e| e.to_string())?,
+    );
+    vk.verify(canon.as_bytes(), &signature)
+        .map_err(|_| "owner receipt ES256 verification failed".to_owned())?;
+    Ok(revision)
 }
 
 /// Verify a signed durable owner receipt against the pinned owner signing key.
