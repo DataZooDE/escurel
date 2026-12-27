@@ -2775,6 +2775,9 @@
   }
 
   function setView(viewId) {
+    if (state.platformMobile && viewId === "overview") {
+      viewId = "inbox";
+    }
     if (!VIEW_META[viewId]) return;
     closeOpenWorkbenchDialogs();
     if (viewId !== "runtime") {
@@ -3871,10 +3874,12 @@
     }
   }
 
-  async function flushOutboxAndRefresh() {
+  async function flushOutboxAndRefresh(includeNeedsAttention = false) {
     if (!hasIpc()) return { delivered: 0, failed: 0, remaining: 0, errors: [] };
     try {
-      const report = await tauriInvoke("outbox_flush_cmd");
+      const report = await tauriInvoke("outbox_flush_cmd", {
+        includeNeedsAttention: Boolean(includeNeedsAttention),
+      });
       await loadOutboxItems();
       const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
       if (inboxEl && typeof inboxEl.refresh === "function") {
@@ -3919,7 +3924,7 @@
       "escurel-review-draft": (detail) => openInExplore("openDraft", detail?.draftId || ""),
       "escurel-open-inbox-draft": (detail) => openInInboxDraft(detail?.draftId || ""),
       "escurel-quick-capture": () => openQuickCaptureModal(),
-      "escurel-outbox-flush": () => void flushOutboxAndRefresh(),
+      "escurel-outbox-flush": () => void flushOutboxAndRefresh(true),
       "escurel-view-skill": (detail) => openInExplore("openSkill", detail?.skill || ""),
       "escurel-show-runs": handleShowRuns,
       "escurel-start-runner": handleStartRunnerEvent,
@@ -4200,7 +4205,10 @@
           content_counts: state.snapshot.content_counts,
         };
         if (snap.error && !state.toast) {
-          setToast("warning", `Could not refresh status: ${snap.error}`);
+          const msg = state.platformMobile && /loopback|daemon/i.test(String(snap.error))
+            ? "Not connected yet — tap Pair & Settings to connect to your desktop or Cloud Gateway."
+            : `Could not refresh status: ${snap.error}`;
+          setToast("warning", msg);
           state.statusPollErrorToast = true;
         }
       } else {
@@ -5312,7 +5320,7 @@
       const descEl = $(`${viewId}-unavailable-desc`);
       if (descEl && viewId === "inbox") {
         descEl.textContent = state.platformMobile
-          ? "Pair with your Escurel Desktop over Tailscale HTTPS to sync your Inbox."
+          ? "Connect via direct pairing (escurel://pair) or sign in to a Cloud Gateway to sync your Inbox."
           : "Inbox & Events needs an active local daemon or remote Team/Org gateway.";
       }
       return;
@@ -7852,6 +7860,101 @@
       renderRuntimeView(state.snapshot);
     });
     $("settings-open-runtime-btn")?.addEventListener("click", () => openRuntimeDetails());
+    async function refreshCloudGatewayStatus() {
+      const statusEl = $("gw-status-text");
+      if (!statusEl) return;
+      try {
+        const st = await tauriInvoke("gateway_status_cmd");
+        if (st && st.paired) {
+          const relayLabel = st.link_running ? "Relay running" : "Relay stopped";
+          statusEl.textContent = `Paired with ${st.gateway_origin} · ${relayLabel} (${(st.workspaces || []).join(", ")})`;
+          $("gw-link-start-btn")?.classList.toggle("hidden", !!st.link_running);
+          $("gw-unpair-btn")?.classList.remove("hidden");
+        } else {
+          statusEl.textContent = "Not paired with a cloud gateway.";
+          $("gw-link-start-btn")?.classList.add("hidden");
+          $("gw-unpair-btn")?.classList.add("hidden");
+        }
+      } catch (_err) {
+        statusEl.textContent = "Use OAuth 2.1 sign-in below or direct pairing.";
+        $("gw-pair-row")?.classList.add("hidden");
+      }
+    }
+    function setGwError(err) {
+      const statusEl = $("gw-status-text");
+      if (statusEl) statusEl.textContent = String(err || "Cloud Gateway request failed.");
+    }
+    $("gw-refresh-btn")?.addEventListener("click", () => void refreshCloudGatewayStatus());
+    $("gw-pair-start-btn")?.addEventListener("click", async () => {
+      const uri = ($("gw-pair-uri-input")?.value || "").trim();
+      if (!uri) return;
+      try {
+        const sas = await tauriInvoke("gateway_pair_start_cmd", { uri });
+        const codeEl = $("gw-sas-code");
+        if (codeEl) codeEl.textContent = sas?.sas || "—";
+        $("gw-sas-box")?.classList.remove("hidden");
+      } catch (err) {
+        setGwError(err);
+      }
+    });
+    $("gw-sas-confirm-btn")?.addEventListener("click", async () => {
+      try {
+        await tauriInvoke("gateway_pair_confirm_cmd");
+        $("gw-sas-box")?.classList.add("hidden");
+        setTimeout(() => void refreshCloudGatewayStatus(), 1500);
+      } catch (err) {
+        setGwError(err);
+      }
+    });
+    $("gw-link-start-btn")?.addEventListener("click", async () => {
+      try {
+        await tauriInvoke("gateway_link_start_cmd");
+        setTimeout(() => void refreshCloudGatewayStatus(), 1000);
+      } catch (err) {
+        setGwError(err);
+      }
+    });
+    $("gw-unpair-btn")?.addEventListener("click", async () => {
+      try {
+        await tauriInvoke("gateway_unpair_cmd");
+        void refreshCloudGatewayStatus();
+      } catch (err) {
+        setGwError(err);
+      }
+    });
+    $("gw-oauth-login-btn")?.addEventListener("click", async () => {
+      const gatewayUrl = ($("gw-oauth-url-input")?.value || "").trim();
+      const workspace = ($("gw-oauth-ws-input")?.value || "personal").trim() || "personal";
+      if (!gatewayUrl) return;
+      try {
+        const started = await tauriInvoke("gateway_oauth_start_cmd", { gatewayUrl, workspace });
+        if (started?.authorize_url) {
+          await tauriInvoke("open_external_url_cmd", { url: started.authorize_url });
+        }
+      } catch (err) {
+        setGwError(err);
+      }
+    });
+    tauriListen?.("escurel://gateway-oauth-done", (event) => {
+      if (event?.payload?.ok) {
+        const profile = event.payload.profile;
+        const statusEl = $("gw-status-text");
+        if (statusEl) statusEl.textContent = `Signed in (${profile})`;
+        if (state.platformMobile) {
+          closeMobilePairSheet();
+        }
+        void refresh();
+      } else {
+        const msg = String(event?.payload?.error || "OAuth sign-in failed");
+        if (state.platformMobile && state.mobilePairSheetOpen) {
+          state.mobilePairSheetError = msg;
+          renderMobilePairSheet(state.snapshot);
+        } else {
+          setGwError(msg);
+        }
+      }
+    });
+    void refreshCloudGatewayStatus();
 
     // Runtime Details & contextual Explore Back button
     $("runtime-back-btn")?.addEventListener("click", () => {
@@ -8200,6 +8303,10 @@
     });
 
     $("explore-start-daemon-btn").addEventListener("click", async () => {
+      if (state.platformMobile) {
+        openMobilePairSheet();
+        return;
+      }
       const res = await runAction("Start daemon", () => tauriInvoke("run_up_cmd"));
       if (res) setToast("success", "Daemon started.");
     });
@@ -9502,13 +9609,16 @@
     list.replaceChildren();
     if (!state.mobileSkills.length) {
       const empty = el("div", { class: "explore-empty-card" }, [
-        el("div", { class: "explore-empty-title", text: isTargetReachable(snap) ? "No skills yet" : "Connect to a gateway" }),
+        el("div", { class: "explore-empty-title", text: isTargetReachable(snap) ? "No skills yet" : "Not connected yet" }),
         el("p", {
           class: "explore-empty-desc",
           text: isTargetReachable(snap)
             ? "Skills defined in your knowledge base appear here for quick capture."
-            : "Pair with your desktop or start the local daemon to browse skills.",
+            : "Pair with your desktop or sign in to a Cloud Gateway to browse skills.",
         }),
+        ...(!isTargetReachable(snap)
+          ? [el("button", { type: "button", class: "btn btn-primary mobile-touch-btn", text: "Pair & Settings", onClick: () => openMobilePairSheet() })]
+          : []),
       ]);
       list.appendChild(empty);
       return;
@@ -10089,7 +10199,11 @@
       clearBtn?.classList.remove("hidden");
     } else {
       drop?.classList.remove("has-file");
-      if (summary) summary.textContent = "Drop a file here, or paste text / URL below";
+      if (summary) {
+        summary.textContent = state.platformMobile
+          ? "Tap to attach a file, or paste text / URL below"
+          : "Drop a file here, or paste text / URL below";
+      }
       clearBtn?.classList.add("hidden");
     }
     if (submitBtn) {
@@ -10901,6 +11015,60 @@
     }
     $("mobile-capture-pill")?.addEventListener("click", () => openQuickCaptureModal());
     $("mobile-pair-open-btn")?.addEventListener("click", openMobilePairSheet);
+    $("mobile-gw-oauth-btn")?.addEventListener("click", async () => {
+      const gatewayUrl = ($("mobile-gw-url-input")?.value || "").trim();
+      const workspace = ($("mobile-gw-ws-input")?.value || "personal").trim() || "personal";
+      if (!gatewayUrl) {
+        state.mobilePairSheetError = "Enter your Cloud Gateway URL (e.g. https://gateway.escurel.io).";
+        renderMobilePairSheet(state.snapshot);
+        return;
+      }
+      state.mobilePairSheetError = "";
+      renderMobilePairSheet(state.snapshot);
+      try {
+        const started = await tauriInvoke("gateway_oauth_start_cmd", { gatewayUrl, workspace });
+        if (started?.authorize_url) {
+          await tauriInvoke("open_external_url_cmd", { url: started.authorize_url });
+        }
+      } catch (err) {
+        state.mobilePairSheetError = String(err);
+        renderMobilePairSheet(state.snapshot);
+      }
+    });
+    $("mobile-gw-show-sender-key-btn")?.addEventListener("click", async () => {
+      try {
+        const info = await tauriInvoke("gateway_export_sender_key_cmd");
+        const out = $("mobile-gw-sender-key-out");
+        const shQuote = (v) => `'${String(v ?? "").replace(/'/g, "'\\''")}'`;
+        if (!info?.account_sub) {
+          if (out) out.textContent = "Sign in to Cloud Gateway first, then click again to generate the add-sender command.";
+        } else if (out) {
+          out.textContent = `escurel gateway add-sender --device-id ${shQuote(info.device_id)} --pubkey-sec1-b64 ${shQuote(info.pubkey_sec1_b64)} --owner-sub ${shQuote(info.account_sub)}`;
+        }
+      } catch (err) {
+        state.mobilePairSheetError = String(err);
+        renderMobilePairSheet(state.snapshot);
+      }
+    });
+    $("mobile-gw-import-drop-key-btn")?.addEventListener("click", async () => {
+      const descriptorJson = ($("mobile-gw-drop-key-input")?.value || "").trim();
+      const target = String(state.snapshot?.active_target || "");
+      const profileName = target.startsWith("remote:") ? target.slice(7) : "";
+      if (!profileName || !descriptorJson) {
+        state.mobilePairSheetError = "Sign in to a Cloud Gateway first and paste the JSON from `escurel gateway export-drop-key`.";
+        renderMobilePairSheet(state.snapshot);
+        return;
+      }
+      try {
+        await tauriInvoke("gateway_import_drop_key_cmd", { profileName, descriptorJson });
+        state.mobilePairSheetError = "";
+        const out = $("mobile-gw-sender-key-out");
+        if (out) out.textContent = "Desktop offline-drop key imported and pinned.";
+      } catch (err) {
+        state.mobilePairSheetError = String(err);
+        renderMobilePairSheet(state.snapshot);
+      }
+    });
     $("mobile-pair-sheet-close-btn")?.addEventListener("click", closeMobilePairSheet);
     $("mobile-pair-sheet-cancel-btn")?.addEventListener("click", closeMobilePairSheet);
     $("mobile-pair-confirm-cancel-btn")?.addEventListener("click", cancelPendingPair);

@@ -1390,6 +1390,9 @@ pub(crate) async fn serve_local(
         )
         .route("/w/{workspace}/blob/{*page_id}", get(workspace_blob_get))
         .route("/w/{workspace}/ws", get(workspace_ws_upgrade))
+        .layer(axum::middleware::from_fn(
+            reject_non_loopback_gateway_headers,
+        ))
         .with_state(local_state.clone());
 
     if let Some(dir) = config.demo_dir.as_ref() {
@@ -1508,6 +1511,28 @@ pub(crate) async fn serve_local(
     handle.set_peer_sync_handles(peer_sync_handles);
     handle.set_shutdown_requested(shutdown_req_rx_handle);
     Ok(handle)
+}
+
+async fn reject_non_loopback_gateway_headers(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if crate::auth_gate::has_any_gateway_header(req.headers())
+        && !req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ci| ci.0.ip().to_canonical().is_loopback())
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "message": "gateway assertion headers are only accepted from loopback peers",
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn local_shutdown(
@@ -5156,5 +5181,203 @@ mod tests {
         h_a.shutdown().await;
         h_b.shutdown().await;
         h_c.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gateway_relay_team_ops_two_person_review_and_non_loopback_denied() {
+        use escurel_embed::{Embedder, ZeroEmbedder};
+        use escurel_index::{Indexer, IndexerHandle, Migrator};
+        use escurel_local::create_dir_0700;
+        use escurel_storage::{FsStore, LaneStore};
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        create_dir_0700(&data_dir).unwrap();
+        let local_tok =
+            Arc::new(LocalBearerToken::load_or_generate(None, &data_dir.join("token")).unwrap());
+        let owner_plain = local_tok.expose().to_owned();
+
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(dir.path().join("lane")));
+        let conn = duckdb::Connection::open(dir.path().join("team-ops.duckdb")).unwrap();
+        Migrator::up(&conn).unwrap();
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let indexer = Arc::new(Indexer::new(store, embedder, conn, "team-ops").unwrap());
+        indexer
+            .update_page(
+                "markdown/skills/runbook.md",
+                "---\nkind: skill\nid: runbook\ndescription: Team runbooks requiring two-person review.\nautonomy: review\nacl:\n  create: [public]\n  read: [public]\n  write: [public]\n  read_events: [public]\n---\n# runbook\n",
+            )
+            .await
+            .unwrap();
+
+        let mut team_cfg = test_server_config("team-ops");
+        team_cfg.indexer = Some(IndexerHandle::fixed(Arc::clone(&indexer)));
+        team_cfg.write_acl = crate::WriteAclMode::Enforce;
+        team_cfg.event_acl = crate::EventAclMode::Off;
+
+        let mut workspaces = BTreeMap::new();
+        workspaces.insert("team-ops".to_owned(), team_cfg);
+
+        // 1. Direct Axum router test proving non-loopback AND missing ConnectInfo fail closed (403).
+        let router = Router::new()
+            .route("/w/team-ops/mcp", post(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn(
+                reject_non_loopback_gateway_headers,
+            ));
+
+        let make_req = |ci: Option<SocketAddr>| {
+            let b = axum::http::Request::builder()
+                .method("POST")
+                .uri("/w/team-ops/mcp")
+                .header("authorization", format!("Bearer {owner_plain}"))
+                .header("content-type", "application/json")
+                .header("x-escurel-gateway-subject", "alice@acme.test")
+                .header("x-escurel-gateway-tenant", "t_acme");
+            let mut req = b
+                .body(axum::body::Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                ))
+                .unwrap();
+            if let Some(addr) = ci {
+                req.extensions_mut().insert(ConnectInfo(addr));
+            }
+            req
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(make_req(None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(make_req(Some("203.0.113.7:4321".parse().unwrap())))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            router
+                .oneshot(make_req(Some("[::ffff:127.0.0.1]:4321".parse().unwrap())))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 2. Real HTTP two-user two-person approval (`alice` draft -> `alice` self_review refusal -> `bob` promotes).
+        let handle = serve_local(
+            LocalServeConfig {
+                listen: "127.0.0.1:0".to_owned(),
+                prebound_listener: None,
+                version: "test".to_owned(),
+                default_workspace: "team-ops".to_owned(),
+                workspaces,
+                watch_configs: Vec::new(),
+                peer_sync_configs: Vec::new(),
+                local_token: Some(local_tok),
+                companion_tokens: None,
+                companion_token_store: None,
+                pairing_codes: None,
+                allow_legacy_non_pop_exchange: false,
+                recovery_notices: BTreeMap::new(),
+                reembed_outcomes: BTreeMap::new(),
+                fts_refresh: None,
+                shutdown_drain: Duration::from_secs(2),
+                mcp_max_body_bytes: 1024 * 1024,
+                ingest_max_body_bytes: 4 * 1024 * 1024,
+                metrics_listen: None,
+                demo_dir: None,
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mcp_url = format!("http://{}/w/team-ops/mcp", handle.local_addr);
+        let call = |sub: &str, name: &str, args: Value| {
+            let c = client.clone();
+            let u = mcp_url.clone();
+            let tok = owner_plain.clone();
+            let sub_s = sub.to_owned();
+            let name_s = name.to_owned();
+            async move {
+                let r = c
+                    .post(&u)
+                    .bearer_auth(&tok)
+                    .header("x-escurel-gateway-subject", &sub_s)
+                    .header("x-escurel-gateway-tenant", "t_acme")
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": name_s, "arguments": args }
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(r.status().is_success(), "HTTP {}", r.status());
+                r.json::<Value>().await.unwrap()
+            }
+        };
+
+        let create_resp = call(
+            "alice@acme.test",
+            "update_page",
+            json!({
+                "page_id": "markdown/instances/runbook/deploy-steps.md",
+                "content": "---\nkind: instance\nskill: runbook\nid: deploy-steps\n---\n# Deploy Steps\n1. Check healthz.\n"
+            }),
+        )
+        .await;
+        let create_payload =
+            escurel_types::call_result::unwrap_call_result(create_resp["result"].clone()).unwrap();
+        let draft_id = create_payload["draft_id"]
+            .as_str()
+            .or_else(|| create_payload["draft"]["draft_id"].as_str())
+            .unwrap_or_else(|| {
+                panic!("autonomy: review must hold write as draft; got: {create_payload}")
+            })
+            .to_owned();
+
+        // Alice tries to approve her own draft -> refused `self_review`!
+        let self_resp = call(
+            "alice@acme.test",
+            "promote_draft",
+            json!({ "draft_id": draft_id }),
+        )
+        .await;
+        let self_text = self_resp.to_string();
+        assert!(
+            self_text.contains("self_review"),
+            "expected self_review refusal for alice, got: {self_text}"
+        );
+
+        // Distinct reviewer Bob approves -> SUCCEEDS!
+        let bob_resp = call(
+            "bob@acme.test",
+            "promote_draft",
+            json!({ "draft_id": draft_id }),
+        )
+        .await;
+        let bob_text = bob_resp.to_string();
+        assert!(
+            !bob_text.contains("self_review")
+                && bob_resp.get("error").is_none()
+                && bob_resp
+                    .pointer("/result/isError")
+                    .and_then(|v| v.as_bool())
+                    != Some(true),
+            "expected bob promote_draft success, got: {bob_text}"
+        );
+
+        handle.shutdown().await;
     }
 }

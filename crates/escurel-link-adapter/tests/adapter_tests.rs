@@ -1308,13 +1308,18 @@ impl DropGatewayClient for MockDropGateway {
 
 struct MockKeyDir(HashMap<(String, String), (VerifyingKey, String)>);
 impl SenderKeyDirectory for MockKeyDir {
-    fn lookup_device(&self, tenant: &str, device_id: &str) -> Option<SenderDeviceRecord> {
-        self.0
+    fn lookup_device(
+        &self,
+        tenant: &str,
+        device_id: &str,
+    ) -> escurel_link_adapter::Result<Option<SenderDeviceRecord>> {
+        Ok(self
+            .0
             .get(&(tenant.to_owned(), device_id.to_owned()))
             .map(|(vk, sub)| SenderDeviceRecord {
                 verifying_key: *vk,
                 owner_sub: sub.clone(),
-            })
+            }))
     }
 }
 
@@ -2213,6 +2218,7 @@ async fn in_process_recovery_when_blob_and_meta_exist_but_index_not_updated() {
         total_bytes: data.len() as u64,
         content_sha256: sha.clone(),
         receipt: original_receipt.clone(),
+        uploader_subject: None,
     };
     // Simulate: blob + meta renamed on disk, then `sync_dir` failed transiently before updating `index.committed`
     std::fs::write(dir.path().join("blobs").join(format!("{stem}.bin")), &data).unwrap();

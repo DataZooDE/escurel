@@ -313,6 +313,7 @@ impl EscurelLinkDispatcher {
     async fn handle_ingest(
         &self,
         stream_id: u64,
+        authz: &TrustDecision,
         req_frame: Frame,
         body: Vec<u8>,
         sender: FrameSender,
@@ -329,10 +330,21 @@ impl EscurelLinkDispatcher {
                         if r.workspace != ctx.verified_res {
                             Err(AdapterError::Forbidden("workspace mismatch".to_owned()))
                         } else {
-                            self.ingest.begin(r).and_then(|resp| {
-                                serde_json::to_vec(&resp)
-                                    .map_err(|e| AdapterError::StorageError(e.to_string()))
-                            })
+                            self.ingest
+                                .verify_event_subject(
+                                    &r.workspace,
+                                    &r.event_id,
+                                    &authz.effective_subject,
+                                )
+                                .and_then(|()| self.ingest.begin(r))
+                                .and_then(|resp| {
+                                    self.ingest.record_upload_subject(
+                                        &resp.upload_id,
+                                        &authz.effective_subject,
+                                    );
+                                    serde_json::to_vec(&resp)
+                                        .map_err(|e| AdapterError::StorageError(e.to_string()))
+                                })
                         }
                     }
                     Err(e) => Err(AdapterError::InvalidRequest(e.to_string())),
@@ -380,14 +392,34 @@ impl EscurelLinkDispatcher {
                         if r.workspace != ctx.verified_res {
                             Err(AdapterError::Forbidden("workspace mismatch".to_owned()))
                         } else {
+                            let resolved_uid = self.ingest.resolve_upload_id(
+                                &r.workspace,
+                                &r.event_id,
+                                r.upload_id.as_deref(),
+                            );
+                            let subject_check = match resolved_uid.as_deref() {
+                                Some(uid) => self
+                                    .ingest
+                                    .verify_upload_subject(uid, &authz.effective_subject),
+                                None => Ok(()),
+                            }
+                            .and_then(|()| {
+                                self.ingest.verify_event_subject(
+                                    &r.workspace,
+                                    &r.event_id,
+                                    &authz.effective_subject,
+                                )
+                            });
                             let now_s = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs() as i64)
                                 .unwrap_or(0);
-                            self.ingest.commit(r, now_s).and_then(|resp| {
-                                serde_json::to_vec(&resp)
-                                    .map_err(|e| AdapterError::StorageError(e.to_string()))
-                            })
+                            subject_check
+                                .and_then(|()| self.ingest.commit(r, now_s))
+                                .and_then(|resp| {
+                                    serde_json::to_vec(&resp)
+                                        .map_err(|e| AdapterError::StorageError(e.to_string()))
+                                })
                         }
                     }
                     Err(e) => Err(AdapterError::InvalidRequest(e.to_string())),
@@ -653,7 +685,7 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
         match channel {
             "events" => self.handle_events(stream_id, authz, sender, ctx).await,
             "ingest" => {
-                self.handle_ingest(stream_id, req_frame, body, sender, ctx)
+                self.handle_ingest(stream_id, &authz, req_frame, body, sender, ctx)
                     .await
             }
             _ => {

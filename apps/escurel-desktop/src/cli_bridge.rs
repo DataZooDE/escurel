@@ -4570,6 +4570,17 @@ where
     F: FnOnce(crate::http_client::EscurelHttpClient) -> Fut,
     Fut: std::future::Future<Output = Result<T, crate::http_client::HttpMcpError>>,
 {
+    run_http_client_blocking_http_with_ca(None, op)
+}
+
+fn run_http_client_blocking_http_with_ca<F, Fut, T>(
+    ca_bundle_override: Option<&Path>,
+    op: F,
+) -> Result<T, crate::http_client::HttpMcpError>
+where
+    F: FnOnce(crate::http_client::EscurelHttpClient) -> Fut,
+    Fut: std::future::Future<Output = Result<T, crate::http_client::HttpMcpError>>,
+{
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -4578,7 +4589,10 @@ where
             code: None,
             status: None,
         })?;
-    let client = crate::http_client::EscurelHttpClient::new()?;
+    let client = crate::http_client::EscurelHttpClient::with_config_and_ca(
+        crate::http_client::EscurelHttpClientConfig::default(),
+        ca_bundle_override,
+    )?;
     rt.block_on(op(client))
 }
 
@@ -4588,11 +4602,22 @@ fn send_http_mcp_post_http(
     token: Option<&str>,
     req_body: &Value,
 ) -> Result<Value, crate::http_client::HttpMcpError> {
-    run_http_client_blocking_http(|client| async move {
+    send_http_mcp_post_http_with_ca(base_url, workspace, token, None, req_body)
+}
+
+fn send_http_mcp_post_http_with_ca(
+    base_url: &str,
+    workspace: Option<&str>,
+    token: Option<&str>,
+    ca_bundle_override: Option<&Path>,
+    req_body: &Value,
+) -> Result<Value, crate::http_client::HttpMcpError> {
+    run_http_client_blocking_http_with_ca(ca_bundle_override, |client| async move {
         client.mcp_post(base_url, workspace, token, req_body).await
     })
 }
 
+#[cfg(test)]
 fn send_http_mcp_post(
     base_url: &str,
     workspace: Option<&str>,
@@ -4600,6 +4625,17 @@ fn send_http_mcp_post(
     req_body: &Value,
 ) -> Result<Value, McpCallError> {
     send_http_mcp_post_http(base_url, workspace, token, req_body).map_err(McpCallError::from)
+}
+
+fn send_http_mcp_post_with_ca(
+    base_url: &str,
+    workspace: Option<&str>,
+    token: Option<&str>,
+    ca_bundle_override: Option<&Path>,
+    req_body: &Value,
+) -> Result<Value, McpCallError> {
+    send_http_mcp_post_http_with_ca(base_url, workspace, token, ca_bundle_override, req_body)
+        .map_err(McpCallError::from)
 }
 
 /// Decode standard padded RFC 4648 base64 with a strict upper bound on output bytes.
@@ -5197,6 +5233,60 @@ pub fn ensure_fresh_remote_token_bound(
         let Some(rec) = profiles.iter().find(|p| p.name == profile_name) else {
             return Ok(None);
         };
+        let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+        if oauth_path.exists() {
+            let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
+            let stored = crate::gateway_client::StoredOAuthSession::load(&oauth_path)
+                .map_err(RefreshError::Local)?;
+            if let Some(exp_url) = expected_base_url {
+                let norm_exp = crate::gateway_client::normalize_gateway_url_key(exp_url);
+                let norm_got =
+                    crate::gateway_client::normalize_gateway_url_key(&stored.gateway_url);
+                if norm_got != norm_exp {
+                    return Ok(None);
+                }
+            }
+            let ca_path = stored.ca_bundle_path.as_deref().map(Path::new);
+            let client = crate::gateway_client::build_gateway_http_client(Some(data_dir), ca_path)
+                .map_err(RefreshError::Local)?;
+            let rejected_owned = rejected_token.map(str::to_owned);
+            drop(_sguard);
+            let run_fut = async {
+                crate::gateway_client::ensure_fresh_access_token_with_mirror_opts(
+                    &client,
+                    &oauth_path,
+                    Some(&tok_path),
+                    force_refresh,
+                    rejected_owned.as_deref(),
+                )
+                .await
+            };
+            let res = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                tokio::task::block_in_place(|| handle.block_on(run_fut))
+            } else {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| RefreshError::Local(format!("build tokio runtime: {e}")))?;
+                rt.block_on(run_fut)
+            };
+            return match res {
+                Ok(tok) => Ok(Some(tok)),
+                Err(msg) => {
+                    let low = msg.to_ascii_lowercase();
+                    if low.contains("invalid_grant")
+                        || low.contains("oauth refresh rejected")
+                        || low.contains("http 401")
+                        || low.contains("http 403")
+                    {
+                        let status = if low.contains("http 403") { 403 } else { 401 };
+                        Err(RefreshError::Rejected(status, msg))
+                    } else {
+                        Err(RefreshError::Transport(msg))
+                    }
+                }
+            };
+        }
         if !rec.refresh_supported {
             return Ok(None);
         }
@@ -5345,6 +5435,29 @@ impl HttpCaptureSender {
             .into_iter()
             .find(|p| p.name == name)
             .ok_or_else(|| format!("paired profile `{name}` not found"))?;
+        let oauth_path = self.data_dir.join(format!("oauth-{name}.json"));
+        if oauth_path.exists() {
+            let stored = crate::gateway_client::StoredOAuthSession::load(&oauth_path)?;
+            let (Some(target), Some(signing_pubkey_b64)) =
+                (stored.drop_target, stored.owner_signing_pubkey_b64)
+            else {
+                return Err(format!(
+                    "gateway profile `{name}` is missing pinned desktop key descriptor; import `escurel gateway export-drop-key` first"
+                ));
+            };
+            let expected_workspace = item
+                .workspace
+                .clone()
+                .or(Some(target.workspace))
+                .unwrap_or_else(|| "personal".to_owned());
+            return Ok(crate::outbox::PinPolicy::Pinned(
+                crate::outbox::PinnedTarget {
+                    owner_node: target.node_id,
+                    signing_pubkey_b64,
+                    expected_workspace,
+                },
+            ));
+        }
         let (Some(owner_node), Some(signing_pubkey_b64)) =
             (rec.owner_node, rec.owner_signing_pubkey_b64)
         else {
@@ -5479,6 +5592,263 @@ impl HttpCaptureSender {
             .or_else(|| val.get("result").and_then(|r| r.get("receipt")))?;
         serde_json::from_value(raw.clone()).ok()
     }
+    fn try_gateway_send(
+        &self,
+        item: &crate::outbox::OutboxItem,
+        bytes: Vec<u8>,
+        filename: String,
+        mime: String,
+    ) -> Option<Result<crate::outbox::SendOutcome, String>> {
+        let name = self.resolve_remote_profile_name(item)?;
+        let oauth_path = self.data_dir.join(format!("oauth-{name}.json"));
+        if !oauth_path.exists() {
+            return None;
+        }
+        let tok_path = self.data_dir.join(format!("token-{name}.txt"));
+        let res = (|| -> Result<crate::outbox::SendOutcome, String> {
+            let stored = crate::gateway_client::StoredOAuthSession::load(&oauth_path)?;
+            let Some(mut target) = stored.drop_target else {
+                return Err(format!(
+                    "gateway profile `{name}` missing desktop HPKE key descriptor; import `escurel gateway export-drop-key`"
+                ));
+            };
+            if let Some(ref ws) = item.workspace {
+                target.workspace = ws.clone();
+            }
+            let ca_path = stored.ca_bundle_path.as_deref().map(Path::new);
+            let client =
+                crate::gateway_client::build_gateway_http_client(Some(&self.data_dir), ca_path)?;
+            let key_store =
+                crate::device_keys::FileDeviceKeyStore::new(self.data_dir.join("device.key"));
+            let kp = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
+            let sk_bytes = crate::device_keys::DeviceKeyStore::load(&key_store)?
+                .ok_or_else(|| "device signing key missing".to_owned())?;
+            let signing_key = p256::ecdsa::SigningKey::from_slice(&sk_bytes)
+                .map_err(|e| format!("invalid device signing key: {e}"))?;
+            let pk_b64 = kp.public_key_b64();
+            let sender_device_id = format!(
+                "device-{}",
+                &crate::device_keys::sha256_hex(pk_b64.as_bytes())[..16]
+            );
+            let Some(sender_sub) = stored
+                .account_sub
+                .clone()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(format!(
+                    "gateway profile `{name}` missing verified account `sub`; please sign in to Cloud Gateway again"
+                ));
+            };
+            let payload_sha = crate::device_keys::sha256_hex(&bytes);
+            if let Some(ref item_sha) = item.content_sha256
+                && !item_sha.trim().is_empty()
+                && !item_sha.eq_ignore_ascii_case(&payload_sha)
+            {
+                return Err(format!(
+                    "staged payload hash mismatch for `{}`; refusing to send",
+                    item.event_id
+                ));
+            }
+            let effective_label_skill = if matches!(item.kind, crate::outbox::OutboxKind::Text) {
+                item.label_skill.clone().or_else(|| Some("note".to_owned()))
+            } else {
+                item.label_skill.clone()
+            };
+            let cache_dir = self.data_dir.join("offline_drops");
+            let req = crate::gateway_client::OfflineDropRequest {
+                sender_device_id,
+                sender_sub,
+                event_id: item.event_id.clone(),
+                filename,
+                mime,
+                bytes,
+                label_skill: effective_label_skill,
+                ttl_sec: 0,
+            };
+            let run_fut = async {
+                let access_token = crate::gateway_client::ensure_fresh_access_token_with_mirror(
+                    &client,
+                    &oauth_path,
+                    Some(&tok_path),
+                )
+                .await?;
+                let poll_terminal = |tok: &str| {
+                    let client = client.clone();
+                    let target = target.clone();
+                    let ev_id = item.event_id.clone();
+                    let owner_pk = stored.owner_signing_pubkey_b64.clone();
+                    let p_sha = payload_sha.clone();
+                    let cache_dir = cache_dir.clone();
+                    let tok = tok.to_owned();
+                    async move {
+                        let Ok(rcpts_val) =
+                            crate::gateway_client::fetch_drop_receipts(&client, &tok, &target, 0)
+                                .await
+                        else {
+                            return Ok::<_, String>(None);
+                        };
+                        let Some(arr) = rcpts_val.get("receipts").and_then(Value::as_array) else {
+                            return Ok(None);
+                        };
+                        for entry in arr {
+                            let matches_ev = entry
+                                .get("event_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|e| e == ev_id);
+                            if !matches_ev {
+                                continue;
+                            }
+                            let st = entry.get("status").and_then(Value::as_str).unwrap_or("");
+                            if st == "acked"
+                                && let Some(signed) = entry.get("signed_receipt")
+                                && signed.is_object()
+                            {
+                                crate::device_keys::verify_gateway_owner_receipt_value(
+                                    signed,
+                                    owner_pk.as_deref().unwrap_or(""),
+                                    &ev_id,
+                                    &target.workspace,
+                                    &target.node_id,
+                                    Some(p_sha.as_str()),
+                                )?;
+                                crate::gateway_client::clear_cached_offline_drop(
+                                    Some(&cache_dir),
+                                    &target,
+                                    &ev_id,
+                                );
+                                return Ok(Some(Ok(crate::outbox::SendOutcome {
+                                    receipt: None,
+                                    gateway_owner_receipt: Some(signed.clone()),
+                                    index_state: None,
+                                })));
+                            }
+                            if st == "nacked" || st == "expired" {
+                                crate::gateway_client::clear_cached_offline_drop(
+                                    Some(&cache_dir),
+                                    &target,
+                                    &ev_id,
+                                );
+                                let reason = entry
+                                    .get("nack_reason")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(st);
+                                return Ok(Some(Err(format!(
+                                    "HTTP 409: offline drop rejected by desktop ({reason}); please retry with a fresh capture"
+                                ))));
+                            }
+                        }
+                        Ok(None)
+                    }
+                };
+                // Poll receipts FIRST when a cached offline drop exists (handles acked/nacked
+                // drops that would otherwise hit 409 DROP_NACKED / 400 DROP_PART_FAILED), then
+                // clear locally expired envelopes so they can retry cleanly online!
+                if let Some((expires_at, _)) = crate::gateway_client::cached_offline_drop_info(
+                    Some(&cache_dir),
+                    &target,
+                    &item.event_id,
+                ) {
+                    if let Some(term) = poll_terminal(&access_token).await? {
+                        return term;
+                    }
+                    let now_s = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+                        .unwrap_or(0);
+                    if expires_at <= now_s {
+                        crate::gateway_client::clear_cached_offline_drop(
+                            Some(&cache_dir),
+                            &target,
+                            &item.event_id,
+                        );
+                    }
+                }
+                let outcome = match crate::gateway_client::send_capture_with_offline_fallback(
+                    &client,
+                    &access_token,
+                    &target,
+                    &signing_key,
+                    &req,
+                    Some(&cache_dir),
+                )
+                .await
+                {
+                    Ok(o) => o,
+                    Err(e) => {
+                        if let Some(term) = poll_terminal(&access_token).await? {
+                            return term;
+                        }
+                        if e.contains("DROP_NACKED") || e.contains("INVALID_ENVELOPE") {
+                            crate::gateway_client::clear_cached_offline_drop(
+                                Some(&cache_dir),
+                                &target,
+                                &item.event_id,
+                            );
+                        }
+                        return Err(e);
+                    }
+                };
+                match outcome {
+                    crate::gateway_client::GatewayCaptureOutcome::Online { body, .. } => {
+                        let gw_rcpt = body
+                            .get("receipt")
+                            .filter(|v| v.get("sig").is_some())
+                            .cloned();
+                        let v1_rcpt = if gw_rcpt.is_none() {
+                            Self::extract_receipt(&body)
+                        } else {
+                            None
+                        };
+                        Ok(crate::outbox::SendOutcome {
+                            receipt: v1_rcpt,
+                            gateway_owner_receipt: gw_rcpt,
+                            index_state: None,
+                        })
+                    }
+                    crate::gateway_client::GatewayCaptureOutcome::OfflineDrop(res) => {
+                        if let Some(term) = poll_terminal(&access_token).await? {
+                            return term;
+                        }
+                        Err(format!(
+                            "on_its_way: queued encrypted offline drop {} (awaiting desktop receipt)",
+                            res.drop_id
+                        ))
+                    }
+                }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                tokio::task::block_in_place(|| handle.block_on(run_fut))
+            } else {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("build tokio runtime: {e}"))?;
+                rt.block_on(run_fut)
+            }
+        })();
+        Some(res)
+    }
+}
+
+fn bounded_markdown_filename(title: &str) -> String {
+    let safe = crate::http_client::sanitize_filename(title);
+    if safe.is_empty() || safe == "upload.bin" {
+        return "note.md".to_owned();
+    }
+    let stem = safe.strip_suffix(".md").unwrap_or(&safe);
+    let max_stem = 256 - 3;
+    let mut end = stem.len().min(max_stem);
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = stem[..end].trim_end_matches([' ', '.']);
+    if truncated.is_empty() {
+        "note.md".to_owned()
+    } else {
+        format!("{truncated}.md")
+    }
 }
 
 impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
@@ -5486,6 +5856,20 @@ impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
         &self,
         item: &crate::outbox::OutboxItem,
     ) -> Result<crate::outbox::SendOutcome, String> {
+        let body_bytes = item.body.as_deref().unwrap_or("").as_bytes().to_vec();
+        let filename = item.filename.clone().unwrap_or_else(|| {
+            item.title
+                .as_deref()
+                .map(bounded_markdown_filename)
+                .unwrap_or_else(|| "note.md".to_owned())
+        });
+        let mime = item
+            .mime
+            .clone()
+            .unwrap_or_else(|| "text/markdown".to_owned());
+        if let Some(gw_res) = self.try_gateway_send(item, body_bytes, filename, mime) {
+            return gw_res;
+        }
         if let Some(name) = self.resolve_remote_profile_name(item) {
             let _ =
                 ensure_fresh_remote_token(&self.data_dir, &name, item.workspace.as_deref(), false);
@@ -5513,6 +5897,7 @@ impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
         };
         Ok(crate::outbox::SendOutcome {
             receipt: Self::extract_receipt(&val),
+            gateway_owner_receipt: None,
             index_state: None,
         })
     }
@@ -5522,6 +5907,23 @@ impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
         item: &crate::outbox::OutboxItem,
         blob_path: &Path,
     ) -> Result<crate::outbox::SendOutcome, String> {
+        if let Some(name) = self.resolve_remote_profile_name(item)
+            && self.data_dir.join(format!("oauth-{name}.json")).exists()
+        {
+            let bytes = std::fs::read(blob_path)
+                .map_err(|e| format!("failed to read blob for gateway send: {e}"))?;
+            let filename = item
+                .filename
+                .clone()
+                .unwrap_or_else(|| "upload.bin".to_owned());
+            let mime = item
+                .mime
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".to_owned());
+            if let Some(gw_res) = self.try_gateway_send(item, bytes, filename, mime) {
+                return gw_res;
+            }
+        }
         if let Some(name) = self.resolve_remote_profile_name(item) {
             let _ =
                 ensure_fresh_remote_token(&self.data_dir, &name, item.workspace.as_deref(), false);
@@ -5551,6 +5953,7 @@ impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
         };
         Ok(crate::outbox::SendOutcome {
             receipt: Self::extract_receipt(&val),
+            gateway_owner_receipt: None,
             index_state: None,
         })
     }
@@ -5686,7 +6089,21 @@ pub fn call_remote_mcp(
         send_loopback_mcp_post(&host, port, &full_path, token_owned.as_deref(), &req_body)
     } else {
         let _ = &mcp_suffix;
-        send_http_mcp_post(&base_url, effective_ws, token_owned.as_deref(), &rpc_req)
+        let ca_bundle = profile
+            .token_file
+            .as_deref()
+            .map(Path::new)
+            .and_then(Path::parent)
+            .and_then(|dir| {
+                crate::gateway_client::resolve_profile_ca_bundle_path(dir, &profile.name)
+            });
+        send_http_mcp_post_with_ca(
+            &base_url,
+            effective_ws,
+            token_owned.as_deref(),
+            ca_bundle.as_deref(),
+            &rpc_req,
+        )
     }
 }
 
@@ -11324,6 +11741,349 @@ sleep 30\n",
                 .get_latest_offline("personal", "remote:shared#aaaa11112222", "delta:inbox")
                 .is_none(),
             "changing token_file at same URL/workspace must wipe previous account cache"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outbox_gateway_online_and_offline_drop_reach_delivered_owner_with_jcs_receipt() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use p256::ecdsa::signature::Signer as _;
+        use p256::ecdsa::{Signature, SigningKey};
+        use p256::elliptic_curve::rand_core::OsRng;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let owner_sk = SigningKey::random(&mut OsRng);
+        let owner_pub_b64url =
+            URL_SAFE_NO_PAD.encode(owner_sk.verifying_key().to_encoded_point(false).as_bytes());
+        let hpke_kp = escurel_offline_drop::HpkeKeypair::generate("node-1", 1).unwrap();
+        let hpke_desc = hpke_kp.public_descriptor();
+
+        let sign_receipt = Arc::new(
+            move |event_id: &str, workspace: &str, sha: &str, rev: u64| -> Value {
+                let issued = 1_750_000_000i64;
+                let canon = format!(
+                    "{{\"content_sha256\":{},\"event_id\":{},\"issued_at_unix\":{},\"owner_node\":\"node-1\",\"revision\":{},\"workspace\":{}}}",
+                    serde_json::to_string(sha).unwrap(),
+                    serde_json::to_string(event_id).unwrap(),
+                    issued,
+                    rev,
+                    serde_json::to_string(workspace).unwrap(),
+                );
+                let sig: Signature = owner_sk.sign(canon.as_bytes());
+                serde_json::json!({
+                    "event_id": event_id,
+                    "workspace": workspace,
+                    "owner_node": "node-1",
+                    "revision": rev,
+                    "content_sha256": sha,
+                    "issued_at_unix": issued,
+                    "sig": URL_SAFE_NO_PAD.encode(sig.to_bytes()),
+                })
+            },
+        );
+
+        let offline = Arc::new(AtomicBool::new(false));
+        let receipt_ready = Arc::new(AtomicBool::new(false));
+        let saw_begin_schema = Arc::new(AtomicBool::new(false));
+        let last_event_sha: Arc<Mutex<(String, String)>> =
+            Arc::new(Mutex::new((String::new(), String::new())));
+        let rev_counter = Arc::new(AtomicUsize::new(1));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gw_url = format!("http://{addr}");
+
+        let off_s = offline.clone();
+        let rr_s = receipt_ready.clone();
+        let sbs = saw_begin_schema.clone();
+        let les = last_event_sha.clone();
+        let rc = rev_counter.clone();
+        let sr = sign_receipt.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let off_s = off_s.clone();
+                let rr_s = rr_s.clone();
+                let sbs = sbs.clone();
+                let les = les.clone();
+                let rc = rc.clone();
+                let sr = sr.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let clen = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() - header_end < clen {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_line = head.lines().next().unwrap_or("");
+                    let body = &buf[header_end..header_end + clen];
+                    let (status, resp_json) = if req_line.contains("/ingest/begin") {
+                        let j: Value = serde_json::from_slice(body).unwrap();
+                        if j.get("workspace").and_then(Value::as_str) == Some("team-ops")
+                            && j.get("total_size_bytes").and_then(Value::as_u64).is_some()
+                            && j.get("total_bytes").is_none()
+                        {
+                            sbs.store(true, Ordering::SeqCst);
+                        }
+                        if off_s.load(Ordering::SeqCst) {
+                            (
+                                "503 Service Unavailable",
+                                serde_json::json!({ "error": "NODE_OFFLINE" }),
+                            )
+                        } else {
+                            *les.lock().unwrap() = (
+                                j["event_id"].as_str().unwrap().to_owned(),
+                                j["content_sha256"].as_str().unwrap().to_owned(),
+                            );
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "upload_id": "upl-test-1",
+                                    "chunk_size_bytes": 2097152,
+                                    "next_part": 0,
+                                    "already_committed": false,
+                                }),
+                            )
+                        }
+                    } else if req_line.contains("/ingest/upl-test-1/part/") {
+                        ("200 OK", serde_json::json!({ "ok": true, "next_part": 1 }))
+                    } else if req_line.contains("/ingest/upl-test-1/commit") {
+                        let j: Value = serde_json::from_slice(body).unwrap();
+                        let rev = rc.fetch_add(1, Ordering::SeqCst) as u64;
+                        let r = sr(
+                            j["event_id"].as_str().unwrap(),
+                            j["workspace"].as_str().unwrap(),
+                            j["content_sha256"].as_str().unwrap(),
+                            rev,
+                        );
+                        (
+                            "200 OK",
+                            serde_json::json!({ "already_committed": false, "receipt": r }),
+                        )
+                    } else if req_line.contains("/drop/begin") {
+                        let j: Value = serde_json::from_slice(body).unwrap();
+                        *les.lock().unwrap() = (
+                            j["event_id"].as_str().unwrap().to_owned(),
+                            "offline-pending".to_owned(),
+                        );
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "drop_id": "drop-test-1",
+                                "chunk_size_bytes": 2097152,
+                                "already_committed": false,
+                            }),
+                        )
+                    } else if req_line.contains("/drop/drop-test-1/part/") {
+                        ("200 OK", serde_json::json!({ "ok": true }))
+                    } else if req_line.contains("/drop/drop-test-1/commit") {
+                        (
+                            "202 Accepted",
+                            serde_json::json!({
+                                "drop_id": "drop-test-1",
+                                "event_id": les.lock().unwrap().0,
+                                "expires_at_unix": 1_900_000_000i64,
+                                "status": "on_its_way",
+                            }),
+                        )
+                    } else if req_line.contains("/drop/receipts") {
+                        if rr_s.load(Ordering::SeqCst) {
+                            let sha = crate::device_keys::sha256_hex(b"Offline note");
+                            let r = sr("evt-gw-off-1", "team-ops", &sha, 42);
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "latest_seq": 1,
+                                    "receipts": [{
+                                        "receipt_seq": 1,
+                                        "drop_id": "drop-test-1",
+                                        "event_id": "evt-gw-off-1",
+                                        "workspace": "team-ops",
+                                        "status": "acked",
+                                        "nack_reason": "",
+                                        "signed_receipt": r,
+                                    }],
+                                }),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                serde_json::json!({ "latest_seq": 0, "receipts": [] }),
+                            )
+                        }
+                    } else {
+                        ("404 Not Found", serde_json::json!({ "error": "not_found" }))
+                    };
+                    let payload = serde_json::to_vec(&resp_json).unwrap();
+                    let out = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(out.as_bytes()).await;
+                    let _ = sock.write_all(&payload).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().to_path_buf();
+        let pname = "gw-test-team-ops";
+        let tok_path = data_dir.join(format!("token-{pname}.txt"));
+        std::fs::write(&tok_path, "test-tok").unwrap();
+        crate::profiles::ProfileStore::new(data_dir.clone())
+            .upsert(crate::profiles::ProfileRecord {
+                name: pname.to_owned(),
+                url: gw_url.clone(),
+                workspace: Some("team-ops".to_owned()),
+                token_file: Some(tok_path.display().to_string()),
+                label: Some("GW".to_owned()),
+                token_id: None,
+                owner_node: Some("node-1".to_owned()),
+                owner_signing_pubkey_b64: Some(owner_pub_b64url.clone()),
+                hpke_public_key_b64: Some(hpke_desc.public_key_b64url.clone()),
+                hpke_thumbprint: Some(hpke_desc.enc_kid.clone()),
+                expires_at_unix: Some(4_000_000_000),
+                refresh_supported: false,
+            })
+            .unwrap();
+        let stored = crate::gateway_client::StoredOAuthSession {
+            gateway_url: gw_url.clone(),
+            workspace: "team-ops".to_owned(),
+            client_id: "cli-1".to_owned(),
+            access_token: "test-tok".to_owned(),
+            refresh_token: None,
+            expires_at_unix: Some(4_000_000_000),
+            ca_bundle_path: None,
+            drop_target: Some(crate::gateway_client::OfflineDropTarget {
+                gateway_url: gw_url,
+                tenant_id: "t_acme".to_owned(),
+                node_id: "node-1".to_owned(),
+                enrollment_gen: 1,
+                enc_kid: hpke_desc.enc_kid,
+                hpke_public_key_b64url: hpke_desc.public_key_b64url,
+                workspace: "team-ops".to_owned(),
+            }),
+            owner_signing_pubkey_b64: Some(owner_pub_b64url.clone()),
+            account_sub: Some("alice@acme.test".to_owned()),
+        };
+        stored
+            .save_0600(&data_dir.join(format!("oauth-{pname}.json")))
+            .unwrap();
+
+        let outbox = crate::outbox::OutboxStore::new(data_dir.clone()).unwrap();
+        let sender = HttpCaptureSender::new(data_dir.clone(), None, format!("remote:{pname}"));
+        let policy_fn = |it: &crate::outbox::OutboxItem| sender.pinned_target(it);
+
+        // 1) Online text capture via ingest/{begin,part,commit} -> DeliveredOwner!
+        outbox
+            .enqueue_text(crate::outbox::TextCapture {
+                event_id: Some("evt-gw-on-1".to_owned()),
+                workspace: Some("team-ops".to_owned()),
+                target_id: Some(format!("remote:{pname}")),
+                title: None,
+                body: "Online note".to_owned(),
+                mime: Some("text/markdown".to_owned()),
+                label_skill: None,
+                conversation: None,
+            })
+            .unwrap();
+        let rep1 = outbox.flush_with_receipts(&sender, policy_fn);
+        assert_eq!(rep1.sent, 1, "online capture failed: {:?}", rep1.errors);
+        assert_eq!(rep1.remaining, 0);
+        assert_eq!(
+            rep1.delivered[0].state,
+            crate::outbox::DeliveryState::DeliveredOwner
+        );
+        assert!(saw_begin_schema.load(Ordering::SeqCst));
+
+        // 2) Offline capture -> 503 NODE_OFFLINE -> HPKE drop -> stays on_its_way until receipt!
+        offline.store(true, Ordering::SeqCst);
+        outbox
+            .enqueue_text(crate::outbox::TextCapture {
+                event_id: Some("evt-gw-off-1".to_owned()),
+                workspace: Some("team-ops".to_owned()),
+                target_id: Some(format!("remote:{pname}")),
+                title: None,
+                body: "Offline note".to_owned(),
+                mime: Some("text/markdown".to_owned()),
+                label_skill: None,
+                conversation: None,
+            })
+            .unwrap();
+        let rep2 = outbox.flush_with_receipts(&sender, policy_fn);
+        assert_eq!(rep2.sent, 0);
+        assert_eq!(rep2.remaining, 1);
+        assert!(
+            rep2.errors[0].error.starts_with("on_its_way:"),
+            "expected on_its_way error, got: {:?}",
+            rep2.errors
+        );
+
+        // 3) Receipt arrives -> next flush verifies JCS OwnerReceipt, clears cache, DeliveredOwner!
+        receipt_ready.store(true, Ordering::SeqCst);
+        let rep3 = outbox.flush_with_receipts(&sender, policy_fn);
+        assert_eq!(rep3.sent, 1, "receipt poll failed: {:?}", rep3.errors);
+        assert_eq!(rep3.remaining, 0);
+        assert_eq!(
+            rep3.delivered[0].state,
+            crate::outbox::DeliveryState::DeliveredOwner
+        );
+        assert_eq!(rep3.delivered[0].revision, Some(42));
+        let _ = base64::engine::general_purpose::STANDARD;
+        srv.abort();
+    }
+
+    #[test]
+    fn round5_bounded_markdown_filename_and_url_key_normalization() {
+        let cyrillic = "Привет мир ".repeat(40);
+        let fname = bounded_markdown_filename(&cyrillic);
+        assert!(fname.ends_with(".md"));
+        assert!(fname.len() <= 256, "len={} > 256", fname.len());
+
+        let cjk = "日本語タイトルテスト".repeat(30);
+        let cjk_name = bounded_markdown_filename(&cjk);
+        assert!(cjk_name.ends_with(".md"));
+        assert!(cjk_name.len() <= 256);
+
+        assert_eq!(
+            crate::gateway_client::normalize_gateway_url_key("HTTPS://GW.Example.COM/TeamA/"),
+            "https://gw.example.com/TeamA"
+        );
+        assert_ne!(
+            crate::gateway_client::normalize_gateway_url_key("https://gw.example.com/TeamA"),
+            crate::gateway_client::normalize_gateway_url_key("https://gw.example.com/teama")
         );
     }
 }

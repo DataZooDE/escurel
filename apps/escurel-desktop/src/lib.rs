@@ -3,6 +3,7 @@
 pub mod cli_bridge;
 pub mod device_keys;
 pub mod federation;
+pub mod gateway_client;
 pub mod http_client;
 pub mod outbox;
 pub mod profiles;
@@ -70,6 +71,663 @@ struct PendingPair {
 
 #[derive(Default)]
 struct PendingPairState(std::sync::Mutex<Option<PendingPair>>);
+
+#[cfg(not(mobile))]
+struct PendingGatewaySas {
+    pairing_id: String,
+    confirm_flag: PathBuf,
+}
+
+#[cfg(not(mobile))]
+#[derive(Default)]
+struct PendingGatewaySasState(std::sync::Mutex<Option<PendingGatewaySas>>);
+
+#[cfg(not(mobile))]
+#[derive(Default)]
+struct GatewayLinkChildState(std::sync::Mutex<Option<std::process::Child>>);
+
+#[cfg(not(mobile))]
+fn gateway_cli_bin() -> Result<PathBuf, String> {
+    cli_bridge::find_escurel_binary(&ProcessEnv, current_exe_dir().as_deref()).ok_or_else(|| {
+        "Escurel CLI binary not found. Install escurel CLI alongside Escurel Desktop.".to_owned()
+    })
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_status_cmd() -> Result<Value, String> {
+    let bin = gateway_cli_bin()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = std::process::Command::new(&bin)
+            .args(["gateway", "status", "--json"])
+            .output()
+            .map_err(|e| format!("failed to run escurel gateway status: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid gateway status JSON: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_pair_start_cmd(
+    app: AppHandle,
+    uri: String,
+    workspace: Option<String>,
+    approval_mode: Option<String>,
+    ca_bundle: Option<String>,
+) -> Result<Value, String> {
+    let bin = gateway_cli_bin()?;
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let gw_dir = data_dir.join("gateway");
+    std::fs::create_dir_all(&gw_dir).map_err(|e| format!("create gateway dir: {e}"))?;
+    let flag_path = gw_dir.join(format!("confirm-{}.flag", generate_preview_id()));
+    let _ = std::fs::remove_file(&flag_path);
+
+    let mut args = vec![
+        "gateway".to_owned(),
+        "pair".to_owned(),
+        uri.trim().to_owned(),
+        "--json".to_owned(),
+        "--confirm-flag".to_owned(),
+        flag_path.display().to_string(),
+    ];
+    if let Some(ws) = workspace
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--workspace".to_owned());
+        args.push(ws);
+    }
+    if let Some(mode) = approval_mode
+        .map(|s| s.trim().to_owned())
+        .filter(|s| matches!(s.as_str(), "solo-confirm" | "team-four-eyes"))
+    {
+        args.push("--approval-mode".to_owned());
+        args.push(mode);
+    }
+    if let Some(ca) = ca_bundle
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--ca-bundle".to_owned());
+        args.push(ca);
+    }
+
+    let flag_for_state = flag_path.clone();
+    let sas_val = tauri::async_runtime::spawn_blocking(move || {
+        use std::io::{BufRead as _, BufReader};
+        let mut child = std::process::Command::new(&bin)
+            .args(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to launch escurel gateway pair: {e}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "missing stdout from escurel gateway pair".to_owned())?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed reading SAS line: {e}"))?;
+        if n == 0 {
+            let err_msg = child
+                .wait_with_output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                .unwrap_or_default();
+            return Err(if err_msg.is_empty() {
+                "pairing command exited before emitting SAS code".to_owned()
+            } else {
+                err_msg
+            });
+        }
+        let val: Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("invalid SAS event JSON: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok::<Value, String>(val)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let pairing_id = sas_val
+        .get("pairing_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Ok(mut guard) = app.state::<PendingGatewaySasState>().0.lock() {
+        *guard = Some(PendingGatewaySas {
+            pairing_id,
+            confirm_flag: flag_for_state,
+        });
+    }
+    Ok(sas_val)
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_pair_confirm_cmd(app: AppHandle) -> Result<Value, String> {
+    let pending = app
+        .state::<PendingGatewaySasState>()
+        .0
+        .lock()
+        .map_err(|_| "pending gateway pairing lock poisoned".to_owned())?
+        .take()
+        .ok_or_else(|| "No pending cloud gateway pairing to confirm.".to_owned())?;
+    std::fs::write(&pending.confirm_flag, b"confirmed")
+        .map_err(|e| format!("failed to signal SAS confirmation: {e}"))?;
+    Ok(serde_json::json!({
+        "confirmed": true,
+        "pairing_id": pending.pairing_id,
+    }))
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_link_start_cmd(
+    app: AppHandle,
+    ca_bundle: Option<String>,
+) -> Result<Value, String> {
+    let bin = gateway_cli_bin()?;
+    let mut args = vec!["gateway".to_owned(), "link".to_owned()];
+    if let Some(ca) = ca_bundle
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--ca-bundle".to_owned());
+        args.push(ca);
+    }
+    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock()
+        && let Some(mut prev) = guard.take()
+    {
+        let _ = prev.kill();
+        let _ = prev.wait();
+    }
+    let mut child = std::process::Command::new(&bin)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to start escurel gateway link: {e}"))?;
+    if let Ok(Some(status)) = child.try_wait() {
+        return Err(format!(
+            "escurel gateway link exited immediately ({status})"
+        ));
+    }
+    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock() {
+        *guard = Some(child);
+    }
+    Ok(serde_json::json!({ "started": true }))
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_link_stop_cmd(app: AppHandle) -> Result<Value, String> {
+    let mut tracked_running = false;
+    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock()
+        && let Some(mut child) = guard.take()
+    {
+        match child.try_wait() {
+            Ok(Some(_)) => {}
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracked_running = true;
+            }
+        }
+    }
+    if tracked_running {
+        return Ok(serde_json::json!({ "stopped": true }));
+    }
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let pid_path = data_dir.join("gateway").join("link.pid");
+    let stopped = if let Ok(raw) = std::fs::read_to_string(&pid_path)
+        && let Ok(pid) = raw.trim().parse::<u32>()
+    {
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid;
+        }
+        let _ = std::fs::remove_file(&pid_path);
+        true
+    } else {
+        false
+    };
+    Ok(serde_json::json!({ "stopped": stopped }))
+}
+
+/// Send a capture through the configured Cloud Gateway with automatic RFC 9180 HPKE
+/// offline-drop fallback on `503 NODE_OFFLINE`, persisting sealed ciphertext keyed by
+/// `event_id` before upload so retries are strictly idempotent.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn gateway_offline_drop_send_cmd(
+    app: AppHandle,
+    profile_name: String,
+    target: gateway_client::OfflineDropTarget,
+    event_id: String,
+    filename: String,
+    mime: String,
+    bytes: Vec<u8>,
+    label_skill: Option<String>,
+    sender_sub: String,
+) -> Result<gateway_client::GatewayCaptureOutcome, String> {
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let ca_bundle = gateway_client::resolve_profile_ca_bundle_path(&data_dir, &profile_name);
+    let client = gateway_client::build_gateway_http_client(Some(&data_dir), ca_bundle.as_deref())?;
+    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+    let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
+    let access_token = gateway_client::ensure_fresh_access_token_with_mirror(
+        &client,
+        &oauth_path,
+        Some(&tok_path),
+    )
+    .await?;
+    let key_store = device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
+    let kp = device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
+    let sk_bytes = device_keys::DeviceKeyStore::load(&key_store)?
+        .ok_or_else(|| "device signing key missing after load_or_create".to_owned())?;
+    let signing_key = p256::ecdsa::SigningKey::from_slice(&sk_bytes)
+        .map_err(|e| format!("invalid device signing key: {e}"))?;
+    let pk_b64 = kp.public_key_b64();
+    let sender_device_id = format!(
+        "device-{}",
+        &device_keys::sha256_hex(pk_b64.as_bytes())[..16]
+    );
+    let cache_dir = data_dir.join("offline_drops");
+    let req = gateway_client::OfflineDropRequest {
+        sender_device_id,
+        sender_sub,
+        event_id,
+        filename,
+        mime,
+        bytes,
+        label_skill,
+        ttl_sec: 0,
+    };
+    gateway_client::send_capture_with_offline_fallback(
+        &client,
+        &access_token,
+        &target,
+        &signing_key,
+        &req,
+        Some(&cache_dir),
+    )
+    .await
+}
+
+/// Poll owner-signed delivery receipts for offline drops queued on a gateway mailbox.
+#[tauri::command]
+async fn gateway_drop_receipts_cmd(
+    app: AppHandle,
+    profile_name: String,
+    target: gateway_client::OfflineDropTarget,
+    since_seq: u64,
+) -> Result<Value, String> {
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let ca_bundle = gateway_client::resolve_profile_ca_bundle_path(&data_dir, &profile_name);
+    let client = gateway_client::build_gateway_http_client(Some(&data_dir), ca_bundle.as_deref())?;
+    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+    let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
+    let access_token = gateway_client::ensure_fresh_access_token_with_mirror(
+        &client,
+        &oauth_path,
+        Some(&tok_path),
+    )
+    .await?;
+    gateway_client::fetch_drop_receipts(&client, &access_token, &target, since_seq).await
+}
+
+/// Export this device's canonical `device.key` public key in standard base64 SEC1 format
+/// so a user can register it on the desktop via `escurel gateway add-sender`.
+#[tauri::command]
+async fn gateway_export_sender_key_cmd(app: AppHandle) -> Result<Value, String> {
+    use base64::Engine as _;
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let key_store = device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
+    let kp = device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
+    let sk_bytes = device_keys::DeviceKeyStore::load(&key_store)?
+        .ok_or_else(|| "device signing key missing".to_owned())?;
+    let sk = p256::ecdsa::SigningKey::from_slice(&sk_bytes)
+        .map_err(|e| format!("invalid device signing key: {e}"))?;
+    let sec1_b64 = base64::engine::general_purpose::STANDARD
+        .encode(sk.verifying_key().to_encoded_point(false).as_bytes());
+    let pk_b64 = kp.public_key_b64();
+    let device_id = format!(
+        "device-{}",
+        &device_keys::sha256_hex(pk_b64.as_bytes())[..16]
+    );
+    let account_sub = app
+        .state::<ActiveTargetState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.strip_prefix("remote:").map(str::to_owned))
+        .and_then(|pname| {
+            gateway_client::StoredOAuthSession::load(&data_dir.join(format!("oauth-{pname}.json")))
+                .ok()
+        })
+        .and_then(|s| s.account_sub);
+    Ok(serde_json::json!({
+        "device_id": device_id,
+        "pubkey_sec1_b64": sec1_b64,
+        "account_sub": account_sub,
+    }))
+}
+
+/// Import the desktop's `escurel gateway export-drop-key` JSON descriptor into a gateway
+/// profile so online capture targets the explicit node, offline drops use RFC 9180 HPKE,
+/// and owner receipts are strictly pinned.
+#[tauri::command]
+async fn gateway_import_drop_key_cmd(
+    app: AppHandle,
+    profile_name: String,
+    descriptor_json: String,
+) -> Result<Value, String> {
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let val: Value = serde_json::from_str(descriptor_json.trim())
+        .map_err(|e| format!("invalid drop-key JSON descriptor: {e}"))?;
+    let req_str = |k: &str| -> Result<String, String> {
+        val.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("drop-key descriptor missing `{k}`"))
+    };
+    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+    let _oauth_guard = gateway_client::lock_oauth_session().await;
+    let mut stored = gateway_client::StoredOAuthSession::load(&oauth_path)?;
+    let node_id = req_str("node_id")?;
+    let tenant_id = req_str("tenant_id")?;
+    let enc_kid = req_str("enc_kid")?;
+    let hpke_pub_raw = req_str("hpke_public_key_b64url")?;
+    let owner_sig_pk = req_str("owner_signing_pubkey_b64")?;
+    let _ = device_keys::parse_p256_public_key_b64(&owner_sig_pk)
+        .map_err(|e| format!("invalid owner_signing_pubkey_b64: {e}"))?;
+    let hpke_vk = device_keys::parse_p256_public_key_b64(&hpke_pub_raw)
+        .map_err(|e| format!("invalid hpke_public_key_b64url: {e}"))?;
+    let hpke_pub = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(hpke_vk.to_encoded_point(false).as_bytes())
+    };
+    let expected_gw = gateway_client::normalize_gateway_url_key(&stored.gateway_url);
+    let mut saw_url_field = false;
+    for key in ["gateway_origin", "gateway_url"] {
+        if let Some(raw_val) = val.get(key) {
+            let Some(s) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(format!(
+                    "drop-key descriptor field `{key}` must be a non-empty URL string"
+                ));
+            };
+            if gateway_client::normalize_gateway_url_key(s) != expected_gw {
+                return Err(format!(
+                    "drop-key descriptor `{key}` does not match this profile's gateway URL"
+                ));
+            }
+            saw_url_field = true;
+        }
+    }
+    if !saw_url_field {
+        return Err(
+            "drop-key descriptor missing `gateway_url` / `gateway_origin` binding".to_owned(),
+        );
+    }
+    let enrollment_gen = val
+        .get("enrollment_gen")
+        .and_then(Value::as_u64)
+        .filter(|&g| g > 0)
+        .ok_or_else(|| "drop-key descriptor missing valid `enrollment_gen`".to_owned())?;
+    stored.drop_target = Some(gateway_client::OfflineDropTarget {
+        gateway_url: stored.gateway_url.clone(),
+        tenant_id,
+        node_id: node_id.clone(),
+        enrollment_gen,
+        enc_kid: enc_kid.clone(),
+        hpke_public_key_b64url: hpke_pub.clone(),
+        workspace: stored.workspace.clone(),
+    });
+    stored.owner_signing_pubkey_b64 = Some(owner_sig_pk.clone());
+    stored.save_0600(&oauth_path)?;
+
+    let pstore = profiles::ProfileStore::new(data_dir);
+    let mut all = pstore.load()?;
+    if let Some(rec) = all.iter_mut().find(|r| r.name == profile_name) {
+        rec.owner_node = Some(node_id.clone());
+        rec.owner_signing_pubkey_b64 = Some(owner_sig_pk);
+        rec.hpke_public_key_b64 = Some(hpke_pub);
+        rec.hpke_thumbprint = Some(enc_kid.clone());
+        pstore.save(&all)?;
+    }
+    Ok(serde_json::json!({
+        "imported": true,
+        "profile": profile_name,
+        "node_id": node_id,
+        "enc_kid": enc_kid,
+    }))
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_unpair_cmd() -> Result<Value, String> {
+    let bin = gateway_cli_bin()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = std::process::Command::new(&bin)
+            .args(["gateway", "unpair", "--json"])
+            .output()
+            .map_err(|e| format!("failed to run escurel gateway unpair: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid gateway unpair JSON: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Start OAuth 2.1 PKCE login against an `escurel-gateway` using an exact-port RFC 8252
+/// loopback redirect listener (accepted by `escurel-gateway` DCR allowlist).
+#[tauri::command]
+async fn gateway_oauth_start_cmd(
+    app: AppHandle,
+    gateway_url: String,
+    workspace: String,
+    ca_bundle: Option<String>,
+) -> Result<Value, String> {
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir).ok();
+    let ca_override = ca_bundle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let client =
+        gateway_client::build_gateway_http_client(data_dir.as_deref(), ca_override.as_deref())?;
+    let (listener, redirect_uri) = gateway_client::bind_loopback_oauth_listener().await?;
+    let client_id = gateway_client::register_dynamic_client(
+        &client,
+        &gateway_url,
+        "Escurel App",
+        &redirect_uri,
+    )
+    .await?;
+    let session =
+        gateway_client::create_pkce_session(&gateway_url, &workspace, &client_id, &redirect_uri)?;
+    let authorize_url = gateway_client::build_authorize_url(&session);
+    let state_val = session.state.clone();
+
+    let app_for_task = app.clone();
+    let ca_for_task = ca_override.clone();
+    let dd_for_task = data_dir.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = async {
+            let code = gateway_client::await_loopback_oauth_callback(
+                listener,
+                &session.state,
+                Duration::from_secs(180),
+            )
+            .await?;
+            let c = gateway_client::build_gateway_http_client(
+                dd_for_task.as_deref(),
+                ca_for_task.as_deref(),
+            )?;
+            let tokens = gateway_client::exchange_auth_code(&c, &session, &code).await?;
+            let account_sub =
+                gateway_client::fetch_account_sub(&c, &session.gateway_url, &tokens.access_token)
+                    .await?;
+            let dd = dd_for_task
+                .ok_or_else(|| "missing app data directory for OAuth token storage".to_owned())?;
+            let profile_name = gateway_client::gateway_profile_name_for_account(
+                &session.gateway_url,
+                &account_sub,
+                &session.workspace,
+            );
+            let tok_path = dd.join(format!("token-{profile_name}.txt"));
+            let oauth_path = dd.join(format!("oauth-{profile_name}.json"));
+            let _oauth_guard = gateway_client::lock_oauth_session().await;
+            let existing = gateway_client::StoredOAuthSession::load(&oauth_path).ok();
+            let now_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+                .unwrap_or(0);
+            let mut stored =
+                gateway_client::StoredOAuthSession::from_tokens(&session, &tokens, now_s);
+            stored.account_sub = Some(account_sub.clone());
+            stored.ca_bundle_path = ca_for_task
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .or_else(|| existing.as_ref().and_then(|e| e.ca_bundle_path.clone()));
+            stored.drop_target = existing.as_ref().and_then(|e| e.drop_target.clone());
+            stored.owner_signing_pubkey_b64 = existing
+                .as_ref()
+                .and_then(|e| e.owner_signing_pubkey_b64.clone());
+            stored.save_0600(&oauth_path)?;
+            outbox::write_atomic_0600(&tok_path, tokens.access_token.as_bytes())?;
+            drop(_oauth_guard);
+            let store = profiles::ProfileStore::new(dd);
+            let prev_rec = store
+                .load()
+                .ok()
+                .and_then(|list| list.into_iter().find(|r| r.name == profile_name));
+            let rec = profiles::ProfileRecord {
+                name: profile_name.clone(),
+                url: session.gateway_url.clone(),
+                workspace: Some(session.workspace.clone()),
+                token_file: Some(tok_path.display().to_string()),
+                label: Some(format!(
+                    "Cloud Gateway ({}, {account_sub})",
+                    session.workspace
+                )),
+                token_id: prev_rec.as_ref().and_then(|r| r.token_id.clone()),
+                owner_node: prev_rec.as_ref().and_then(|r| r.owner_node.clone()),
+                owner_signing_pubkey_b64: prev_rec
+                    .as_ref()
+                    .and_then(|r| r.owner_signing_pubkey_b64.clone())
+                    .or_else(|| stored.owner_signing_pubkey_b64.clone()),
+                hpke_public_key_b64: prev_rec
+                    .as_ref()
+                    .and_then(|r| r.hpke_public_key_b64.clone()),
+                hpke_thumbprint: prev_rec.as_ref().and_then(|r| r.hpke_thumbprint.clone()),
+                expires_at_unix: stored.expires_at_unix.and_then(|v| u64::try_from(v).ok()),
+                refresh_supported: stored.refresh_token.is_some(),
+            };
+            store.upsert(rec)?;
+            if let Ok(mut target_guard) = app_for_task.state::<ActiveTargetState>().0.lock() {
+                *target_guard = format!("remote:{profile_name}");
+            }
+            Ok::<String, String>(profile_name)
+        }
+        .await;
+        match result {
+            Ok(name) => {
+                let _ = app_for_task.emit(
+                    "escurel://gateway-oauth-done",
+                    serde_json::json!({ "ok": true, "profile": name }),
+                );
+            }
+            Err(err) => {
+                let _ = app_for_task.emit(
+                    "escurel://gateway-oauth-done",
+                    serde_json::json!({ "ok": false, "error": err }),
+                );
+            }
+        }
+    });
+
+    Ok(serde_json::json!({
+        "authorize_url": authorize_url,
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": state_val,
+    }))
+}
 
 fn generate_preview_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
@@ -560,7 +1218,7 @@ async fn mcp_call_cmd(
         #[cfg(mobile)]
         if matches!(target, GatewayTarget::Local) {
             return Err(McpCallError::from(
-                "No desktop paired yet. Scan a pairing QR code or paste an escurel://pair link."
+                "No desktop or Cloud Gateway connected yet. Tap Pair & Settings to pair or sign in."
                     .to_owned(),
             ));
         }
@@ -1073,6 +1731,7 @@ async fn outbox_flush_cmd(
     app: AppHandle,
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
     target_state: tauri::State<'_, ActiveTargetState>,
+    include_needs_attention: Option<bool>,
 ) -> Result<Value, String> {
     let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
     let target_id = target_state
@@ -1081,12 +1740,15 @@ async fn outbox_flush_cmd(
         .ok()
         .map(|g| g.clone())
         .unwrap_or_else(|| "local".to_owned());
+    let retry_needs_attention = include_needs_attention.unwrap_or(false);
     let (report, summaries) = tauri::async_runtime::spawn_blocking(move || {
         let data_dir = resolve_data_dir_from_cache(cached_dir)?;
         let store = OutboxStore::new(data_dir.clone())?;
         let token_override = local_token_override_path();
         let sender = HttpCaptureSender::new(data_dir, token_override, target_id);
-        let report = store.flush_with_receipts(&sender, |it| sender.pinned_target(it));
+        let report = store.flush_with_receipts_opts(&sender, retry_needs_attention, |it| {
+            sender.pinned_target(it)
+        });
         let summaries: Vec<OutboxSummary> =
             store.list()?.iter().map(OutboxSummary::from_item).collect();
         Ok::<_, String>((report, summaries))
@@ -1226,6 +1888,7 @@ fn pairing_cache_scope(target_id: &str, url: &str, token_id: Option<&str>) -> St
 struct SyncDeltaRequest<'a> {
     data_dir: &'a Path,
     target_id: &'a str,
+    profile_name: Option<&'a str>,
     ws: &'a str,
     base_url: &'a str,
     initial_token: String,
@@ -1239,6 +1902,7 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
     let SyncDeltaRequest {
         data_dir,
         target_id,
+        profile_name,
         ws,
         base_url,
         initial_token,
@@ -1247,11 +1911,29 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
         page_limit,
         initial_gen,
     } = req;
+    // OAuth gateway profiles do not expose direct `/w/{ws}/sync/delta`; avoid guaranteed 404.
+    if let Some(pname) = profile_name
+        && data_dir.join(format!("oauth-{pname}.json")).exists()
+    {
+        return Ok(serde_json::json!({
+            "skipped": true,
+            "reason": "gateway_oauth_profile",
+            "events": [],
+            "removed": [],
+        }));
+    }
     const MAX_CATCHUP_PAGES: usize = 25;
     let delta_mutex = sync_delta_lock(data_dir, target_id);
     let _delta_guard = delta_mutex.lock().await;
     let cache = read_cache::EncryptedReadCache::open(data_dir.to_path_buf())?;
-    let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
+    let ca_bundle = profile_name
+        .and_then(|p| gateway_client::resolve_profile_ca_bundle_path(data_dir, p))
+        .or_else(|| gateway_client::resolve_debug_ca_bundle_path(Some(data_dir)));
+    let client = http_client::EscurelHttpClient::with_config_and_ca(
+        http_client::EscurelHttpClientConfig::default(),
+        ca_bundle.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
     let mut token = initial_token;
     let mut cursor = explicit_cursor.clone().or_else(|| {
         cache
@@ -1664,7 +2346,11 @@ async fn sync_delta_cached_cmd(
                                 let rec = list.into_iter().find(|r| r.name == p.name)?;
                                 let tid_opt = rec.token_id.clone();
                                 let ri = if rec.refresh_supported {
-                                    Some((rec.name, rec.token_id?, tf.clone()))
+                                    Some((
+                                        rec.name.clone(),
+                                        rec.token_id.unwrap_or_else(|| rec.name.clone()),
+                                        tf.clone(),
+                                    ))
                                 } else {
                                     None
                                 };
@@ -1693,9 +2379,11 @@ async fn sync_delta_cached_cmd(
         .map_err(|e| format!("background task failed: {e}"))??;
 
     let scoped_target_id = pairing_cache_scope(&target_id, &base_url, cache_identity.as_deref());
+    let bare_profile = target_id.strip_prefix("remote:");
     sync_delta_catchup(SyncDeltaRequest {
         data_dir: &data_dir,
         target_id: &scoped_target_id,
+        profile_name: bare_profile,
         ws: &ws,
         base_url: &base_url,
         initial_token: token,
@@ -3609,6 +4297,8 @@ pub fn run() {
 
     #[cfg(not(mobile))]
     let builder = builder
+        .manage(PendingGatewaySasState::default())
+        .manage(GatewayLinkChildState::default())
         .manage(UserPickedPaths::default())
         .manage(PendingSendToPaths::default())
         .manage(SyncLoginManager::default())
@@ -3764,6 +4454,17 @@ pub fn run() {
             preview_pair_uri_cmd,
             cancel_pending_pair_cmd,
             poll_pair_status_cmd,
+            gateway_status_cmd,
+            gateway_pair_start_cmd,
+            gateway_pair_confirm_cmd,
+            gateway_link_start_cmd,
+            gateway_link_stop_cmd,
+            gateway_unpair_cmd,
+            gateway_oauth_start_cmd,
+            gateway_offline_drop_send_cmd,
+            gateway_drop_receipts_cmd,
+            gateway_export_sender_key_cmd,
+            gateway_import_drop_key_cmd,
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,
@@ -3788,6 +4489,7 @@ pub fn run() {
                     base_dir
                 };
                 let _ = std::fs::create_dir_all(&data_dir);
+                gateway_client::set_debug_ca_data_dir(data_dir.clone());
                 if let Ok(mut guard) = app.state::<LocalDataDirCache>().0.lock() {
                     *guard = Some(data_dir.clone());
                 }
@@ -3823,6 +4525,11 @@ pub fn run() {
             preview_pair_uri_cmd,
             cancel_pending_pair_cmd,
             poll_pair_status_cmd,
+            gateway_oauth_start_cmd,
+            gateway_offline_drop_send_cmd,
+            gateway_drop_receipts_cmd,
+            gateway_export_sender_key_cmd,
+            gateway_import_drop_key_cmd,
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,
@@ -4077,6 +4784,7 @@ mod tests {
         let r1 = sync_delta_catchup(SyncDeltaRequest {
             data_dir: &data_dir,
             target_id: "remote:mac",
+            profile_name: None,
             ws: "personal",
             base_url: &base_url,
             initial_token: "static-tok".to_owned(),
@@ -4099,6 +4807,7 @@ mod tests {
         let r2 = sync_delta_catchup(SyncDeltaRequest {
             data_dir: &data_dir,
             target_id: "remote:mac",
+            profile_name: None,
             ws: "personal",
             base_url: &base_url,
             initial_token: "static-tok".to_owned(),
@@ -4117,6 +4826,7 @@ mod tests {
         let r3 = sync_delta_catchup(SyncDeltaRequest {
             data_dir: &data_dir,
             target_id: "remote:mac",
+            profile_name: None,
             ws: "personal",
             base_url: &base_url,
             initial_token: "static-tok".to_owned(),
@@ -4225,6 +4935,7 @@ mod tests {
         let res = sync_delta_catchup(SyncDeltaRequest {
             data_dir: &data_dir,
             target_id: &scoped,
+            profile_name: Some("mac"),
             ws: "personal",
             base_url: &base_url,
             initial_token: "tok-1".to_owned(),

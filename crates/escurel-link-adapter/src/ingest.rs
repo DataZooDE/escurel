@@ -93,6 +93,8 @@ pub struct CommittedBlobMeta {
     pub total_bytes: u64,
     pub content_sha256: String,
     pub receipt: OwnerReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploader_subject: Option<String>,
 }
 
 fn is_lower_hex_sha256(s: &str) -> bool {
@@ -128,7 +130,49 @@ pub trait IngestStore: Send + Sync {
         content_sha256: &str,
         receipt: &OwnerReceipt,
     ) -> Result<OwnerReceipt>;
+    #[allow(clippy::too_many_arguments)]
+    fn commit_staged_atomic_with_uploader(
+        &self,
+        workspace: &str,
+        event_id: &str,
+        upload_id: &str,
+        filename: &str,
+        mime: &str,
+        label_skill: Option<&str>,
+        total_parts: u32,
+        content_sha256: &str,
+        receipt: &OwnerReceipt,
+        _uploader_subject: Option<&str>,
+    ) -> Result<OwnerReceipt> {
+        self.commit_staged_atomic(
+            workspace,
+            event_id,
+            upload_id,
+            filename,
+            mime,
+            label_skill,
+            total_parts,
+            content_sha256,
+            receipt,
+        )
+    }
     fn next_revision(&self, workspace: &str) -> Result<u64>;
+    /// Optional hook allowing relay adapters to record the verified caller subject
+    /// (`TrustDecision.effective_subject`) for an `upload_id` before commit.
+    fn record_upload_subject(&self, _upload_id: &str, _subject: &str) {}
+    /// Optional hook verifying the commit caller matches the subject that began `upload_id`.
+    fn verify_upload_subject(&self, _upload_id: &str, _subject: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Optional hook verifying a commit replay for `(workspace, event_id)` matches the original uploader.
+    fn verify_event_subject(
+        &self,
+        _workspace: &str,
+        _event_id: &str,
+        _subject: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -253,7 +297,8 @@ impl IngestStore for InMemoryIngestStore {
         Ok(())
     }
 
-    fn commit_staged_atomic(
+    #[allow(clippy::too_many_arguments)]
+    fn commit_staged_atomic_with_uploader(
         &self,
         workspace: &str,
         event_id: &str,
@@ -264,6 +309,7 @@ impl IngestStore for InMemoryIngestStore {
         total_parts: u32,
         content_sha256: &str,
         receipt: &OwnerReceipt,
+        uploader_subject: Option<&str>,
     ) -> Result<OwnerReceipt> {
         let mut g = self
             .inner
@@ -309,9 +355,36 @@ impl IngestStore for InMemoryIngestStore {
             total_bytes: blob.len() as u64,
             content_sha256: content_sha256.to_owned(),
             receipt: receipt.clone(),
+            uploader_subject: uploader_subject.map(str::to_owned),
         };
         g.committed.insert(key, (meta, blob));
         Ok(receipt.clone())
+    }
+
+    fn commit_staged_atomic(
+        &self,
+        workspace: &str,
+        event_id: &str,
+        upload_id: &str,
+        filename: &str,
+        mime: &str,
+        label_skill: Option<&str>,
+        total_parts: u32,
+        content_sha256: &str,
+        receipt: &OwnerReceipt,
+    ) -> Result<OwnerReceipt> {
+        self.commit_staged_atomic_with_uploader(
+            workspace,
+            event_id,
+            upload_id,
+            filename,
+            mime,
+            label_skill,
+            total_parts,
+            content_sha256,
+            receipt,
+            None,
+        )
     }
 
     fn next_revision(&self, workspace: &str) -> Result<u64> {
@@ -799,7 +872,8 @@ impl IngestStore for FileIngestStore {
         Ok(())
     }
 
-    fn commit_staged_atomic(
+    #[allow(clippy::too_many_arguments)]
+    fn commit_staged_atomic_with_uploader(
         &self,
         workspace: &str,
         event_id: &str,
@@ -810,6 +884,7 @@ impl IngestStore for FileIngestStore {
         total_parts: u32,
         content_sha256: &str,
         receipt: &OwnerReceipt,
+        uploader_subject: Option<&str>,
     ) -> Result<OwnerReceipt> {
         let stage_dir = self.upload_dir(upload_id)?;
         // P1 #2(a): Lock per (workspace, event_id) FIRST so concurrent commits for the same event
@@ -970,6 +1045,7 @@ impl IngestStore for FileIngestStore {
             total_bytes,
             content_sha256: content_sha256.to_owned(),
             receipt: receipt.clone(),
+            uploader_subject: uploader_subject.map(str::to_owned),
         };
         let meta_bytes = serde_json::to_vec(&meta)
             .map_err(|e| AdapterError::StorageError(format!("serialize meta: {e}")))?;
@@ -991,6 +1067,32 @@ impl IngestStore for FileIngestStore {
         }
         self.remove_staging_dir(upload_id);
         Ok(receipt.clone())
+    }
+
+    fn commit_staged_atomic(
+        &self,
+        workspace: &str,
+        event_id: &str,
+        upload_id: &str,
+        filename: &str,
+        mime: &str,
+        label_skill: Option<&str>,
+        total_parts: u32,
+        content_sha256: &str,
+        receipt: &OwnerReceipt,
+    ) -> Result<OwnerReceipt> {
+        self.commit_staged_atomic_with_uploader(
+            workspace,
+            event_id,
+            upload_id,
+            filename,
+            mime,
+            label_skill,
+            total_parts,
+            content_sha256,
+            receipt,
+            None,
+        )
     }
 
     fn next_revision(&self, workspace: &str) -> Result<u64> {
@@ -1093,6 +1195,7 @@ pub struct ChunkedIngestService {
     active_ram: AtomicUsize,
     peak_ram: AtomicUsize,
     idle_session_ttl: Duration,
+    max_total_bytes: u64,
 }
 
 impl std::fmt::Debug for ChunkedIngestService {
@@ -1130,7 +1233,47 @@ impl ChunkedIngestService {
             active_ram: AtomicUsize::new(0),
             peak_ram: AtomicUsize::new(0),
             idle_session_ttl: DEFAULT_IDLE_SESSION_TTL,
+            max_total_bytes: MAX_TOTAL_UPLOAD_BYTES,
         }
+    }
+
+    pub fn with_max_total_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_total_bytes = max_bytes.min(MAX_TOTAL_UPLOAD_BYTES);
+        self
+    }
+
+    pub fn record_upload_subject(&self, upload_id: &str, subject: &str) {
+        self.store.record_upload_subject(upload_id, subject);
+    }
+
+    pub fn verify_upload_subject(&self, upload_id: &str, subject: &str) -> Result<()> {
+        self.store.verify_upload_subject(upload_id, subject)
+    }
+
+    pub fn verify_event_subject(
+        &self,
+        workspace: &str,
+        event_id: &str,
+        subject: &str,
+    ) -> Result<()> {
+        self.store
+            .verify_event_subject(workspace, event_id, subject)
+    }
+
+    pub fn resolve_upload_id(
+        &self,
+        workspace: &str,
+        event_id: &str,
+        upload_id: Option<&str>,
+    ) -> Option<String> {
+        if let Some(uid) = upload_id.filter(|s| !s.is_empty()) {
+            return Some(uid.to_owned());
+        }
+        self.sessions.lock().ok().and_then(|g| {
+            g.by_event
+                .get(&(workspace.to_owned(), event_id.to_owned()))
+                .cloned()
+        })
     }
 
     pub fn with_idle_session_ttl(mut self, ttl: Duration) -> Self {
@@ -1232,7 +1375,7 @@ impl ChunkedIngestService {
                 "invalid ingest.begin request or metadata bounds".to_owned(),
             ));
         }
-        if req.total_size_bytes > MAX_TOTAL_UPLOAD_BYTES {
+        if req.total_size_bytes > self.max_total_bytes {
             return Err(AdapterError::PayloadTooLarge(
                 "total upload size exceeds maximum allowed size".to_owned(),
             ));

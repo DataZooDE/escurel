@@ -171,8 +171,8 @@ session. The CLI equivalent is `escurel ingest`.
 *Two of four clients connected. `Technical details` expands each card.*
 
 `Connect` wires Claude Desktop, Claude Code, Codex, or VS Code to your workspace without editing a
-configuration file by hand. MCP clients get the `personal` profile by default: 10 tools with
-`< 8 KB` of schema. [Claude & MCP](claude-and-mcp.md) describes the other profiles.
+configuration file by hand. MCP clients get the `personal` profile by default: 18 tools with
+`< 16 KB` of schema. [Claude & MCP](claude-and-mcp.md) describes the other profiles.
 
 The connection also works in the other direction. The Claude Code and Codex plugins, and
 `escurel mcp --autostart --auto-init`, start the local daemon on demand. They open Escurel Desktop
@@ -243,8 +243,8 @@ Escurel rebuilds from it.
 
 | Filter | Tools | Meaning |
 |---|---|---|
-| `Personal (10)` | 10, `< 8 KB` of schema | Default for AI clients |
-| `Knowledge (21)` | 21 | Adds validation, events, queries, and draft review |
+| `Personal (18)` | 18, `< 16 KB` of schema | Default for AI clients (incl. inbox & draft review) |
+| `Knowledge (22)` | 22 | Adds `fetch_blob`, `validate`, `list_events`, and `query_instance` |
 | `All (76)` | 76 | Everything available in Solo local mode |
 
 Server mode has 110 tools. The other 34 concern tenants, RBAC, quotas, and remote stores. Solo local
@@ -341,6 +341,30 @@ each one calls.
 
 **Terminal UI.** `escurel ui` drills down from skill to instance to page, and covers search, workspace
 switching, retrieval status, and sync conflicts. Press `/` to filter, `?` for help, `q` to quit.
+
+---
+
+## Cloud Gateway & Mobile Companion
+
+Escurel Desktop supports two ways to connect mobile devices and remote AI clients — both keep your
+plain Markdown files on your own computer:
+
+1. **Direct pairing (`escurel://pair?...`):** Run `escurel mobile pair` (or click **Pair Device**
+   inside Desktop) to show a single-use QR code over HTTPS / Tailscale Serve. Scan it from the
+   Android companion app; pairing pins your desktop's Ed25519 receipt-signing key so every capture
+   shows **On your laptop ✓** only after a signed receipt is verified.
+2. **Cloud Gateway (`escurel-pair://v2?...`):** Open **Settings → Cloud Gateway**, paste the
+   `escurel-pair://v2?...` link from your `escurel-gateway` Console, and click **Pair**. Compare
+   the **6-digit SAS code** shown in Desktop with the Console, confirm in both places, and start the
+   outbound WSS relay. When your desktop goes offline (`503 NODE_OFFLINE`), the Android app seals
+   notes and files client-side with **RFC 9180 HPKE** and queues them at the gateway until your
+   desktop reconnects, runs a revocation-first check, decrypts, ingests once, and posts a signed
+   receipt.
+   - CLI equivalents: `escurel gateway pair <uri>`, `escurel gateway link`,
+     `escurel gateway status`, `escurel gateway unpair`.
+   - On Android (alongside direct pairing), use **Settings → Cloud Gateway → Sign in via Cloud
+     Gateway (OAuth 2.1)** with your gateway URL and workspace name (uses OAuth 2.1 PKCE `S256`
+     over a local loopback redirect).
 
 ---
 

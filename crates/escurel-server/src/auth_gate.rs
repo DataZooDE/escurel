@@ -108,6 +108,9 @@ pub(crate) enum Principal {
     },
     /// Caller authenticated via OIDC / local JWT verifier.
     GatewayUser(Box<AuthContext>),
+    /// Caller authenticated via the local loopback token + verified gateway relay assertion headers.
+    /// Always non-admin, subject to SoD, and forced to `EventAclMode::Enforce`.
+    GatewayRelayUser(Box<AuthContext>),
     /// Explicitly unauthenticated caller (never admin, never operator).
     #[allow(dead_code)]
     Anonymous,
@@ -120,7 +123,7 @@ impl Principal {
         match self {
             Self::LocalOwner { .. } => true,
             Self::GatewayUser(ctx) => matches!(ctx.role, escurel_auth::Role::Admin),
-            Self::CompanionDevice { .. } | Self::Anonymous => false,
+            Self::GatewayRelayUser(_) | Self::CompanionDevice { .. } | Self::Anonymous => false,
         }
     }
 
@@ -130,7 +133,7 @@ impl Principal {
         match self {
             Self::LocalOwner { .. } => true,
             Self::GatewayUser(ctx) => ctx.operator,
-            Self::CompanionDevice { .. } | Self::Anonymous => false,
+            Self::GatewayRelayUser(_) | Self::CompanionDevice { .. } | Self::Anonymous => false,
         }
     }
 
@@ -139,7 +142,7 @@ impl Principal {
     pub(crate) fn is_suspended_blocked(&self) -> bool {
         match self {
             Self::GatewayUser(ctx) => matches!(ctx.role, escurel_auth::Role::Agent),
-            Self::CompanionDevice { .. } | Self::Anonymous => true,
+            Self::GatewayRelayUser(_) | Self::CompanionDevice { .. } | Self::Anonymous => true,
             Self::LocalOwner { .. } => false,
         }
     }
@@ -148,7 +151,7 @@ impl Principal {
     #[must_use]
     pub(crate) fn auth_context(&self) -> Option<&AuthContext> {
         match self {
-            Self::GatewayUser(ctx) => Some(ctx),
+            Self::GatewayUser(ctx) | Self::GatewayRelayUser(ctx) => Some(ctx),
             Self::LocalOwner { .. } | Self::CompanionDevice { .. } | Self::Anonymous => None,
         }
     }
@@ -159,7 +162,7 @@ impl Principal {
     pub(crate) fn role(&self) -> Option<escurel_auth::Role> {
         match self {
             Self::LocalOwner { .. } => Some(escurel_auth::Role::Admin),
-            Self::GatewayUser(ctx) => Some(ctx.role),
+            Self::GatewayUser(ctx) | Self::GatewayRelayUser(ctx) => Some(ctx.role),
             Self::CompanionDevice { .. } | Self::Anonymous => Some(escurel_auth::Role::Agent),
         }
     }
@@ -177,7 +180,7 @@ impl Principal {
             }
             | Self::Anonymous => "anonymous".to_owned(),
             Self::CompanionDevice { device_id, .. } => format!("companion:{device_id}"),
-            Self::GatewayUser(ctx) => ctx.subject.clone(),
+            Self::GatewayUser(ctx) | Self::GatewayRelayUser(ctx) => ctx.subject.clone(),
         }
     }
 
@@ -186,7 +189,7 @@ impl Principal {
     pub(crate) fn tenant_id(&self) -> &str {
         match self {
             Self::CompanionDevice { workspace, .. } => workspace.as_str(),
-            Self::GatewayUser(ctx) => ctx.tenant_id.as_str(),
+            Self::GatewayUser(ctx) | Self::GatewayRelayUser(ctx) => ctx.tenant_id.as_str(),
             Self::LocalOwner { .. } | Self::Anonymous => "default",
         }
     }
@@ -230,13 +233,14 @@ impl Principal {
     }
 
     /// Effective event ACL mode for this principal: always `Enforce` for
-    /// companion devices regardless of the global rollout setting.
+    /// companion devices and relayed gateway users regardless of the global rollout setting.
+    /// Hosted OIDC `GatewayUser` keeps the configured `ESCUREL_EVENT_ACL` mode.
     #[must_use]
     pub(crate) fn effective_event_acl(
         &self,
         configured: crate::server::EventAclMode,
     ) -> crate::server::EventAclMode {
-        if self.is_companion() {
+        if self.is_companion() || matches!(self, Self::GatewayRelayUser(_)) {
             crate::server::EventAclMode::Enforce
         } else {
             configured
@@ -264,6 +268,140 @@ impl Principal {
     }
 }
 
+pub const GATEWAY_SUBJECT_HEADER: &str = "x-escurel-gateway-subject";
+pub const GATEWAY_TENANT_HEADER: &str = "x-escurel-gateway-tenant";
+pub const GATEWAY_GROUPS_HEADER: &str = "x-escurel-gateway-groups";
+pub const GATEWAY_JTI_HEADER: &str = "x-escurel-gateway-jti";
+
+const MAX_GATEWAY_SUBJECT_BYTES: usize = 256;
+const MAX_GATEWAY_TENANT_BYTES: usize = 128;
+const MAX_GATEWAY_GROUPS_BYTES: usize = 1024;
+const MAX_GATEWAY_JTI_BYTES: usize = 128;
+
+fn is_reserved_identity(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    matches!(lower.as_str(), "owner" | "anonymous" | "admin" | "public")
+        || lower.starts_with("escurel:")
+        || lower.starts_with("companion:")
+        || lower.starts_with("agent:")
+        || lower.starts_with("group:")
+}
+
+pub(crate) fn has_any_gateway_header(headers: &HeaderMap) -> bool {
+    headers
+        .keys()
+        .any(|k| k.as_str().starts_with("x-escurel-gateway-"))
+}
+
+fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, String> {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(format!("duplicate {name} header"));
+    }
+    let s = first
+        .to_str()
+        .map_err(|_| format!("invalid UTF-8/ASCII in {name} header"))?;
+    Ok(Some(s))
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_gateway_assertion(headers: &HeaderMap) -> Result<Principal, axum::response::Response> {
+    let subject = single_header_str(headers, GATEWAY_SUBJECT_HEADER)
+        .map_err(|m| auth_failure(&m))?
+        .ok_or_else(|| auth_failure("missing x-escurel-gateway-subject header"))?;
+    if subject.is_empty()
+        || subject.len() > MAX_GATEWAY_SUBJECT_BYTES
+        || subject.chars().any(|c| c.is_whitespace() || c.is_control())
+        || is_reserved_identity(subject)
+    {
+        return Err(auth_failure("invalid x-escurel-gateway-subject header"));
+    }
+
+    let tenant_id = single_header_str(headers, GATEWAY_TENANT_HEADER)
+        .map_err(|m| auth_failure(&m))?
+        .ok_or_else(|| auth_failure("missing x-escurel-gateway-tenant header"))?;
+    if tenant_id.is_empty()
+        || tenant_id.len() > MAX_GATEWAY_TENANT_BYTES
+        || !tenant_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(auth_failure("invalid x-escurel-gateway-tenant header"));
+    }
+
+    if let Some(jti) =
+        single_header_str(headers, GATEWAY_JTI_HEADER).map_err(|m| auth_failure(&m))?
+        && (jti.is_empty()
+            || jti.len() > MAX_GATEWAY_JTI_BYTES
+            || jti.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        return Err(auth_failure("invalid x-escurel-gateway-jti header"));
+    }
+
+    let mut groups = Vec::new();
+    if let Some(raw_groups) =
+        single_header_str(headers, GATEWAY_GROUPS_HEADER).map_err(|m| auth_failure(&m))?
+    {
+        if raw_groups.len() > MAX_GATEWAY_GROUPS_BYTES || raw_groups.chars().any(char::is_control) {
+            return Err(auth_failure("invalid x-escurel-gateway-groups header"));
+        }
+        for g in raw_groups
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            // Never permit privilege markers or reserved names (case-insensitive).
+            if is_reserved_identity(g) || g.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                continue;
+            }
+            groups.push(g.to_owned());
+        }
+    }
+
+    Ok(Principal::GatewayRelayUser(Box::new(AuthContext {
+        subject: subject.to_owned(),
+        tenant_id: tenant_id.to_owned(),
+        role: escurel_auth::Role::Agent,
+        operator: false,
+        groups,
+        run: None,
+        actor: None,
+        agent_skill: None,
+        agent: None,
+        bridge_turn: false,
+        service: None,
+        issued_at: None,
+        asker: None,
+        same_person: None,
+        verified_identities: None,
+    })))
+}
+
+/// Peer-aware variant of [`authenticate`]: rejects any `x-escurel-gateway-*`
+/// assertion header arriving from a non-loopback socket peer (`403 Forbidden`).
+#[cfg(test)]
+pub(crate) async fn authenticate_with_peer(
+    state: &crate::server::AppState,
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+) -> Result<Principal, axum::response::Response> {
+    if has_any_gateway_header(headers) && peer_ip.is_some_and(|ip| !ip.to_canonical().is_loopback())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "message": "gateway assertion headers are only accepted from loopback peers",
+            })),
+        )
+            .into_response());
+    }
+    authenticate(state, headers).await
+}
+
 /// Run the auth gate and return an explicit non-optional [`Principal`].
 ///
 /// `/mcp`, `/ingest`, `/blob`, `/ws`, and local admin endpoints share this gate
@@ -281,6 +419,11 @@ pub(crate) async fn authenticate(
         }
         None => {
             if state.local_token.is_none() && state.companion_tokens.is_none() {
+                if has_any_gateway_header(headers) {
+                    return Err(auth_failure(
+                        "gateway assertion headers require an authenticated local token",
+                    ));
+                }
                 return Ok(Principal::LocalOwner {
                     authenticated: false,
                 });
@@ -293,6 +436,9 @@ pub(crate) async fn authenticate(
                 .as_ref()
                 .is_some_and(|local_token| local_token.verify(&token))
             {
+                if has_any_gateway_header(headers) {
+                    return parse_gateway_assertion(headers);
+                }
                 return Ok(Principal::LocalOwner {
                     authenticated: true,
                 });
@@ -300,6 +446,16 @@ pub(crate) async fn authenticate(
             if let Some(companion_tokens) = state.companion_tokens.as_ref() {
                 match companion_tokens.verify_status(&token) {
                     escurel_local::TokenCheck::Valid(record) => {
+                        if has_any_gateway_header(headers) {
+                            return Err((
+                                StatusCode::FORBIDDEN,
+                                Json(json!({
+                                    "error": "forbidden",
+                                    "message": "companion tokens may not send gateway assertion headers",
+                                })),
+                            )
+                                .into_response());
+                        }
                         let Some(served) = state.served_tenant.as_deref() else {
                             return Err((
                                 StatusCode::FORBIDDEN,
@@ -571,5 +727,230 @@ mod tests {
         assert!(store.revoke(&rec2.id).unwrap());
         let err = super::authenticate(&state, &headers2).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn gateway_assertion_headers_require_local_token_and_enforce_sod() {
+        use std::sync::Arc;
+
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use escurel_local::{
+            CompanionTokenStore, CompanionTokenVerifier, LocalBearerToken, create_dir_0700,
+            default_companion_tokens_path,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        create_dir_0700(&data_dir).unwrap();
+        let local_tok =
+            Arc::new(LocalBearerToken::load_or_generate(None, &data_dir.join("token")).unwrap());
+        let companion_path = default_companion_tokens_path(&data_dir);
+        let cstore = CompanionTokenStore::new(&companion_path);
+        let cverifier = Arc::new(CompanionTokenVerifier::new(&companion_path));
+
+        let cfg = crate::local_mode::test_server_config("team-ops");
+        let mut state = crate::server::build_app_state(&cfg, Arc::new(escurel_obs::Metrics::new()))
+            .await
+            .unwrap();
+        state.local_token = Some(local_tok);
+        state.companion_tokens = Some(cverifier);
+        let local_plain = state.local_token.as_ref().unwrap().expose().to_owned();
+
+        // Valid local token + valid gateway assertion -> non-admin GatewayUser (SoD enforced).
+        let mut h = HeaderMap::new();
+        h.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {local_plain}")).unwrap(),
+        );
+        h.insert(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("alice@acme.test"),
+        );
+        h.insert(
+            super::GATEWAY_TENANT_HEADER,
+            HeaderValue::from_static("t_acme"),
+        );
+        h.insert(
+            super::GATEWAY_GROUPS_HEADER,
+            HeaderValue::from_static("ops,escurel:admin,admin,owner,public,reviewers"),
+        );
+        let p = super::authenticate(&state, &h).await.unwrap();
+        assert_eq!(p.subject(), "alice@acme.test");
+        assert_eq!(p.tenant_id(), "t_acme");
+        assert!(!p.is_admin());
+        assert!(!p.is_operator());
+        assert!(!p.is_single_owner());
+        assert!(!p.is_unauthenticated_dev());
+        let ctx = p.auth_context().expect("GatewayUser AuthContext");
+        assert_eq!(ctx.groups, vec!["ops".to_owned(), "reviewers".to_owned()]);
+        assert!(ctx.run.is_none());
+        assert!(ctx.actor.is_none());
+        assert!(ctx.service.is_none());
+
+        // Missing tenant -> fail closed (401), never degrade to LocalOwner.
+        let mut missing_tenant = HeaderMap::new();
+        missing_tenant.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {local_plain}")).unwrap(),
+        );
+        missing_tenant.insert(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("alice@acme.test"),
+        );
+        assert_eq!(
+            super::authenticate(&state, &missing_tenant)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Reserved subject ("owner") -> fail closed (401).
+        let mut reserved_sub = HeaderMap::new();
+        reserved_sub.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {local_plain}")).unwrap(),
+        );
+        reserved_sub.insert(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("owner"),
+        );
+        reserved_sub.insert(
+            super::GATEWAY_TENANT_HEADER,
+            HeaderValue::from_static("t_acme"),
+        );
+        assert_eq!(
+            super::authenticate(&state, &reserved_sub)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Duplicate subject header -> fail closed (401).
+        let mut dup_sub = HeaderMap::new();
+        dup_sub.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {local_plain}")).unwrap(),
+        );
+        dup_sub.append(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("alice@acme.test"),
+        );
+        dup_sub.append(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("carol@acme.test"),
+        );
+        dup_sub.insert(
+            super::GATEWAY_TENANT_HEADER,
+            HeaderValue::from_static("t_acme"),
+        );
+        assert_eq!(
+            super::authenticate(&state, &dup_sub)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Unauthenticated dev mode + gateway header -> fail closed (401).
+        let mut open_state = state.clone();
+        open_state.local_token = None;
+        open_state.companion_tokens = None;
+        let mut open_h = HeaderMap::new();
+        open_h.insert(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("alice@acme.test"),
+        );
+        open_h.insert(
+            super::GATEWAY_TENANT_HEADER,
+            HeaderValue::from_static("t_acme"),
+        );
+        assert_eq!(
+            super::authenticate(&open_state, &open_h)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Companion token CANNOT spoof gateway subject headers (rejected with 403).
+        let (_crec, cplain) = cstore.issue("phone", "team-ops").unwrap();
+        let mut ch = HeaderMap::new();
+        ch.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {cplain}")).unwrap(),
+        );
+        ch.insert(
+            super::GATEWAY_SUBJECT_HEADER,
+            HeaderValue::from_static("carol@acme.test"),
+        );
+        ch.insert(
+            super::GATEWAY_TENANT_HEADER,
+            HeaderValue::from_static("t_acme"),
+        );
+        let err = super::authenticate(&state, &ch).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        // Case-insensitive reserved identities and prefixes fail closed (401).
+        for bad_sub in [
+            "OWNER",
+            "Admin",
+            "companion:dev1",
+            "agent:bot",
+            "group:ops",
+            "escurel:runner",
+        ] {
+            let mut bh = HeaderMap::new();
+            bh.insert(
+                "authorization",
+                HeaderValue::from_str(&format!("Bearer {local_plain}")).unwrap(),
+            );
+            bh.insert(
+                super::GATEWAY_SUBJECT_HEADER,
+                HeaderValue::from_str(bad_sub).unwrap(),
+            );
+            bh.insert(
+                super::GATEWAY_TENANT_HEADER,
+                HeaderValue::from_static("t_acme"),
+            );
+            assert_eq!(
+                super::authenticate(&state, &bh).await.unwrap_err().status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for reserved subject {bad_sub}"
+            );
+        }
+
+        // GatewayRelayUser ALWAYS enforces event ACLs even when configured mode is Off.
+        assert_eq!(
+            p.effective_event_acl(crate::server::EventAclMode::Off),
+            crate::server::EventAclMode::Enforce
+        );
+        // Hosted OIDC GatewayUser preserves configured Off/Log mode!
+        let hosted = super::Principal::GatewayUser(Box::new(ctx.clone()));
+        assert_eq!(
+            hosted.effective_event_acl(crate::server::EventAclMode::Off),
+            crate::server::EventAclMode::Off
+        );
+        assert_eq!(
+            hosted.effective_event_acl(crate::server::EventAclMode::Log),
+            crate::server::EventAclMode::Log
+        );
+
+        // Reject non-loopback peer IP carrying gateway assertion headers.
+        let remote_ip: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        assert_eq!(
+            super::authenticate_with_peer(&state, &h, Some(remote_ip))
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let loop_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(
+            super::authenticate_with_peer(&state, &h, Some(loop_ip))
+                .await
+                .is_ok()
+        );
     }
 }

@@ -202,6 +202,8 @@ pub enum PinPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendOutcome {
     pub receipt: Option<SignedCaptureReceipt>,
+    /// Optional gateway JCS-signed `OwnerReceipt` verified against the pinned enrollment key.
+    pub gateway_owner_receipt: Option<Value>,
     pub index_state: Option<String>,
 }
 
@@ -393,7 +395,12 @@ fn write_streaming_0600<R: std::io::Read>(
 
 fn is_needs_attention_error(err: &str) -> Option<&'static str> {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("401") || lower.contains("revoked") || lower.contains("expired") {
+    if lower.starts_with("on_its_way:") {
+        return None;
+    }
+    if lower.contains("offline drop rejected") || lower.contains("drop_nacked") {
+        Some("Review capture")
+    } else if lower.contains("401") || lower.contains("revoked") || lower.contains("expired") {
         Some("Reconnect laptop")
     } else if lower.contains("413")
         || lower.contains("too large")
@@ -854,6 +861,19 @@ impl OutboxStore {
         S: ReceiptCaptureSender,
         F: Fn(&OutboxItem) -> Result<PinPolicy, String>,
     {
+        self.flush_with_receipts_opts(sender, false, pin_policy_for_target)
+    }
+
+    pub fn flush_with_receipts_opts<S, F>(
+        &self,
+        sender: &S,
+        include_needs_attention: bool,
+        pin_policy_for_target: F,
+    ) -> FlushReport
+    where
+        S: ReceiptCaptureSender,
+        F: Fn(&OutboxItem) -> Result<PinPolicy, String>,
+    {
         let mut report = FlushReport::default();
         let snapshot = {
             let Ok(_guard) = self.lock() else {
@@ -863,6 +883,9 @@ impl OutboxStore {
         };
 
         for item in snapshot {
+            if !include_needs_attention && item.delivery_state == DeliveryState::NeedsAttention {
+                continue;
+            }
             report.attempted += 1;
             if let Ok(_guard) = self.lock()
                 && let Ok(mut items) = self.load_unlocked()
@@ -920,18 +943,29 @@ impl OutboxStore {
             let verified = result.and_then(|outcome| {
                 let mut revision = None;
                 if let PinPolicy::Pinned(pinned) = policy {
-                    let Some(ref rcpt) = outcome.receipt else {
+                    if let Some(ref gw_rcpt) = outcome.gateway_owner_receipt {
+                        let rev = crate::device_keys::verify_gateway_owner_receipt_value(
+                            gw_rcpt,
+                            &pinned.signing_pubkey_b64,
+                            &item.event_id,
+                            &pinned.expected_workspace,
+                            &pinned.owner_node,
+                            item.content_sha256.as_deref(),
+                        )?;
+                        revision = Some(rev);
+                    } else if let Some(ref rcpt) = outcome.receipt {
+                        verify_capture_receipt(
+                            rcpt,
+                            &pinned.signing_pubkey_b64,
+                            &item.event_id,
+                            &pinned.expected_workspace,
+                            Some(&pinned.owner_node),
+                            item.content_sha256.as_deref(),
+                        )?;
+                        revision = Some(rcpt.revision);
+                    } else {
                         return Err("missing signed owner receipt; retaining for retry".to_owned());
-                    };
-                    verify_capture_receipt(
-                        rcpt,
-                        &pinned.signing_pubkey_b64,
-                        &item.event_id,
-                        &pinned.expected_workspace,
-                        Some(&pinned.owner_node),
-                        item.content_sha256.as_deref(),
-                    )?;
-                    revision = Some(rcpt.revision);
+                    }
                 }
                 Ok((revision, outcome.index_state))
             });
@@ -1420,6 +1454,7 @@ mod tests {
             fn send_text(&self, _item: &OutboxItem) -> Result<SendOutcome, String> {
                 Ok(SendOutcome {
                     receipt: None,
+                    gateway_owner_receipt: None,
                     index_state: Some("updating".to_owned()),
                 })
             }
@@ -1430,6 +1465,7 @@ mod tests {
             ) -> Result<SendOutcome, String> {
                 Ok(SendOutcome {
                     receipt: None,
+                    gateway_owner_receipt: None,
                     index_state: None,
                 })
             }
@@ -1486,6 +1522,7 @@ mod tests {
                         &sha,
                         1_700_000_000,
                     )),
+                    gateway_owner_receipt: None,
                     index_state: Some("updating".to_owned()),
                 })
             }
@@ -1497,7 +1534,18 @@ mod tests {
                 unreachable!()
             }
         }
-        let r3 = store.flush_with_receipts(&ValidReceiptSender(&owner), |_| {
+        // Explicit user Retry includes NeedsAttention items; automatic flush skips them.
+        let r3_auto = store.flush_with_receipts(&ValidReceiptSender(&owner), |_| {
+            Ok(PinPolicy::Pinned(PinnedTarget {
+                owner_node: "node-a".to_owned(),
+                signing_pubkey_b64: owner_pub.clone(),
+                expected_workspace: "personal".to_owned(),
+            }))
+        });
+        assert_eq!(r3_auto.attempted, 0);
+        assert_eq!(r3_auto.remaining, 1);
+
+        let r3 = store.flush_with_receipts_opts(&ValidReceiptSender(&owner), true, |_| {
             Ok(PinPolicy::Pinned(PinnedTarget {
                 owner_node: "node-a".to_owned(),
                 signing_pubkey_b64: owner_pub.clone(),
@@ -1509,6 +1557,19 @@ mod tests {
         assert_eq!(r3.delivered.len(), 1);
         assert_eq!(r3.delivered[0].state, DeliveryState::DeliveredOwner);
         assert_eq!(r3.delivered[0].index_state.as_deref(), Some("updating"));
+
+        // Verify `on_its_way:` with hex digits 401/403/413 is NEVER NeedsAttention,
+        // and NACKed drops with "expired" map to "Review capture" (not "Reconnect laptop").
+        assert_eq!(
+            is_needs_attention_error(
+                "on_its_way: queued encrypted offline drop 401deadbeef403413 (awaiting desktop receipt)"
+            ),
+            None
+        );
+        assert_eq!(
+            is_needs_attention_error("HTTP 409: offline drop rejected by desktop (expired); retry"),
+            Some("Review capture")
+        );
     }
 
     #[test]
@@ -1608,6 +1669,7 @@ mod tests {
                     self.dropped_once.set(true);
                     return Ok(SendOutcome {
                         receipt: None, // Simulated lost HTTP response after server commit!
+                        gateway_owner_receipt: None,
                         index_state: None,
                     });
                 }
@@ -1621,6 +1683,7 @@ mod tests {
                         &sha,
                         1_700_000_000,
                     )),
+                    gateway_owner_receipt: None,
                     index_state: Some("indexed".to_owned()),
                 })
             }

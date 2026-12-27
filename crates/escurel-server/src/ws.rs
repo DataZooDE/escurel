@@ -133,6 +133,7 @@ pub(crate) struct WsCaller {
     is_suspended_blocked: bool,
     companion_device_id: Option<String>,
     companion_expires_at_unix: Option<u64>,
+    event_acl: crate::server::EventAclMode,
     service: Option<ServiceRole>,
     actor: Option<String>,
     run_id: Option<String>,
@@ -161,6 +162,7 @@ impl WsCaller {
             is_suspended_blocked: principal.is_suspended_blocked(),
             companion_device_id,
             companion_expires_at_unix,
+            event_acl: principal.effective_event_acl(state.event_acl),
             service: auth_ctx.and_then(|c| c.service),
             actor: auth_ctx.and_then(|c| c.actor.clone()),
             run_id: auth_ctx.and_then(|c| c.run.as_ref().map(|r| r.run_id.clone())),
@@ -1049,11 +1051,7 @@ pub(crate) async fn event_push_allowed(
         .requires_private_event_acl(event)
         .await
         .unwrap_or(true);
-    let effective_mode = if caller.companion_device_id.is_some() {
-        crate::server::EventAclMode::Enforce
-    } else {
-        state.event_acl
-    };
+    let effective_mode = caller.event_acl;
     if effective_mode == crate::server::EventAclMode::Off && !private {
         return true;
     }

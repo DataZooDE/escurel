@@ -269,6 +269,16 @@ Inside VS Code you get the Knowledge browser, Markdown/form editor, **Workspace 
 - **Direct HTTP MCP:** `POST http://127.0.0.1:8080/w/<workspace>/mcp?profile=personal` (or the
   active fallback port in `18420..=18499` when `8080` is occupied) with header
   `Authorization: Bearer <token>`.
+- **Remote MCP through `escurel-gateway`:** After pairing your desktop (`escurel gateway pair` and
+  `escurel gateway link`), point any OAuth 2.1 MCP client (Claude, ChatGPT, Codex, or custom) at:
+  ```text
+  https://<gateway-origin>/w/<workspace>/mcp
+  ```
+  The gateway handles OAuth 2.1 DCR/PKCE sign-in and forwards MCP requests over your desktop's
+  outbound WSS relay with zero open inbound ports. For **team workspaces (`team-ops`)**, skills
+  marked `autonomy: review` hold edits as drafts and enforce **two-person approval**: the author
+  receives a `self_review` refusal if they call `promote_draft` on their own draft, while a
+  distinct signed-in teammate succeeds.
 
 ---
 

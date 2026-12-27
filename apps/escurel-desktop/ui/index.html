@@ -1182,6 +1182,51 @@
             </div>
 
             <div class="pref-group">
+              <div class="pref-group-label">Cloud Gateway</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Status</div>
+                    <div id="gw-status-text" class="pref-row-desc">Not paired with a cloud gateway.</div>
+                  </div>
+                  <div class="inline-actions" style="display:flex;gap:8px;">
+                    <button id="gw-refresh-btn" type="button" class="btn btn-sm">Refresh</button>
+                    <button id="gw-link-start-btn" type="button" class="btn btn-sm hidden">Start Relay</button>
+                    <button id="gw-unpair-btn" type="button" class="btn btn-sm hidden">Unpair</button>
+                  </div>
+                </div>
+                <div id="gw-pair-row" class="pref-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Pair Desktop with Cloud Gateway</div>
+                    <div class="pref-row-desc">Paste an <code>escurel-pair://v2?...</code> link from your gateway Console.</div>
+                  </div>
+                  <div style="display:flex;gap:8px;">
+                    <input id="gw-pair-uri-input" type="text" class="input" placeholder="escurel-pair://v2?..." autocomplete="off" spellcheck="false" style="flex:1;" />
+                    <button id="gw-pair-start-btn" type="button" class="btn btn-sm btn-primary">Pair</button>
+                  </div>
+                  <div id="gw-sas-box" class="hidden" style="padding:10px 12px;border:1px solid var(--border-subtle,#d0d7de);border-radius:8px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                    <div>
+                      <div style="font-size:12px;opacity:0.75;">Confirm this 6-digit code matches the Console:</div>
+                      <div id="gw-sas-code" style="font-family:monospace;font-size:20px;font-weight:700;letter-spacing:0.15em;">—</div>
+                    </div>
+                    <button id="gw-sas-confirm-btn" type="button" class="btn btn-sm btn-primary">Confirm SAS</button>
+                  </div>
+                </div>
+                <div id="gw-oauth-row" class="pref-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Sign in via Cloud Gateway (OAuth 2.1)</div>
+                    <div class="pref-row-desc">Connect this device using your gateway URL and workspace (PKCE, alongside direct pairing).</div>
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <input id="gw-oauth-url-input" type="url" class="input" placeholder="https://gateway.escurel.io" style="flex:2;min-width:180px;" />
+                    <input id="gw-oauth-ws-input" type="text" class="input" placeholder="personal" value="personal" style="flex:1;min-width:100px;" />
+                    <button id="gw-oauth-login-btn" type="button" class="btn btn-sm">Sign in</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group">
               <div class="pref-group-label">Diagnostics &amp; Version</div>
               <div class="pref-card">
                 <div class="pref-row">
@@ -2368,6 +2413,28 @@
             </div>
           </div>
           <div id="mobile-pair-sheet-list" class="gw-list"></div>
+          <div style="border-top:1px solid var(--border-subtle,#d0d7de);padding-top:12px;margin-top:8px;">
+            <div style="font-size:13px;font-weight:600;margin-bottom:4px;">Or connect via Cloud Gateway (OAuth 2.1)</div>
+            <p class="sync-panel-note" style="margin-bottom:8px;">
+              Sign in with your gateway URL and workspace (supports automatic encrypted offline drop when your desktop sleeps).
+            </p>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <input id="mobile-gw-url-input" type="url" class="input" placeholder="https://gateway.escurel.io" autocomplete="off" spellcheck="false" />
+              <div style="display:flex;gap:8px;">
+                <input id="mobile-gw-ws-input" type="text" class="input" placeholder="personal" value="personal" style="flex:1;" />
+                <button id="mobile-gw-oauth-btn" type="button" class="btn btn-primary mobile-touch-btn">Sign in</button>
+              </div>
+              <details id="mobile-gw-keys-details" style="margin-top:4px;">
+                <summary style="font-size:12px;opacity:0.8;cursor:pointer;">Offline Drop Keys (export-drop-key / add-sender)</summary>
+                <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+                  <button id="mobile-gw-show-sender-key-btn" type="button" class="btn btn-sm">Show My Device Sender Key</button>
+                  <div id="mobile-gw-sender-key-out" class="gw-row-meta" style="font-family:monospace;font-size:11px;word-break:break-all;"></div>
+                  <input id="mobile-gw-drop-key-input" type="text" class="input input-mono" placeholder='{"node_id":"...","enc_kid":"..."}' autocomplete="off" spellcheck="false" />
+                  <button id="mobile-gw-import-drop-key-btn" type="button" class="btn btn-sm">Import Desktop Drop Key</button>
+                </div>
+              </details>
+            </div>
+          </div>
         </div>
         <div class="modal-footer modal-footer-split">
           <button id="mobile-pair-sheet-cancel-btn" type="button" class="btn">Close</button>

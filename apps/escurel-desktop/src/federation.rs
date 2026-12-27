@@ -420,7 +420,19 @@ async fn federate_fanout(
     for target in targets.iter().cloned() {
         handle_meta.push(target.clone());
         let sem_t = Arc::clone(&sem);
-        let client_t = Arc::clone(&client);
+        let client_t = target
+            .profile_name
+            .as_deref()
+            .and_then(|p| crate::gateway_client::resolve_profile_ca_bundle_path(data_dir, p))
+            .and_then(|ca| {
+                EscurelHttpClient::with_config_and_ca(
+                    crate::http_client::EscurelHttpClientConfig::default(),
+                    Some(&ca),
+                )
+                .ok()
+                .map(Arc::new)
+            })
+            .unwrap_or_else(|| Arc::clone(&client));
         let cache_t = cache.clone();
         let key_t = cache_key.clone();
         let args_t = tool_args.clone();
