@@ -9,8 +9,8 @@ pub mod policy;
 pub mod receipt;
 
 pub use dispatcher::{
-    AuditRecord, AuditSink, EscurelLinkDispatcher, EventHintSource, InMemoryAuditSink, McpBackend,
-    McpForwardRequest, McpForwardResponse,
+    ApprovalHandler, AuditRecord, AuditSink, EscurelLinkDispatcher, EventHintSource,
+    InMemoryAuditSink, McpBackend, McpForwardRequest, McpForwardResponse,
 };
 pub use drainer::{
     DEFAULT_MAX_OFFLINE_AGE_SEC, DrainOutcome, DrainSummary, DropCommitOutcome, DropCommitSink,
@@ -20,9 +20,13 @@ pub use drainer::{
 pub use errors::{AdapterError, Result};
 pub use events::{MAX_SSE_HINT_BYTES, SseHint, encode_sse_hint, validate_sse_hint_bytes};
 pub use ingest::{
-    ChunkedIngestService, INGEST_CHUNK_SIZE_BYTES, InMemoryIngestStore, IngestBeginRequest,
-    IngestBeginResponse, IngestCommitRequest, IngestCommitResult, IngestPartRequest,
-    IngestPartResponse, IngestStore, MAX_IN_FLIGHT_CHUNKS, MAX_UPLOAD_RAM_BYTES,
+    ChunkedIngestService, FileIngestStore, INGEST_CHUNK_SIZE_BYTES, InMemoryIngestStore,
+    IngestBeginRequest, IngestBeginResponse, IngestCommitRequest, IngestCommitResult,
+    IngestPartRequest, IngestPartResponse, IngestStore, MAX_IN_FLIGHT_CHUNKS,
+    MAX_TOTAL_UPLOAD_BYTES, MAX_UPLOAD_RAM_BYTES,
 };
-pub use policy::{ApprovalMode, EscurelPolicyConfig, EscurelTrustPolicy, WorkspaceAclChecker};
+pub use policy::{
+    ApprovalMode, EscurelPolicyConfig, EscurelTrustPolicy, WorkspaceAclChecker,
+    default_read_only_tools,
+};
 pub use receipt::{OwnerReceipt, sign_owner_receipt, verify_owner_receipt};

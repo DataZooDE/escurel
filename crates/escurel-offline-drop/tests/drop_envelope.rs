@@ -1,7 +1,8 @@
 use datazoo_link_core::ec_generate;
 use escurel_offline_drop::{
-    DEFAULT_DROP_TTL_SEC, DROP_MAX_CHUNK_BYTES, DropAad, DropError, ExpectedDropContext,
-    HpkeKeypair, open_drop, seal_drop, sign_inner_capture_request,
+    DEFAULT_DROP_TTL_SEC, DROP_MAX_CHUNK_BYTES, DROP_MAX_PARTS, DROP_MAX_TOTAL_BYTES, DropAad,
+    DropError, DropPartMeta, ExpectedDropContext, HpkeKeypair, open_drop,
+    reassemble_and_verify_parts, seal_drop, sign_inner_capture_request, validate_drop_metadata,
 };
 
 fn make_fixture() -> (
@@ -65,7 +66,63 @@ fn hpke_keypair_0600_persistence_and_permission_enforcement() {
         let sym = dir.path().join("hpke_sym.json");
         std::os::unix::fs::symlink(&path, &sym).unwrap();
         assert!(HpkeKeypair::load_0600(&sym).is_err());
+        assert!(kp.save_0600(&sym).is_err());
     }
+}
+
+#[test]
+fn rejects_untrusted_oversized_drop_metadata_and_expiry_overflow() {
+    let (kp, sender_sk, mut aad, inner, content, now) = make_fixture();
+    let (mut env, _parts) = seal_drop(
+        kp.public_key(),
+        kp.enc_kid(),
+        aad.clone(),
+        &inner,
+        &content,
+        now,
+    )
+    .expect("seal");
+
+    // usize::MAX total_ciphertext_bytes MUST fail cleanly without OOM/panic!
+    let err = reassemble_and_verify_parts(&env.parts, &[], usize::MAX, &env.ciphertext_sha256)
+        .expect_err("must reject usize::MAX");
+    assert!(matches!(err, DropError::ChunkError(_)));
+
+    env.total_ciphertext_bytes = DROP_MAX_TOTAL_BYTES + 1;
+    assert!(matches!(
+        validate_drop_metadata(&env).expect_err("must reject oversized total"),
+        DropError::ChunkError(_)
+    ));
+
+    // Too many parts rejected
+    env.total_ciphertext_bytes = DROP_MAX_PARTS + 1;
+    env.parts = (0..=DROP_MAX_PARTS as u32)
+        .map(|i| DropPartMeta {
+            index: i,
+            len: 1,
+            sha256: "0".repeat(64),
+        })
+        .collect();
+    assert!(matches!(
+        validate_drop_metadata(&env).expect_err("must reject too many parts"),
+        DropError::ChunkError(_)
+    ));
+
+    // Signed i64 overflow on TTL check handled cleanly (no panic)
+    aad.expires_at_unix = i64::MAX;
+    assert!(matches!(
+        seal_drop(
+            kp.public_key(),
+            kp.enc_kid(),
+            aad,
+            &inner,
+            &content,
+            i64::MIN
+        )
+        .expect_err("must reject huge TTL without overflow"),
+        DropError::InvalidAad(_)
+    ));
+    let _ = sender_sk;
 }
 
 #[test]

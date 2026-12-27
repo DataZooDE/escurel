@@ -6,10 +6,11 @@ pub mod hpke;
 pub mod keypair;
 
 pub use envelope::{
-    DEFAULT_DROP_TTL_SEC, DROP_ENVELOPE_VERSION, DROP_HPKE_INFO, DROP_MAX_CHUNK_BYTES, DropAad,
-    DropEnvelope, DropInnerPayload, DropPart, DropPartMeta, ExpectedDropContext, MAX_DROP_TTL_SEC,
-    open_drop, reassemble_and_verify_parts, seal_drop, sign_inner_capture_request,
-    split_ciphertext_parts, verify_inner_signature,
+    DEFAULT_DROP_TTL_SEC, DROP_ENVELOPE_VERSION, DROP_HPKE_INFO, DROP_MAX_CHUNK_BYTES,
+    DROP_MAX_PARTS, DROP_MAX_TOTAL_BYTES, DropAad, DropEnvelope, DropInnerPayload, DropPart,
+    DropPartMeta, ExpectedDropContext, MAX_DROP_TTL_SEC, open_drop, reassemble_and_verify_parts,
+    seal_drop, sign_inner_capture_request, split_ciphertext_parts, validate_drop_metadata,
+    verify_inner_signature,
 };
 pub use errors::{DropError, Result};
 pub use hpke::{

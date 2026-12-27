@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datazoo_link_core::{
-    ApprovalV2Claims, Frame, FrameType, JsonValue, ToolGrammar, b64std_encode, parse_strict_json,
+    ApprovalV2Claims, Frame, FrameType, JsonValue, MAX_FRAME_RAW_BYTES, ToolGrammar, b64std_encode,
+    is_valid_workspace_id, parse_strict_json,
 };
 use datazoo_link_node::{DispatchContext, FrameSender, LoopbackDispatcher, TrustDecision};
 use tokio::sync::mpsc;
@@ -48,6 +50,11 @@ pub trait EventHintSource: Send + Sync {
     ) -> std::result::Result<mpsc::Receiver<SseHint>, (u16, String)>;
 }
 
+#[async_trait]
+pub trait ApprovalHandler: Send + Sync {
+    async fn apply(&self, approval: ApprovalV2Claims) -> std::result::Result<(), (u16, String)>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditRecord {
     pub workspace: String,
@@ -89,6 +96,7 @@ pub struct EscurelLinkDispatcher {
     event_source: Arc<dyn EventHintSource>,
     ingest: Arc<ChunkedIngestService>,
     audit_sink: Arc<dyn AuditSink>,
+    approval_handler: Option<Arc<dyn ApprovalHandler>>,
     tool_grammar: ToolGrammar,
 }
 
@@ -97,6 +105,13 @@ impl std::fmt::Debug for EscurelLinkDispatcher {
         f.debug_struct("EscurelLinkDispatcher")
             .finish_non_exhaustive()
     }
+}
+
+fn header_ci(headers: &BTreeMap<String, String>, target_lower: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(target_lower))
+        .map(|(_, v)| v.clone())
 }
 
 impl EscurelLinkDispatcher {
@@ -111,8 +126,14 @@ impl EscurelLinkDispatcher {
             event_source,
             ingest,
             audit_sink,
+            approval_handler: None,
             tool_grammar: ToolGrammar::simple_identifier(128),
         }
+    }
+
+    pub fn with_approval_handler(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
+        self.approval_handler = Some(handler);
+        self
     }
 
     fn extract_mcp_tool(body: &[u8]) -> std::result::Result<String, ()> {
@@ -149,22 +170,68 @@ impl EscurelLinkDispatcher {
         out
     }
 
+    /// Sends a response across `Res` + optional `Chunk` frames so bodies `> MAX_FRAME_RAW_BYTES`
+    /// (256 KiB) always conform to `FrameCodec::encode` and respect `ctx.credit`.
     async fn send_json_response(
         sender: &FrameSender,
         stream_id: u64,
         status: u16,
         headers: BTreeMap<String, String>,
         body: &[u8],
+        credit: Option<&datazoo_link_node::StreamCreditHandle>,
     ) {
+        if body.len() <= MAX_FRAME_RAW_BYTES {
+            if !body.is_empty()
+                && let Some(c) = credit
+                && !c.wait_and_consume(body.len()).await
+            {
+                return;
+            }
+            let mut res = Frame::new(FrameType::Res);
+            res.stream_id = stream_id;
+            res.http_status = status;
+            res.headers = headers;
+            res.eof = true;
+            if !body.is_empty() {
+                res.payload_b64 = b64std_encode(body);
+            }
+            let _ = sender.send(res).await;
+            return;
+        }
+
+        let mut chunks = body.chunks(MAX_FRAME_RAW_BYTES).enumerate().peekable();
         let mut res = Frame::new(FrameType::Res);
         res.stream_id = stream_id;
         res.http_status = status;
         res.headers = headers;
-        res.eof = true;
-        if !body.is_empty() {
-            res.payload_b64 = b64std_encode(body);
+        res.eof = false;
+        if let Some((_, first)) = chunks.next() {
+            if let Some(c) = credit
+                && !c.wait_and_consume(first.len()).await
+            {
+                return;
+            }
+            res.seq = 0;
+            res.payload_b64 = b64std_encode(first);
         }
-        let _ = sender.send(res).await;
+        if !sender.send(res).await {
+            return;
+        }
+        while let Some((idx, part)) = chunks.next() {
+            if let Some(c) = credit
+                && !c.wait_and_consume(part.len()).await
+            {
+                return;
+            }
+            let mut cf = Frame::new(FrameType::Chunk);
+            cf.stream_id = stream_id;
+            cf.seq = u32::try_from(idx).unwrap_or(u32::MAX);
+            cf.payload_b64 = b64std_encode(part);
+            cf.eof = chunks.peek().is_none();
+            if !sender.send(cf).await {
+                return;
+            }
+        }
     }
 
     async fn handle_events(
@@ -182,10 +249,26 @@ impl EscurelLinkDispatcher {
             }
         };
 
-        while let Some(hint) = rx.recv().await {
+        let mut cancel_poll = tokio::time::interval(Duration::from_millis(25));
+        cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
             if ctx.cancelled.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
+            let maybe_hint = tokio::select! {
+                biased;
+                _ = cancel_poll.tick() => {
+                    if ctx.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    continue;
+                }
+                h = rx.recv() => h,
+            };
+            let Some(hint) = maybe_hint else {
+                break;
+            };
             // Enforce compact {resource, cursor, acl_epoch} <= 1 KiB — drop oversized hints!
             let Ok(encoded) = encode_sse_hint(&hint) else {
                 continue;
@@ -241,21 +324,11 @@ impl EscurelLinkDispatcher {
                 Err(e) => Err(AdapterError::InvalidRequest(e.to_string())),
             },
             "ingest.part" => {
-                let upload_id = req_frame
-                    .headers
-                    .get("x-upload-id")
-                    .cloned()
-                    .unwrap_or_default();
-                let part_index = req_frame
-                    .headers
-                    .get("x-part-index")
+                let upload_id = header_ci(&req_frame.headers, "x-upload-id").unwrap_or_default();
+                let part_index = header_ci(&req_frame.headers, "x-part-index")
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(u32::MAX);
-                let sha256 = req_frame
-                    .headers
-                    .get("x-content-sha256")
-                    .cloned()
-                    .unwrap_or_default();
+                let sha256 = header_ci(&req_frame.headers, "x-content-sha256").unwrap_or_default();
                 if upload_id.is_empty() || part_index == u32::MAX || sha256.is_empty() {
                     Err(AdapterError::InvalidRequest(
                         "missing x-upload-id, x-part-index, or x-content-sha256".to_owned(),
@@ -312,7 +385,15 @@ impl EscurelLinkDispatcher {
             Ok(bytes) => {
                 let mut headers = BTreeMap::new();
                 headers.insert("content-type".to_owned(), "application/json".to_owned());
-                Self::send_json_response(&sender, stream_id, 200, headers, &bytes).await;
+                Self::send_json_response(
+                    &sender,
+                    stream_id,
+                    200,
+                    headers,
+                    &bytes,
+                    ctx.credit.as_ref(),
+                )
+                .await;
             }
             Err(err) => {
                 let _ = sender
@@ -334,8 +415,14 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
         sender: FrameSender,
         ctx: DispatchContext,
     ) {
-        // Defensive invariant: relayed calls can NEVER execute with admin privileges!
+        // Defensive invariants: relayed calls NEVER execute as admin and MUST have a valid workspace.
         authz.is_admin = false;
+        if !is_valid_workspace_id(&ctx.verified_res) {
+            let _ = sender
+                .send_error(stream_id, 403, "EPL-AUTH-INVALID-WORKSPACE")
+                .await;
+            return;
+        }
         let Ok(tool_or_method) = Self::extract_mcp_tool(&body) else {
             let _ = sender
                 .send_error(stream_id, 400, "EPL-MALFORMED-INPUT")
@@ -373,7 +460,15 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
             status,
             audited_valid_tool: self.tool_grammar.is_valid(&tool_or_method),
         });
-        Self::send_json_response(&sender, stream_id, status, headers, &resp_body).await;
+        Self::send_json_response(
+            &sender,
+            stream_id,
+            status,
+            headers,
+            &resp_body,
+            ctx.credit.as_ref(),
+        )
+        .await;
     }
 
     async fn dispatch_channel(
@@ -387,6 +482,12 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
         ctx: DispatchContext,
     ) {
         authz.is_admin = false;
+        if !is_valid_workspace_id(&ctx.verified_res) {
+            let _ = sender
+                .send_error(stream_id, 403, "EPL-AUTH-INVALID-WORKSPACE")
+                .await;
+            return;
+        }
         match channel {
             "events" => self.handle_events(stream_id, authz, sender, ctx).await,
             "ingest" => {
@@ -414,11 +515,24 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
         ack
     }
 
-    async fn apply_approval_v2(&self, _approval: ApprovalV2Claims) -> Frame {
+    async fn apply_approval_v2(&self, approval: ApprovalV2Claims) -> Frame {
         let mut f = Frame::new(FrameType::Res);
         f.stream_id = 1;
-        f.http_status = 200;
         f.eof = true;
+        let Some(ref handler) = self.approval_handler else {
+            f.http_status = 501;
+            f.meta = Some(serde_json::json!({ "error_code": "ESC-APPROVAL-HANDLER-MISSING" }));
+            return f;
+        };
+        match handler.apply(approval).await {
+            Ok(()) => {
+                f.http_status = 200;
+            }
+            Err((status, code)) => {
+                f.http_status = status;
+                f.meta = Some(serde_json::json!({ "error_code": code }));
+            }
+        }
         f
     }
 }

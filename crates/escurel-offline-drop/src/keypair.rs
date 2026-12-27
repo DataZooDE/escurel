@@ -177,6 +177,13 @@ impl HpkeKeypair {
                 .map_err(|_| DropError::CryptoError("keypair serialization failed".to_owned()))?,
         );
 
+        if let Ok(existing_meta) = fs::symlink_metadata(path)
+            && existing_meta.file_type().is_symlink()
+        {
+            return Err(DropError::IoError(
+                "refusing to overwrite symlink at keypair path".to_owned(),
+            ));
+        }
         let tmp_path = parent.join(format!(
             ".{}.tmp.{}",
             path.file_name().and_then(|n| n.to_str()).unwrap_or("hpke"),

@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datazoo_link_core::CoreSigner;
+use datazoo_link_core::{CoreSigner, ct_equals_str};
 use escurel_offline_drop::{
-    DropAad, DropEnvelope, DropError, DropInnerPayload, DropPart, ExpectedDropContext, HpkeKeypair,
-    open_drop,
+    DROP_MAX_CHUNK_BYTES, DropAad, DropEnvelope, DropError, DropInnerPayload, DropPart,
+    ExpectedDropContext, HpkeKeypair, open_drop, validate_drop_metadata,
 };
 use p256::ecdsa::VerifyingKey;
 use serde::{Deserialize, Serialize};
@@ -155,6 +155,12 @@ pub trait SenderKeyDirectory: Send + Sync {
 }
 
 pub trait DropCommitSink: Send + Sync {
+    /// Checked BEFORE `next_revision()` so lost-ACK retries never burn revision numbers.
+    fn get_committed(
+        &self,
+        workspace: &str,
+        event_id: &str,
+    ) -> Result<Option<(String, OwnerReceipt)>>;
     fn next_revision(&self, workspace: &str) -> Result<u64>;
     fn commit_drop_atomic(
         &self,
@@ -256,8 +262,17 @@ impl OfflineDropDrainer {
             let env = &item.envelope;
             let event_id = env.aad.event_id.clone();
 
-            // Pre-fetch checks to avoid downloading ciphertext for clearly ineligible drops.
-            if env.aad.tenant != self.tenant || env.aad.target_node_id != self.node_id {
+            // Pre-fetch checks to avoid OOM allocations or downloading ciphertext for invalid drops.
+            if !ct_equals_str(&env.aad.tenant, &self.tenant)
+                || !ct_equals_str(&env.aad.target_node_id, &self.node_id)
+            {
+                outcomes.push(
+                    self.nack_item(&item.drop_id, &event_id, NackReason::InvalidPayload)
+                        .await,
+                );
+                continue;
+            }
+            if validate_drop_metadata(env).is_err() {
                 outcomes.push(
                     self.nack_item(&item.drop_id, &event_id, NackReason::InvalidPayload)
                         .await,
@@ -271,7 +286,7 @@ impl OfflineDropDrainer {
                 );
                 continue;
             }
-            if env.aad.enc_kid != self.hpke_keypair.enc_kid()
+            if !ct_equals_str(&env.aad.enc_kid, self.hpke_keypair.enc_kid())
                 || env.aad.enrollment_gen != self.hpke_keypair.enrollment_gen()
             {
                 outcomes.push(
@@ -300,18 +315,32 @@ impl OfflineDropDrainer {
 
             let mut parts = Vec::with_capacity(env.parts.len());
             let mut fetch_failed = false;
+            let mut invalid_part = false;
             for meta in &env.parts {
                 match self.gateway.fetch_part(&item.drop_id, meta.index).await {
-                    Ok(bytes) => parts.push(DropPart {
-                        index: meta.index,
-                        sha256: meta.sha256.clone(),
-                        bytes,
-                    }),
+                    Ok(bytes) => {
+                        if bytes.len() != meta.len || bytes.len() > DROP_MAX_CHUNK_BYTES {
+                            invalid_part = true;
+                            break;
+                        }
+                        parts.push(DropPart {
+                            index: meta.index,
+                            sha256: meta.sha256.clone(),
+                            bytes,
+                        });
+                    }
                     Err(_) => {
                         fetch_failed = true;
                         break;
                     }
                 }
+            }
+            if invalid_part {
+                outcomes.push(
+                    self.nack_item(&item.drop_id, &event_id, NackReason::InvalidPayload)
+                        .await,
+                );
+                continue;
             }
             if fetch_failed {
                 continue;
@@ -381,6 +410,33 @@ impl OfflineDropDrainer {
                     self.nack_item(&item.drop_id, &event_id, NackReason::Expired)
                         .await,
                 );
+                continue;
+            }
+
+            // Check idempotency BEFORE calling `next_revision()` so lost-ACK retries never burn revisions.
+            if let Some((existing_sha, existing_receipt)) = self
+                .commit_sink
+                .get_committed(&inner.workspace, &inner.event_id)?
+            {
+                if ct_equals_str(&existing_sha, &inner.content_sha256) {
+                    if self
+                        .gateway
+                        .ack_drop(&item.drop_id, &inner.event_id, &existing_receipt)
+                        .await
+                        .is_ok()
+                    {
+                        outcomes.push(DrainOutcome::Acked {
+                            drop_id: item.drop_id,
+                            event_id: inner.event_id,
+                            receipt: existing_receipt,
+                        });
+                    }
+                } else {
+                    outcomes.push(DrainOutcome::Conflict {
+                        drop_id: item.drop_id,
+                        event_id: inner.event_id,
+                    });
+                }
                 continue;
             }
 

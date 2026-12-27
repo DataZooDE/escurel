@@ -14,6 +14,8 @@ use crate::keypair::HpkeKeypair;
 
 pub const DROP_ENVELOPE_VERSION: &str = "datazoo-link-drop/1";
 pub const DROP_MAX_CHUNK_BYTES: usize = 2 << 20;
+pub const DROP_MAX_TOTAL_BYTES: usize = 64 << 20;
+pub const DROP_MAX_PARTS: usize = 64;
 pub const DEFAULT_DROP_TTL_SEC: i64 = 7 * 24 * 3600;
 pub const MAX_DROP_TTL_SEC: i64 = 14 * 24 * 3600;
 pub const DROP_HPKE_INFO: &[u8] = b"datazoo-link-drop/1:DHKEM-P256-HKDF-SHA256:AES-256-GCM";
@@ -269,14 +271,92 @@ pub fn split_ciphertext_parts(ciphertext: &[u8]) -> (Vec<DropPartMeta>, Vec<Drop
     (metas, parts)
 }
 
+/// Validates untrusted envelope part metadata and hard size/count bounds BEFORE any allocation
+/// or network chunk fetch.
+pub fn validate_drop_metadata(envelope: &DropEnvelope) -> Result<()> {
+    if envelope.version != DROP_ENVELOPE_VERSION {
+        return Err(DropError::InvalidInput(
+            "unsupported drop envelope version".to_owned(),
+        ));
+    }
+    if envelope.total_ciphertext_bytes == 0
+        || envelope.total_ciphertext_bytes > DROP_MAX_TOTAL_BYTES
+    {
+        return Err(DropError::ChunkError(format!(
+            "total_ciphertext_bytes {} out of bounds (1..={DROP_MAX_TOTAL_BYTES})",
+            envelope.total_ciphertext_bytes
+        )));
+    }
+    if envelope.parts.is_empty() || envelope.parts.len() > DROP_MAX_PARTS {
+        return Err(DropError::ChunkError(format!(
+            "part count {} out of bounds (1..={DROP_MAX_PARTS})",
+            envelope.parts.len()
+        )));
+    }
+    let mut sum = 0usize;
+    for (expected_idx, meta) in envelope.parts.iter().enumerate() {
+        let expected_u32 = u32::try_from(expected_idx)
+            .map_err(|_| DropError::ChunkError("part index overflow".to_owned()))?;
+        if meta.index != expected_u32 {
+            return Err(DropError::ChunkError(
+                "non-contiguous or mismatched part index".to_owned(),
+            ));
+        }
+        if meta.len == 0 || meta.len > DROP_MAX_CHUNK_BYTES {
+            return Err(DropError::ChunkError(
+                "chunk length out of bounds (must be 1..=2 MiB)".to_owned(),
+            ));
+        }
+        if meta.sha256.len() != 64 || !meta.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(DropError::ChunkError(
+                "invalid part sha256 metadata".to_owned(),
+            ));
+        }
+        sum = sum
+            .checked_add(meta.len)
+            .ok_or_else(|| DropError::ChunkError("total size overflow".to_owned()))?;
+    }
+    if sum != envelope.total_ciphertext_bytes {
+        return Err(DropError::ChunkError(
+            "sum of part lengths does not equal total_ciphertext_bytes".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn reassemble_and_verify_parts(
     metas: &[DropPartMeta],
     parts: &[DropPart],
     expected_total_bytes: usize,
     expected_sha256: &str,
 ) -> Result<Vec<u8>> {
-    if metas.is_empty() || metas.len() != parts.len() {
-        return Err(DropError::ChunkError("part count mismatch".to_owned()));
+    if expected_total_bytes == 0 || expected_total_bytes > DROP_MAX_TOTAL_BYTES {
+        return Err(DropError::ChunkError(format!(
+            "total_ciphertext_bytes {expected_total_bytes} out of bounds (1..={DROP_MAX_TOTAL_BYTES})"
+        )));
+    }
+    if metas.is_empty() || metas.len() > DROP_MAX_PARTS || metas.len() != parts.len() {
+        return Err(DropError::ChunkError(
+            "part count out of bounds or mismatch".to_owned(),
+        ));
+    }
+    let mut meta_sum = 0usize;
+    for (expected_idx, meta) in metas.iter().enumerate() {
+        let expected_u32 = u32::try_from(expected_idx)
+            .map_err(|_| DropError::ChunkError("part index overflow".to_owned()))?;
+        if meta.index != expected_u32 || meta.len == 0 || meta.len > DROP_MAX_CHUNK_BYTES {
+            return Err(DropError::ChunkError(
+                "invalid part metadata index or length".to_owned(),
+            ));
+        }
+        meta_sum = meta_sum
+            .checked_add(meta.len)
+            .ok_or_else(|| DropError::ChunkError("total size overflow".to_owned()))?;
+    }
+    if meta_sum != expected_total_bytes {
+        return Err(DropError::ChunkError(
+            "sum of part metadata lengths does not match expected total".to_owned(),
+        ));
     }
     let mut total = 0usize;
     let mut out = Vec::with_capacity(expected_total_bytes);
@@ -372,7 +452,7 @@ pub fn seal_drop(
     if aad.expires_at_unix <= now_unix {
         return Err(DropError::Expired);
     }
-    if aad.expires_at_unix - now_unix > MAX_DROP_TTL_SEC {
+    if aad.expires_at_unix.saturating_sub(now_unix) > MAX_DROP_TTL_SEC {
         return Err(DropError::InvalidAad(
             "TTL exceeds 14-day maximum".to_owned(),
         ));
@@ -444,6 +524,7 @@ pub fn open_drop(
     if now_unix >= envelope.aad.expires_at_unix {
         return Err(DropError::Expired);
     }
+    validate_drop_metadata(envelope)?;
 
     let ciphertext = reassemble_and_verify_parts(
         &envelope.parts,

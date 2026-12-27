@@ -10,6 +10,38 @@ use datazoo_link_node::{CloudEnrollment, McpCallMeta, NodeTrustPolicy, TrustDeci
 
 use crate::errors::{AdapterError, Result};
 
+/// Explicit default allowlist of read-only Escurel MCP tools.
+/// Every other `tools/call` tool fails closed to `can_write`!
+pub fn default_read_only_tools() -> BTreeSet<String> {
+    [
+        "search",
+        "list_inbox",
+        "list_skills",
+        "list_instances",
+        "get_event",
+        "get_page",
+        "expand",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+const ALLOWED_READ_ONLY_MCP_METHODS: &[&str] = &[
+    "initialize",
+    "notifications/initialized",
+    "ping",
+    "tools/list",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+    "resources/subscribe",
+    "resources/unsubscribe",
+    "prompts/list",
+    "prompts/get",
+    "notifications/cancelled",
+];
+
 /// Selected strictly **locally at enrollment** — NEVER overridden by gateway claims!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalMode {
@@ -28,6 +60,7 @@ pub struct EscurelPolicyConfig {
     pub allowed_workspaces: BTreeSet<String>,
     pub acl_checker: Arc<dyn WorkspaceAclChecker>,
     pub trust_bundle: Option<TrustBundle>,
+    pub read_only_tools: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for EscurelPolicyConfig {
@@ -35,6 +68,7 @@ impl std::fmt::Debug for EscurelPolicyConfig {
         f.debug_struct("EscurelPolicyConfig")
             .field("approval_mode", &self.approval_mode)
             .field("allowed_workspaces", &self.allowed_workspaces)
+            .field("read_only_tools", &self.read_only_tools)
             .finish()
     }
 }
@@ -152,22 +186,29 @@ impl NodeTrustPolicy for EscurelTrustPolicy {
         if let Err(code) = self.check_common_workspace(enrollment, verified_claims) {
             return deny(code);
         }
-        if meta.method == "tools/call" && !self.tool_grammar.is_valid(&meta.tool_name) {
-            return deny("EPL-APPROVAL-WRONG-TOOL");
-        }
         let device_id = verified_claims.client_id.as_str();
-        let is_write_tool = matches!(
-            meta.tool_name.as_str(),
-            "update_page" | "ingest_upload" | "promote_draft"
-        );
-        let permitted = if is_write_tool {
-            self.cfg
-                .acl_checker
-                .can_write(&verified_claims.sub, device_id, &verified_claims.res)
-        } else {
+        let permitted = if meta.method == "tools/call" {
+            if !self.tool_grammar.is_valid(&meta.tool_name) {
+                return deny("EPL-APPROVAL-WRONG-TOOL");
+            }
+            // Fail-closed: EVERY tool not in explicit `read_only_tools` allowlist requires `can_write`.
+            if self.cfg.read_only_tools.contains(&meta.tool_name) {
+                self.cfg
+                    .acl_checker
+                    .can_read(&verified_claims.sub, device_id, &verified_claims.res)
+            } else {
+                self.cfg.acl_checker.can_write(
+                    &verified_claims.sub,
+                    device_id,
+                    &verified_claims.res,
+                )
+            }
+        } else if ALLOWED_READ_ONLY_MCP_METHODS.contains(&meta.method.as_str()) {
             self.cfg
                 .acl_checker
                 .can_read(&verified_claims.sub, device_id, &verified_claims.res)
+        } else {
+            return deny("EPL-AUTH-METHOD-DENIED");
         };
         if !permitted {
             return deny("ESC-ACL-DENIED");

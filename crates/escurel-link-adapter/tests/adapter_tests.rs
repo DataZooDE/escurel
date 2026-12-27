@@ -5,23 +5,24 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use datazoo_link_core::{
     ApprovalV2Claims, ApprovalV2Verifier, ApprovalV2VerifyContext, AssertionClaims, ConfirmClaims,
-    ConfirmVerifier, ConfirmVerifyContext, CoreSigner, Frame, FrameType, LocalSigner, ManualClock,
-    TrustBundle, ec_generate, ec_private_pem, jwk_from_ec, sha256_hex, sign_approval_v2,
-    sign_confirm, sign_trust_bundle,
+    ConfirmVerifier, ConfirmVerifyContext, CoreSigner, Frame, FrameType, LocalSigner,
+    MAX_FRAME_RAW_BYTES, ManualClock, TrustBundle, b64std_decode, ec_generate, ec_private_pem,
+    jwk_from_ec, sha256_hex, sign_approval_v2, sign_confirm, sign_trust_bundle,
 };
 use datazoo_link_node::{
     CloudEnrollment, DispatchContext, FrameSender, LoopbackDispatcher, McpCallMeta,
     NodeTrustPolicy, TrustDecision,
 };
 use escurel_link_adapter::{
-    AdapterError, ApprovalMode, AuditRecord, ChunkedIngestService, DEFAULT_MAX_OFFLINE_AGE_SEC,
-    DrainOutcome, DropCommitOutcome, DropCommitSink, DropGatewayClient, EscurelLinkDispatcher,
-    EscurelPolicyConfig, EscurelTrustPolicy, EventHintSource, INGEST_CHUNK_SIZE_BYTES,
-    InMemoryAuditSink, InMemoryIngestStore, InMemoryRevocationStore, IngestBeginRequest,
-    IngestCommitRequest, IngestPartRequest, MAX_IN_FLIGHT_CHUNKS, MAX_SSE_HINT_BYTES,
-    MAX_UPLOAD_RAM_BYTES, McpBackend, McpForwardRequest, McpForwardResponse, NackReason,
-    OfflineDropDrainer, OwnerReceipt, PendingDropSummary, RevocationDelta, RevocationStore,
-    SenderKeyDirectory, SseHint, WorkspaceAclChecker, encode_sse_hint, validate_sse_hint_bytes,
+    AdapterError, ApprovalHandler, ApprovalMode, AuditRecord, ChunkedIngestService,
+    DEFAULT_MAX_OFFLINE_AGE_SEC, DrainOutcome, DropCommitOutcome, DropCommitSink,
+    DropGatewayClient, EscurelLinkDispatcher, EscurelPolicyConfig, EscurelTrustPolicy,
+    EventHintSource, FileIngestStore, INGEST_CHUNK_SIZE_BYTES, InMemoryAuditSink,
+    InMemoryIngestStore, InMemoryRevocationStore, IngestBeginRequest, IngestCommitRequest,
+    IngestPartRequest, MAX_IN_FLIGHT_CHUNKS, MAX_SSE_HINT_BYTES, MAX_UPLOAD_RAM_BYTES, McpBackend,
+    McpForwardRequest, McpForwardResponse, NackReason, OfflineDropDrainer, OwnerReceipt,
+    PendingDropSummary, RevocationDelta, RevocationStore, SenderKeyDirectory, SseHint,
+    WorkspaceAclChecker, default_read_only_tools, encode_sse_hint, validate_sse_hint_bytes,
 };
 use escurel_offline_drop::{
     DEFAULT_DROP_TTL_SEC, DropAad, DropInnerPayload, HpkeKeypair, seal_drop,
@@ -128,6 +129,7 @@ fn trust_policy_enforces_res_is_admin_false_simple_grammar_and_approval_mode_sep
         allowed_workspaces: allowed.clone(),
         acl_checker: acl.clone(),
         trust_bundle: Some(bundle.clone()),
+        read_only_tools: default_read_only_tools(),
     });
 
     // Simple identifier grammar
@@ -255,6 +257,7 @@ fn trust_policy_enforces_res_is_admin_false_simple_grammar_and_approval_mode_sep
         allowed_workspaces: allowed,
         acl_checker: acl,
         trust_bundle: Some(bundle),
+        read_only_tools: default_read_only_tools(),
     });
     assert!(
         team_policy
@@ -723,6 +726,18 @@ struct MockCommitSink {
     rev: Mutex<u64>,
 }
 impl DropCommitSink for MockCommitSink {
+    fn get_committed(
+        &self,
+        workspace: &str,
+        event_id: &str,
+    ) -> escurel_link_adapter::Result<Option<(String, OwnerReceipt)>> {
+        Ok(self
+            .committed
+            .lock()
+            .unwrap()
+            .get(&(workspace.to_owned(), event_id.to_owned()))
+            .cloned())
+    }
     fn next_revision(&self, _workspace: &str) -> escurel_link_adapter::Result<u64> {
         let mut g = self.rev.lock().unwrap();
         *g += 1;
@@ -962,4 +977,446 @@ async fn drainer_enforces_revocation_barrier_revokes_acl_key_mismatch_expired_an
     let acks = gw.acks.lock().unwrap().clone();
     assert_eq!(acks.len(), 1);
     escurel_link_adapter::verify_owner_receipt(&acks[0].2, &node_vk).expect("receipt sig valid");
+}
+
+#[test]
+fn trust_policy_fails_closed_for_read_only_users_on_mutating_and_unknown_tools() {
+    let (_online_signer, bundle, enrollment) = make_trust_fixture();
+    let mut allowed = BTreeSet::new();
+    allowed.insert("personal".to_owned());
+    let mut reads = BTreeSet::new();
+    reads.insert(("reader@example.com".to_owned(), "personal".to_owned()));
+    let acl = Arc::new(TestAcl {
+        reads,
+        writes: BTreeSet::new(),
+    });
+    let policy = EscurelTrustPolicy::new(EscurelPolicyConfig {
+        approval_mode: ApprovalMode::SoloConfirm,
+        allowed_workspaces: allowed,
+        acl_checker: acl,
+        trust_bundle: Some(bundle),
+        read_only_tools: default_read_only_tools(),
+    });
+
+    // Explicit read-only tools & methods allowed
+    for tool in ["search", "list_inbox", "get_page"] {
+        let d = policy.authorize_mcp(
+            &enrollment,
+            &sample_assertion("personal", "reader@example.com"),
+            &McpCallMeta {
+                method: "tools/call".to_owned(),
+                tool_name: tool.to_owned(),
+                resource_uri: None,
+                args_sha256: "abc".to_owned(),
+            },
+        );
+        assert!(d.allowed, "read-only tool {tool} should be allowed");
+        assert!(!d.is_admin);
+    }
+
+    // Mutating & unknown tools MUST require can_write (fail closed!)
+    for tool in [
+        "delete_page",
+        "capture_event",
+        "create_draft",
+        "dismiss_event",
+        "future_write",
+    ] {
+        let d = policy.authorize_mcp(
+            &enrollment,
+            &sample_assertion("personal", "reader@example.com"),
+            &McpCallMeta {
+                method: "tools/call".to_owned(),
+                tool_name: tool.to_owned(),
+                resource_uri: None,
+                args_sha256: "abc".to_owned(),
+            },
+        );
+        assert!(!d.allowed, "read-only user MUST be denied on {tool}");
+    }
+
+    // Unknown MCP method MUST fail closed
+    let unk = policy.authorize_mcp(
+        &enrollment,
+        &sample_assertion("personal", "reader@example.com"),
+        &McpCallMeta {
+            method: "custom/mutate".to_owned(),
+            tool_name: String::new(),
+            resource_uri: None,
+            args_sha256: "abc".to_owned(),
+        },
+    );
+    assert!(!unk.allowed);
+}
+
+#[tokio::test]
+async fn chunked_ingest_20mib_file_store_bounded_ram_and_abort_cleanup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(FileIngestStore::new(dir.path()).expect("file store"));
+    let node_sk = ec_generate();
+    let vk = *node_sk.verifying_key();
+    let signer: Arc<dyn CoreSigner> = Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+    let svc = Arc::new(ChunkedIngestService::new("node-1", signer, store));
+
+    // 20 MiB upload (exceeds old 16 MiB staging cap!)
+    let total_len = 20usize << 20;
+    let payload: Vec<u8> = (0..total_len).map(|i| (i % 241) as u8).collect();
+    let sha = sha256_hex(&payload);
+    let total_parts = total_len.div_ceil(INGEST_CHUNK_SIZE_BYTES) as u32;
+    assert_eq!(total_parts, 10);
+
+    let begin = svc
+        .begin(IngestBeginRequest {
+            workspace: "personal".to_owned(),
+            event_id: "evt-20m".to_owned(),
+            filename: "big.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            total_size_bytes: total_len as u64,
+            content_sha256: sha.clone(),
+            label_skill: None,
+        })
+        .expect("begin 20m");
+
+    let mut handles = Vec::new();
+    for idx in 0..total_parts {
+        let start = (idx as usize) * INGEST_CHUNK_SIZE_BYTES;
+        let end = (start + INGEST_CHUNK_SIZE_BYTES).min(total_len);
+        let chunk = payload[start..end].to_vec();
+        let svc_c = svc.clone();
+        let uid = begin.upload_id.clone();
+        handles.push(tokio::spawn(async move {
+            svc_c
+                .put_part(IngestPartRequest {
+                    upload_id: uid,
+                    part_index: idx,
+                    sha256: sha256_hex(&chunk),
+                    bytes: chunk,
+                })
+                .await
+        }));
+    }
+    for h in handles {
+        h.await.expect("join").expect("part ok");
+    }
+
+    // Peak RAM strictly bounded to <= 2 in-flight 2 MiB chunks (4 MiB << 16 MiB)!
+    assert!(svc.max_concurrent_chunks_observed() <= MAX_IN_FLIGHT_CHUNKS);
+    assert!(svc.peak_ram_bytes() <= (MAX_IN_FLIGHT_CHUNKS * INGEST_CHUNK_SIZE_BYTES));
+    assert!(svc.peak_ram_bytes() <= MAX_UPLOAD_RAM_BYTES);
+    assert_eq!(svc.active_ram_bytes(), 0);
+    println!(
+        "INGEST_20MIB_FILESTORE_STATS max_in_flight={} peak_ram_bytes={}",
+        svc.max_concurrent_chunks_observed(),
+        svc.peak_ram_bytes()
+    );
+
+    let committed = svc
+        .commit(
+            IngestCommitRequest {
+                workspace: "personal".to_owned(),
+                event_id: "evt-20m".to_owned(),
+                upload_id: Some(begin.upload_id),
+                total_parts,
+                content_sha256: sha,
+            },
+            NOW_S,
+        )
+        .expect("commit 20m");
+    escurel_link_adapter::verify_owner_receipt(&committed.receipt, &vk).expect("receipt valid");
+
+    // Abandoned session cleanup leaves active_ram == 0
+    let ab = svc
+        .begin(IngestBeginRequest {
+            workspace: "personal".to_owned(),
+            event_id: "evt-abandon".to_owned(),
+            filename: "tmp.bin".to_owned(),
+            mime: "application/octet-stream".to_owned(),
+            total_size_bytes: 1024,
+            content_sha256: sha256_hex(&[1u8; 1024]),
+            label_skill: None,
+        })
+        .expect("begin abandon");
+    svc.put_part(IngestPartRequest {
+        upload_id: ab.upload_id.clone(),
+        part_index: 0,
+        sha256: sha256_hex(&[1u8; 1024]),
+        bytes: vec![1u8; 1024],
+    })
+    .await
+    .expect("part abandon");
+    assert_eq!(svc.active_ram_bytes(), 0);
+    assert!(svc.abort_session(&ab.upload_id).expect("abort"));
+    assert_eq!(svc.active_ram_bytes(), 0);
+}
+
+struct BigMcpBackend(Vec<u8>);
+#[async_trait]
+impl McpBackend for BigMcpBackend {
+    async fn forward(
+        &self,
+        _req: McpForwardRequest,
+        _authz: &TrustDecision,
+    ) -> std::result::Result<McpForwardResponse, (u16, String)> {
+        Ok(McpForwardResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: self.0.clone(),
+        })
+    }
+}
+
+struct IdleEventSource;
+#[async_trait]
+impl EventHintSource for IdleEventSource {
+    async fn subscribe(
+        &self,
+        _workspace: &str,
+        _authz: &TrustDecision,
+    ) -> std::result::Result<mpsc::Receiver<SseHint>, (u16, String)> {
+        let (_tx, rx) = mpsc::channel(1);
+        // Keep sender alive via background task so recv() would block forever without cancel wakeup!
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            drop(_tx);
+        });
+        Ok(rx)
+    }
+}
+
+struct RecordingApprovalHandler(Arc<AtomicUsize>);
+#[async_trait]
+impl ApprovalHandler for RecordingApprovalHandler {
+    async fn apply(&self, _approval: ApprovalV2Claims) -> std::result::Result<(), (u16, String)> {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn dispatcher_chunks_large_mcp_response_ci_headers_cancels_sse_and_wires_approval() {
+    let big_body = vec![b'A'; (600 << 10) + 17]; // > 256 KiB -> Res + Chunk + Chunk
+    let node_sk = ec_generate();
+    let signer = Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+    let ingest = Arc::new(ChunkedIngestService::new(
+        "node-1",
+        signer,
+        Arc::new(InMemoryIngestStore::new()),
+    ));
+    let disp_no_approval = EscurelLinkDispatcher::new(
+        Arc::new(BigMcpBackend(big_body.clone())),
+        Arc::new(IdleEventSource),
+        ingest.clone(),
+        Arc::new(InMemoryAuditSink::new()),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sender = FrameSender::new(tx, Arc::new(Semaphore::new(64)));
+    let authz = TrustDecision {
+        allowed: true,
+        effective_subject: "alice@example.com".to_owned(),
+        is_admin: false,
+        ..Default::default()
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let ctx = DispatchContext {
+        cloud_exp_s: NOW_S + 30,
+        deadline_ms: 0,
+        cancelled: cancelled.clone(),
+        verified_res: "personal".to_owned(),
+        credit: None,
+    };
+
+    // 1. Large MCP response chunks across Res + Chunk frames <= MAX_FRAME_RAW_BYTES
+    let mut req = Frame::new(FrameType::Req);
+    req.stream_id = 20;
+    req.method = "POST".to_owned();
+    req.path = "/mcp".to_owned();
+    disp_no_approval
+        .dispatch_mcp(
+            20,
+            authz.clone(),
+            req,
+            Vec::new(),
+            sender.clone(),
+            ctx.clone(),
+        )
+        .await;
+    let mut reassembled = Vec::new();
+    let mut frame_count = 0usize;
+    let mut saw_eof = false;
+    while let Ok(item) = rx.try_recv() {
+        if let datazoo_link_node::OutboundItem::Frame(f, _) = item {
+            let chunk = b64std_decode(&f.payload_b64).expect("valid b64");
+            assert!(chunk.len() <= MAX_FRAME_RAW_BYTES);
+            reassembled.extend_from_slice(&chunk);
+            saw_eof = f.eof;
+            frame_count += 1;
+        }
+    }
+    assert!(
+        frame_count >= 3,
+        "expected Res + Chunk frames, got {frame_count}"
+    );
+    assert!(saw_eof);
+    assert_eq!(reassembled, big_body);
+
+    // 2. Uppercase X-Upload-Id / X-Part-Index / X-Content-SHA256 accepted on ingest.part
+    let part_data = b"hello chunk".to_vec();
+    let begin = ingest
+        .begin(IngestBeginRequest {
+            workspace: "personal".to_owned(),
+            event_id: "evt-ci".to_owned(),
+            filename: "a.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+            total_size_bytes: part_data.len() as u64,
+            content_sha256: sha256_hex(&part_data),
+            label_skill: None,
+        })
+        .expect("begin");
+    let mut part_req = Frame::new(FrameType::Req);
+    part_req.stream_id = 22;
+    part_req.channel = "ingest".to_owned();
+    part_req.path = "ingest.part".to_owned();
+    part_req
+        .headers
+        .insert("X-Upload-Id".to_owned(), begin.upload_id);
+    part_req
+        .headers
+        .insert("X-Part-Index".to_owned(), "0".to_owned());
+    part_req
+        .headers
+        .insert("X-Content-SHA256".to_owned(), sha256_hex(&part_data));
+    disp_no_approval
+        .dispatch_channel(
+            "ingest",
+            22,
+            authz.clone(),
+            part_req,
+            part_data,
+            sender.clone(),
+            ctx.clone(),
+        )
+        .await;
+    if let datazoo_link_node::OutboundItem::Frame(f, _) = rx.recv().await.expect("ingest resp") {
+        assert_eq!(f.http_status, 200);
+    }
+
+    // 3. Idle SSE stream wakes promptly when ctx.cancelled flips true!
+    let cancel_flag = cancelled.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        cancel_flag.store(true, Ordering::Release);
+    });
+    let mut ev_req = Frame::new(FrameType::Req);
+    ev_req.stream_id = 24;
+    ev_req.channel = "events".to_owned();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        disp_no_approval.dispatch_channel("events", 24, authz, ev_req, Vec::new(), sender, ctx),
+    )
+    .await
+    .expect("SSE stream must exit promptly on cancel");
+
+    // 4. apply_approval_v2 fails closed (501) without handler, succeeds (200) with handler
+    let sample_app = ApprovalV2Claims {
+        iss: "https://gw.escurel.test".to_owned(),
+        tid: "tenant-1".to_owned(),
+        aud: "node-1:2".to_owned(),
+        jti: "a-2".to_owned(),
+        req_id: "r-2".to_owned(),
+        req_sub: "alice@example.com".to_owned(),
+        app_sub: "bob@example.com".to_owned(),
+        sid: "sid".to_owned(),
+        client: "cli".to_owned(),
+        tool: "promote_draft".to_owned(),
+        routes: vec![],
+        args_sha256: "abc".to_owned(),
+        policy_fp: "fp".to_owned(),
+        max_rows: 10,
+        iat: NOW_S,
+        exp: NOW_S + 300,
+    };
+    assert_eq!(
+        disp_no_approval
+            .apply_approval_v2(sample_app.clone())
+            .await
+            .http_status,
+        501
+    );
+
+    let applied = Arc::new(AtomicUsize::new(0));
+    let disp_with_approval =
+        disp_no_approval.with_approval_handler(Arc::new(RecordingApprovalHandler(applied.clone())));
+    assert_eq!(
+        disp_with_approval
+            .apply_approval_v2(sample_app)
+            .await
+            .http_status,
+        200
+    );
+    assert_eq!(applied.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn drainer_rejects_oversized_drop_prefetch_and_does_not_burn_revision_on_lost_ack() {
+    let kp = Arc::new(HpkeKeypair::generate("node-1", 2).expect("kp"));
+    let node_sk = ec_generate();
+    let signer: Arc<dyn CoreSigner> = Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+    let alice_sk = ec_generate();
+    let mut keys = HashMap::new();
+    keys.insert("phone-alice".to_owned(), *alice_sk.verifying_key());
+
+    let (ok_summary, ok_parts) = build_drop(
+        &kp,
+        &alice_sk,
+        "phone-alice",
+        "alice@example.com",
+        "personal",
+        "evt-retry",
+        NOW_S - 10,
+        b"payload",
+    );
+    let mut hostile = ok_summary.clone();
+    hostile.drop_id = "drop-hostile".to_owned();
+    hostile.envelope.aad.event_id = "evt-hostile".to_owned();
+    hostile.envelope.total_ciphertext_bytes = usize::MAX;
+
+    let gw = Arc::new(MockDropGateway {
+        rev_result: Mutex::new(Ok(RevocationDelta {
+            revocation_seq: 1,
+            revoked_device_ids: vec![],
+            revoked_subs: vec![],
+        })),
+        list_calls: AtomicUsize::new(0),
+        drops: Mutex::new(vec![(hostile, vec![]), (ok_summary, ok_parts)]),
+        acks: Mutex::new(Vec::new()),
+        nacks: Mutex::new(Vec::new()),
+        fail_next_ack: AtomicBool::new(true),
+    });
+    let sink = Arc::new(MockCommitSink::default());
+    let drainer = OfflineDropDrainer::new(
+        "tenant-1",
+        "node-1",
+        kp,
+        signer,
+        gw.clone(),
+        Arc::new(InMemoryRevocationStore::new()),
+        Arc::new(MockKeyDir(keys)),
+        Arc::new(TestAcl::allow_all_for("alice@example.com", "personal")),
+        sink.clone(),
+        DEFAULT_MAX_OFFLINE_AGE_SEC,
+    );
+
+    let _ = drainer.drain_once(NOW_S).await.expect("drain 1");
+    assert_eq!(*sink.rev.lock().unwrap(), 1);
+    assert!(gw.nacks.lock().unwrap().contains(&(
+        "drop-hostile".to_owned(),
+        "evt-hostile".to_owned(),
+        NackReason::InvalidPayload
+    )));
+
+    // Retry after simulated lost ACK MUST NOT burn a new revision number!
+    let _ = drainer.drain_once(NOW_S + 1).await.expect("drain 2");
+    assert_eq!(*sink.rev.lock().unwrap(), 1);
+    assert_eq!(gw.acks.lock().unwrap().len(), 1);
 }
