@@ -3982,7 +3982,7 @@ pub(crate) fn read_local_gateway_url_and_token(
     Ok((base_url, token))
 }
 
-fn read_server_lock_url(data_dir: &Path) -> Result<String, String> {
+pub fn read_server_lock_url(data_dir: &Path) -> Result<String, String> {
     let lock_path = data_dir.join("server.lock");
     let raw = std::fs::read_to_string(&lock_path)
         .map_err(|_| "Escurel daemon is not running (server.lock not found)".to_owned())?;
@@ -4692,7 +4692,30 @@ pub fn save_paired_gateway_profile(
     pair: &crate::profiles::PairUri,
     companion_token: &str,
 ) -> Result<(String, String, Vec<RemoteGatewayMetadata>), String> {
-    let token = companion_token.trim();
+    let exchange = crate::http_client::PairingExchangeResponse {
+        id: pair.pairing_id.clone(),
+        label: Some(pair.label.clone()),
+        workspace: pair.workspace.clone(),
+        role: "device".to_owned(),
+        expires_at_unix: 0,
+        token: companion_token.to_owned(),
+        refresh_supported: false,
+        owner_node: None,
+        owner_signing_pubkey_b64: None,
+        hpke_public_key_b64: None,
+        hpke_thumbprint: None,
+    };
+    save_paired_gateway_profile_with_exchange(data_dir, pair, &exchange)
+}
+
+/// Persist an exchanged key-bound companion token plus pinned owner signing/HPKE
+/// metadata into `<data_dir>/tokens/<name>.token` (`0600`) and `<data_dir>/remote_gateways.json` (`0600`).
+pub fn save_paired_gateway_profile_with_exchange(
+    data_dir: &Path,
+    pair: &crate::profiles::PairUri,
+    exchange: &crate::http_client::PairingExchangeResponse,
+) -> Result<(String, String, Vec<RemoteGatewayMetadata>), String> {
+    let token = exchange.token.trim();
     if token.is_empty() {
         return Err("exchanged companion token must not be empty".to_owned());
     }
@@ -4705,13 +4728,23 @@ pub fn save_paired_gateway_profile(
         .join(format!("{profile_name}.token"));
     crate::outbox::write_atomic_0600(&token_path, token.as_bytes())?;
 
-    let profile = RemoteGatewayProfile {
+    let record = crate::profiles::ProfileRecord {
         name: profile_name.clone(),
         url: pair.url.clone(),
         workspace: Some(pair.workspace.clone()),
         token_file: Some(token_path.to_string_lossy().into_owned()),
+        label: Some(pair.label.clone()),
+        token_id: exchange.id.clone().or_else(|| pair.pairing_id.clone()),
+        owner_node: exchange.owner_node.clone(),
+        owner_signing_pubkey_b64: exchange.owner_signing_pubkey_b64.clone(),
+        hpke_public_key_b64: exchange.hpke_public_key_b64.clone(),
+        hpke_thumbprint: exchange.hpke_thumbprint.clone(),
+        expires_at_unix: (exchange.expires_at_unix > 0).then_some(exchange.expires_at_unix),
+        refresh_supported: exchange.refresh_supported,
     };
-    let saved = upsert_remote_gateway(data_dir, profile)?;
+    let store = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
+    store.upsert(record)?;
+    let saved = load_remote_gateways(data_dir)?;
     let meta = saved
         .iter()
         .map(RemoteGatewayProfile::to_metadata)
@@ -4733,6 +4766,12 @@ pub struct OutboxSummary {
     pub title: String,
     pub mime: String,
     pub status: &'static str,
+    pub delivery_state: crate::outbox::DeliveryState,
+    pub delivery_label: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub attempts: u32,
@@ -4786,6 +4825,10 @@ impl OutboxSummary {
             title,
             mime,
             status,
+            delivery_state: item.delivery_state,
+            delivery_label: item.delivery_state.plain_label(),
+            action_label: item.action_label.clone(),
+            index_state: item.index_state.clone(),
             error: item.last_error.clone(),
             attempts: item.attempts,
             created_at_ms: item.created_at_ms,
@@ -4970,6 +5013,128 @@ impl crate::outbox::CaptureSender for HttpCaptureSender {
                 .await
         })
         .map_err(|e| e.message)
+    }
+}
+
+impl HttpCaptureSender {
+    /// Look up pinned `(owner_node, owner_signing_pubkey_b64)` for an outbox item's target.
+    #[must_use]
+    pub fn pinned_owner_key(&self, item: &crate::outbox::OutboxItem) -> Option<(String, String)> {
+        let desired = item
+            .target_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.default_target_id.as_str());
+        let name = desired.strip_prefix("remote:")?;
+        let store = crate::profiles::ProfileStore::new(self.data_dir.clone());
+        let profiles = store.load().ok()?;
+        let rec = profiles.into_iter().find(|p| p.name == name)?;
+        Some((rec.owner_node?, rec.owner_signing_pubkey_b64?))
+    }
+
+    fn try_refresh_remote_token(
+        &self,
+        item: &crate::outbox::OutboxItem,
+        base_url: &str,
+        ws: Option<&str>,
+    ) -> Option<String> {
+        let desired = item
+            .target_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.default_target_id.as_str());
+        let name = desired.strip_prefix("remote:")?;
+        let workspace = ws?.trim();
+        let store = crate::profiles::ProfileStore::new(self.data_dir.clone());
+        let mut profiles = store.load().ok()?;
+        let rec = profiles.iter_mut().find(|p| p.name == name)?;
+        if !rec.refresh_supported {
+            return None;
+        }
+        let device_id = rec.token_id.clone()?;
+        let token_file = rec.token_file.clone()?;
+        let key_store =
+            crate::device_keys::FileDeviceKeyStore::new(self.data_dir.join("device.key"));
+        let dev_key = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store).ok()?;
+        let base_owned = base_url.to_owned();
+        let ws_owned = workspace.to_owned();
+        let refreshed = run_http_client_blocking(|client| async move {
+            client
+                .refresh_device_token(&base_owned, &ws_owned, &device_id, &dev_key)
+                .await
+        })
+        .ok()?;
+        crate::outbox::write_atomic_0600(Path::new(&token_file), refreshed.token.as_bytes())
+            .ok()?;
+        rec.expires_at_unix = Some(refreshed.expires_at_unix);
+        let _ = store.save(&profiles);
+        Some(refreshed.token)
+    }
+
+    fn extract_receipt(val: &Value) -> Option<crate::device_keys::SignedCaptureReceipt> {
+        let raw = val
+            .get("receipt")
+            .or_else(|| val.get("result").and_then(|r| r.get("receipt")))?;
+        serde_json::from_value(raw.clone()).ok()
+    }
+}
+
+impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
+    fn send_text(
+        &self,
+        item: &crate::outbox::OutboxItem,
+    ) -> Result<crate::outbox::SendOutcome, String> {
+        let first = crate::outbox::CaptureSender::send_text(self, item);
+        let val = match first {
+            Ok(v) => v,
+            Err(err) if err.contains("401") => {
+                let (base_url, ws, _) = self.resolve_endpoint(item)?;
+                if self
+                    .try_refresh_remote_token(item, &base_url, ws.as_deref())
+                    .is_some()
+                {
+                    crate::outbox::CaptureSender::send_text(self, item)?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(crate::outbox::SendOutcome {
+            receipt: Self::extract_receipt(&val),
+            index_state: None,
+        })
+    }
+
+    fn send_blob(
+        &self,
+        item: &crate::outbox::OutboxItem,
+        blob_path: &Path,
+    ) -> Result<crate::outbox::SendOutcome, String> {
+        let bytes = std::fs::read(blob_path)
+            .map_err(|e| format!("failed to read staged blob for {}: {e}", item.event_id))?;
+        let first = crate::outbox::CaptureSender::send_blob(self, item, bytes.clone());
+        let val = match first {
+            Ok(v) => v,
+            Err(err) if err.contains("401") => {
+                let (base_url, ws, _) = self.resolve_endpoint(item)?;
+                if self
+                    .try_refresh_remote_token(item, &base_url, ws.as_deref())
+                    .is_some()
+                {
+                    crate::outbox::CaptureSender::send_blob(self, item, bytes)?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(crate::outbox::SendOutcome {
+            receipt: Self::extract_receipt(&val),
+            index_state: None,
+        })
     }
 }
 

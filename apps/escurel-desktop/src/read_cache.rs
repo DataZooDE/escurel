@@ -22,6 +22,7 @@ use crate::outbox::write_atomic_0600;
 
 const CACHE_FILE: &str = "read-cache.enc.json";
 const CACHE_KEY_FILE: &str = "read-cache.key";
+const MAX_CACHE_ENTRIES: usize = 512;
 
 /// Envelope stored on disk: only encrypted records plus non-sensitive metadata
 /// needed to invalidate entries on ACL epoch change or device revocation.
@@ -36,6 +37,8 @@ struct EncryptedRecord {
     workspace: String,
     target_id: String,
     acl_epoch: u64,
+    #[serde(default)]
+    cached_at_ms: u64,
     nonce_b64: String,
     ciphertext_b64: String,
 }
@@ -87,19 +90,26 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+fn push_lp(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
 fn entry_id(workspace: &str, target_id: &str, key: &str) -> String {
-    format!("{workspace}\0{target_id}\0{key}")
+    let mut raw = Vec::with_capacity(workspace.len() + target_id.len() + key.len() + 12);
+    push_lp(&mut raw, workspace.as_bytes());
+    push_lp(&mut raw, target_id.as_bytes());
+    push_lp(&mut raw, key.as_bytes());
+    URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, &raw).as_ref())
 }
 
 fn entry_aad(workspace: &str, target_id: &str, key: &str, acl_epoch: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(workspace.len() + target_id.len() + key.len() + 32);
-    out.extend_from_slice(b"escurel-cache-v1\0");
-    out.extend_from_slice(workspace.as_bytes());
-    out.push(0);
-    out.extend_from_slice(target_id.as_bytes());
-    out.push(0);
-    out.extend_from_slice(key.as_bytes());
-    out.push(0);
+    let mut out = Vec::with_capacity(workspace.len() + target_id.len() + key.len() + 40);
+    out.extend_from_slice(b"escurel-cache-v2\0");
+    push_lp(&mut out, workspace.as_bytes());
+    push_lp(&mut out, target_id.as_bytes());
+    push_lp(&mut out, key.as_bytes());
     out.extend_from_slice(&acl_epoch.to_be_bytes());
     out
 }
@@ -199,10 +209,11 @@ impl EncryptedReadCache {
         acl_epoch: u64,
         cursor: Option<String>,
     ) -> Result<(), String> {
+        let cached_at_ms = now_ms();
         let plain = PlainCacheEntry {
             value,
             revision,
-            cached_at_ms: now_ms(),
+            cached_at_ms,
             cursor,
         };
         let mut buf = serde_json::to_vec(&plain)
@@ -225,10 +236,23 @@ impl EncryptedReadCache {
                 workspace: workspace.to_owned(),
                 target_id: target_id.to_owned(),
                 acl_epoch,
+                cached_at_ms,
                 nonce_b64: URL_SAFE_NO_PAD.encode(nonce_bytes),
                 ciphertext_b64: URL_SAFE_NO_PAD.encode(&buf),
             },
         );
+        while file.entries.len() > MAX_CACHE_ENTRIES {
+            let oldest = file
+                .entries
+                .iter()
+                .min_by_key(|(_, rec)| rec.cached_at_ms)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                file.entries.remove(&k);
+            } else {
+                break;
+            }
+        }
         self.save_unlocked(&file)
     }
 

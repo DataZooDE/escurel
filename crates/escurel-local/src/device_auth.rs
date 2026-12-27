@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::fs::{create_dir_0700, random_hex, write_secret_0600};
+use crate::fs::{acquire_guard_lock, create_dir_0700, random_hex, write_secret_0600};
 use crate::token::{TokenError, verify_token_permissions};
 
 /// Default filename under `<data_dir>` for enrollment-bound owner keys.
@@ -303,6 +303,17 @@ impl OwnerKeypair {
     }
 
     pub fn load_or_create(path: &Path) -> Result<Self, DeviceAuthError> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            create_dir_0700(parent).map_err(|source| DeviceAuthError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let (_guard, _guard_path) =
+            acquire_guard_lock(path).map_err(|source| DeviceAuthError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
         if std::fs::symlink_metadata(path).is_ok() {
             verify_token_permissions(path)?;
             let raw = std::fs::read_to_string(path).map_err(|source| DeviceAuthError::Io {

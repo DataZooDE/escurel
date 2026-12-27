@@ -311,6 +311,19 @@ async function bootApp(mockInvoke) {
   const context = vm.createContext({
     window: mockWindow,
     document: mockDocument,
+    Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
+    DOMParser: class {
+      parseFromString(str) {
+        const isSvg = typeof str === "string" && /<svg[\s>]/i.test(str);
+        const svgRoot = isSvg
+          ? { nodeType: 1, localName: "svg", attributes: [], childNodes: [] }
+          : null;
+        return {
+          documentElement: svgRoot,
+          querySelector: () => null,
+        };
+      }
+    },
     navigator: { clipboard: { writeText: async () => {} } },
     localStorage: {
       getItem: () => null,
@@ -1048,6 +1061,67 @@ async function runTests() {
     assert.equal(calls[0].args.previewId, "prev_1");
     assert.equal(calls[0].args.uri, maliciousUri);
     console.log("PASS 9: S3 escurel://pair confirmation shows host outside <details>, blocks bait-and-switch, Cancel zero-writes, Connect binds previewId and deduplicates double-tap");
+  }
+
+  // 10. Fairyfly 6-state QR pill transitions (ready -> scanned -> paired) and 120s auto-expiry clearing QR
+  {
+    let pollState = "scanned";
+    const expFuture = Math.floor(Date.now() / 1000) + 120;
+    const { byId, tickPoll } = await bootApp(async (cmd) => {
+      if (cmd === "get_snapshot") return makeSnapshot();
+      if (cmd === "mobile_status_cmd") return { tailscale_serve_active: true, devices: [] };
+      if (cmd === "mobile_pair_cmd") {
+        return {
+          id: "pair-10",
+          workspace: "personal",
+          expires_at_unix: expFuture,
+          pair_uri: "escurel://pair?url=https%3A%2F%2Fts.example&workspace=personal&code=abc",
+          qr_svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+        };
+      }
+      if (cmd === "poll_pair_status_cmd") return { state: pollState };
+      if (cmd === "mcp_call_cmd") return {};
+      return null;
+    });
+
+    await byId.get("mobile-generate-qr-btn").click();
+    await flushMicrotasks();
+    assert.equal(byId.get("mobile-qr-panel").classList.contains("hidden"), false);
+    assert.match(byId.get("mobile-qr-state-pill").textContent, /Ready to scan/i);
+
+    await tickPoll();
+    assert.match(byId.get("mobile-qr-state-pill").textContent, /scanned/i);
+
+    pollState = "paired";
+    await tickPoll();
+    assert.match(byId.get("mobile-qr-state-pill").textContent, /Paired/i);
+    assert.equal(byId.get("mobile-qr-panel").classList.contains("hidden"), true);
+    assert.equal(byId.get("mobile-pair-uri-input").value, "");
+
+    // Second QR issued already past TTL auto-expires and clears SVG/URI immediately.
+    const { byId: byId2, tickPoll: tickPoll2 } = await bootApp(async (cmd) => {
+      if (cmd === "get_snapshot") return makeSnapshot();
+      if (cmd === "mobile_status_cmd") return { tailscale_serve_active: true, devices: [] };
+      if (cmd === "mobile_pair_cmd") {
+        return {
+          id: "pair-exp",
+          workspace: "personal",
+          expires_at_unix: Math.floor(Date.now() / 1000) - 5,
+          pair_uri: "escurel://pair?url=https%3A%2F%2Fts.example&workspace=personal&code=exp",
+          qr_svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+        };
+      }
+      if (cmd === "poll_pair_status_cmd") return { state: "ready" };
+      if (cmd === "mcp_call_cmd") return {};
+      return null;
+    });
+    await byId2.get("mobile-generate-qr-btn").click();
+    await flushMicrotasks();
+    await tickPoll2();
+    assert.match(byId2.get("mobile-qr-state-pill").textContent, /expired/i);
+    assert.equal(byId2.get("mobile-qr-panel").classList.contains("hidden"), true);
+    assert.equal(byId2.get("mobile-pair-uri-input").value, "");
+    console.log("PASS 10: Fairyfly 6-state QR pill advances ready -> scanned -> paired and auto-expires QR at 0s");
   }
 
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");

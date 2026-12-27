@@ -137,6 +137,13 @@ struct CompanionTokenFile {
     tokens: Vec<CompanionTokenRecord>,
 }
 
+/// Timestamped refresh PoP nonce retained for the entire ±300s skew window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsedRefreshNonce {
+    pub nonce: String,
+    pub timestamp_unix: u64,
+}
+
 /// Persisted companion token record. Only the SHA-256 hex digest is stored.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompanionTokenRecord {
@@ -153,9 +160,10 @@ pub struct CompanionTokenRecord {
     /// Optional base64url uncompressed SEC1 P-256 public key bound to this device.
     #[serde(default)]
     pub device_pubkey_b64: Option<String>,
-    /// Sliding window of recently used refresh PoP nonces (replay protection).
+    /// Unexpired refresh PoP nonces (pruned only after leaving ±300s skew window;
+    /// fails closed if full rather than evicting unexpired nonces).
     #[serde(default)]
-    pub used_nonces: Vec<String>,
+    pub used_nonces: Vec<UsedRefreshNonce>,
 }
 
 impl std::fmt::Debug for CompanionTokenRecord {
@@ -429,8 +437,18 @@ impl CompanionTokenStore {
             ));
         };
         let nonce_trimmed = nonce.trim();
-        if rec.used_nonces.iter().any(|n| n == nonce_trimmed) {
+        rec.used_nonces.retain(|n| {
+            n.timestamp_unix
+                .saturating_add(crate::device_auth::MAX_POP_CLOCK_SKEW_SECS)
+                >= now_unix
+        });
+        if rec.used_nonces.iter().any(|n| n.nonce == nonce_trimmed) {
             return Err(CompanionTokenError::InvalidInput("refresh nonce replayed"));
+        }
+        if rec.used_nonces.len() >= MAX_USED_REFRESH_NONCES {
+            return Err(CompanionTokenError::InvalidInput(
+                "too many unexpired refresh nonces; retry shortly",
+            ));
         }
         crate::device_auth::verify_refresh_proof(
             pubkey,
@@ -446,11 +464,10 @@ impl CompanionTokenStore {
         let plaintext = generate_hex_token();
         rec.token_sha256 = sha256_hex(&plaintext);
         rec.expires_at_unix = now_unix.saturating_add(ttl_secs);
-        rec.used_nonces.push(nonce_trimmed.to_owned());
-        if rec.used_nonces.len() > MAX_USED_REFRESH_NONCES {
-            let overflow = rec.used_nonces.len() - MAX_USED_REFRESH_NONCES;
-            rec.used_nonces.drain(0..overflow);
-        }
+        rec.used_nonces.push(UsedRefreshNonce {
+            nonce: nonce_trimmed.to_owned(),
+            timestamp_unix,
+        });
         let updated = rec.clone();
         self.save_records(&records)?;
         Ok((updated, plaintext))
@@ -1148,5 +1165,65 @@ mod tests {
             .unwrap();
         assert_eq!(rec_b2.id, "phone-b");
         assert_eq!(rec_b2.expires_at_unix, t0 + 80 + 3600);
+
+        // Saturate 64 unexpired refresh nonces on Phone B within ±300s -> 65th fails closed
+        // and earlier unexpired nonces can NEVER be replayed!
+        for i in 1..64 {
+            let nonce = format!("flood-{i}");
+            let sig = phone_b.sign_refresh_proof("phone-b", "personal", t0 + 90, &nonce);
+            store
+                .refresh_with_proof_at(
+                    "phone-b",
+                    "personal",
+                    t0 + 90,
+                    &nonce,
+                    &sig,
+                    SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+                    t0 + 90,
+                )
+                .unwrap();
+        }
+        let overflow_sig = phone_b.sign_refresh_proof("phone-b", "personal", t0 + 95, "flood-65");
+        let overflow_err = store
+            .refresh_with_proof_at(
+                "phone-b",
+                "personal",
+                t0 + 95,
+                "flood-65",
+                &overflow_sig,
+                SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+                t0 + 95,
+            )
+            .unwrap_err();
+        assert!(overflow_err.to_string().contains("too many unexpired"));
+        // Earlier nonce still rejected!
+        assert!(
+            store
+                .refresh_with_proof_at(
+                    "phone-b",
+                    "personal",
+                    t0 + 80,
+                    "nonce-b1",
+                    &sig_b,
+                    SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+                    t0 + 95,
+                )
+                .is_err()
+        );
+        // Once past ±300s window, old nonces prune cleanly and refresh succeeds again.
+        let after_sig = phone_b.sign_refresh_proof("phone-b", "personal", t0 + 400, "after-window");
+        assert!(
+            store
+                .refresh_with_proof_at(
+                    "phone-b",
+                    "personal",
+                    t0 + 400,
+                    "after-window",
+                    &after_sig,
+                    SHORT_LIVED_COMPANION_TOKEN_TTL_SECS,
+                    t0 + 400,
+                )
+                .is_ok()
+        );
     }
 }

@@ -1067,7 +1067,7 @@ async fn outbox_flush_cmd(
         let store = OutboxStore::new(data_dir.clone())?;
         let token_override = local_token_override_path();
         let sender = HttpCaptureSender::new(data_dir, token_override, target_id);
-        let report = store.flush(&sender);
+        let report = store.flush_with_receipts(&sender, |it| sender.pinned_owner_key(it));
         let summaries: Vec<OutboxSummary> =
             store.list()?.iter().map(OutboxSummary::from_item).collect();
         Ok::<_, String>((report, summaries))
@@ -1081,11 +1081,12 @@ async fn outbox_flush_cmd(
         "failed": report.failed,
         "remaining": report.remaining,
         "errors": report.errors,
+        "delivered_items": report.delivered,
     }))
 }
 
 #[tauri::command]
-fn preview_pair_uri_cmd(
+async fn preview_pair_uri_cmd(
     pending_state: tauri::State<'_, PendingPairState>,
     uri: String,
 ) -> Result<profiles::PairPreview, String> {
@@ -1096,6 +1097,10 @@ fn preview_pair_uri_cmd(
     let preview_id = generate_preview_id();
     let mut preview = parsed.preview(now_unix);
     preview.preview_id = Some(preview_id.clone());
+    // Best-effort notify desktop to advance its 6-state QR pill: ready -> scanned.
+    let claim_url = parsed.url.clone();
+    let claim_ws = parsed.workspace.clone();
+    let claim_code = parsed.code.clone();
     if let Ok(mut guard) = pending_state.0.lock() {
         *guard = Some(PendingPair {
             preview_id,
@@ -1103,7 +1108,132 @@ fn preview_pair_uri_cmd(
             parsed,
         });
     }
+    if !preview.is_expired {
+        let _ = async {
+            let client = http_client::EscurelHttpClient::new().ok()?;
+            let _ = client
+                .claim_pairing_code(&claim_url, &claim_ws, &claim_code)
+                .await;
+            Some(())
+        }
+        .await;
+    }
     Ok(preview)
+}
+
+#[tauri::command]
+async fn poll_pair_status_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    workspace: String,
+    id: String,
+) -> Result<Value, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let (base_url, bearer) = tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let base = cli_bridge::read_server_lock_url(&data_dir)?;
+        let tok_path = local_token_override_path().unwrap_or_else(|| data_dir.join("token"));
+        let raw = std::fs::read_to_string(&tok_path)
+            .map_err(|_| "local daemon bearer token unavailable".to_owned())?;
+        Ok::<_, String>((base, raw.trim().to_owned()))
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
+    let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
+    client
+        .get_pair_status(&base_url, &workspace, &id, &bearer)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sync_delta_cached_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    target_id: String,
+    workspace: String,
+    since_cursor: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let tid = target_id.clone();
+    let ws = workspace.clone();
+    let (data_dir, base_url, token) = tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let profiles = cli_bridge::load_remote_gateways(&data_dir)?;
+        let (url, tok) = match cli_bridge::resolve_gateway_target(&tid, &profiles)? {
+            cli_bridge::GatewayTarget::Local => {
+                let u = cli_bridge::read_server_lock_url(&data_dir)?;
+                let tp = local_token_override_path().unwrap_or_else(|| data_dir.join("token"));
+                let t = std::fs::read_to_string(&tp)
+                    .map_err(|_| "local token unavailable".to_owned())?
+                    .trim()
+                    .to_owned();
+                (u, t)
+            }
+            cli_bridge::GatewayTarget::Remote(p) => {
+                let tf = p
+                    .token_file
+                    .ok_or_else(|| "remote token missing".to_owned())?;
+                let t = std::fs::read_to_string(&tf)
+                    .map_err(|_| "remote token unavailable".to_owned())?
+                    .trim()
+                    .to_owned();
+                (p.url, t)
+            }
+        };
+        Ok::<_, String>((data_dir, url, tok))
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
+
+    let cache = read_cache::EncryptedReadCache::open(data_dir.clone())?;
+    let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
+    match client
+        .fetch_sync_delta(
+            &base_url,
+            &ws,
+            &token,
+            since_cursor.as_deref(),
+            limit.unwrap_or(50),
+        )
+        .await
+    {
+        Ok(delta) => {
+            let _ = cache.invalidate_on_acl_change(&ws, &target_id, delta.acl_epoch);
+            let _ = cache.put(
+                &ws,
+                &target_id,
+                "delta:inbox",
+                serde_json::json!(delta.events),
+                delta.acl_epoch,
+                delta.acl_epoch,
+                Some(delta.next_cursor.clone()),
+            );
+            Ok(serde_json::json!({
+                "workspace": delta.workspace,
+                "acl_epoch": delta.acl_epoch,
+                "events": delta.events,
+                "next_cursor": delta.next_cursor,
+                "has_more": delta.has_more,
+                "offline_stale": false,
+            }))
+        }
+        Err(http_client::DeltaError::CursorExpired(msg)) => {
+            let _ = cache.clear_workspace(&ws);
+            Ok(serde_json::json!({
+                "cursor_expired": true,
+                "message": msg,
+                "events": [],
+                "offline_stale": false,
+            }))
+        }
+        Err(http_client::DeltaError::Other(err)) => {
+            if err.contains("401") || err.contains("403") {
+                let _ = cache.invalidate_on_revocation(&target_id);
+                return Err(err);
+            }
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1141,22 +1271,31 @@ async fn pair_from_uri_cmd(
         }
         pending.parsed
     };
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let cached_dir_for_key = cached_dir.clone();
+    let dev_key = tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir_for_key)?;
+        let key_store = device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
+        device_keys::DeviceSigningKeypair::load_or_create(&key_store)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
     let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
-    let companion_token = client
-        .exchange_pairing_code(
+    let exchange_resp = client
+        .exchange_pairing_code_with_proof(
             &parsed.url,
             &parsed.workspace,
             &parsed.code,
             Some(&parsed.label),
+            Some(&dev_key),
         )
         .await
         .map_err(|e| e.to_string())?;
-    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
     let label = parsed.label.clone();
     let url = parsed.url.clone();
     let (active_id, workspace, meta) = tauri::async_runtime::spawn_blocking(move || {
         let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-        cli_bridge::save_paired_gateway_profile(&data_dir, &parsed, &companion_token)
+        cli_bridge::save_paired_gateway_profile_with_exchange(&data_dir, &parsed, &exchange_resp)
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))??;
@@ -3157,6 +3296,8 @@ pub fn run() {
             mobile_unpair_cmd,
             preview_pair_uri_cmd,
             cancel_pending_pair_cmd,
+            poll_pair_status_cmd,
+            sync_delta_cached_cmd,
             pair_from_uri_cmd,
             take_pending_send_to_cmd,
             inspect_local_paths_cmd,
@@ -3212,6 +3353,8 @@ pub fn run() {
             outbox_flush_cmd,
             preview_pair_uri_cmd,
             cancel_pending_pair_cmd,
+            poll_pair_status_cmd,
+            sync_delta_cached_cmd,
             pair_from_uri_cmd,
         ]);
 

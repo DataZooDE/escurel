@@ -636,6 +636,61 @@ impl EscurelHttpClient {
         validate_pairing_token_response(&parsed, workspace, None)
     }
 
+    /// Notify the desktop that a QR pairing link was opened (`ready` -> `scanned`).
+    pub async fn claim_pairing_code(
+        &self,
+        base_url: &str,
+        workspace: &str,
+        code: &str,
+    ) -> Result<(), HttpMcpError> {
+        let url = build_endpoint_url(base_url, Some(workspace), "/pair/claim", Some(code))?;
+        let response = self
+            .client
+            .post(&url)
+            .header(ACCEPT, "application/json")
+            .json(&serde_json::json!({ "code": code }))
+            .send()
+            .await
+            .map_err(|e| HttpMcpError::msg(format!("pairing claim failed: {e}"), Some(code)))?;
+        let (status, _ct, _body) = self.read_bounded_text(response, Some(code)).await?;
+        if !status.is_success() {
+            return Err(HttpMcpError::msg(
+                format!("pairing claim rejected (HTTP {})", status.as_u16()),
+                Some(code),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Poll admin-only pairing session status (`GET /w/<ws>/pair/status/<id>`).
+    pub async fn get_pair_status(
+        &self,
+        base_url: &str,
+        workspace: &str,
+        id: &str,
+        bearer: &str,
+    ) -> Result<Value, HttpMcpError> {
+        let suffix = format!("/pair/status/{}", id.trim());
+        let url = build_endpoint_url(base_url, Some(workspace), &suffix, Some(bearer))?;
+        let auth_header = build_bearer_header(Some(bearer))?;
+        let mut req = self.client.get(&url).header(ACCEPT, "application/json");
+        if let Some(val) = auth_header {
+            req = req.header(AUTHORIZATION, val);
+        }
+        let response = req.send().await.map_err(|e| {
+            HttpMcpError::msg(format!("pair status request failed: {e}"), Some(bearer))
+        })?;
+        let (status, _ct, body) = self.read_bounded_text(response, Some(bearer)).await?;
+        if !status.is_success() {
+            return Err(HttpMcpError::msg(
+                format!("pair status rejected (HTTP {})", status.as_u16()),
+                Some(bearer),
+            ));
+        }
+        serde_json::from_str(&body)
+            .map_err(|_| HttpMcpError::msg("invalid pair status JSON", Some(bearer)))
+    }
+
     /// Fetch workspace-scoped recoverable delta events (`GET /w/<ws>/sync/delta`).
     /// Returns [`DeltaError::CursorExpired`] cleanly on HTTP `410`.
     pub async fn fetch_sync_delta(
@@ -646,16 +701,19 @@ impl EscurelHttpClient {
         since_cursor: Option<&str>,
         limit: usize,
     ) -> Result<SyncDeltaResponse, DeltaError> {
-        let mut url = build_endpoint_url(base_url, Some(workspace), "/sync/delta", Some(token))
+        let url = build_endpoint_url(base_url, Some(workspace), "/sync/delta", Some(token))
             .map_err(|e| DeltaError::Other(e.message))?;
-        url.push_str(&format!("?limit={}", limit.clamp(1, 200)));
+        let mut params = vec![("limit", limit.clamp(1, 200).to_string())];
         if let Some(cur) = since_cursor.map(str::trim).filter(|s| !s.is_empty()) {
-            url.push_str("&since_cursor=");
-            url.push_str(cur);
+            params.push(("since_cursor", cur.to_owned()));
         }
         let auth_header =
             build_bearer_header(Some(token)).map_err(|e| DeltaError::Other(e.message))?;
-        let mut req = self.client.get(&url).header(ACCEPT, "application/json");
+        let mut req = self
+            .client
+            .get(&url)
+            .header(ACCEPT, "application/json")
+            .query(&params);
         if let Some(val) = auth_header {
             req = req.header(AUTHORIZATION, val);
         }
@@ -1394,7 +1452,7 @@ mod tests {
         assert!(
             d_req
                 .request_line
-                .starts_with("GET /w/personal/sync/delta?limit=20&since_cursor=v1:3:head ")
+                .starts_with("GET /w/personal/sync/delta?limit=20&since_cursor=v1%3A3%3Ahead ")
         );
 
         // Delta sync 410 CursorExpired.

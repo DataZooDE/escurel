@@ -10309,6 +10309,10 @@
       clearInterval(state.mobilePairCountdownTimer);
       state.mobilePairCountdownTimer = null;
     }
+    if (state.mobilePairPollTimer) {
+      clearInterval(state.mobilePairPollTimer);
+      state.mobilePairPollTimer = null;
+    }
   }
 
   function updateMobileQrStateUi() {
@@ -10348,6 +10352,35 @@
     };
     tick();
     state.mobilePairCountdownTimer = setInterval(tick, 1000);
+    if (hasIpc() && state.mobilePairResult?.id && state.mobilePairResult?.workspace) {
+      const pairId = state.mobilePairResult.id;
+      const pairWs = state.mobilePairResult.workspace;
+      state.mobilePairPollTimer = setInterval(async () => {
+        if (!state.mobilePairResult || state.mobilePairResult.id !== pairId) {
+          stopMobileQrTimer();
+          return;
+        }
+        try {
+          const st = await tauriInvoke("poll_pair_status_cmd", { workspace: pairWs, id: pairId });
+          if (st?.state && MOBILE_PAIR_STATE_META[st.state]) {
+            state.mobilePairState = st.state;
+            if (st.state === "paired") {
+              state.mobilePairFeedback = "Device paired successfully.";
+              state.mobilePairFeedbackKind = "ok";
+              clearMobileQrDisplay({ keepState: true });
+              await loadMobileStatus({ quiet: true });
+            } else if (st.state === "expired" || st.state === "failed") {
+              state.mobilePairFeedback = MOBILE_PAIR_STATE_META[st.state].label;
+              state.mobilePairFeedbackKind = "err";
+              clearMobileQrDisplay({ keepState: true });
+            }
+            updateMobileQrStateUi();
+          }
+        } catch {
+          // Transient poll error; keep countdown running.
+        }
+      }, 2000);
+    }
   }
 
   function clearMobileQrDisplay(opts) {
@@ -10474,6 +10507,7 @@
     try {
       const res = await tauriInvoke("mobile_pair_cmd", { workspace, url, label });
       state.mobilePairResult = res;
+      state.mobilePairResult.workspace = res?.workspace || workspace;
       state.mobilePairState = "ready";
       const exp = Number(res?.expires_at_unix) || (Math.floor(Date.now() / 1000) + 120);
       state.mobilePairResult.expires_at_unix = exp;

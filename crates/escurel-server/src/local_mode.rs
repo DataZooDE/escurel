@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{
-    ConnectInfo, DefaultBodyLimit, Path as AxumPath, RawQuery, State, WebSocketUpgrade,
+    ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, RawQuery, State, WebSocketUpgrade,
 };
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -1104,7 +1104,6 @@ struct LocalRouterState {
     companion_token_store: Option<Arc<escurel_local::CompanionTokenStore>>,
     pairing_codes: Option<Arc<escurel_local::PairingCodeStore>>,
     owner_keys: Option<Arc<escurel_local::OwnerKeypair>>,
-    acl_epochs: Arc<BTreeMap<String, Arc<AtomicU64>>>,
     pair_exchange_sem: Arc<tokio::sync::Semaphore>,
     shutdown_req_tx: Arc<watch::Sender<bool>>,
 }
@@ -1295,11 +1294,6 @@ pub(crate) async fn serve_local(
             }
         }
     });
-    let acl_epochs: BTreeMap<String, Arc<AtomicU64>> = built_states
-        .keys()
-        .map(|k| (k.clone(), Arc::new(AtomicU64::new(1))))
-        .collect();
-
     let local_state = LocalRouterState {
         workspaces: Arc::new(built_states),
         watch_statuses: Arc::new(watch_statuses),
@@ -1313,7 +1307,6 @@ pub(crate) async fn serve_local(
         companion_token_store: config.companion_token_store.clone(),
         pairing_codes: config.pairing_codes.clone(),
         owner_keys,
-        acl_epochs: Arc::new(acl_epochs),
         pair_exchange_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         shutdown_req_tx: Arc::new(shutdown_req_tx),
     };
@@ -1582,8 +1575,18 @@ async fn workspace_pair_claim(
     AxumPath(workspace): AxumPath<String>,
     body: Result<Json<PairClaimRequest>, JsonRejection>,
 ) -> axum::response::Response {
-    if !local.workspaces.contains_key(&workspace) {
+    let Some(ws_state) = local.workspaces.get(&workspace) else {
         return workspace_not_found(&workspace);
+    };
+    if ws_state
+        .tenant_suspended
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "tenant_suspended", "message": "tenant is suspended" })),
+        )
+            .into_response();
     }
     let Json(req) = match body {
         Ok(b) => b,
@@ -1602,13 +1605,43 @@ async fn workspace_pair_claim(
         )
             .into_response();
     };
+    let Ok(permit) = local.pair_exchange_sem.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(
+                json!({ "error": "rate_limited", "message": "too many concurrent pairing claims" }),
+            ),
+        )
+            .into_response();
+    };
     let code = req.code;
+    let ws_expected = workspace.clone();
     let res = tokio::task::spawn_blocking(move || {
-        pairing_codes.claim(&code, escurel_local::current_unix_secs())
+        let _permit = permit;
+        pairing_codes.claim(
+            &code,
+            Some(&ws_expected),
+            escurel_local::current_unix_secs(),
+        )
     })
     .await;
     match res {
-        Ok(Ok(snap)) => (StatusCode::OK, Json(snap)).into_response(),
+        Ok(Ok(snap)) => (
+            StatusCode::OK,
+            Json(json!({
+                "state": snap.state,
+                "workspace": snap.workspace,
+            })),
+        )
+            .into_response(),
+        Ok(Err(escurel_local::PairingExchangeError::WrongWorkspace { expected, actual })) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "message": format!("pairing code is scoped to workspace `{actual}`, not `{expected}`"),
+            })),
+        )
+            .into_response(),
         Ok(Err(escurel_local::PairingExchangeError::InvalidCode)) => (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "pairing_code_invalid", "message": "pairing code is invalid" })),
@@ -1692,8 +1725,18 @@ async fn workspace_pair_refresh(
     AxumPath(workspace): AxumPath<String>,
     body: Result<Json<PairRefreshRequest>, JsonRejection>,
 ) -> axum::response::Response {
-    if !local.workspaces.contains_key(&workspace) {
+    let Some(ws_state) = local.workspaces.get(&workspace) else {
         return workspace_not_found(&workspace);
+    };
+    if ws_state
+        .tenant_suspended
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "tenant_suspended", "message": "tenant is suspended" })),
+        )
+            .into_response();
     }
     let Json(req) = match body {
         Ok(b) => b,
@@ -1743,12 +1786,16 @@ async fn workspace_pair_refresh(
                 "role": record.role.as_str(),
                 "expires_at_unix": record.expires_at_unix,
                 "token": token,
+                "refresh_supported": true,
             })),
         )
             .into_response(),
         Ok(Err(err)) => {
             let msg = err.to_string();
-            let status = if msg.to_ascii_lowercase().contains("workspace") {
+            let lower = msg.to_ascii_lowercase();
+            let status = if lower.contains("too many unexpired") {
+                StatusCode::TOO_MANY_REQUESTS
+            } else if lower.contains("workspace") {
                 StatusCode::FORBIDDEN
             } else {
                 StatusCode::UNAUTHORIZED
@@ -1772,8 +1819,18 @@ async fn workspace_pair_exchange(
     AxumPath(workspace): AxumPath<String>,
     body: Result<Json<PairExchangeRequest>, JsonRejection>,
 ) -> axum::response::Response {
-    if !local.workspaces.contains_key(&workspace) {
+    let Some(ws_state) = local.workspaces.get(&workspace) else {
         return workspace_not_found(&workspace);
+    };
+    if ws_state
+        .tenant_suspended
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "tenant_suspended", "message": "tenant is suspended" })),
+        )
+            .into_response();
     }
     let Json(req) = match body {
         Ok(b) => b,
@@ -1813,6 +1870,9 @@ async fn workspace_pair_exchange(
     };
     let code = req.code;
     let label = req.label;
+    let has_any_pop = req.pop_timestamp_unix.is_some()
+        || req.pop_nonce.is_some()
+        || req.pop_signature_b64.is_some();
     let device_pop = if let Some(pk) = req.device_pubkey_b64 {
         match (req.pop_timestamp_unix, req.pop_nonce, req.pop_signature_b64) {
             (Some(ts), Some(nonce), Some(sig)) => Some((pk, ts, nonce, sig)),
@@ -1827,6 +1887,15 @@ async fn workspace_pair_exchange(
                     .into_response();
             }
         }
+    } else if has_any_pop {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_request",
+                "message": "partial proof-of-possession fields require device_pubkey_b64",
+            })),
+        )
+            .into_response();
     } else {
         None
     };
@@ -2252,10 +2321,82 @@ async fn workspace_mcp(
     headers: HeaderMap,
     body: Json<JsonRpcRequest>,
 ) -> axum::response::Response {
-    match local.workspaces.get(&workspace) {
-        Some(st) => crate::mcp::mcp(State(st.clone()), raw_query, headers, body).await,
-        None => workspace_not_found(&workspace),
+    let Some(st) = local.workspaces.get(&workspace) else {
+        return workspace_not_found(&workspace);
+    };
+    let capture_sha = if body.0.method == "tools/call"
+        && body.0.params.get("name").and_then(Value::as_str) == Some("capture_event")
+    {
+        body.0
+            .params
+            .get("arguments")
+            .and_then(|a| a.get("body"))
+            .and_then(Value::as_str)
+            .map(escurel_local::fs::sha256_hex)
+    } else {
+        None
+    };
+    let owner_keys = local.owner_keys.clone();
+    let resp = crate::mcp::mcp(State(st.clone()), raw_query, headers, body).await;
+    if resp.status().is_success()
+        && let (Some(keys), Some(sha)) = (owner_keys, capture_sha)
+        && resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("application/json"))
+    {
+        let (mut parts, body_stream) = resp.into_parts();
+        if let Ok(bytes) = axum::body::to_bytes(body_stream, 4 * 1024 * 1024).await {
+            if let Ok(mut rpc_val) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(evt_id) = rpc_val
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|sc| sc.get("event_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        rpc_val
+                            .get("result")
+                            .and_then(|r| r.get("content"))
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(|c| c.get("text"))
+                            .and_then(Value::as_str)
+                            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                            .and_then(|v| {
+                                v.get("event_id").and_then(Value::as_str).map(str::to_owned)
+                            })
+                    })
+            {
+                let receipt = keys.sign_capture_receipt(
+                    &evt_id,
+                    &workspace,
+                    1,
+                    &sha,
+                    escurel_local::current_unix_secs(),
+                );
+                if let Some(res_obj) = rpc_val.get_mut("result").and_then(Value::as_object_mut) {
+                    res_obj.insert(
+                        "receipt".to_owned(),
+                        serde_json::to_value(receipt).unwrap_or(Value::Null),
+                    );
+                }
+                parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                return axum::response::Response::from_parts(
+                    parts,
+                    axum::body::Body::from(serde_json::to_vec(&rpc_val).unwrap_or_default()),
+                );
+            }
+            return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "receipt_error", "message": "failed to read MCP response" })),
+        )
+            .into_response();
     }
+    resp
 }
 
 async fn default_mcp_sse(
@@ -2309,33 +2450,62 @@ async fn default_ingest_upload(
     workspace_ingest_upload(State(local), AxumPath(ws), headers, body).await
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SyncDeltaQuery {
+    #[serde(default)]
+    since_cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
 async fn default_sync_delta(
     State(local): State<LocalRouterState>,
     headers: HeaderMap,
-    RawQuery(raw_query): RawQuery,
+    query: Query<SyncDeltaQuery>,
 ) -> axum::response::Response {
     let ws = local.default_workspace.clone();
-    workspace_sync_delta(State(local), AxumPath(ws), headers, RawQuery(raw_query)).await
+    workspace_sync_delta(State(local), AxumPath(ws), headers, query).await
 }
 
-fn parse_query_param(raw_query: Option<&str>, name: &str) -> Option<String> {
-    let q = raw_query?;
-    for pair in q.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        if k == name {
-            return Some(v.to_owned());
+/// Compute a live deterministic 64-bit ACL epoch over the workspace's `event_acl`
+/// mode and every skill's visibility/owner/ACL configuration so any ACL edit
+/// immediately invalidates prior delta sync cursors (`410 cursor_expired`).
+async fn compute_workspace_acl_epoch(ws_state: &AppState, indexer: &escurel_index::Indexer) -> u64 {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"escurel-acl-epoch-v1\0");
+    hasher.update([match ws_state.event_acl {
+        crate::server::EventAclMode::Off => 0,
+        crate::server::EventAclMode::Log => 1,
+        crate::server::EventAclMode::Enforce => 2,
+    }]);
+    if let Ok(mut skills) = indexer.list_skills().await {
+        skills.sort_by(|a, b| a.id.cmp(&b.id));
+        for sk in skills {
+            hasher.update(sk.id.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(format!("{:?}", sk.visibility).as_bytes());
+            hasher.update(b"\0");
+            if let Some(ref owner) = sk.owner_field {
+                hasher.update(owner.as_bytes());
+            }
+            hasher.update(b"\0");
+            hasher.update(format!("{:?}", sk.acl).as_bytes());
+            hasher.update([u8::from(sk.instance_acl_disabled)]);
+            hasher.update(b"\n");
         }
     }
-    None
+    let digest = hasher.finalize();
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(buf).max(1)
 }
 
 async fn workspace_sync_delta(
     State(local): State<LocalRouterState>,
     AxumPath(workspace): AxumPath<String>,
     headers: HeaderMap,
-    RawQuery(raw_query): RawQuery,
+    Query(query): Query<SyncDeltaQuery>,
 ) -> axum::response::Response {
     const MAX_DELTA_LIMIT: usize = 200;
     let Some(ws_state) = local.workspaces.get(&workspace) else {
@@ -2375,15 +2545,11 @@ async fn workspace_sync_delta(
         )
             .into_response();
     };
-    let acl_epoch = local
-        .acl_epochs
-        .get(&workspace)
-        .map_or(1, |a| a.load(Ordering::Relaxed));
-    let limit = parse_query_param(raw_query.as_deref(), "limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(50)
-        .clamp(1, MAX_DELTA_LIMIT);
-    let since_cursor = parse_query_param(raw_query.as_deref(), "since_cursor")
+    let indexer = handle.current();
+    let acl_epoch = compute_workspace_acl_epoch(ws_state, &indexer).await;
+    let limit = query.limit.unwrap_or(50).clamp(1, MAX_DELTA_LIMIT);
+    let since_cursor = query
+        .since_cursor
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
@@ -2416,7 +2582,6 @@ async fn workspace_sync_delta(
         None
     };
 
-    let indexer = handle.current();
     let mut events = match indexer.list_inbox(Some(10_000)).await {
         Ok(list) => list,
         Err(err) => {
@@ -2428,7 +2593,14 @@ async fn workspace_sync_delta(
                 .into_response();
         }
     };
-    events.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+    // Sort chronologically by `(at, event_id)` so newly captured UUIDv4 events
+    // that sort lexicographically before a prior cursor are never skipped.
+    events.sort_by(|a, b| {
+        a.at.as_deref()
+            .unwrap_or("")
+            .cmp(b.at.as_deref().unwrap_or(""))
+            .then_with(|| a.event_id.cmp(&b.event_id))
+    });
 
     let caller = crate::ws::WsCaller::from_principal(ws_state, &principal);
     let mut visible = Vec::with_capacity(events.len());
@@ -3952,6 +4124,18 @@ mod tests {
         let (rec_a, code_a) = pairing_store.issue("Phone A", "personal").unwrap();
         let phone_a = DeviceSigningKeypair::generate();
 
+        // Wrong-workspace claim must fail with 403 without leaking state/metadata.
+        assert_eq!(
+            client
+                .post(format!("{base}/w/work/pair/claim"))
+                .json(&json!({ "code": code_a }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
         let claim_resp = client
             .post(format!("{base}/w/personal/pair/claim"))
             .json(&json!({ "code": code_a }))
@@ -3961,6 +4145,29 @@ mod tests {
         assert_eq!(claim_resp.status(), reqwest::StatusCode::OK);
         let claim_body: Value = claim_resp.json().await.unwrap();
         assert_eq!(claim_body["state"], "scanned");
+        assert!(
+            claim_body.get("id").is_none(),
+            "unauth claim must not expose id"
+        );
+        assert!(
+            claim_body.get("label").is_none(),
+            "unauth claim must not expose label"
+        );
+
+        // Partial PoP fields without device_pubkey_b64 must fail 400 (never silently mint 90-day bearer).
+        assert_eq!(
+            client
+                .post(format!("{base}/w/personal/pair/exchange"))
+                .json(&json!({
+                    "code": code_a,
+                    "pop_signature_b64": "bad",
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
 
         // Admin-only status endpoint; companion/unauth rejected.
         assert_eq!(
@@ -4065,10 +4272,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rf_b_resp.status(), reqwest::StatusCode::OK);
-        let tok_b = rf_b_resp.json::<Value>().await.unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let rf_b_json: Value = rf_b_resp.json().await.unwrap();
+        assert_eq!(rf_b_json["refresh_supported"], true);
+        let tok_b = rf_b_json["token"].as_str().unwrap().to_owned();
 
         // Revoked Phone A token cannot access /sync/delta.
         assert_eq!(
@@ -4119,6 +4325,44 @@ mod tests {
             .expect("signed owner receipt must verify");
         }
         let _ = expected_sha;
+
+        // MCP capture_event also returns a cryptographically verified signed owner receipt.
+        let mcp_cap: Value = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&tok_b)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "capture_event",
+                    "arguments": {
+                        "event_id": "evt-p1-mcp-txt",
+                        "source": "mobile",
+                        "mime": "text/plain",
+                        "title": "Quick note",
+                        "body": "mcp text receipt body",
+                        "label_skill": "document"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mcp_rcpt: SignedCaptureReceipt =
+            serde_json::from_value(mcp_cap["result"]["receipt"].clone())
+                .expect("MCP capture_event must return signed receipt");
+        verify_capture_receipt(
+            &mcp_rcpt,
+            &owner_signing_pubkey,
+            "evt-p1-mcp-txt",
+            "personal",
+            &sha256_hex("mcp text receipt body"),
+        )
+        .expect("MCP signed receipt must verify");
 
         // Owner captures an admin-only event that Phone B must NOT see in delta sync.
         indexer
@@ -4181,6 +4425,69 @@ mod tests {
             "companion delta sync must filter admin-only events"
         );
         assert!(items2.iter().any(|e| e["event_id"] == "evt-p1-3"));
+
+        // Newly captured event with lexicographically EARLIER event_id ("0000-new")
+        // MUST still be delivered after the previous cursor because ordering is `(at, event_id)`.
+        let d2_cursor = d2["next_cursor"].as_str().unwrap().to_owned();
+        indexer
+            .capture_event(escurel_index::NewEvent {
+                event_id: Some("0000-new".to_owned()),
+                at: Some("2099-01-01T00:00:00Z".to_owned()),
+                source: "mobile".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "document".to_owned(),
+                instance_page_id: None,
+                title: "Chronological test".to_owned(),
+                body: "later timestamp earlier id".to_owned(),
+                provenance: None,
+                kind: escurel_index::EventKind::User,
+                root_event_id: None,
+                run_id: None,
+            })
+            .await
+            .unwrap();
+        let d3: Value = client
+            .get(format!(
+                "{base}/w/personal/sync/delta?since_cursor={d2_cursor}&limit=10"
+            ))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            d3["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["event_id"] == "0000-new"),
+            "chronologically newer event with earlier event_id must not be skipped"
+        );
+
+        // Live skill ACL edit (read_events: [public] -> [admin]) changes acl_epoch and
+        // immediately returns 410 cursor_expired for the old cursor!
+        indexer
+            .update_page(
+                "markdown/skills/document.md",
+                "---\nkind: skill\nid: document\ndescription: Public docs.\nacl:\n  create: [public]\n  read: [public]\n  read_events: [admin]\nbackend:\n  kind: document\n  accepts: [text/plain]\n---\n# document\n",
+            )
+            .await
+            .unwrap();
+        let acl_changed_resp = client
+            .get(format!(
+                "{base}/w/personal/sync/delta?since_cursor={d2_cursor}&limit=10"
+            ))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            acl_changed_resp.status(),
+            reqwest::StatusCode::GONE,
+            "skill ACL change must immediately invalidate prior cursor"
+        );
 
         // Stale / wrong-epoch cursor returns deterministic 410 CursorExpired.
         let expired_cursor = client

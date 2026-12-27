@@ -518,14 +518,24 @@ impl OutboxStore {
         let event_id = resolve_event_id(input.event_id)?;
         let _guard = self.lock();
         let mut items = self.load_unlocked()?;
+        let body_bytes = input.body.len() as u64;
+        let body_sha = sha256_hex(input.body.as_bytes());
         if let Some(existing) = items.iter().find(|item| item.event_id == event_id) {
-            return Ok(existing.clone());
+            if existing.content_sha256.as_deref() == Some(body_sha.as_str()) {
+                return Ok(existing.clone());
+            }
+            return Err(format!(
+                "duplicate event_id `{event_id}` with conflicting content"
+            ));
         }
         if items.len() >= self.config.max_queue_items {
             return Err("outbox item quota reached; existing captures retained safely".to_owned());
         }
+        let used_bytes: u64 = items.iter().map(|i| i.blob_size_bytes).sum();
+        if used_bytes.saturating_add(body_bytes) > self.config.max_queue_bytes {
+            return Err("outbox byte quota reached; existing captures retained safely".to_owned());
+        }
 
-        let body_sha = sha256_hex(input.body.as_bytes());
         let item = OutboxItem {
             event_id,
             workspace: input.workspace,
@@ -544,7 +554,7 @@ impl OutboxStore {
             delivery_state: DeliveryState::SavedLocal,
             index_state: None,
             action_label: None,
-            blob_size_bytes: 0,
+            blob_size_bytes: body_bytes,
             content_sha256: Some(body_sha),
         };
         items.push(item.clone());
@@ -592,7 +602,30 @@ impl OutboxStore {
         let _guard = self.lock();
         let mut items = self.load_unlocked()?;
         if let Some(existing) = items.iter().find(|item| item.event_id == event_id) {
-            return Ok(existing.clone());
+            let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut reader = reader;
+            let mut buf = [0u8; STREAM_CHUNK_BYTES];
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("failed to read duplicate blob stream: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let incoming_sha = hasher
+                .finish()
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            if existing.content_sha256.as_deref() == Some(incoming_sha.as_str()) {
+                return Ok(existing.clone());
+            }
+            return Err(format!(
+                "duplicate event_id `{event_id}` with conflicting content"
+            ));
         }
         if items.len() >= self.config.max_queue_items {
             return Err("outbox item quota reached; existing captures retained safely".to_owned());
@@ -928,16 +961,32 @@ mod tests {
         let dup = store
             .enqueue_text(TextCapture {
                 event_id: Some("evt-fixed-1".to_owned()),
-                workspace: Some("other".to_owned()),
+                workspace: Some("personal".to_owned()),
                 target_id: None,
-                title: Some("Ignored".to_owned()),
-                body: "should not overwrite".to_owned(),
-                mime: None,
+                title: Some("Note".to_owned()),
+                body: "hello offline".to_owned(),
+                mime: Some("text/plain".to_owned()),
                 label_skill: None,
                 conversation: None,
             })
             .unwrap();
         assert_eq!(first, dup);
+
+        // Conflicting content for the same event_id MUST fail loudly (Plan Rule #7).
+        assert!(
+            store
+                .enqueue_text(TextCapture {
+                    event_id: Some("evt-fixed-1".to_owned()),
+                    workspace: Some("other".to_owned()),
+                    target_id: None,
+                    title: Some("Conflict".to_owned()),
+                    body: "should not overwrite".to_owned(),
+                    mime: None,
+                    label_skill: None,
+                    conversation: None,
+                })
+                .is_err()
+        );
 
         let generated = store
             .enqueue_blob_bytes(BlobCapture {
@@ -1166,6 +1215,21 @@ mod tests {
                 conversation: None,
             })
             .unwrap();
+        // Text bytes count toward aggregate byte quota too (12 + 4 + 10 = 26 > 20 -> rejected!).
+        assert!(
+            store
+                .enqueue_text(TextCapture {
+                    event_id: Some("evt-q4-big-text".to_owned()),
+                    workspace: Some("personal".to_owned()),
+                    target_id: Some("laptop-a".to_owned()),
+                    title: None,
+                    body: "0123456789".to_owned(),
+                    mime: None,
+                    label_skill: None,
+                    conversation: None,
+                })
+                .is_err()
+        );
         assert!(
             store
                 .enqueue_text(TextCapture {
@@ -1310,14 +1374,17 @@ mod tests {
         use std::io::Read as _;
         let dir = tempdir().unwrap();
         let store = OutboxStore::new(dir.path().to_path_buf()).unwrap();
+        let mut seed_bytes: u64 = 0;
         for i in 0..100 {
+            let body = format!("seed item {i}");
+            seed_bytes += body.len() as u64;
             store
                 .enqueue_text(TextCapture {
                     event_id: Some(format!("evt-seed-{i:03}")),
                     workspace: Some("personal".to_owned()),
                     target_id: Some("laptop-a".to_owned()),
                     title: Some("seed".to_owned()),
-                    body: format!("seed item {i}"),
+                    body,
                     mime: None,
                     label_skill: None,
                     conversation: None,
@@ -1343,6 +1410,9 @@ mod tests {
         assert_eq!(item.blob_size_bytes, src_size);
         assert!(item.content_sha256.is_some());
         assert_eq!(store.quota_status().unwrap().item_count, 101);
-        assert_eq!(store.quota_status().unwrap().total_bytes, src_size);
+        assert_eq!(
+            store.quota_status().unwrap().total_bytes,
+            src_size + seed_bytes
+        );
     }
 }

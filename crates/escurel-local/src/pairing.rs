@@ -393,6 +393,7 @@ impl PairingCodeStore {
     pub fn claim(
         &self,
         code: &str,
+        expected_workspace: Option<&str>,
         now_unix: u64,
     ) -> Result<PairingStatusSnapshot, PairingExchangeError> {
         let candidate = code.trim();
@@ -416,6 +417,15 @@ impl PairingCodeStore {
         }
         if now_unix >= records[idx].expires_at_unix {
             return Err(PairingExchangeError::Expired);
+        }
+        if let Some(expected) = expected_workspace {
+            let expected = expected.trim();
+            if records[idx].workspace != expected {
+                return Err(PairingExchangeError::WrongWorkspace {
+                    expected: expected.to_owned(),
+                    actual: records[idx].workspace.clone(),
+                });
+            }
         }
         if records[idx].scanned_at_unix.is_none() {
             records[idx].scanned_at_unix = Some(now_unix);
@@ -661,8 +671,18 @@ mod tests {
         assert_eq!(st.state, PairingState::Ready);
         assert_eq!(st.remaining_secs, 115);
 
+        // Claim on wrong workspace fails with WrongWorkspace without advancing state.
+        assert!(matches!(
+            pairing.claim(&code, Some("work"), t0 + 9),
+            Err(PairingExchangeError::WrongWorkspace { .. })
+        ));
+        assert_eq!(
+            pairing.status(&rec.id, t0 + 9).unwrap().state,
+            PairingState::Ready
+        );
+
         // Claim moves Ready -> Scanned without burning the code.
-        let claimed = pairing.claim(&code, t0 + 10).unwrap();
+        let claimed = pairing.claim(&code, Some("personal"), t0 + 10).unwrap();
         assert_eq!(claimed.id, rec.id);
         assert_eq!(
             pairing.status(&rec.id, t0 + 10).unwrap().state,
