@@ -1724,11 +1724,16 @@ mod tests {
         let file = dir.path().join("Übersicht & Bericht.pdf");
         std::fs::write(&file, b"%PDF").unwrap();
 
-        let raw_path = file.to_string_lossy();
-        let encoded: String = raw_path
+        let raw_path = file.to_string_lossy().replace('\\', "/");
+        let url_path = if raw_path.starts_with('/') {
+            raw_path
+        } else {
+            format!("/{raw_path}")
+        };
+        let encoded: String = url_path
             .bytes()
             .map(|b| match b {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' => {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' => {
                     (b as char).to_string()
                 }
                 other => format!("%{other:02X}"),

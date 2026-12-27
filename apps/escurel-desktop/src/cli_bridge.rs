@@ -8318,6 +8318,12 @@ esac
         )
         .unwrap();
         std::fs::write(bin.join("agy"), "#!/bin/sh\n").unwrap();
+        // On Windows hosts, TempDir paths contain a drive-letter colon (`C:\...`)
+        // that conflicts with `TargetOs::Linux.path_sep() == ':'`; verify `agy-cli`
+        // PATH discovery via `agy.exe` in the Windows section below instead.
+        if cfg!(windows) {
+            std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        }
         std::fs::create_dir_all(xdg.join("ChatGPT")).unwrap();
         let codex_cfg = home.join(".codex/config.toml");
         std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
@@ -8372,16 +8378,22 @@ esac
         std::fs::create_dir_all(localappdata.join("Programs/Antigravity")).unwrap();
         std::fs::create_dir_all(localappdata.join("Packages/OpenAI.Codex_1234")).unwrap();
         std::fs::create_dir_all(&appdata).unwrap();
+        let win_bin = whome.join("bin");
+        std::fs::create_dir_all(&win_bin).unwrap();
+        std::fs::write(win_bin.join("agy.exe"), b"").unwrap();
         let win_pairs = [
             ("USERPROFILE", whome.to_str().unwrap()),
             ("LOCALAPPDATA", localappdata.to_str().unwrap()),
             ("APPDATA", appdata.to_str().unwrap()),
+            ("PATH", win_bin.to_str().unwrap()),
         ];
         let env_win = map_env(&win_pairs);
         let win = detect_ai_clients_for(TargetOs::Windows, &env_win, whome);
         let w_by = |id: &str| win.iter().find(|c| c.id == id).unwrap();
         assert!(w_by("antigravity-desktop").installed);
         assert!(!w_by("antigravity-desktop").connected);
+        assert!(w_by("agy-cli").installed);
+        assert!(!w_by("agy-cli").connected);
         assert!(w_by("chatgpt-desktop").installed);
         assert!(!w_by("chatgpt-desktop").connected);
 
