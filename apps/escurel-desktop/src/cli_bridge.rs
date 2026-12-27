@@ -4570,6 +4570,17 @@ where
     F: FnOnce(crate::http_client::EscurelHttpClient) -> Fut,
     Fut: std::future::Future<Output = Result<T, crate::http_client::HttpMcpError>>,
 {
+    run_http_client_blocking_http_with_ca(None, op)
+}
+
+fn run_http_client_blocking_http_with_ca<F, Fut, T>(
+    ca_bundle_override: Option<&Path>,
+    op: F,
+) -> Result<T, crate::http_client::HttpMcpError>
+where
+    F: FnOnce(crate::http_client::EscurelHttpClient) -> Fut,
+    Fut: std::future::Future<Output = Result<T, crate::http_client::HttpMcpError>>,
+{
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -4578,7 +4589,10 @@ where
             code: None,
             status: None,
         })?;
-    let client = crate::http_client::EscurelHttpClient::new()?;
+    let client = crate::http_client::EscurelHttpClient::with_config_and_ca(
+        crate::http_client::EscurelHttpClientConfig::default(),
+        ca_bundle_override,
+    )?;
     rt.block_on(op(client))
 }
 
@@ -4588,11 +4602,22 @@ fn send_http_mcp_post_http(
     token: Option<&str>,
     req_body: &Value,
 ) -> Result<Value, crate::http_client::HttpMcpError> {
-    run_http_client_blocking_http(|client| async move {
+    send_http_mcp_post_http_with_ca(base_url, workspace, token, None, req_body)
+}
+
+fn send_http_mcp_post_http_with_ca(
+    base_url: &str,
+    workspace: Option<&str>,
+    token: Option<&str>,
+    ca_bundle_override: Option<&Path>,
+    req_body: &Value,
+) -> Result<Value, crate::http_client::HttpMcpError> {
+    run_http_client_blocking_http_with_ca(ca_bundle_override, |client| async move {
         client.mcp_post(base_url, workspace, token, req_body).await
     })
 }
 
+#[cfg(test)]
 fn send_http_mcp_post(
     base_url: &str,
     workspace: Option<&str>,
@@ -4600,6 +4625,17 @@ fn send_http_mcp_post(
     req_body: &Value,
 ) -> Result<Value, McpCallError> {
     send_http_mcp_post_http(base_url, workspace, token, req_body).map_err(McpCallError::from)
+}
+
+fn send_http_mcp_post_with_ca(
+    base_url: &str,
+    workspace: Option<&str>,
+    token: Option<&str>,
+    ca_bundle_override: Option<&Path>,
+    req_body: &Value,
+) -> Result<Value, McpCallError> {
+    send_http_mcp_post_http_with_ca(base_url, workspace, token, ca_bundle_override, req_body)
+        .map_err(McpCallError::from)
 }
 
 /// Decode standard padded RFC 4648 base64 with a strict upper bound on output bytes.
@@ -5197,6 +5233,35 @@ pub fn ensure_fresh_remote_token_bound(
         let Some(rec) = profiles.iter().find(|p| p.name == profile_name) else {
             return Ok(None);
         };
+        let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+        if oauth_path.exists() {
+            let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
+            let stored = crate::gateway_client::StoredOAuthSession::load(&oauth_path)
+                .map_err(RefreshError::Local)?;
+            let ca_path = stored.ca_bundle_path.as_deref().map(Path::new);
+            let res = (|| -> Result<String, String> {
+                let client =
+                    crate::gateway_client::build_gateway_http_client(Some(data_dir), ca_path)?;
+                let run_fut = async {
+                    crate::gateway_client::ensure_fresh_access_token_with_mirror(
+                        &client,
+                        &oauth_path,
+                        Some(&tok_path),
+                    )
+                    .await
+                };
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    tokio::task::block_in_place(|| handle.block_on(run_fut))
+                } else {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("build tokio runtime: {e}"))?;
+                    rt.block_on(run_fut)
+                }
+            })();
+            return res.map(Some).map_err(RefreshError::Local);
+        }
         if !rec.refresh_supported {
             return Ok(None);
         }
@@ -5345,6 +5410,29 @@ impl HttpCaptureSender {
             .into_iter()
             .find(|p| p.name == name)
             .ok_or_else(|| format!("paired profile `{name}` not found"))?;
+        let oauth_path = self.data_dir.join(format!("oauth-{name}.json"));
+        if oauth_path.exists() {
+            let stored = crate::gateway_client::StoredOAuthSession::load(&oauth_path)?;
+            let (Some(target), Some(signing_pubkey_b64)) =
+                (stored.drop_target, stored.owner_signing_pubkey_b64)
+            else {
+                return Err(format!(
+                    "gateway profile `{name}` is missing pinned desktop key descriptor; import `escurel gateway export-drop-key` first"
+                ));
+            };
+            let expected_workspace = item
+                .workspace
+                .clone()
+                .or(Some(target.workspace))
+                .unwrap_or_else(|| "personal".to_owned());
+            return Ok(crate::outbox::PinPolicy::Pinned(
+                crate::outbox::PinnedTarget {
+                    owner_node: target.node_id,
+                    signing_pubkey_b64,
+                    expected_workspace,
+                },
+            ));
+        }
         let (Some(owner_node), Some(signing_pubkey_b64)) =
             (rec.owner_node, rec.owner_signing_pubkey_b64)
         else {
@@ -5479,6 +5567,96 @@ impl HttpCaptureSender {
             .or_else(|| val.get("result").and_then(|r| r.get("receipt")))?;
         serde_json::from_value(raw.clone()).ok()
     }
+    fn try_gateway_send(
+        &self,
+        item: &crate::outbox::OutboxItem,
+        bytes: Vec<u8>,
+        filename: String,
+        mime: String,
+    ) -> Option<Result<crate::outbox::SendOutcome, String>> {
+        let name = self.resolve_remote_profile_name(item)?;
+        let oauth_path = self.data_dir.join(format!("oauth-{name}.json"));
+        if !oauth_path.exists() {
+            return None;
+        }
+        let tok_path = self.data_dir.join(format!("token-{name}.txt"));
+        let res = (|| -> Result<crate::outbox::SendOutcome, String> {
+            let stored = crate::gateway_client::StoredOAuthSession::load(&oauth_path)?;
+            let Some(mut target) = stored.drop_target else {
+                return Err(format!(
+                    "gateway profile `{name}` missing desktop HPKE key descriptor; import `escurel gateway export-drop-key`"
+                ));
+            };
+            if let Some(ref ws) = item.workspace {
+                target.workspace = ws.clone();
+            }
+            let ca_path = stored.ca_bundle_path.as_deref().map(Path::new);
+            let client =
+                crate::gateway_client::build_gateway_http_client(Some(&self.data_dir), ca_path)?;
+            let key_store =
+                crate::device_keys::FileDeviceKeyStore::new(self.data_dir.join("device.key"));
+            let kp = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
+            let sk_bytes = crate::device_keys::DeviceKeyStore::load(&key_store)?
+                .ok_or_else(|| "device signing key missing".to_owned())?;
+            let signing_key = p256::ecdsa::SigningKey::from_slice(&sk_bytes)
+                .map_err(|e| format!("invalid device signing key: {e}"))?;
+            let pk_b64 = kp.public_key_b64();
+            let sender_device_id = format!(
+                "device-{}",
+                &crate::device_keys::sha256_hex(pk_b64.as_bytes())[..16]
+            );
+            let cache_dir = self.data_dir.join("offline_drops");
+            let req = crate::gateway_client::OfflineDropRequest {
+                sender_device_id,
+                sender_sub: "mobile-user".to_owned(),
+                event_id: item.event_id.clone(),
+                filename,
+                mime,
+                bytes,
+                label_skill: item.label_skill.clone(),
+                ttl_sec: 0,
+            };
+            let run_fut = async {
+                let access_token = crate::gateway_client::ensure_fresh_access_token_with_mirror(
+                    &client,
+                    &oauth_path,
+                    Some(&tok_path),
+                )
+                .await?;
+                crate::gateway_client::send_capture_with_offline_fallback(
+                    &client,
+                    &access_token,
+                    &target,
+                    &signing_key,
+                    &req,
+                    Some(&cache_dir),
+                )
+                .await
+            };
+            let outcome = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                tokio::task::block_in_place(|| handle.block_on(run_fut))
+            } else {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("build tokio runtime: {e}"))?;
+                rt.block_on(run_fut)
+            }?;
+            match outcome {
+                crate::gateway_client::GatewayCaptureOutcome::Online { body, .. } => {
+                    Ok(crate::outbox::SendOutcome {
+                        receipt: Self::extract_receipt(&body),
+                        index_state: None,
+                    })
+                }
+                crate::gateway_client::GatewayCaptureOutcome::OfflineDrop(res) => Err(format!(
+                    "on_its_way: queued encrypted offline drop {} (awaiting desktop receipt)",
+                    res.drop_id
+                )),
+            }
+        })();
+        Some(res)
+    }
 }
 
 impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
@@ -5486,6 +5664,18 @@ impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
         &self,
         item: &crate::outbox::OutboxItem,
     ) -> Result<crate::outbox::SendOutcome, String> {
+        let body_bytes = item.body.as_deref().unwrap_or("").as_bytes().to_vec();
+        let filename = item
+            .filename
+            .clone()
+            .unwrap_or_else(|| "note.md".to_owned());
+        let mime = item
+            .mime
+            .clone()
+            .unwrap_or_else(|| "text/markdown".to_owned());
+        if let Some(gw_res) = self.try_gateway_send(item, body_bytes, filename, mime) {
+            return gw_res;
+        }
         if let Some(name) = self.resolve_remote_profile_name(item) {
             let _ =
                 ensure_fresh_remote_token(&self.data_dir, &name, item.workspace.as_deref(), false);
@@ -5522,6 +5712,23 @@ impl crate::outbox::ReceiptCaptureSender for HttpCaptureSender {
         item: &crate::outbox::OutboxItem,
         blob_path: &Path,
     ) -> Result<crate::outbox::SendOutcome, String> {
+        if let Some(name) = self.resolve_remote_profile_name(item)
+            && self.data_dir.join(format!("oauth-{name}.json")).exists()
+        {
+            let bytes = std::fs::read(blob_path)
+                .map_err(|e| format!("failed to read blob for gateway send: {e}"))?;
+            let filename = item
+                .filename
+                .clone()
+                .unwrap_or_else(|| "upload.bin".to_owned());
+            let mime = item
+                .mime
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".to_owned());
+            if let Some(gw_res) = self.try_gateway_send(item, bytes, filename, mime) {
+                return gw_res;
+            }
+        }
         if let Some(name) = self.resolve_remote_profile_name(item) {
             let _ =
                 ensure_fresh_remote_token(&self.data_dir, &name, item.workspace.as_deref(), false);
@@ -5686,7 +5893,21 @@ pub fn call_remote_mcp(
         send_loopback_mcp_post(&host, port, &full_path, token_owned.as_deref(), &req_body)
     } else {
         let _ = &mcp_suffix;
-        send_http_mcp_post(&base_url, effective_ws, token_owned.as_deref(), &rpc_req)
+        let ca_bundle = profile
+            .token_file
+            .as_deref()
+            .map(Path::new)
+            .and_then(Path::parent)
+            .and_then(|dir| {
+                crate::gateway_client::resolve_profile_ca_bundle_path(dir, &profile.name)
+            });
+        send_http_mcp_post_with_ca(
+            &base_url,
+            effective_ws,
+            token_owned.as_deref(),
+            ca_bundle.as_deref(),
+            &rpc_req,
+        )
     }
 }
 

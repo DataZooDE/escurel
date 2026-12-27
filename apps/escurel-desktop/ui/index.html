@@ -2424,6 +2424,15 @@
                 <input id="mobile-gw-ws-input" type="text" class="input" placeholder="personal" value="personal" style="flex:1;" />
                 <button id="mobile-gw-oauth-btn" type="button" class="btn btn-primary mobile-touch-btn">Sign in</button>
               </div>
+              <details id="mobile-gw-keys-details" style="margin-top:4px;">
+                <summary style="font-size:12px;opacity:0.8;cursor:pointer;">Offline Drop Keys (export-drop-key / add-sender)</summary>
+                <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+                  <button id="mobile-gw-show-sender-key-btn" type="button" class="btn btn-sm">Show My Device Sender Key</button>
+                  <div id="mobile-gw-sender-key-out" class="gw-row-meta" style="font-family:monospace;font-size:11px;word-break:break-all;"></div>
+                  <input id="mobile-gw-drop-key-input" type="text" class="input input-mono" placeholder='{"node_id":"...","enc_kid":"..."}' autocomplete="off" spellcheck="false" />
+                  <button id="mobile-gw-import-drop-key-btn" type="button" class="btn btn-sm">Import Desktop Drop Key</button>
+                </div>
+              </details>
             </div>
           </div>
         </div>

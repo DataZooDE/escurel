@@ -313,6 +313,7 @@ impl EscurelLinkDispatcher {
     async fn handle_ingest(
         &self,
         stream_id: u64,
+        authz: &TrustDecision,
         req_frame: Frame,
         body: Vec<u8>,
         sender: FrameSender,
@@ -330,6 +331,10 @@ impl EscurelLinkDispatcher {
                             Err(AdapterError::Forbidden("workspace mismatch".to_owned()))
                         } else {
                             self.ingest.begin(r).and_then(|resp| {
+                                self.ingest.record_upload_subject(
+                                    &resp.upload_id,
+                                    &authz.effective_subject,
+                                );
                                 serde_json::to_vec(&resp)
                                     .map_err(|e| AdapterError::StorageError(e.to_string()))
                             })
@@ -653,7 +658,7 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
         match channel {
             "events" => self.handle_events(stream_id, authz, sender, ctx).await,
             "ingest" => {
-                self.handle_ingest(stream_id, req_frame, body, sender, ctx)
+                self.handle_ingest(stream_id, &authz, req_frame, body, sender, ctx)
                     .await
             }
             _ => {

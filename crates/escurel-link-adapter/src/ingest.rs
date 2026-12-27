@@ -129,6 +129,9 @@ pub trait IngestStore: Send + Sync {
         receipt: &OwnerReceipt,
     ) -> Result<OwnerReceipt>;
     fn next_revision(&self, workspace: &str) -> Result<u64>;
+    /// Optional hook allowing relay adapters to record the verified caller subject
+    /// (`TrustDecision.effective_subject`) for an `upload_id` before commit.
+    fn record_upload_subject(&self, _upload_id: &str, _subject: &str) {}
 }
 
 #[derive(Debug, Default)]
@@ -1093,6 +1096,7 @@ pub struct ChunkedIngestService {
     active_ram: AtomicUsize,
     peak_ram: AtomicUsize,
     idle_session_ttl: Duration,
+    max_total_bytes: u64,
 }
 
 impl std::fmt::Debug for ChunkedIngestService {
@@ -1130,7 +1134,17 @@ impl ChunkedIngestService {
             active_ram: AtomicUsize::new(0),
             peak_ram: AtomicUsize::new(0),
             idle_session_ttl: DEFAULT_IDLE_SESSION_TTL,
+            max_total_bytes: MAX_TOTAL_UPLOAD_BYTES,
         }
+    }
+
+    pub fn with_max_total_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_total_bytes = max_bytes.min(MAX_TOTAL_UPLOAD_BYTES);
+        self
+    }
+
+    pub fn record_upload_subject(&self, upload_id: &str, subject: &str) {
+        self.store.record_upload_subject(upload_id, subject);
     }
 
     pub fn with_idle_session_ttl(mut self, ttl: Duration) -> Self {
@@ -1232,7 +1246,7 @@ impl ChunkedIngestService {
                 "invalid ingest.begin request or metadata bounds".to_owned(),
             ));
         }
-        if req.total_size_bytes > MAX_TOTAL_UPLOAD_BYTES {
+        if req.total_size_bytes > self.max_total_bytes {
             return Err(AdapterError::PayloadTooLarge(
                 "total upload size exceeds maximum allowed size".to_owned(),
             ));

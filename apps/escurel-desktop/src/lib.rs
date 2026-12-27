@@ -388,6 +388,104 @@ async fn gateway_drop_receipts_cmd(
     gateway_client::fetch_drop_receipts(&client, &access_token, &target, since_seq).await
 }
 
+/// Export this device's canonical `device.key` public key in standard base64 SEC1 format
+/// so a user can register it on the desktop via `escurel gateway add-sender`.
+#[tauri::command]
+async fn gateway_export_sender_key_cmd(app: AppHandle) -> Result<Value, String> {
+    use base64::Engine as _;
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let key_store = device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
+    let kp = device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
+    let sk_bytes = device_keys::DeviceKeyStore::load(&key_store)?
+        .ok_or_else(|| "device signing key missing".to_owned())?;
+    let sk = p256::ecdsa::SigningKey::from_slice(&sk_bytes)
+        .map_err(|e| format!("invalid device signing key: {e}"))?;
+    let sec1_b64 = base64::engine::general_purpose::STANDARD
+        .encode(sk.verifying_key().to_encoded_point(false).as_bytes());
+    let pk_b64 = kp.public_key_b64();
+    let device_id = format!(
+        "device-{}",
+        &device_keys::sha256_hex(pk_b64.as_bytes())[..16]
+    );
+    Ok(serde_json::json!({
+        "device_id": device_id,
+        "pubkey_sec1_b64": sec1_b64,
+    }))
+}
+
+/// Import the desktop's `escurel gateway export-drop-key` JSON descriptor into a gateway
+/// profile so online capture targets the explicit node, offline drops use RFC 9180 HPKE,
+/// and owner receipts are strictly pinned.
+#[tauri::command]
+async fn gateway_import_drop_key_cmd(
+    app: AppHandle,
+    profile_name: String,
+    descriptor_json: String,
+) -> Result<Value, String> {
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let val: Value = serde_json::from_str(descriptor_json.trim())
+        .map_err(|e| format!("invalid drop-key JSON descriptor: {e}"))?;
+    let req_str = |k: &str| -> Result<String, String> {
+        val.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("drop-key descriptor missing `{k}`"))
+    };
+    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+    let mut stored = gateway_client::StoredOAuthSession::load(&oauth_path)?;
+    let node_id = req_str("node_id")?;
+    let tenant_id = req_str("tenant_id")?;
+    let enc_kid = req_str("enc_kid")?;
+    let hpke_pub = req_str("hpke_public_key_b64url")?;
+    let owner_sig_pk = req_str("owner_signing_pubkey_b64")?;
+    let enrollment_gen = val
+        .get("enrollment_gen")
+        .and_then(Value::as_u64)
+        .filter(|&g| g > 0)
+        .ok_or_else(|| "drop-key descriptor missing valid `enrollment_gen`".to_owned())?;
+    stored.drop_target = Some(gateway_client::OfflineDropTarget {
+        gateway_url: stored.gateway_url.clone(),
+        tenant_id,
+        node_id: node_id.clone(),
+        enrollment_gen,
+        enc_kid: enc_kid.clone(),
+        hpke_public_key_b64url: hpke_pub.clone(),
+        workspace: stored.workspace.clone(),
+    });
+    stored.owner_signing_pubkey_b64 = Some(owner_sig_pk.clone());
+    stored.save_0600(&oauth_path)?;
+
+    let pstore = profiles::ProfileStore::new(data_dir);
+    let mut all = pstore.load()?;
+    if let Some(rec) = all.iter_mut().find(|r| r.name == profile_name) {
+        rec.owner_node = Some(node_id.clone());
+        rec.owner_signing_pubkey_b64 = Some(owner_sig_pk);
+        rec.hpke_public_key_b64 = Some(hpke_pub);
+        rec.hpke_thumbprint = Some(enc_kid.clone());
+        pstore.save(&all)?;
+    }
+    Ok(serde_json::json!({
+        "imported": true,
+        "profile": profile_name,
+        "node_id": node_id,
+        "enc_kid": enc_kid,
+    }))
+}
+
 #[cfg(not(mobile))]
 #[tauri::command]
 async fn gateway_unpair_cmd() -> Result<Value, String> {
@@ -468,7 +566,9 @@ async fn gateway_oauth_start_cmd(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
                 .unwrap_or(0);
-            let stored = gateway_client::StoredOAuthSession::from_tokens(&session, &tokens, now_s);
+            let mut stored =
+                gateway_client::StoredOAuthSession::from_tokens(&session, &tokens, now_s);
+            stored.ca_bundle_path = ca_for_task.as_ref().map(|p| p.display().to_string());
             stored.save_0600(&oauth_path)?;
             outbox::write_atomic_0600(&tok_path, tokens.access_token.as_bytes())?;
             let store = profiles::ProfileStore::new(dd);
@@ -1697,7 +1797,12 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
     let delta_mutex = sync_delta_lock(data_dir, target_id);
     let _delta_guard = delta_mutex.lock().await;
     let cache = read_cache::EncryptedReadCache::open(data_dir.to_path_buf())?;
-    let client = http_client::EscurelHttpClient::new().map_err(|e| e.to_string())?;
+    let ca_bundle = gateway_client::resolve_profile_ca_bundle_path(data_dir, target_id);
+    let client = http_client::EscurelHttpClient::with_config_and_ca(
+        http_client::EscurelHttpClientConfig::default(),
+        ca_bundle.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
     let mut token = initial_token;
     let mut cursor = explicit_cursor.clone().or_else(|| {
         cache
@@ -4221,6 +4326,8 @@ pub fn run() {
             gateway_oauth_start_cmd,
             gateway_offline_drop_send_cmd,
             gateway_drop_receipts_cmd,
+            gateway_export_sender_key_cmd,
+            gateway_import_drop_key_cmd,
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,
@@ -4284,6 +4391,8 @@ pub fn run() {
             gateway_oauth_start_cmd,
             gateway_offline_drop_send_cmd,
             gateway_drop_receipts_cmd,
+            gateway_export_sender_key_cmd,
+            gateway_import_drop_key_cmd,
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,

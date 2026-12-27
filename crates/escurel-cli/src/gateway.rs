@@ -544,8 +544,15 @@ async fn ingest_to_local_server(
     content_type: &str,
     skill: Option<&str>,
     content: &[u8],
-) -> Result<()> {
-    let payload = build_local_ingest_payload(content, filename, content_type, event_id, skill)?;
+) -> escurel_link_adapter::Result<()> {
+    if content.len() > MAX_LOCAL_INGEST_RAW_BYTES {
+        return Err(AdapterError::PayloadTooLarge(format!(
+            "upload ({} bytes) exceeds local JSON ingest limit ({MAX_LOCAL_INGEST_RAW_BYTES} bytes)",
+            content.len()
+        )));
+    }
+    let payload = build_local_ingest_payload(content, filename, content_type, event_id, skill)
+        .map_err(|e| AdapterError::InvalidRequest(e.to_string()))?;
     let url = format!("{local_server_url}/w/{workspace}/ingest/upload");
     let authz = TrustDecision {
         allowed: true,
@@ -555,21 +562,28 @@ async fn ingest_to_local_server(
         is_admin: false,
         ..Default::default()
     };
-    let headers = build_local_mcp_headers(local_token, &authz, tenant_id, &BTreeMap::new())?;
+    let headers = build_local_mcp_headers(local_token, &authz, tenant_id, &BTreeMap::new())
+        .map_err(|e| AdapterError::StorageError(e.to_string()))?;
     let resp = client
         .post(&url)
         .headers(headers)
         .json(&payload)
         .send()
         .await
-        .with_context(|| format!("local ingest upload POST {url}"))?;
+        .map_err(|e| AdapterError::StorageError(format!("local ingest upload POST {url}: {e}")))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = read_bounded_bytes(resp, 4096).await.unwrap_or_default();
-        bail!(
+        let msg = format!(
             "local ingest upload returned HTTP {status}: {}",
             String::from_utf8_lossy(&body)
         );
+        return match status.as_u16() {
+            403 => Err(AdapterError::Forbidden(msg)),
+            413 => Err(AdapterError::PayloadTooLarge(msg)),
+            400 | 404 | 405 | 409 | 415 | 422 => Err(AdapterError::InvalidRequest(msg)),
+            _ => Err(AdapterError::StorageError(msg)),
+        };
     }
     Ok(())
 }
@@ -838,7 +852,8 @@ impl AuditSink for StderrAuditSink {
 }
 
 /// Wraps `FileIngestStore` so every committed chunked ingest is pushed into local
-/// `escurel-server` `/w/{ws}/ingest/upload` **before** persisting/returning the signed receipt.
+/// `escurel-server` `/w/{ws}/ingest/upload` **before** persisting/returning the signed receipt,
+/// attributed to the verified caller's `effective_subject`.
 struct ForwardingIngestStore {
     inner: Arc<FileIngestStore>,
     staging_root: PathBuf,
@@ -847,9 +862,17 @@ struct ForwardingIngestStore {
     local_token: Option<String>,
     tenant_id: String,
     owner_sub: String,
+    upload_subjects: Mutex<BTreeMap<String, String>>,
 }
 
 impl IngestStore for ForwardingIngestStore {
+    fn record_upload_subject(&self, upload_id: &str, subject: &str) {
+        if !subject.trim().is_empty()
+            && let Ok(mut g) = self.upload_subjects.lock()
+        {
+            g.insert(upload_id.to_owned(), subject.trim().to_owned());
+        }
+    }
     fn get_committed(
         &self,
         workspace: &str,
@@ -915,11 +938,19 @@ impl IngestStore for ForwardingIngestStore {
         let tok = self.local_token.clone();
         let tid = self.tenant_id.clone();
         let ws = workspace.to_owned();
-        let sub = if self.owner_sub.is_empty() {
-            "gateway-device".to_owned()
-        } else {
-            self.owner_sub.clone()
-        };
+        let sub = self
+            .upload_subjects
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(upload_id))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if self.owner_sub.is_empty() {
+                    "gateway-device".to_owned()
+                } else {
+                    self.owner_sub.clone()
+                }
+            });
         let ev = event_id.to_owned();
         let fname = filename.to_owned();
         let ctype = mime.to_owned();
@@ -941,8 +972,7 @@ impl IngestStore for ForwardingIngestStore {
                 )
                 .await
             })
-        })
-        .map_err(|e| AdapterError::StorageError(format!("local ingest failed: {e}")))?;
+        })?;
 
         self.inner.commit_staged_atomic(
             workspace,
@@ -1200,8 +1230,7 @@ impl DropCommitSink for FileDropCommitSink {
                 )
                 .await
             })
-        })
-        .map_err(|e| AdapterError::StorageError(format!("local ingest upload failed: {e}")))?;
+        })?;
 
         let mut g = self
             .inner
@@ -2008,12 +2037,12 @@ async fn cmd_link(
         local_token: local_token.clone(),
         tenant_id: enrollment.tenant_id.clone(),
         owner_sub: enrollment.owner_sub.clone(),
+        upload_subjects: Mutex::new(BTreeMap::new()),
     });
-    let ingest = Arc::new(ChunkedIngestService::new(
-        enrollment.outpost_id.clone(),
-        signer,
-        ingest_store,
-    ));
+    let ingest = Arc::new(
+        ChunkedIngestService::new(enrollment.outpost_id.clone(), signer, ingest_store)
+            .with_max_total_bytes(MAX_LOCAL_INGEST_RAW_BYTES as u64),
+    );
     let sse_keepalive = Arc::new(Notify::new());
     let dispatcher = Arc::new(EscurelLinkDispatcher::new(
         Arc::new(LocalMcpBackend {
@@ -2481,5 +2510,107 @@ mod tests {
         let ws = resolve_workspaces(&["team-ops".to_owned()], None, None).unwrap();
         assert_eq!(ws, vec!["team-ops".to_owned()]);
         assert!(resolve_workspaces(&["../bad".to_owned()], None, None).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forwarding_ingest_store_attributes_verified_caller_and_server_fields() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let captured: Arc<Mutex<(String, serde_json::Value)>> =
+            Arc::new(Mutex::new((String::new(), serde_json::Value::Null)));
+        let cap_clone = captured.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let clen = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() - header_end < clen {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&buf[header_end..header_end + clen]).unwrap();
+            *cap_clone.lock().unwrap() = (head, body);
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            sock.write_all(resp).await.unwrap();
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ingest_dir = tmp.path().join("ingest");
+        let file_ingest = Arc::new(FileIngestStore::new(&ingest_dir).unwrap());
+        let store = ForwardingIngestStore {
+            inner: file_ingest,
+            staging_root: ingest_dir.join("staging"),
+            client: build_loopback_reqwest_client(Duration::from_secs(5)).unwrap(),
+            local_server_url: format!("http://{addr}"),
+            local_token: Some("local-tok".to_owned()),
+            tenant_id: "t_acme".to_owned(),
+            owner_sub: "alice@acme.test".to_owned(),
+            upload_subjects: Mutex::new(BTreeMap::new()),
+        };
+        let bytes = b"Carol note for team-ops";
+        let sha = sha256_hex(bytes);
+        store.record_upload_subject("upl-1", "carol@acme.test");
+        store.stage_part("upl-1", 0, &sha, bytes).unwrap();
+        let signer = LocalSigner::generate().unwrap();
+        let receipt = escurel_link_adapter::sign_owner_receipt(
+            &signer,
+            "evt-carol-1",
+            "team-ops",
+            "node-1",
+            1,
+            &sha,
+            1_700_000_000,
+        )
+        .unwrap();
+        store
+            .commit_staged_atomic(
+                "team-ops",
+                "evt-carol-1",
+                "upl-1",
+                "carol.md",
+                "text/markdown",
+                Some("note"),
+                1,
+                &sha,
+                &receipt,
+            )
+            .unwrap();
+        server.await.unwrap();
+
+        let (head, body) = captured.lock().unwrap().clone();
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("x-escurel-gateway-subject: carol@acme.test")
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("x-escurel-gateway-tenant: t_acme")
+        );
+        assert_eq!(body["content_type"], "text/markdown");
+        assert_eq!(body["skill"], "note");
+        assert_eq!(body["park_in_inbox"], true);
+        assert_eq!(body["event_id"], "evt-carol-1");
     }
 }

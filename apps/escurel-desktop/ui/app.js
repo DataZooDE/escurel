@@ -11033,6 +11033,35 @@
         renderMobilePairSheet(state.snapshot);
       }
     });
+    $("mobile-gw-show-sender-key-btn")?.addEventListener("click", async () => {
+      try {
+        const info = await tauriInvoke("gateway_export_sender_key_cmd");
+        const out = $("mobile-gw-sender-key-out");
+        if (out) out.textContent = `escurel gateway add-sender --device-id ${info.device_id} --pubkey-sec1-b64 ${info.pubkey_sec1_b64} --owner-sub <you@org>`;
+      } catch (err) {
+        state.mobilePairSheetError = String(err);
+        renderMobilePairSheet(state.snapshot);
+      }
+    });
+    $("mobile-gw-import-drop-key-btn")?.addEventListener("click", async () => {
+      const descriptorJson = ($("mobile-gw-drop-key-input")?.value || "").trim();
+      const target = String(state.snapshot?.active_target || "");
+      const profileName = target.startsWith("remote:") ? target.slice(7) : "";
+      if (!profileName || !descriptorJson) {
+        state.mobilePairSheetError = "Sign in to a Cloud Gateway first and paste the JSON from `escurel gateway export-drop-key`.";
+        renderMobilePairSheet(state.snapshot);
+        return;
+      }
+      try {
+        await tauriInvoke("gateway_import_drop_key_cmd", { profileName, descriptorJson });
+        state.mobilePairSheetError = "";
+        const out = $("mobile-gw-sender-key-out");
+        if (out) out.textContent = "Desktop offline-drop key imported and pinned.";
+      } catch (err) {
+        state.mobilePairSheetError = String(err);
+        renderMobilePairSheet(state.snapshot);
+      }
+    });
     $("mobile-pair-sheet-close-btn")?.addEventListener("click", closeMobilePairSheet);
     $("mobile-pair-sheet-cancel-btn")?.addEventListener("click", closeMobilePairSheet);
     $("mobile-pair-confirm-cancel-btn")?.addEventListener("click", cancelPendingPair);

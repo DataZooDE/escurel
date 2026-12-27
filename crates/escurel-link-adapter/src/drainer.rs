@@ -699,6 +699,18 @@ impl OfflineDropDrainer {
                 Ok(DropCommitOutcome::Conflict) => {
                     outcomes.push(self.nack_conflict(&item.drop_id, &inner.event_id).await);
                 }
+                Err(AdapterError::PayloadTooLarge(_)) | Err(AdapterError::InvalidRequest(_)) => {
+                    outcomes.push(
+                        self.nack_item(&item.drop_id, &inner.event_id, NackReason::InvalidPayload)
+                            .await,
+                    );
+                }
+                Err(AdapterError::Forbidden(_)) => {
+                    outcomes.push(
+                        self.nack_item(&item.drop_id, &inner.event_id, NackReason::AclDenied)
+                            .await,
+                    );
+                }
                 Err(e) => {
                     outcomes.push(DrainOutcome::RetryableError {
                         drop_id: item.drop_id,

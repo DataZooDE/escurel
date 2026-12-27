@@ -139,6 +139,12 @@ pub struct StoredOAuthSession {
     pub refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_bundle_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_target: Option<OfflineDropTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_signing_pubkey_b64: Option<String>,
 }
 
 impl StoredOAuthSession {
@@ -154,6 +160,9 @@ impl StoredOAuthSession {
             access_token: tokens.access_token.clone(),
             refresh_token: tokens.refresh_token.clone(),
             expires_at_unix,
+            ca_bundle_path: None,
+            drop_target: None,
+            owner_signing_pubkey_b64: None,
         }
     }
 
@@ -512,6 +521,21 @@ pub fn resolve_debug_ca_bundle_path(data_dir: Option<&Path>) -> Option<PathBuf> 
     }
     let _ = data_dir;
     None
+}
+
+/// Resolve a profile's persisted private CA bundle path from `oauth-<profile>.json`,
+/// falling back to `ESCUREL_CA_BUNDLE` or the Android DEBUG user CA export.
+pub fn resolve_profile_ca_bundle_path(data_dir: &Path, profile_name: &str) -> Option<PathBuf> {
+    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+    if let Ok(stored) = StoredOAuthSession::load(&oauth_path)
+        && let Some(ref raw) = stored.ca_bundle_path
+    {
+        let p = PathBuf::from(raw.trim());
+        if !raw.trim().is_empty() && p.exists() {
+            return Some(p);
+        }
+    }
+    resolve_debug_ca_bundle_path(Some(data_dir))
 }
 
 /// Build a strict `reqwest::Client` (redirects disabled, TLS verification always enabled).

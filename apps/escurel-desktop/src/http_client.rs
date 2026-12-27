@@ -482,11 +482,21 @@ impl EscurelHttpClient {
     }
 
     pub fn with_config(config: EscurelHttpClientConfig) -> Result<Self, HttpMcpError> {
+        Self::with_config_and_ca(config, None)
+    }
+
+    pub fn with_config_and_ca(
+        config: EscurelHttpClientConfig,
+        ca_bundle_override: Option<&std::path::Path>,
+    ) -> Result<Self, HttpMcpError> {
         let mut builder = reqwest::Client::builder()
             .redirect(Policy::none())
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout);
-        if let Some(ca_path) = crate::gateway_client::resolve_debug_ca_bundle_path(None) {
+        let ca_opt = ca_bundle_override
+            .map(std::path::PathBuf::from)
+            .or_else(|| crate::gateway_client::resolve_debug_ca_bundle_path(None));
+        if let Some(ca_path) = ca_opt {
             let pem = std::fs::read(&ca_path).map_err(|e| {
                 HttpMcpError::msg(
                     format!("failed to read CA bundle {}: {e}", ca_path.display()),
