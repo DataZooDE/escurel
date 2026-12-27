@@ -2383,38 +2383,15 @@ async fn workspace_mcp(
         let (mut parts, body_stream) = resp.into_parts();
         if let Ok(bytes) = axum::body::to_bytes(body_stream, 4 * 1024 * 1024).await {
             if let Ok(mut rpc_val) = serde_json::from_slice::<Value>(&bytes)
-                && rpc_val
-                    .get("result")
-                    .and_then(|r| r.get("isError"))
-                    .and_then(Value::as_bool)
-                    != Some(true)
-                && let Some(evt_id) = rpc_val
-                    .get("result")
-                    .and_then(|r| r.get("structuredContent"))
-                    .and_then(|sc| sc.get("event_id"))
+                && let Some(result_val) = rpc_val.get("result").cloned()
+                && let Ok(payload) = escurel_types::call_result::unwrap_call_result(result_val)
+                && let Some(evt_id) = payload
+                    .get("event_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-                    .or_else(|| {
-                        rpc_val
-                            .get("result")
-                            .and_then(|r| r.get("content"))
-                            .and_then(Value::as_array)
-                            .and_then(|arr| arr.first())
-                            .and_then(|c| c.get("text"))
-                            .and_then(Value::as_str)
-                            .and_then(|t| serde_json::from_str::<Value>(t).ok())
-                            .and_then(|v| {
-                                v.get("event_id").and_then(Value::as_str).map(str::to_owned)
-                            })
-                    })
             {
                 // Skip receipt/conflict check on idempotent server no-op responses (`already: true`).
-                let is_already = rpc_val
-                    .get("result")
-                    .and_then(|r| r.get("structuredContent"))
-                    .and_then(|sc| sc.get("already"))
-                    .and_then(Value::as_bool)
-                    == Some(true);
+                let is_already = payload.get("already").and_then(Value::as_bool) == Some(true);
                 if is_already {
                     return axum::response::Response::from_parts(
                         parts,
@@ -3822,7 +3799,9 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let draft_id = draft_res["result"]["structuredContent"]["draft"]["draft_id"]
+        let draft_payload =
+            escurel_types::call_result::unwrap_call_result(draft_res["result"].clone()).unwrap();
+        let draft_id = draft_payload["draft"]["draft_id"]
             .as_str()
             .unwrap_or_else(|| panic!("create_draft should return draft.draft_id, got {draft_res}"))
             .to_owned();
@@ -3849,7 +3828,10 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let self_draft_id = promote_draft_res["result"]["structuredContent"]["draft"]["draft_id"]
+        let self_draft_payload =
+            escurel_types::call_result::unwrap_call_result(promote_draft_res["result"].clone())
+                .unwrap();
+        let self_draft_id = self_draft_payload["draft"]["draft_id"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -3868,8 +3850,10 @@ mod tests {
             .json()
             .await
             .unwrap();
+        let promoted_payload =
+            escurel_types::call_result::unwrap_call_result(promoted["result"].clone()).unwrap();
         assert_eq!(
-            promoted["result"]["structuredContent"]["ok"], true,
+            promoted_payload["ok"], true,
             "local owner must be able to promote own draft (single-owner SoD exemption), got {promoted}"
         );
         let open_res: Value = client
@@ -3887,9 +3871,11 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let session_id = open_res["result"]["structuredContent"]["session_id"]
+        let open_payload =
+            escurel_types::call_result::unwrap_call_result(open_res["result"].clone()).unwrap();
+        let session_id = open_payload["session_id"]
             .as_str()
-            .or_else(|| open_res["result"]["structuredContent"]["session"].as_str())
+            .or_else(|| open_payload["session"].as_str())
             .unwrap_or_else(|| panic!("open_session should return session_id, got {open_res}"))
             .to_owned();
 
