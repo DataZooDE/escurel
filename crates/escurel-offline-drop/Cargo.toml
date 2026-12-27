@@ -1,0 +1,30 @@
+[package]
+name = "escurel-offline-drop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust RFC 9180 Mode-Base HPKE (DHKEM(P-256, HKDF-SHA256) + HKDF-SHA256 + AES-256-GCM) datazoo-link-drop envelope for Escurel offline drops."
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22"
+datazoo-link-core = { path = "../../../../../../../Projects/datazoo/datazoo-link/crates/datazoo-link-core" }
+hex = "0.4"
+hmac = "0.12"
+p256 = { version = "0.13.2", features = ["ecdsa", "pkcs8", "pem"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27"

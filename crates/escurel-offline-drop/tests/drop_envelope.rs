@@ -1,0 +1,268 @@
+use datazoo_link_core::ec_generate;
+use escurel_offline_drop::{
+    DEFAULT_DROP_TTL_SEC, DROP_MAX_CHUNK_BYTES, DropAad, DropError, ExpectedDropContext,
+    HpkeKeypair, open_drop, seal_drop, sign_inner_capture_request,
+};
+
+fn make_fixture() -> (
+    HpkeKeypair,
+    p256::ecdsa::SigningKey,
+    DropAad,
+    escurel_offline_drop::DropInnerPayload,
+    Vec<u8>,
+    i64,
+) {
+    let now = 1_760_000_000i64;
+    let kp = HpkeKeypair::generate("node-laptop-1", 3).expect("hpke keypair");
+    let sender_sk = ec_generate();
+    let content = b"Quarterly report markdown body".to_vec();
+    let inner = sign_inner_capture_request(
+        &sender_sk,
+        "phone-alice-1",
+        "alice@example.com",
+        "personal",
+        "evt-001",
+        now - 10,
+        &content,
+        "report.md",
+        "text/markdown",
+        Some("notes".to_owned()),
+    )
+    .expect("sign inner");
+    let aad = DropAad {
+        tenant: "tenant-1".to_owned(),
+        target_node_id: "node-laptop-1".to_owned(),
+        enc_kid: kp.enc_kid().to_owned(),
+        enrollment_gen: 3,
+        workspace: "personal".to_owned(),
+        sender_device_id: "phone-alice-1".to_owned(),
+        event_id: "evt-001".to_owned(),
+        expires_at_unix: now + DEFAULT_DROP_TTL_SEC,
+    };
+    (kp, sender_sk, aad, inner, content, now)
+}
+
+#[test]
+fn hpke_keypair_0600_persistence_and_permission_enforcement() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("hpke_key.json");
+    let kp = HpkeKeypair::generate("node-1", 7).expect("gen");
+    kp.save_0600(&path).expect("save 0600");
+    let loaded = HpkeKeypair::load_0600(&path).expect("load 0600");
+    assert_eq!(loaded.enc_kid(), kp.enc_kid());
+    assert_eq!(loaded.enrollment_gen(), 7);
+    assert_eq!(loaded.node_id(), "node-1");
+    assert_eq!(loaded.public_key_sec1(), kp.public_key_sec1());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = HpkeKeypair::load_0600(&path).expect_err("must reject 0644");
+        assert!(matches!(err, DropError::PermissionError(_)));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let sym = dir.path().join("hpke_sym.json");
+        std::os::unix::fs::symlink(&path, &sym).unwrap();
+        assert!(HpkeKeypair::load_0600(&sym).is_err());
+    }
+}
+
+#[test]
+fn seal_and_open_drop_roundtrip_and_large_multichunk_payload() {
+    let (kp, sender_sk, aad, inner, content, now) = make_fixture();
+    let (env, parts) =
+        seal_drop(kp.public_key(), kp.enc_kid(), aad, &inner, &content, now).expect("seal");
+    assert_eq!(parts.len(), 1);
+    let expected = ExpectedDropContext {
+        tenant: "tenant-1".to_owned(),
+        target_node_id: "node-laptop-1".to_owned(),
+    };
+    let (opened_inner, opened_bytes) =
+        open_drop(&kp, &env, &parts, &expected, sender_sk.verifying_key(), now).expect("open");
+    assert_eq!(opened_inner, inner);
+    assert_eq!(opened_bytes, content);
+
+    // Multi-chunk 5 MiB payload -> 3 chunks, each <= 2 MiB
+    let big = vec![0xABu8; (5 << 20) + 123];
+    let big_inner = sign_inner_capture_request(
+        &sender_sk,
+        "phone-alice-1",
+        "alice@example.com",
+        "personal",
+        "evt-big",
+        now - 5,
+        &big,
+        "scan.pdf",
+        "application/pdf",
+        None,
+    )
+    .expect("sign big");
+    let big_aad = DropAad {
+        event_id: "evt-big".to_owned(),
+        ..env.aad.clone()
+    };
+    let (big_env, big_parts) = seal_drop(
+        kp.public_key(),
+        kp.enc_kid(),
+        big_aad,
+        &big_inner,
+        &big,
+        now,
+    )
+    .expect("seal big");
+    assert_eq!(big_parts.len(), 3);
+    assert!(
+        big_parts
+            .iter()
+            .all(|p| p.bytes.len() <= DROP_MAX_CHUNK_BYTES)
+    );
+    let (_oi, ob) = open_drop(
+        &kp,
+        &big_env,
+        &big_parts,
+        &expected,
+        sender_sk.verifying_key(),
+        now,
+    )
+    .expect("open big");
+    assert_eq!(ob.len(), big.len());
+    assert_eq!(ob, big);
+}
+
+#[test]
+fn open_drop_rejects_wrong_key_tampered_aad_wrong_workspace_wrong_sender_expired_and_bad_sig() {
+    let (kp, sender_sk, aad, inner, content, now) = make_fixture();
+    let (env, parts) =
+        seal_drop(kp.public_key(), kp.enc_kid(), aad, &inner, &content, now).expect("seal");
+    let expected = ExpectedDropContext {
+        tenant: "tenant-1".to_owned(),
+        target_node_id: "node-laptop-1".to_owned(),
+    };
+
+    // Wrong HPKE key
+    let wrong_kp = HpkeKeypair::generate("node-laptop-1", 3).expect("wrong kp");
+    assert!(
+        open_drop(
+            &wrong_kp,
+            &env,
+            &parts,
+            &expected,
+            sender_sk.verifying_key(),
+            now
+        )
+        .is_err()
+    );
+
+    // Wrong workspace (tampered AAD)
+    let mut bad_ws = env.clone();
+    bad_ws.aad.workspace = "shared".to_owned();
+    assert!(
+        open_drop(
+            &kp,
+            &bad_ws,
+            &parts,
+            &expected,
+            sender_sk.verifying_key(),
+            now
+        )
+        .is_err()
+    );
+
+    // Wrong sender (tampered AAD)
+    let mut bad_sender = env.clone();
+    bad_sender.aad.sender_device_id = "phone-mallory".to_owned();
+    assert!(
+        open_drop(
+            &kp,
+            &bad_sender,
+            &parts,
+            &expected,
+            sender_sk.verifying_key(),
+            now
+        )
+        .is_err()
+    );
+
+    // Tampered target node / tenant / enrollment_gen
+    let wrong_node = ExpectedDropContext {
+        tenant: "tenant-1".to_owned(),
+        target_node_id: "node-other".to_owned(),
+    };
+    assert!(
+        open_drop(
+            &kp,
+            &env,
+            &parts,
+            &wrong_node,
+            sender_sk.verifying_key(),
+            now
+        )
+        .is_err()
+    );
+
+    // Expired drop
+    let expired_err = open_drop(
+        &kp,
+        &env,
+        &parts,
+        &expected,
+        sender_sk.verifying_key(),
+        env.aad.expires_at_unix,
+    )
+    .unwrap_err();
+    assert!(matches!(expired_err, DropError::Expired));
+
+    // Wrong sender ES256 verifying key
+    let other_sender = ec_generate();
+    assert!(
+        open_drop(
+            &kp,
+            &env,
+            &parts,
+            &expected,
+            other_sender.verifying_key(),
+            now
+        )
+        .is_err()
+    );
+
+    // Tampered chunk SHA-256 / ciphertext byte
+    let mut bad_parts = parts.clone();
+    bad_parts[0].bytes[0] ^= 0xFF;
+    assert!(matches!(
+        open_drop(
+            &kp,
+            &env,
+            &bad_parts,
+            &expected,
+            sender_sk.verifying_key(),
+            now
+        )
+        .unwrap_err(),
+        DropError::ChunkError(_)
+    ));
+
+    // Bad inner ES256 signature sealed inside valid HPKE envelope
+    let mut forged_inner = inner.clone();
+    forged_inner.sender_sub = "admin@example.com".to_owned();
+    let (forged_env, forged_parts) = seal_drop(
+        kp.public_key(),
+        kp.enc_kid(),
+        env.aad.clone(),
+        &forged_inner,
+        &content,
+        now,
+    )
+    .expect("seal forged");
+    let sig_err = open_drop(
+        &kp,
+        &forged_env,
+        &forged_parts,
+        &expected,
+        sender_sk.verifying_key(),
+        now,
+    )
+    .unwrap_err();
+    assert!(matches!(sig_err, DropError::InvalidSignature(_)));
+}

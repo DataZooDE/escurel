@@ -25,6 +25,8 @@ members = [
     "crates/escurel-chat-bridge",
     "crates/escurel-loader",
     "crates/escurel-eval",
+    "crates/escurel-offline-drop",
+    "crates/escurel-link-adapter",
     "examples/echo-app",
 ]
 

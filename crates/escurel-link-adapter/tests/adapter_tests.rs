@@ -1,0 +1,965 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use datazoo_link_core::{
+    ApprovalV2Claims, ApprovalV2Verifier, ApprovalV2VerifyContext, AssertionClaims, ConfirmClaims,
+    ConfirmVerifier, ConfirmVerifyContext, CoreSigner, Frame, FrameType, LocalSigner, ManualClock,
+    TrustBundle, ec_generate, ec_private_pem, jwk_from_ec, sha256_hex, sign_approval_v2,
+    sign_confirm, sign_trust_bundle,
+};
+use datazoo_link_node::{
+    CloudEnrollment, DispatchContext, FrameSender, LoopbackDispatcher, McpCallMeta,
+    NodeTrustPolicy, TrustDecision,
+};
+use escurel_link_adapter::{
+    AdapterError, ApprovalMode, AuditRecord, ChunkedIngestService, DEFAULT_MAX_OFFLINE_AGE_SEC,
+    DrainOutcome, DropCommitOutcome, DropCommitSink, DropGatewayClient, EscurelLinkDispatcher,
+    EscurelPolicyConfig, EscurelTrustPolicy, EventHintSource, INGEST_CHUNK_SIZE_BYTES,
+    InMemoryAuditSink, InMemoryIngestStore, InMemoryRevocationStore, IngestBeginRequest,
+    IngestCommitRequest, IngestPartRequest, MAX_IN_FLIGHT_CHUNKS, MAX_SSE_HINT_BYTES,
+    MAX_UPLOAD_RAM_BYTES, McpBackend, McpForwardRequest, McpForwardResponse, NackReason,
+    OfflineDropDrainer, OwnerReceipt, PendingDropSummary, RevocationDelta, RevocationStore,
+    SenderKeyDirectory, SseHint, WorkspaceAclChecker, encode_sse_hint, validate_sse_hint_bytes,
+};
+use escurel_offline_drop::{
+    DEFAULT_DROP_TTL_SEC, DropAad, DropInnerPayload, HpkeKeypair, seal_drop,
+    sign_inner_capture_request,
+};
+use p256::ecdsa::VerifyingKey;
+use tokio::sync::{Semaphore, mpsc};
+
+const NOW_S: i64 = 1_760_000_000;
+
+struct TestAcl {
+    reads: BTreeSet<(String, String)>,
+    writes: BTreeSet<(String, String)>,
+}
+
+impl TestAcl {
+    fn allow_all_for(sub: &str, ws: &str) -> Self {
+        let mut reads = BTreeSet::new();
+        let mut writes = BTreeSet::new();
+        reads.insert((sub.to_owned(), ws.to_owned()));
+        writes.insert((sub.to_owned(), ws.to_owned()));
+        Self { reads, writes }
+    }
+}
+
+impl WorkspaceAclChecker for TestAcl {
+    fn can_read(&self, subject: &str, _device_id: &str, workspace: &str) -> bool {
+        self.reads
+            .contains(&(subject.to_owned(), workspace.to_owned()))
+    }
+    fn can_write(&self, subject: &str, _device_id: &str, workspace: &str) -> bool {
+        self.writes
+            .contains(&(subject.to_owned(), workspace.to_owned()))
+    }
+}
+
+fn make_trust_fixture() -> (LocalSigner, TrustBundle, CloudEnrollment) {
+    let root_sk = ec_generate();
+    let online_sk = ec_generate();
+    let root_jwk = jwk_from_ec(root_sk.verifying_key()).expect("root jwk");
+    let online_jwk = jwk_from_ec(online_sk.verifying_key()).expect("online jwk");
+    let root_signer = LocalSigner::from_signing_key(root_sk).expect("root signer");
+    let online_signer = LocalSigner::from_signing_key(online_sk).expect("online signer");
+
+    let bundle = TrustBundle {
+        issuer: "https://gw.escurel.test".to_owned(),
+        tenant_id: "tenant-1".to_owned(),
+        bundle_version: 1,
+        issued_at: NOW_S - 60,
+        not_after: NOW_S + 86_400,
+        root_keys: vec![root_jwk],
+        keys: vec![online_jwk],
+        revoked_kids: vec![],
+    };
+    let _jwt = sign_trust_bundle(&root_signer, &bundle).expect("sign bundle");
+
+    let node_sk = ec_generate();
+    let enrollment = CloudEnrollment {
+        gateway_origin: "https://gw.escurel.test".to_owned(),
+        link_url: "wss://gw.escurel.test/link".to_owned(),
+        tenant_id: "tenant-1".to_owned(),
+        org_name: "Test Org".to_owned(),
+        outpost_id: "node-1".to_owned(),
+        enrollment_gen: 2,
+        account_issuer: "https://idp.test".to_owned(),
+        owner_sub: "alice@example.com".to_owned(),
+        outpost_privkey_pem: ec_private_pem(&node_sk).expect("pem"),
+        trust_bundle: bundle.clone(),
+        active: true,
+    };
+    (online_signer, bundle, enrollment)
+}
+
+fn sample_assertion(res: &str, sub: &str) -> AssertionClaims {
+    AssertionClaims {
+        iss: "https://gw.escurel.test".to_owned(),
+        tid: "tenant-1".to_owned(),
+        aud: "node-1:2".to_owned(),
+        sub: sub.to_owned(),
+        idp_iss: String::new(),
+        idp_sub: String::new(),
+        client_id: "phone-1".to_owned(),
+        platform: "android".to_owned(),
+        jti: "jti-1".to_owned(),
+        req: "req-1".to_owned(),
+        channel: "mcp".to_owned(),
+        args_sha256: "abc".to_owned(),
+        iat: NOW_S,
+        exp: NOW_S + 30,
+        res: res.to_owned(),
+    }
+}
+
+#[test]
+fn trust_policy_enforces_res_is_admin_false_simple_grammar_and_approval_mode_separation() {
+    let (online_signer, bundle, enrollment) = make_trust_fixture();
+    let clock = Arc::new(ManualClock::from_secs(NOW_S));
+    let mut allowed = BTreeSet::new();
+    allowed.insert("personal".to_owned());
+    let acl = Arc::new(TestAcl::allow_all_for("alice@example.com", "personal"));
+
+    let solo_policy = EscurelTrustPolicy::new(EscurelPolicyConfig {
+        approval_mode: ApprovalMode::SoloConfirm,
+        allowed_workspaces: allowed.clone(),
+        acl_checker: acl.clone(),
+        trust_bundle: Some(bundle.clone()),
+    });
+
+    // Simple identifier grammar
+    for ok_tool in [
+        "update_page",
+        "list_inbox",
+        "search",
+        "ingest_upload",
+        "promote_draft",
+    ] {
+        assert!(
+            solo_policy.tool_grammar().is_valid(ok_tool),
+            "should accept {ok_tool}"
+        );
+    }
+    for bad_tool in ["sap.read", "mcp.tools.list", "../escape", ""] {
+        assert!(
+            !solo_policy.tool_grammar().is_valid(bad_tool),
+            "should reject {bad_tool}"
+        );
+    }
+
+    // Valid MCP call -> allowed, is_admin ALWAYS false
+    let d = solo_policy.authorize_mcp(
+        &enrollment,
+        &sample_assertion("personal", "alice@example.com"),
+        &McpCallMeta {
+            method: "tools/call".to_owned(),
+            tool_name: "update_page".to_owned(),
+            resource_uri: None,
+            args_sha256: "abc".to_owned(),
+        },
+    );
+    assert!(d.allowed);
+    assert!(!d.is_admin);
+
+    // Invalid / mismatched res claims rejected
+    for bad_res in ["", "*", "other-ws", "../personal", "a/b"] {
+        let rej = solo_policy.authorize_mcp(
+            &enrollment,
+            &sample_assertion(bad_res, "alice@example.com"),
+            &McpCallMeta {
+                method: "tools/call".to_owned(),
+                tool_name: "search".to_owned(),
+                resource_uri: None,
+                args_sha256: "abc".to_owned(),
+            },
+        );
+        assert!(!rej.allowed, "must reject res={bad_res:?}");
+        assert!(!rej.is_admin);
+    }
+
+    // Dotted tool name rejected on MCP call
+    let bad_tool_d = solo_policy.authorize_mcp(
+        &enrollment,
+        &sample_assertion("personal", "alice@example.com"),
+        &McpCallMeta {
+            method: "tools/call".to_owned(),
+            tool_name: "sap.read".to_owned(),
+            resource_uri: None,
+            args_sha256: "abc".to_owned(),
+        },
+    );
+    assert!(!bad_tool_d.allowed);
+
+    // Separate confirm vs approval tokens
+    let confirm_claims = ConfirmClaims {
+        iss: "https://gw.escurel.test".to_owned(),
+        tid: "tenant-1".to_owned(),
+        aud: "node-1:2".to_owned(),
+        res: "personal".to_owned(),
+        jti: "c-1".to_owned(),
+        req_id: "r-1".to_owned(),
+        sub: "alice@example.com".to_owned(),
+        device_id: "phone-1".to_owned(),
+        tool: "promote_draft".to_owned(),
+        args_sha256: "abc123".to_owned(),
+        policy_fp: "fp-1".to_owned(),
+        iat: NOW_S,
+        exp: NOW_S + 120,
+    };
+    let confirm_jwt =
+        sign_confirm(&online_signer, &confirm_claims, solo_policy.tool_grammar()).expect("confirm");
+    let confirm_verifier = ConfirmVerifier::new(bundle.clone(), Some(clock.clone())).unwrap();
+    let confirm_ctx = ConfirmVerifyContext {
+        expected_node_id: "node-1".to_owned(),
+        expected_enrollment_gen: 2,
+        expected_res: "personal".to_owned(),
+        expected_sub: "alice@example.com".to_owned(),
+        expected_device_id: "phone-1".to_owned(),
+        expected_req_id: "r-1".to_owned(),
+        expected_tool: "promote_draft".to_owned(),
+        expected_args_sha256: "abc123".to_owned(),
+        expected_policy_fp: "fp-1".to_owned(),
+        tool_grammar: solo_policy.tool_grammar(),
+    };
+    assert!(
+        solo_policy
+            .verify_solo_confirm(&confirm_jwt, &confirm_ctx, &confirm_verifier)
+            .is_ok()
+    );
+
+    // confirm token MUST be rejected by four-eyes ApprovalV2Verifier!
+    let approval_verifier = ApprovalV2Verifier::new(bundle.clone(), Some(clock)).unwrap();
+    let approval_ctx = ApprovalV2VerifyContext {
+        expected_outpost_id: "node-1".to_owned(),
+        expected_enrollment_gen: 2,
+        expected_req_sub: "alice@example.com".to_owned(),
+        expected_req_id: "r-1".to_owned(),
+        expected_sid: "sid".to_owned(),
+        expected_client: "cli".to_owned(),
+        expected_tool: "promote_draft".to_owned(),
+        expected_args_sha256: "abc123".to_owned(),
+        expected_policy_fp: "fp-1".to_owned(),
+    };
+    assert!(
+        approval_verifier
+            .verify(&confirm_jwt, &approval_ctx)
+            .is_err()
+    );
+
+    // TeamFourEyes rejects solo confirm tokens AND rejects self-approval; allows app_sub != req_sub
+    let team_policy = EscurelTrustPolicy::new(EscurelPolicyConfig {
+        approval_mode: ApprovalMode::TeamFourEyes,
+        allowed_workspaces: allowed,
+        acl_checker: acl,
+        trust_bundle: Some(bundle),
+    });
+    assert!(
+        team_policy
+            .verify_solo_confirm(&confirm_jwt, &confirm_ctx, &confirm_verifier)
+            .is_err()
+    );
+
+    let team_approval = ApprovalV2Claims {
+        iss: "https://gw.escurel.test".to_owned(),
+        tid: "tenant-1".to_owned(),
+        aud: "node-1:2".to_owned(),
+        jti: "a-1".to_owned(),
+        req_id: "r-1".to_owned(),
+        req_sub: "alice@example.com".to_owned(),
+        app_sub: "bob@example.com".to_owned(),
+        sid: "sid".to_owned(),
+        client: "cli".to_owned(),
+        tool: "promote_draft".to_owned(),
+        routes: vec![],
+        args_sha256: "abc123".to_owned(),
+        policy_fp: "fp-1".to_owned(),
+        max_rows: 100,
+        iat: NOW_S,
+        exp: NOW_S + 300,
+    };
+    let _approval_jwt = sign_approval_v2(&online_signer, &team_approval).expect("approval");
+    assert_eq!(
+        team_policy.authorize_approval(&enrollment, &team_approval),
+        None
+    );
+    // SoloConfirm policy refuses four-eyes override because mode is locked locally at enrollment
+    assert!(
+        solo_policy
+            .authorize_approval(&enrollment, &team_approval)
+            .is_some()
+    );
+    // Self-approval denied even on TeamFourEyes
+    let mut self_app = team_approval.clone();
+    self_app.app_sub = self_app.req_sub.clone();
+    assert!(
+        team_policy
+            .authorize_approval(&enrollment, &self_app)
+            .is_some()
+    );
+}
+
+#[test]
+fn sse_hint_enforces_1kib_limit_and_rejects_extra_or_duplicate_fields() {
+    let ok = SseHint {
+        resource: "inbox".to_owned(),
+        cursor: "cur-42".to_owned(),
+        acl_epoch: "ep-7".to_owned(),
+    };
+    let encoded = encode_sse_hint(&ok).expect("valid hint");
+    assert!(encoded.len() <= MAX_SSE_HINT_BYTES);
+    assert_eq!(
+        validate_sse_hint_bytes(encoded.as_bytes()).expect("roundtrip"),
+        ok
+    );
+
+    // Oversized hint rejected
+    let huge = SseHint {
+        resource: "inbox".to_owned(),
+        cursor: "x".repeat(MAX_SSE_HINT_BYTES),
+        acl_epoch: "ep-1".to_owned(),
+    };
+    assert!(encode_sse_hint(&huge).is_err());
+
+    // Extra payload field rejected
+    let leaked = br#"{"resource":"inbox","cursor":"1","acl_epoch":"1","body":"secret"}"#;
+    assert!(validate_sse_hint_bytes(leaked).is_err());
+
+    // Duplicate JSON key rejected
+    let dup = br#"{"resource":"inbox","resource":"vault","cursor":"1","acl_epoch":"1"}"#;
+    assert!(validate_sse_hint_bytes(dup).is_err());
+}
+
+struct MockMcpBackend {
+    last_req: Mutex<Option<McpForwardRequest>>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl McpBackend for MockMcpBackend {
+    async fn forward(
+        &self,
+        req: McpForwardRequest,
+        _authz: &TrustDecision,
+    ) -> std::result::Result<McpForwardResponse, (u16, String)> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        *self.last_req.lock().unwrap() = Some(req);
+        let mut headers = BTreeMap::new();
+        headers.insert("mcp-session-id".to_owned(), "sess-abc".to_owned());
+        headers.insert("mcp-protocol-version".to_owned(), "2025-11-25".to_owned());
+        Ok(McpForwardResponse {
+            status: 200,
+            headers,
+            body: br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.to_vec(),
+        })
+    }
+}
+
+struct MockEventSource {
+    hints: Vec<SseHint>,
+}
+
+#[async_trait]
+impl EventHintSource for MockEventSource {
+    async fn subscribe(
+        &self,
+        _workspace: &str,
+        _authz: &TrustDecision,
+    ) -> std::result::Result<mpsc::Receiver<SseHint>, (u16, String)> {
+        let (tx, rx) = mpsc::channel(8);
+        for h in &self.hints {
+            let _ = tx.send(h.clone()).await;
+        }
+        Ok(rx)
+    }
+}
+
+#[tokio::test]
+async fn dispatcher_passthrough_audit_disconnect_not_cancel_and_sse_hint_cap() {
+    let node_sk = ec_generate();
+    let signer = Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+    let ingest = Arc::new(ChunkedIngestService::new(
+        "node-1",
+        signer,
+        Arc::new(InMemoryIngestStore::new()),
+    ));
+    let mcp = Arc::new(MockMcpBackend {
+        last_req: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    let events = Arc::new(MockEventSource {
+        hints: vec![
+            SseHint {
+                resource: "inbox".to_owned(),
+                cursor: "1".to_owned(),
+                acl_epoch: "e1".to_owned(),
+            },
+            SseHint {
+                resource: "inbox".to_owned(),
+                cursor: "x".repeat(2048), // MUST be dropped!
+                acl_epoch: "e1".to_owned(),
+            },
+            SseHint {
+                resource: "pages".to_owned(),
+                cursor: "2".to_owned(),
+                acl_epoch: "e1".to_owned(),
+            },
+        ],
+    });
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let disp = EscurelLinkDispatcher::new(mcp.clone(), events, ingest, audit.clone());
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sender = FrameSender::new(tx, Arc::new(Semaphore::new(64)));
+    let mut req = Frame::new(FrameType::Req);
+    req.stream_id = 10;
+    req.channel = "mcp".to_owned();
+    req.method = "POST".to_owned();
+    req.path = "/mcp".to_owned();
+    req.headers
+        .insert("mcp-session-id".to_owned(), "sess-abc".to_owned());
+    req.headers
+        .insert("mcp-protocol-version".to_owned(), "2025-11-25".to_owned());
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"update_page","arguments":{}}}"#.to_vec();
+    let authz = TrustDecision {
+        allowed: true,
+        paired_subject: "alice@example.com".to_owned(),
+        effective_subject: "alice@example.com".to_owned(),
+        is_admin: false,
+        ..Default::default()
+    };
+    let ctx = DispatchContext {
+        cloud_exp_s: NOW_S + 30,
+        deadline_ms: 0,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        verified_res: "personal".to_owned(),
+        credit: None,
+    };
+
+    disp.dispatch_mcp(10, authz.clone(), req, body, sender.clone(), ctx.clone())
+        .await;
+    let first = rx.recv().await.expect("mcp response");
+    match first {
+        datazoo_link_node::OutboundItem::Frame(f, _) => {
+            assert_eq!(f.http_status, 200);
+            assert_eq!(
+                f.headers.get("mcp-session-id").map(String::as_str),
+                Some("sess-abc")
+            );
+            assert_eq!(
+                f.headers.get("mcp-protocol-version").map(String::as_str),
+                Some("2025-11-25")
+            );
+        }
+        _ => panic!("expected frame"),
+    }
+    let recs: Vec<AuditRecord> = audit.snapshot();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].tool, "update_page");
+    assert!(recs[0].audited_valid_tool);
+
+    // Transport disconnect does NOT cancel underlying MCP work
+    let cancel_ack = disp.cancel_stream(10, "disconnect").await;
+    assert_eq!(cancel_ack.cancel_state, "not_cancelled");
+
+    // SSE hints channel emits ONLY <= 1 KiB hints (oversized dropped!)
+    let mut ev_req = Frame::new(FrameType::Req);
+    ev_req.stream_id = 12;
+    ev_req.channel = "events".to_owned();
+    disp.dispatch_channel("events", 12, authz, ev_req, Vec::new(), sender, ctx)
+        .await;
+    let mut event_frames = Vec::new();
+    while let Ok(item) = rx.try_recv() {
+        if let datazoo_link_node::OutboundItem::Frame(f, _) = item
+            && f.frame_type == FrameType::Event
+        {
+            event_frames.push(f);
+        }
+    }
+    assert_eq!(event_frames.len(), 2);
+}
+
+#[tokio::test]
+async fn chunked_ingest_15mib_resume_idempotent_conflict_and_ram_budget() {
+    let node_sk = ec_generate();
+    let vk = *node_sk.verifying_key();
+    let signer: Arc<dyn CoreSigner> = Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+    let svc = Arc::new(ChunkedIngestService::new(
+        "node-1",
+        signer,
+        Arc::new(InMemoryIngestStore::new()),
+    ));
+
+    let total_len = 15usize << 20; // 15 MiB -> 8 parts (7 * 2 MiB + 1 MiB)
+    let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+    let sha = sha256_hex(&payload);
+    let total_parts = total_len.div_ceil(INGEST_CHUNK_SIZE_BYTES) as u32;
+    assert_eq!(total_parts, 8);
+
+    let begin1 = svc
+        .begin(IngestBeginRequest {
+            workspace: "personal".to_owned(),
+            event_id: "evt-15m".to_owned(),
+            filename: "deck.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            total_size_bytes: total_len as u64,
+            content_sha256: sha.clone(),
+            label_skill: None,
+        })
+        .expect("begin1");
+    assert_eq!(begin1.next_part, 0);
+    assert_eq!(begin1.chunk_size_bytes, INGEST_CHUNK_SIZE_BYTES);
+
+    // Upload first 4 parts (0..4)
+    for idx in 0..4u32 {
+        let start = (idx as usize) * INGEST_CHUNK_SIZE_BYTES;
+        let end = (start + INGEST_CHUNK_SIZE_BYTES).min(total_len);
+        let chunk = payload[start..end].to_vec();
+        let res = svc
+            .put_part(IngestPartRequest {
+                upload_id: begin1.upload_id.clone(),
+                part_index: idx,
+                sha256: sha256_hex(&chunk),
+                bytes: chunk,
+            })
+            .await
+            .expect("part");
+        assert_eq!(res.next_part, idx + 1);
+    }
+
+    // Re-begin resumes cleanly at part 4!
+    let resumed = svc
+        .begin(IngestBeginRequest {
+            workspace: "personal".to_owned(),
+            event_id: "evt-15m".to_owned(),
+            filename: "deck.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            total_size_bytes: total_len as u64,
+            content_sha256: sha.clone(),
+            label_skill: None,
+        })
+        .expect("resume");
+    assert_eq!(resumed.upload_id, begin1.upload_id);
+    assert_eq!(resumed.next_part, 4);
+
+    // Conflict on part 0 with different bytes -> 409 PART_CONFLICT
+    let bad_chunk = vec![0u8; 64];
+    let part_err = svc
+        .put_part(IngestPartRequest {
+            upload_id: begin1.upload_id.clone(),
+            part_index: 0,
+            sha256: sha256_hex(&bad_chunk),
+            bytes: bad_chunk,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(part_err, AdapterError::PartConflict(_)));
+
+    // Upload remaining parts concurrently (4..8) to verify <= 2 in-flight chunks & <= 16 MiB RAM!
+    let mut handles = Vec::new();
+    for idx in 4..total_parts {
+        let start = (idx as usize) * INGEST_CHUNK_SIZE_BYTES;
+        let end = (start + INGEST_CHUNK_SIZE_BYTES).min(total_len);
+        let chunk = payload[start..end].to_vec();
+        let svc_c = svc.clone();
+        let uid = begin1.upload_id.clone();
+        handles.push(tokio::spawn(async move {
+            svc_c
+                .put_part(IngestPartRequest {
+                    upload_id: uid,
+                    part_index: idx,
+                    sha256: sha256_hex(&chunk),
+                    bytes: chunk,
+                })
+                .await
+        }));
+    }
+    for h in handles {
+        h.await.expect("join").expect("part ok");
+    }
+
+    assert!(svc.max_concurrent_chunks_observed() <= MAX_IN_FLIGHT_CHUNKS);
+    assert!(svc.peak_ram_bytes() <= MAX_UPLOAD_RAM_BYTES);
+    println!(
+        "INGEST_15MIB_STATS max_in_flight={} peak_ram_bytes={}",
+        svc.max_concurrent_chunks_observed(),
+        svc.peak_ram_bytes()
+    );
+    assert!(svc.upload_belongs_to_workspace(&begin1.upload_id, "personal"));
+    assert!(!svc.upload_belongs_to_workspace(&begin1.upload_id, "shared"));
+
+    let committed = svc
+        .commit(
+            IngestCommitRequest {
+                workspace: "personal".to_owned(),
+                event_id: "evt-15m".to_owned(),
+                upload_id: Some(begin1.upload_id.clone()),
+                total_parts,
+                content_sha256: sha.clone(),
+            },
+            NOW_S,
+        )
+        .expect("commit");
+    assert!(!committed.already_committed);
+    assert_eq!(svc.active_ram_bytes(), 0);
+    escurel_link_adapter::verify_owner_receipt(&committed.receipt, &vk).expect("valid receipt");
+
+    // Duplicate event_id with identical SHA-256 -> idempotent!
+    let dup_ok = svc
+        .commit(
+            IngestCommitRequest {
+                workspace: "personal".to_owned(),
+                event_id: "evt-15m".to_owned(),
+                upload_id: None,
+                total_parts,
+                content_sha256: sha,
+            },
+            NOW_S + 1,
+        )
+        .expect("idempotent commit");
+    assert!(dup_ok.already_committed);
+    assert_eq!(dup_ok.receipt, committed.receipt);
+
+    // Duplicate event_id with conflicting SHA-256 -> 409 EVENT_ID_CONFLICT!
+    let conflict = svc
+        .commit(
+            IngestCommitRequest {
+                workspace: "personal".to_owned(),
+                event_id: "evt-15m".to_owned(),
+                upload_id: None,
+                total_parts,
+                content_sha256: "deadbeef".repeat(8),
+            },
+            NOW_S + 2,
+        )
+        .unwrap_err();
+    assert!(matches!(conflict, AdapterError::EventIdConflict(_)));
+    assert_eq!(conflict.http_status(), 409);
+}
+
+struct MockDropGateway {
+    rev_result: Mutex<std::result::Result<RevocationDelta, AdapterError>>,
+    list_calls: AtomicUsize,
+    drops: Mutex<Vec<(PendingDropSummary, Vec<Vec<u8>>)>>,
+    acks: Mutex<Vec<(String, String, OwnerReceipt)>>,
+    nacks: Mutex<Vec<(String, String, NackReason)>>,
+    fail_next_ack: AtomicBool,
+}
+
+#[async_trait]
+impl DropGatewayClient for MockDropGateway {
+    async fn sync_revocations(
+        &self,
+        _since_seq: u64,
+    ) -> escurel_link_adapter::Result<RevocationDelta> {
+        self.rev_result.lock().unwrap().clone()
+    }
+    async fn list_drops(&self) -> escurel_link_adapter::Result<Vec<PendingDropSummary>> {
+        self.list_calls.fetch_add(1, Ordering::AcqRel);
+        Ok(self
+            .drops
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, _)| s.clone())
+            .collect())
+    }
+    async fn fetch_part(
+        &self,
+        drop_id: &str,
+        part_index: u32,
+    ) -> escurel_link_adapter::Result<Vec<u8>> {
+        let g = self.drops.lock().unwrap();
+        let (_, parts) = g
+            .iter()
+            .find(|(s, _)| s.drop_id == drop_id)
+            .ok_or_else(|| AdapterError::NotFound(drop_id.to_owned()))?;
+        parts
+            .get(part_index as usize)
+            .cloned()
+            .ok_or_else(|| AdapterError::NotFound(format!("{part_index}")))
+    }
+    async fn ack_drop(
+        &self,
+        drop_id: &str,
+        event_id: &str,
+        receipt: &OwnerReceipt,
+    ) -> escurel_link_adapter::Result<()> {
+        if self.fail_next_ack.swap(false, Ordering::AcqRel) {
+            return Err(AdapterError::UpstreamError("simulated lost ack".to_owned()));
+        }
+        self.acks
+            .lock()
+            .unwrap()
+            .push((drop_id.to_owned(), event_id.to_owned(), receipt.clone()));
+        Ok(())
+    }
+    async fn nack_drop(
+        &self,
+        drop_id: &str,
+        event_id: &str,
+        reason: NackReason,
+    ) -> escurel_link_adapter::Result<()> {
+        self.nacks
+            .lock()
+            .unwrap()
+            .push((drop_id.to_owned(), event_id.to_owned(), reason));
+        Ok(())
+    }
+}
+
+struct MockKeyDir(HashMap<String, VerifyingKey>);
+impl SenderKeyDirectory for MockKeyDir {
+    fn lookup_device_pubkey(&self, device_id: &str) -> Option<VerifyingKey> {
+        self.0.get(device_id).copied()
+    }
+}
+
+#[derive(Default)]
+struct MockCommitSink {
+    committed: Mutex<HashMap<(String, String), (String, OwnerReceipt)>>,
+    rev: Mutex<u64>,
+}
+impl DropCommitSink for MockCommitSink {
+    fn next_revision(&self, _workspace: &str) -> escurel_link_adapter::Result<u64> {
+        let mut g = self.rev.lock().unwrap();
+        *g += 1;
+        Ok(*g)
+    }
+    fn commit_drop_atomic(
+        &self,
+        aad: &DropAad,
+        inner: &DropInnerPayload,
+        _content: &[u8],
+        receipt: &OwnerReceipt,
+    ) -> escurel_link_adapter::Result<DropCommitOutcome> {
+        let mut g = self.committed.lock().unwrap();
+        let key = (aad.workspace.clone(), aad.event_id.clone());
+        if let Some((sha, existing)) = g.get(&key) {
+            return if sha == &inner.content_sha256 {
+                Ok(DropCommitOutcome::AlreadyCommitted(existing.clone()))
+            } else {
+                Ok(DropCommitOutcome::Conflict)
+            };
+        }
+        g.insert(key, (inner.content_sha256.clone(), receipt.clone()));
+        Ok(DropCommitOutcome::Committed(receipt.clone()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_drop(
+    kp: &HpkeKeypair,
+    sender_sk: &p256::ecdsa::SigningKey,
+    dev_id: &str,
+    sub: &str,
+    ws: &str,
+    event_id: &str,
+    issued_at: i64,
+    content: &[u8],
+) -> (PendingDropSummary, Vec<Vec<u8>>) {
+    let inner = sign_inner_capture_request(
+        sender_sk,
+        dev_id,
+        sub,
+        ws,
+        event_id,
+        issued_at,
+        content,
+        "note.md",
+        "text/markdown",
+        None,
+    )
+    .expect("sign");
+    let aad = DropAad {
+        tenant: "tenant-1".to_owned(),
+        target_node_id: "node-1".to_owned(),
+        enc_kid: kp.enc_kid().to_owned(),
+        enrollment_gen: 2,
+        workspace: ws.to_owned(),
+        sender_device_id: dev_id.to_owned(),
+        event_id: event_id.to_owned(),
+        expires_at_unix: issued_at + DEFAULT_DROP_TTL_SEC,
+    };
+    let (env, parts) = seal_drop(
+        kp.public_key(),
+        kp.enc_kid(),
+        aad,
+        &inner,
+        content,
+        issued_at,
+    )
+    .expect("seal");
+    (
+        PendingDropSummary {
+            drop_id: format!("drop-{event_id}"),
+            envelope: env,
+        },
+        parts.into_iter().map(|p| p.bytes).collect(),
+    )
+}
+
+#[tokio::test]
+async fn drainer_enforces_revocation_barrier_revokes_acl_key_mismatch_expired_and_idempotent_ack() {
+    let kp = Arc::new(HpkeKeypair::generate("node-1", 2).expect("kp"));
+    let other_kp = HpkeKeypair::generate("node-1", 2).expect("other kp");
+    let node_sk = ec_generate();
+    let node_vk = *node_sk.verifying_key();
+    let receipt_signer: Arc<dyn CoreSigner> =
+        Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+
+    let alice_sk = ec_generate();
+    let revoked_sk = ec_generate();
+    let mut keys = HashMap::new();
+    keys.insert("phone-alice".to_owned(), *alice_sk.verifying_key());
+    keys.insert("phone-lost".to_owned(), *revoked_sk.verifying_key());
+
+    let drops = vec![
+        build_drop(
+            &kp,
+            &alice_sk,
+            "phone-alice",
+            "alice@example.com",
+            "personal",
+            "evt-ok",
+            NOW_S - 60,
+            b"hello",
+        ),
+        build_drop(
+            &kp,
+            &revoked_sk,
+            "phone-lost",
+            "alice@example.com",
+            "personal",
+            "evt-revoked",
+            NOW_S - 60,
+            b"bye",
+        ),
+        build_drop(
+            &kp,
+            &alice_sk,
+            "phone-alice",
+            "alice@example.com",
+            "forbidden",
+            "evt-acl",
+            NOW_S - 60,
+            b"nope",
+        ),
+        build_drop(
+            &other_kp,
+            &alice_sk,
+            "phone-alice",
+            "alice@example.com",
+            "personal",
+            "evt-key",
+            NOW_S - 60,
+            b"wrongkey",
+        ),
+        build_drop(
+            &kp,
+            &alice_sk,
+            "phone-alice",
+            "alice@example.com",
+            "personal",
+            "evt-old",
+            NOW_S - DEFAULT_MAX_OFFLINE_AGE_SEC - 10,
+            b"stale",
+        ),
+    ];
+
+    let gw = Arc::new(MockDropGateway {
+        rev_result: Mutex::new(Err(AdapterError::UpstreamError(
+            "gateway unreachable".to_owned(),
+        ))),
+        list_calls: AtomicUsize::new(0),
+        drops: Mutex::new(drops),
+        acks: Mutex::new(Vec::new()),
+        nacks: Mutex::new(Vec::new()),
+        fail_next_ack: AtomicBool::new(true),
+    });
+    let rev_store = Arc::new(InMemoryRevocationStore::new());
+    let sink = Arc::new(MockCommitSink::default());
+    let drainer = OfflineDropDrainer::new(
+        "tenant-1",
+        "node-1",
+        kp.clone(),
+        receipt_signer,
+        gw.clone(),
+        rev_store.clone(),
+        Arc::new(MockKeyDir(keys)),
+        Arc::new(TestAcl::allow_all_for("alice@example.com", "personal")),
+        sink.clone(),
+        DEFAULT_MAX_OFFLINE_AGE_SEC,
+    );
+
+    // 1. Revocation sync failure -> MUST fail closed and NEVER call list_drops!
+    let err = drainer.drain_once(NOW_S).await.unwrap_err();
+    assert!(matches!(err, AdapterError::RevocationSyncFailed(_)));
+    assert_eq!(gw.list_calls.load(Ordering::Acquire), 0);
+
+    // 2. Revocation sync succeeds with phone-lost revoked -> drain processes all 5 properly
+    *gw.rev_result.lock().unwrap() = Ok(RevocationDelta {
+        revocation_seq: 5,
+        revoked_device_ids: vec!["phone-lost".to_owned()],
+        revoked_subs: vec![],
+    });
+    let summary = drainer.drain_once(NOW_S).await.expect("drain ok");
+    assert_eq!(summary.revocation_seq, 5);
+    assert_eq!(rev_store.current_seq(), 5);
+    assert_eq!(gw.list_calls.load(Ordering::Acquire), 1);
+
+    // evt-ok committed (even though first ACK failed in flight!)
+    assert_eq!(sink.committed.lock().unwrap().len(), 1);
+    let nacks = gw.nacks.lock().unwrap().clone();
+    assert!(nacks.contains(&(
+        "drop-evt-revoked".to_owned(),
+        "evt-revoked".to_owned(),
+        NackReason::Revoked
+    )));
+    assert!(nacks.contains(&(
+        "drop-evt-acl".to_owned(),
+        "evt-acl".to_owned(),
+        NackReason::AclDenied
+    )));
+    assert!(nacks.contains(&(
+        "drop-evt-key".to_owned(),
+        "evt-key".to_owned(),
+        NackReason::KeyMismatch
+    )));
+    assert!(nacks.contains(&(
+        "drop-evt-old".to_owned(),
+        "evt-old".to_owned(),
+        NackReason::Expired
+    )));
+
+    // 3. Rollback revocation_seq (4 < 5) -> MUST fail closed and NEVER call list_drops!
+    *gw.rev_result.lock().unwrap() = Ok(RevocationDelta {
+        revocation_seq: 4,
+        revoked_device_ids: vec![],
+        revoked_subs: vec![],
+    });
+    assert!(matches!(
+        drainer.drain_once(NOW_S + 1).await.unwrap_err(),
+        AdapterError::RevocationSyncFailed(_)
+    ));
+    assert_eq!(gw.list_calls.load(Ordering::Acquire), 1);
+
+    // 4. Retry drain with seq=5 -> evt-ok redelivers idempotently and ACK succeeds with valid receipt!
+    *gw.rev_result.lock().unwrap() = Ok(RevocationDelta {
+        revocation_seq: 5,
+        revoked_device_ids: vec!["phone-lost".to_owned()],
+        revoked_subs: vec![],
+    });
+    let summary2 = drainer.drain_once(NOW_S + 2).await.expect("retry drain");
+    assert!(
+        summary2
+            .outcomes
+            .iter()
+            .any(|o| matches!(o, DrainOutcome::Acked { event_id, .. } if event_id == "evt-ok"))
+    );
+    let acks = gw.acks.lock().unwrap().clone();
+    assert_eq!(acks.len(), 1);
+    escurel_link_adapter::verify_owner_receipt(&acks[0].2, &node_vk).expect("receipt sig valid");
+}
