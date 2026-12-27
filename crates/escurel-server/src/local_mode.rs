@@ -986,7 +986,8 @@ fn spawn_peer_sync_worker(
         SyncTriggerHandle::new(Arc::clone(&sync_notify));
     let interval_dur = Duration::from_secs(cfg.sync_secs.max(1));
     let join = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(interval_dur);
+        let mut tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + interval_dur, interval_dur);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
@@ -1050,11 +1051,16 @@ fn spawn_peer_sync_worker(
                 }
             });
 
-            tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                _ = sync_notify.notified() => {}
-                _ = tick.tick() => {}
+            loop {
+                if trigger_request_seq.load(Ordering::SeqCst) > seq_at_start {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => return,
+                    _ = sync_notify.notified() => {}
+                    _ = tick.tick() => break,
+                }
             }
         }
     });
