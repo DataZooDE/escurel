@@ -661,6 +661,19 @@ impl OfflineDropDrainer {
             ) {
                 Ok(DropCommitOutcome::Committed(final_receipt))
                 | Ok(DropCommitOutcome::AlreadyCommitted(final_receipt)) => {
+                    if let Err(e) = self.commit_sink.record_pending_ack(
+                        &item.drop_id,
+                        &env.ciphertext_sha256,
+                        &inner.event_id,
+                        &final_receipt,
+                    ) {
+                        outcomes.push(DrainOutcome::RetryableError {
+                            drop_id: item.drop_id,
+                            event_id: inner.event_id,
+                            message: format!("record_pending_ack failed: {e}"),
+                        });
+                        continue;
+                    }
                     match self
                         .gateway
                         .ack_drop(&item.drop_id, &inner.event_id, &final_receipt)

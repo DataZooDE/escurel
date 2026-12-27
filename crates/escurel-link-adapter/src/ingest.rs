@@ -475,15 +475,23 @@ impl FileIngestStore {
         let root_lock = lock_opts
             .open(&lock_path)
             .map_err(|e| AdapterError::StorageError(format!("open store lock: {e}")))?;
-        if !root_lock
+        let lock_meta = root_lock
             .metadata()
-            .map_err(|e| AdapterError::StorageError(format!("stat store lock: {e}")))?
-            .file_type()
-            .is_file()
-        {
+            .map_err(|e| AdapterError::StorageError(format!("stat store lock: {e}")))?;
+        if !lock_meta.file_type().is_file() {
             return Err(AdapterError::StorageError(
                 "store lock path is not a regular file".to_owned(),
             ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = lock_meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(AdapterError::StorageError(format!(
+                    "store lock permissions {mode:o} are too permissive (require 0600)"
+                )));
+            }
         }
         root_lock.try_lock_exclusive().map_err(|e| {
             AdapterError::StorageError(format!(
@@ -839,8 +847,45 @@ impl IngestStore for FileIngestStore {
             }
         }
 
-        // Refuse to overwrite an existing final blob lacking a matching index record!
+        // If `meta_path` already exists on disk (e.g., rename succeeded but `sync_dir` failed
+        // transiently in-process before updating `index.committed`), recover idempotently!
         let final_blob = self.blob_path(workspace, event_id);
+        let meta_path = self.meta_path(workspace, event_id);
+        if matches!(meta_path.try_exists(), Ok(true)) {
+            sync_dir(&self.meta_dir)?;
+            let raw = fs::read(&meta_path)
+                .map_err(|e| AdapterError::StorageError(format!("read meta for recovery: {e}")))?;
+            let recovered: CommittedBlobMeta = serde_json::from_slice(&raw).map_err(|e| {
+                AdapterError::StorageError(format!("corrupt meta on recovery: {e}"))
+            })?;
+            let expected_stem = Self::record_stem(workspace, event_id);
+            let actual_stem = Self::record_stem(&recovered.workspace, &recovered.event_id);
+            if actual_stem != expected_stem || !final_blob.is_file() {
+                return Err(AdapterError::StorageError(
+                    "recovered metadata does not match expected stem or blob missing".to_owned(),
+                ));
+            }
+            {
+                let mut g = self
+                    .index
+                    .lock()
+                    .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
+                g.committed.insert(
+                    (workspace.to_owned(), event_id.to_owned()),
+                    recovered.clone(),
+                );
+            }
+            self.remove_staging_dir(upload_id);
+            return if ct_equals_str(&recovered.content_sha256, content_sha256) {
+                Ok(recovered.receipt)
+            } else {
+                Err(AdapterError::EventIdConflict(
+                    "event_id already committed with different content_sha256".to_owned(),
+                ))
+            };
+        }
+
+        // Refuse to overwrite an existing final blob lacking a matching index/meta record!
         if final_blob.exists() {
             return Err(AdapterError::StorageError(format!(
                 "refusing to overwrite unindexed blob for {workspace}/{event_id}"
@@ -909,7 +954,7 @@ impl IngestStore for FileIngestStore {
             )));
         }
         if let Err(e) = sync_dir(&self.blobs_dir) {
-            if !self.meta_path(workspace, event_id).exists() {
+            if matches!(meta_path.try_exists(), Ok(false)) {
                 let _ = fs::remove_file(&final_blob);
             }
             return Err(e);
@@ -928,9 +973,8 @@ impl IngestStore for FileIngestStore {
         };
         let meta_bytes = serde_json::to_vec(&meta)
             .map_err(|e| AdapterError::StorageError(format!("serialize meta: {e}")))?;
-        let meta_path = self.meta_path(workspace, event_id);
         if let Err(e) = atomic_write_file_0600(&meta_path, &meta_bytes) {
-            if !meta_path.exists() {
+            if matches!(meta_path.try_exists(), Ok(false)) {
                 let _ = fs::remove_file(&final_blob);
             }
             return Err(e);

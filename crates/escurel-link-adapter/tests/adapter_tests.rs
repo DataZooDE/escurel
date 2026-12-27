@@ -2176,3 +2176,85 @@ async fn round3_audit_regressions_pending_ack_error_and_orphan_blob_recovery() {
         Some(data)
     );
 }
+
+#[tokio::test]
+async fn in_process_recovery_when_blob_and_meta_exist_but_index_not_updated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(FileIngestStore::new(dir.path()).expect("store"));
+    let node_sk = ec_generate();
+    let signer: Arc<dyn CoreSigner> = Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+
+    let data = b"post-rename sync_dir retry payload".to_vec();
+    let sha = sha256_hex(&data);
+    let stem = {
+        use sha2::{Digest as _, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"personal");
+        h.update(b"\0");
+        h.update(b"evt-meta-sync-retry");
+        hex::encode(h.finalize())
+    };
+    let original_receipt = escurel_link_adapter::sign_owner_receipt(
+        signer.as_ref(),
+        "evt-meta-sync-retry",
+        "personal",
+        "node-1",
+        7,
+        &sha,
+        NOW_S,
+    )
+    .unwrap();
+    let meta = escurel_link_adapter::CommittedBlobMeta {
+        workspace: "personal".to_owned(),
+        event_id: "evt-meta-sync-retry".to_owned(),
+        filename: "retry.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        label_skill: None,
+        total_bytes: data.len() as u64,
+        content_sha256: sha.clone(),
+        receipt: original_receipt.clone(),
+    };
+    // Simulate: blob + meta renamed on disk, then `sync_dir` failed transiently before updating `index.committed`
+    std::fs::write(dir.path().join("blobs").join(format!("{stem}.bin")), &data).unwrap();
+    std::fs::write(
+        dir.path().join("meta").join(format!("{stem}.json")),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+
+    let svc = ChunkedIngestService::new("node-1", signer, store.clone());
+    let b = svc
+        .begin(IngestBeginRequest {
+            workspace: "personal".to_owned(),
+            event_id: "evt-meta-sync-retry".to_owned(),
+            filename: "retry.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+            total_size_bytes: data.len() as u64,
+            content_sha256: sha.clone(),
+            label_skill: None,
+        })
+        .unwrap();
+    svc.put_part(IngestPartRequest {
+        upload_id: b.upload_id.clone(),
+        part_index: 0,
+        sha256: sha.clone(),
+        bytes: data.clone(),
+    })
+    .await
+    .unwrap();
+
+    let committed = svc
+        .commit(
+            IngestCommitRequest {
+                workspace: "personal".to_owned(),
+                event_id: "evt-meta-sync-retry".to_owned(),
+                upload_id: Some(b.upload_id),
+                total_parts: 1,
+                content_sha256: sha,
+            },
+            NOW_S + 1,
+        )
+        .expect("in-process retry must recover original persisted receipt");
+    assert!(committed.already_committed);
+    assert_eq!(committed.receipt, original_receipt);
+}
