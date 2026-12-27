@@ -606,7 +606,7 @@ impl EncryptedReadCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert((dir, workspace.to_owned(), base), new_acl_epoch);
-        let epoch_changed = prev_epoch.is_some_and(|p| p != new_acl_epoch);
+        let epoch_changed = prev_epoch != Some(new_acl_epoch);
         if removed > 0 || epoch_changed {
             // Bump only target generation so concurrent federation tasks holding the old
             // epoch snapshot are fenced out (even if capacity eviction removed entries first)
@@ -960,5 +960,24 @@ mod tests {
         );
         assert_eq!(cache.invalidation_gen(), global_before);
         assert_ne!(cache.target_invalidation_gen("remote:mac"), target_at_11);
+        // Repeated call at the same epoch (12 -> 12) must NOT bump target_invalidation_gen.
+        let target_at_12 = cache.target_invalidation_gen("remote:mac");
+        assert_eq!(
+            cache
+                .invalidate_on_acl_change("personal", "remote:mac#aaa", 12)
+                .unwrap(),
+            0
+        );
+        assert_eq!(cache.target_invalidation_gen("remote:mac"), target_at_12);
+        // Cold-start target with 0 entries (prev_epoch == None -> Some(77)) must bump once.
+        let cold_before = cache.target_invalidation_gen("remote:cold");
+        assert_eq!(
+            cache
+                .invalidate_on_acl_change("personal", "remote:cold#bbb", 77)
+                .unwrap(),
+            0
+        );
+        assert_eq!(cache.invalidation_gen(), global_before);
+        assert_ne!(cache.target_invalidation_gen("remote:cold"), cold_before);
     }
 }
