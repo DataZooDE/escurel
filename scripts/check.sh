@@ -21,7 +21,12 @@ PRE_PUSH=(fmt clippy clippy-features test)
 EXTRA=(ui vscode release test-store-features)
 
 step_fmt() {
-  cargo fmt --all -- --check || { echo "fix with: cargo fmt --all" >&2; return 1; }
+  local -a pkg_args=()
+  while IFS= read -r name; do
+    pkg_args+=(-p "$name")
+  done < <(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; [print(p["name"]) for p in json.load(sys.stdin)["packages"]]')
+  cargo fmt "${pkg_args[@]}" -- --check || { echo "fix with: cargo fmt" >&2; return 1; }
+  python3 scripts/sync_datazoo_link_rs.py --check-manifest
 }
 
 step_clippy() {
