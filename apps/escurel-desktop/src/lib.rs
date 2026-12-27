@@ -1220,9 +1220,7 @@ fn sync_delta_lock(data_dir: &Path, target_id: &str) -> Arc<tokio::sync::Mutex<(
 }
 
 fn pairing_cache_scope(target_id: &str, url: &str, token_id: Option<&str>) -> String {
-    let material = format!("{target_id}|{url}|{}", token_id.unwrap_or(""));
-    let fp = device_keys::sha256_hex(material.as_bytes());
-    format!("{target_id}#{}", &fp[..12])
+    read_cache::pairing_cache_scope(target_id, url, token_id)
 }
 
 struct SyncDeltaRequest<'a> {
@@ -1430,7 +1428,7 @@ async fn resolve_federation_targets(
     data_dir: &Path,
     target_ids: Option<Vec<String>>,
     workspace: &str,
-) -> Result<Vec<federation::OwnerTarget>, String> {
+) -> Result<(Vec<federation::OwnerTarget>, Vec<federation::OwnerReport>), String> {
     let dd = data_dir.to_path_buf();
     let ws = workspace.to_owned();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1438,43 +1436,91 @@ async fn resolve_federation_targets(
         let _sguard = store_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let remote_profiles = cli_bridge::load_remote_gateways(&dd).unwrap_or_default();
-        let stored_records = profiles::ProfileStore::new(dd.clone())
-            .load()
-            .unwrap_or_default();
+        let remote_profiles = cli_bridge::load_remote_gateways(&dd)?;
+        let stored_records = profiles::ProfileStore::new(dd.clone()).load()?;
         let cache = read_cache::EncryptedReadCache::open(dd.clone()).ok();
         let filter: Option<std::collections::HashSet<String>> =
             target_ids.map(|ids| ids.into_iter().collect());
+        let mut matched_filters: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut out = Vec::new();
+        let mut errors = Vec::new();
+        let err_report = |tid: String, label: String, w: String| federation::OwnerReport {
+            target_id: tid,
+            label,
+            workspace: w,
+            status: federation::OwnerStatus::Error,
+            status_label: federation::OwnerStatus::Error.label().to_owned(),
+            result_count: 0,
+            latency_ms: 0,
+            cached_at_ms: None,
+        };
+
         let include_local = filter.as_ref().is_none_or(|f| f.contains("local"));
-        if include_local
-            && let Ok(u) = cli_bridge::read_server_lock_url(&dd)
-            && let Ok(tok) = std::fs::read_to_string(
+        if include_local {
+            matched_filters.insert("local".to_owned());
+            let local_url = cli_bridge::read_server_lock_url(&dd).ok();
+            let local_tok = std::fs::read_to_string(
                 local_token_override_path().unwrap_or_else(|| dd.join("token")),
             )
-        {
-            let initial_gen = cache.as_ref().map(|c| c.target_invalidation_gen("local"));
-            out.push(federation::OwnerTarget {
-                target_id: "local".to_owned(),
-                label: "This device".to_owned(),
-                base_url: u,
-                workspace: ws.clone(),
-                bearer_token: Some(tok.trim().to_owned()),
-                acl_epoch: 1,
-                profile_name: None,
-                token_id: None,
-                initial_gen,
-            });
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+            match (local_url, local_tok) {
+                (Some(u), Some(tok)) if cli_bridge::is_loopback_http_url(&u) => {
+                    let scope = read_cache::pairing_cache_scope("local", &u, None);
+                    let real_epoch = cache
+                        .as_ref()
+                        .and_then(|c| c.get_latest_offline(&ws, &scope, "delta:inbox"))
+                        .map(|e| e.acl_epoch);
+                    let initial_gen = cache.as_ref().map(|c| c.target_invalidation_gen("local"));
+                    out.push(federation::OwnerTarget {
+                        target_id: "local".to_owned(),
+                        label: "This device".to_owned(),
+                        base_url: u,
+                        workspace: ws.clone(),
+                        bearer_token: Some(tok),
+                        acl_epoch: real_epoch,
+                        profile_name: None,
+                        token_id: None,
+                        initial_gen,
+                    });
+                }
+                _ => {
+                    errors.push(err_report(
+                        "local".to_owned(),
+                        "This device".to_owned(),
+                        ws.clone(),
+                    ));
+                }
+            }
         }
         for p in remote_profiles {
             let tid = format!("remote:{}", p.name);
-            if filter
-                .as_ref()
-                .is_some_and(|f| !f.contains(&tid) && !f.contains(&p.name))
-            {
-                continue;
+            if let Some(ref f) = filter {
+                let hit_tid = f.contains(&tid);
+                let hit_name = f.contains(&p.name);
+                if !hit_tid && !hit_name {
+                    continue;
+                }
+                if hit_tid {
+                    matched_filters.insert(tid.clone());
+                }
+                if hit_name {
+                    matched_filters.insert(p.name.clone());
+                }
             }
             let rec = stored_records.iter().find(|r| r.name == p.name);
+            let label = rec
+                .and_then(|r| r.label.clone())
+                .unwrap_or_else(|| p.name.clone());
+            let target_ws = p.workspace.clone().unwrap_or_else(|| ws.clone());
+            let validated = cli_bridge::validate_remote_gateway_url(&p.url)
+                .and_then(|v| cli_bridge::normalize_remote_base_and_suffix(&v, Some(&target_ws)));
+            let Ok((base_url, _suffix)) = validated else {
+                errors.push(err_report(tid, label, target_ws));
+                continue;
+            };
             let tok = p
                 .token_file
                 .as_deref()
@@ -1485,23 +1531,33 @@ async fn resolve_federation_targets(
                 .and_then(|r| r.token_id.clone())
                 .or_else(|| p.token_file.clone());
             let profile_name = rec.filter(|r| r.refresh_supported).map(|r| r.name.clone());
-            let target_ws = p.workspace.clone().unwrap_or_else(|| ws.clone());
+            let scope = read_cache::pairing_cache_scope(&tid, &base_url, token_id.as_deref());
+            let real_epoch = cache
+                .as_ref()
+                .and_then(|c| c.get_latest_offline(&target_ws, &scope, "delta:inbox"))
+                .map(|e| e.acl_epoch);
             let initial_gen = cache.as_ref().map(|c| c.target_invalidation_gen(&tid));
             out.push(federation::OwnerTarget {
                 target_id: tid,
-                label: rec
-                    .and_then(|r| r.label.clone())
-                    .unwrap_or_else(|| p.name.clone()),
-                base_url: p.url,
+                label,
+                base_url,
                 workspace: target_ws,
                 bearer_token: tok,
-                acl_epoch: 1,
+                acl_epoch: real_epoch,
                 profile_name,
                 token_id,
                 initial_gen,
             });
         }
-        Ok::<_, String>(out)
+        // Surface any explicitly requested target_id that could not be resolved.
+        if let Some(f) = filter {
+            for missing in f {
+                if !matched_filters.contains(&missing) {
+                    errors.push(err_report(missing.clone(), missing, ws.clone()));
+                }
+            }
+        }
+        Ok::<_, String>((out, errors))
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))?
@@ -1518,12 +1574,20 @@ async fn federate_search_cmd(
 ) -> Result<federation::FederatedResponse, String> {
     let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
     let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-    let targets = resolve_federation_targets(&data_dir, target_ids, &workspace).await?;
+    let (targets, errs) = resolve_federation_targets(&data_dir, target_ids, &workspace).await?;
     let cfg = federation::FederationConfig {
         per_owner_timeout: Duration::from_millis(timeout_ms.unwrap_or(3_000).clamp(50, 30_000)),
         ..federation::FederationConfig::default()
     };
-    Ok(federation::federate_search(&data_dir, &targets, &query, limit.unwrap_or(20), cfg).await)
+    Ok(federation::federate_search_with_errors(
+        &data_dir,
+        &targets,
+        errs,
+        &query,
+        limit.unwrap_or(20),
+        cfg,
+    )
+    .await)
 }
 
 #[tauri::command]
@@ -1536,12 +1600,15 @@ async fn federate_inbox_cmd(
 ) -> Result<federation::FederatedResponse, String> {
     let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
     let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-    let targets = resolve_federation_targets(&data_dir, target_ids, &workspace).await?;
+    let (targets, errs) = resolve_federation_targets(&data_dir, target_ids, &workspace).await?;
     let cfg = federation::FederationConfig {
         per_owner_timeout: Duration::from_millis(timeout_ms.unwrap_or(3_000).clamp(50, 30_000)),
         ..federation::FederationConfig::default()
     };
-    Ok(federation::federate_inbox(&data_dir, &targets, limit.unwrap_or(50), cfg).await)
+    Ok(
+        federation::federate_inbox_with_errors(&data_dir, &targets, errs, limit.unwrap_or(50), cfg)
+            .await,
+    )
 }
 
 #[tauri::command]

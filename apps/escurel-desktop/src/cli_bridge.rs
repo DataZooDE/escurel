@@ -5154,6 +5154,33 @@ pub fn ensure_fresh_remote_token_typed(
     rejected_token: Option<&str>,
     force_refresh: bool,
 ) -> Result<Option<String>, RefreshError> {
+    ensure_fresh_remote_token_bound(
+        data_dir,
+        profile_name,
+        workspace_hint,
+        rejected_token,
+        None,
+        None,
+        None,
+        force_refresh,
+    )
+}
+
+/// Like [`ensure_fresh_remote_token_typed`], additionally binding the refresh to the
+/// caller's expected `(token_id, base_url)` and enforcing an optional request timeout
+/// so concurrent re-pairs can never leak a replacement token to an old URL and slow
+/// refreshes cannot stall bounded fan-out callers past their deadline.
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_fresh_remote_token_bound(
+    data_dir: &Path,
+    profile_name: &str,
+    workspace_hint: Option<&str>,
+    rejected_token: Option<&str>,
+    expected_token_id: Option<&str>,
+    expected_base_url: Option<&str>,
+    timeout: Option<std::time::Duration>,
+    force_refresh: bool,
+) -> Result<Option<String>, RefreshError> {
     let lock_key = format!("{}::{profile_name}", data_dir.display());
     let prof_lock = profile_refresh_lock(&lock_key);
     let _guard = prof_lock
@@ -5192,6 +5219,12 @@ pub fn ensure_fresh_remote_token_typed(
             .strip_suffix("/mcp")
             .unwrap_or_else(|| base_url.trim_end_matches('/'))
             .to_owned();
+        if expected_token_id.is_some_and(|exp| exp != device_id) {
+            return Ok(None);
+        }
+        if expected_base_url.is_some_and(|exp| exp.trim_end_matches('/') != stripped) {
+            return Ok(None);
+        }
         (
             device_id,
             token_file,
@@ -5224,9 +5257,18 @@ pub fn ensure_fresh_remote_token_typed(
         .map_err(RefreshError::Local)?;
     let device_id_for_check = device_id.clone();
     let refreshed = run_http_client_blocking_http(|client| async move {
-        client
-            .refresh_device_token(&stripped_url, &workspace, &device_id, &dev_key)
-            .await
+        let fut = client.refresh_device_token(&stripped_url, &workspace, &device_id, &dev_key);
+        if let Some(dur) = timeout {
+            tokio::time::timeout(dur, fut)
+                .await
+                .map_err(|_| crate::http_client::HttpMcpError {
+                    message: "token refresh timed out".to_owned(),
+                    code: None,
+                    status: None,
+                })?
+        } else {
+            fut.await
+        }
     })
     .map_err(|e| match e.status {
         Some(code @ (401 | 403)) => RefreshError::Rejected(code, e.message),
@@ -5563,7 +5605,11 @@ pub fn call_local_mcp(
     send_loopback_mcp_post(&host, port, &path, Some(token), &req_body)
 }
 
-fn normalize_remote_base_and_suffix(
+pub(crate) fn is_loopback_http_url(url: &str) -> bool {
+    parse_loopback_http_host_port(url).is_some()
+}
+
+pub(crate) fn normalize_remote_base_and_suffix(
     validated_base: &str,
     effective_ws: Option<&str>,
 ) -> Result<(String, String), String> {

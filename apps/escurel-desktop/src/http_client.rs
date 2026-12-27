@@ -908,6 +908,44 @@ impl EscurelHttpClient {
                 token,
             ));
         }
+        // Classify HTTP 401/403 with a short bounded body-read budget so a slow/stalled
+        // error body can never expire an outer deadline and masquerade as a timeout,
+        // while fast error bodies still preserve redacted JSON-RPC details.
+        if matches!(status.as_u16(), 401 | 403) {
+            let code = status.as_u16();
+            let body_res = tokio::time::timeout(
+                Duration::from_millis(100),
+                self.read_bounded_text(response, token),
+            )
+            .await;
+            let Ok(Ok((st, ct, body_text))) = body_res else {
+                return Err(HttpMcpError::with_status(
+                    format!("MCP HTTP {code}"),
+                    None,
+                    Some(code),
+                    token,
+                ));
+            };
+            let parsed = if ct.contains("text/event-stream") {
+                extract_sse_json_value(&body_text)
+            } else {
+                serde_json::from_str::<Value>(&body_text)
+                    .map_err(|e| format!("invalid JSON-RPC response from Escurel server: {e}"))
+            };
+            if let Ok(env) = parsed
+                && let Some(mut rpc_err) = extract_jsonrpc_error(&env, token)
+            {
+                rpc_err.status = Some(st.as_u16());
+                return Err(rpc_err);
+            }
+            let snippet = truncate_snippet(&body_text);
+            let msg = if snippet.is_empty() {
+                format!("MCP HTTP {code}")
+            } else {
+                format!("MCP HTTP {code}: {snippet}")
+            };
+            return Err(HttpMcpError::with_status(msg, None, Some(code), token));
+        }
 
         let (status, content_type, body_text) = self.read_bounded_text(response, token).await?;
         let parse_envelope = || {

@@ -169,6 +169,12 @@ fn target_gen_map() -> &'static Mutex<HashMap<(PathBuf, String), u64>> {
     TGENS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(crate) fn pairing_cache_scope(target_id: &str, url: &str, token_id: Option<&str>) -> String {
+    let material = format!("{target_id}|{url}|{}", token_id.unwrap_or(""));
+    let fp = crate::device_keys::sha256_hex(material.as_bytes());
+    format!("{target_id}#{}", &fp[..12])
+}
+
 fn base_target_scope(target_id: &str) -> &str {
     target_id.split('#').next().unwrap_or(target_id)
 }

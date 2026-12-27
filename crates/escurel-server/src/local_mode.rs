@@ -2416,13 +2416,23 @@ async fn workspace_mcp(
                     );
                 }
                 // Fail closed (no receipt) when stored row lookup fails or is absent.
-                let stored_body = if let Some(handle) = st.indexer.as_ref() {
-                    match handle.current().get_event(&evt_id).await {
-                        Ok(Some(ev)) => Some(ev.body),
-                        Ok(None) | Err(_) => None,
+                let (stored_body, stored_rev) = if let Some(handle) = st.indexer.as_ref() {
+                    let idx = handle.current();
+                    match idx.get_event(&evt_id).await {
+                        Ok(Some(ev)) => {
+                            let seq = idx.event_seq(&evt_id).await.ok().flatten().unwrap_or(0);
+                            let wm = if seq > 0 {
+                                u64::try_from(seq).unwrap_or(1)
+                            } else {
+                                u64::try_from(idx.max_event_seq().await.unwrap_or(1).max(1))
+                                    .unwrap_or(1)
+                            };
+                            (Some(ev.body), wm)
+                        }
+                        Ok(None) | Err(_) => (None, 1),
                     }
                 } else {
-                    None
+                    (None, 1)
                 };
                 let Some(stored_text) = stored_body else {
                     return axum::response::Response::from_parts(
@@ -2450,7 +2460,7 @@ async fn workspace_mcp(
                 let receipt = keys.sign_capture_receipt(
                     &evt_id,
                     &workspace,
-                    1,
+                    stored_rev,
                     &stored_sha,
                     escurel_local::current_unix_secs(),
                 );
@@ -2765,10 +2775,20 @@ async fn workspace_ingest_upload(
         if let Ok(mut json_val) = serde_json::from_slice::<Value>(&bytes)
             && let Some(evt_id) = json_val.get("event_id").and_then(Value::as_str)
         {
-            let rev = json_val
-                .get("revision")
-                .and_then(Value::as_u64)
-                .unwrap_or(1);
+            let rev = if let Some(handle) = st.indexer.as_ref() {
+                let idx = handle.current();
+                let seq = idx.event_seq(evt_id).await.ok().flatten().unwrap_or(0);
+                if seq > 0 {
+                    u64::try_from(seq).unwrap_or(1)
+                } else {
+                    u64::try_from(idx.max_event_seq().await.unwrap_or(1).max(1)).unwrap_or(1)
+                }
+            } else {
+                json_val
+                    .get("revision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+            };
             let receipt = keys.sign_capture_receipt(
                 evt_id,
                 &workspace,
@@ -5026,28 +5046,25 @@ mod tests {
             .status();
         assert_eq!(c_status, reqwest::StatusCode::UNAUTHORIZED);
 
-        // Publish an audience-scoped read-only analytical .duckdb dataset from Owner A.
+        // Publish an audience-scoped read-only analytical .duckdb dataset from Owner A
+        // using its authoritative live watermark (`source_version: 0`).
         let out_db = tmp.path().join("owner_a_public_analytics.duckdb");
-        let report = publish_audience_dataset(
-            &idx_a,
-            &kb_a,
-            &out_db,
-            &escurel_index::dataset_publisher::DatasetSpec {
-                dataset_id: "owner_a_q4".to_owned(),
-                workspace: "personal".to_owned(),
-                owner_node: "owner-a".to_owned(),
-                audience_subject: "oidc:analyst@example.com".to_owned(),
-                audience_groups: vec!["public".to_owned()],
-                source_version: 7,
-                acl_epoch: 0,
-                include_skills: vec!["note".to_owned(), "vault".to_owned()],
-                include_events: true,
-                max_rows_per_skill: 50,
-                max_events: 50,
-            },
-        )
-        .await
-        .unwrap();
+        let spec = escurel_index::dataset_publisher::DatasetSpec {
+            dataset_id: "owner_a_q4".to_owned(),
+            workspace: "personal".to_owned(),
+            owner_node: "owner-a".to_owned(),
+            audience_subject: "oidc:analyst@example.com".to_owned(),
+            audience_groups: vec!["public".to_owned()],
+            source_version: 0,
+            acl_epoch: 0,
+            include_skills: vec!["note".to_owned(), "vault".to_owned()],
+            include_events: true,
+            max_rows_per_skill: 50,
+            max_events: 50,
+        };
+        let report = publish_audience_dataset(&idx_a, &kb_a, &out_db, &spec)
+            .await
+            .unwrap();
         assert_eq!(report.instance_count, 1);
         let ro = reopen_readonly(&out_db).unwrap();
         let leaked: i64 = ro
@@ -5058,11 +5075,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(leaked, 0, "dataset export must contain ZERO secret rows");
+        drop(ro);
+
+        // Capture a REAL event through Owner A's HTTP MCP endpoint and verify the real
+        // server-issued SignedCaptureReceipt carries a monotonic revision > report.source_version!
+        let cap_resp: Value = client
+            .post(format!("http://{}/w/personal/mcp", h_a.local_addr))
+            .bearer_auth(&tok_a)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "capture_event",
+                    "arguments": {
+                        "event_id": "evt-ryow-real-1",
+                        "label_skill": "note",
+                        "source": "mobile",
+                        "title": "RYOW test",
+                        "body": "Must lag prior export"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let issued_rev = cap_resp["result"]["receipt"]["revision"]
+            .as_u64()
+            .expect("real capture_event receipt must carry monotonic revision");
+        assert!(
+            issued_rev > report.source_version,
+            "real receipt revision {issued_rev} must exceed prior export version {}",
+            report.source_version
+        );
         let receipt = WriteReceiptRef {
             workspace: "personal".to_owned(),
             owner_node: "owner-a".to_owned(),
             op: "capture_event".to_owned(),
-            revision: 9,
+            revision: issued_rev,
         };
         assert_eq!(
             check_export_ryow(
@@ -5074,9 +5127,24 @@ mod tests {
                 &receipt,
             ),
             ExportFreshness::Lagged {
-                required_version: 9,
-                exported_version: 7,
+                required_version: issued_rev,
+                exported_version: report.source_version,
             }
+        );
+        // Re-exporting after the real capture MUST catch up to UpToDate!
+        let report_after = publish_audience_dataset(&idx_a, &kb_a, &out_db, &spec)
+            .await
+            .unwrap();
+        assert_eq!(
+            check_export_ryow(
+                "personal",
+                "owner-a",
+                report_after.source_version,
+                report_after.acl_epoch,
+                report_after.acl_epoch,
+                &receipt,
+            ),
+            ExportFreshness::UpToDate
         );
 
         h_a.shutdown().await;
