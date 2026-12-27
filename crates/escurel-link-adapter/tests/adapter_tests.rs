@@ -642,7 +642,7 @@ async fn dispatcher_passthrough_audit_disconnect_keeps_task_running_and_sse_hint
     // Invalid path & method rejected!
     let mut bad_path = Frame::new(FrameType::Req);
     bad_path.stream_id = 11;
-    bad_path.method = "GET".to_owned();
+    bad_path.method = "POST".to_owned();
     bad_path.path = "/admin/secrets".to_owned();
     disp.dispatch_mcp(
         11,
@@ -1648,4 +1648,330 @@ async fn drainer_enforces_barrier_subject_binding_revokes_acl_conflict_and_idemp
     let acks = gw.acks.lock().unwrap().clone();
     assert_eq!(acks.len(), 1);
     escurel_link_adapter::verify_owner_receipt(&acks[0].2, &node_vk).expect("receipt sig valid");
+}
+
+#[tokio::test]
+async fn round2_audit_regressions_cancel_audit_lock_corrupt_meta_idle_reap_pending_ack_and_inactive_confirm()
+ {
+    // 1. P1 #1: Explicit notifications/cancelled STILL writes fallback AuditRecord (499);
+    //    GET /mcp -> 405 and DELETE w/ body -> 400.
+    let node_sk = ec_generate();
+    let signer = Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+    let ingest = Arc::new(ChunkedIngestService::new(
+        "node-1",
+        signer.clone(),
+        Arc::new(InMemoryIngestStore::new()),
+    ));
+    let cancel_audit = Arc::new(InMemoryAuditSink::new());
+    let slow_done = Arc::new(AtomicBool::new(false));
+    let disp = Arc::new(EscurelLinkDispatcher::new(
+        Arc::new(SlowMcpBackend(slow_done)),
+        Arc::new(IdleEventSource),
+        ingest,
+        cancel_audit.clone(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sender = FrameSender::new(tx, Arc::new(Semaphore::new(64)));
+    let authz = TrustDecision {
+        allowed: true,
+        effective_subject: "alice@example.com".to_owned(),
+        is_admin: false,
+        ..Default::default()
+    };
+    let ctx = DispatchContext {
+        cloud_exp_s: NOW_S + 30,
+        deadline_ms: 0,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        verified_res: "personal".to_owned(),
+        credit: None,
+    };
+
+    let mut get_req = Frame::new(FrameType::Req);
+    get_req.stream_id = 301;
+    get_req.method = "GET".to_owned();
+    get_req.path = "/mcp".to_owned();
+    disp.dispatch_mcp(
+        301,
+        authz.clone(),
+        get_req,
+        Vec::new(),
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    if let datazoo_link_node::OutboundItem::Frame(f, _) = rx.recv().await.unwrap() {
+        assert_eq!(f.http_status, 405);
+    }
+
+    let mut del_req = Frame::new(FrameType::Req);
+    del_req.stream_id = 302;
+    del_req.method = "DELETE".to_owned();
+    del_req.path = "/mcp".to_owned();
+    disp.dispatch_mcp(
+        302,
+        authz.clone(),
+        del_req,
+        br#"{"jsonrpc":"2.0","method":"tools/call"}"#.to_vec(),
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    if let datazoo_link_node::OutboundItem::Frame(f, _) = rx.recv().await.unwrap() {
+        assert_eq!(f.http_status, 400);
+    }
+
+    let disp_c = disp.clone();
+    let s_c = sender.clone();
+    let jh = tokio::spawn(async move {
+        let mut r = Frame::new(FrameType::Req);
+        r.stream_id = 303;
+        r.method = "POST".to_owned();
+        r.path = "/mcp".to_owned();
+        let b = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"update_page","arguments":{}}}"#.to_vec();
+        disp_c.dispatch_mcp(303, authz, r, b, s_c, ctx).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let ack = disp.cancel_stream(303, "notifications/cancelled").await;
+    assert_eq!(ack.cancel_state, "cancelled");
+    let _ = jh.await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        cancel_audit
+            .snapshot()
+            .iter()
+            .any(|r| r.tool == "update_page" && r.status == 499),
+        "cancelled detached task must still emit fallback audit record"
+    );
+
+    // 2. P1 #2: Exclusive advisory lock blocks second FileIngestStore; corrupt meta fails closed!
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store1 = FileIngestStore::new(dir.path()).expect("first store");
+    assert!(
+        FileIngestStore::new(dir.path()).is_err(),
+        "second lock must fail"
+    );
+    drop(store1);
+    std::fs::write(dir.path().join("meta").join("bad.json"), b"{corrupt").unwrap();
+    assert!(
+        FileIngestStore::new(dir.path()).is_err(),
+        "corrupt metadata must fail closed on startup"
+    );
+
+    // 3. P1 #3: Idle Active sessions are automatically reaped on begin()!
+    let svc = ChunkedIngestService::new(
+        "node-1",
+        signer.clone(),
+        Arc::new(InMemoryIngestStore::new()),
+    )
+    .with_idle_session_ttl(std::time::Duration::from_millis(15));
+    let _u1 = svc
+        .begin(IngestBeginRequest {
+            workspace: "personal".to_owned(),
+            event_id: "evt-idle-1".to_owned(),
+            filename: "a.bin".to_owned(),
+            mime: "application/octet-stream".to_owned(),
+            total_size_bytes: 16,
+            content_sha256: sha256_hex(&[0u8; 16]),
+            label_skill: None,
+        })
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let u2 = svc
+        .begin(IngestBeginRequest {
+            workspace: "personal".to_owned(),
+            event_id: "evt-idle-1".to_owned(),
+            filename: "a.bin".to_owned(),
+            mime: "application/octet-stream".to_owned(),
+            total_size_bytes: 16,
+            content_sha256: sha256_hex(&[0u8; 16]),
+            label_skill: None,
+        })
+        .unwrap();
+    assert_ne!(
+        u2.upload_id, _u1.upload_id,
+        "idle session should have been reaped"
+    );
+
+    // 4. P1 #4: Pending-ACK replay succeeds even AFTER drop expires (no terminal NACK!)
+    struct PendingAckSink {
+        committed: Mutex<HashMap<(String, String), (String, OwnerReceipt)>>,
+        pending: Mutex<HashMap<(String, String), (String, OwnerReceipt)>>,
+        rev: Mutex<u64>,
+    }
+    impl DropCommitSink for PendingAckSink {
+        fn get_pending_ack(
+            &self,
+            drop_id: &str,
+            ct_sha: &str,
+        ) -> escurel_link_adapter::Result<Option<(String, OwnerReceipt)>> {
+            Ok(self
+                .pending
+                .lock()
+                .unwrap()
+                .get(&(drop_id.to_owned(), ct_sha.to_owned()))
+                .cloned())
+        }
+        fn record_pending_ack(
+            &self,
+            drop_id: &str,
+            ct_sha: &str,
+            event_id: &str,
+            receipt: &OwnerReceipt,
+        ) -> escurel_link_adapter::Result<()> {
+            self.pending.lock().unwrap().insert(
+                (drop_id.to_owned(), ct_sha.to_owned()),
+                (event_id.to_owned(), receipt.clone()),
+            );
+            Ok(())
+        }
+        fn clear_pending_ack(
+            &self,
+            drop_id: &str,
+            ct_sha: &str,
+        ) -> escurel_link_adapter::Result<()> {
+            self.pending
+                .lock()
+                .unwrap()
+                .remove(&(drop_id.to_owned(), ct_sha.to_owned()));
+            Ok(())
+        }
+        fn get_committed(
+            &self,
+            workspace: &str,
+            event_id: &str,
+        ) -> escurel_link_adapter::Result<Option<(String, OwnerReceipt)>> {
+            Ok(self
+                .committed
+                .lock()
+                .unwrap()
+                .get(&(workspace.to_owned(), event_id.to_owned()))
+                .cloned())
+        }
+        fn next_revision(&self, _workspace: &str) -> escurel_link_adapter::Result<u64> {
+            let mut g = self.rev.lock().unwrap();
+            *g += 1;
+            Ok(*g)
+        }
+        fn commit_drop_atomic(
+            &self,
+            aad: &DropAad,
+            inner: &DropInnerPayload,
+            _content: &[u8],
+            receipt: &OwnerReceipt,
+        ) -> escurel_link_adapter::Result<DropCommitOutcome> {
+            self.committed.lock().unwrap().insert(
+                (aad.workspace.clone(), aad.event_id.clone()),
+                (inner.content_sha256.clone(), receipt.clone()),
+            );
+            Ok(DropCommitOutcome::Committed(receipt.clone()))
+        }
+    }
+
+    let clock = Arc::new(ManualClock::from_secs(NOW_S));
+    let kp = Arc::new(HpkeKeypair::generate("node-1", 2).unwrap());
+    let alice_sk = ec_generate();
+    let mut keys = HashMap::new();
+    keys.insert(
+        ("tenant-1".to_owned(), "phone-alice".to_owned()),
+        (*alice_sk.verifying_key(), "alice@example.com".to_owned()),
+    );
+    let drop_item = build_drop(
+        &kp,
+        &alice_sk,
+        "phone-alice",
+        "alice@example.com",
+        "personal",
+        "evt-pa",
+        NOW_S - 10,
+        b"important",
+    );
+    let gw = Arc::new(MockDropGateway {
+        rev_result: Mutex::new(Ok(RevocationDelta {
+            revocation_seq: 1,
+            revoked_device_ids: vec![],
+            revoked_subs: vec![],
+        })),
+        list_calls: AtomicUsize::new(0),
+        drops: Mutex::new(vec![drop_item]),
+        acks: Mutex::new(Vec::new()),
+        nacks: Mutex::new(Vec::new()),
+        fail_next_ack: AtomicBool::new(true),
+    });
+    let pa_sink = Arc::new(PendingAckSink {
+        committed: Mutex::new(HashMap::new()),
+        pending: Mutex::new(HashMap::new()),
+        rev: Mutex::new(0),
+    });
+    let drainer = OfflineDropDrainer::new(
+        "tenant-1",
+        "node-1",
+        kp,
+        signer,
+        gw.clone(),
+        Arc::new(InMemoryRevocationStore::new()),
+        Arc::new(MockKeyDir(keys)),
+        Arc::new(TestAcl::allow_all_for("alice@example.com", "personal")),
+        pa_sink.clone(),
+        DEFAULT_MAX_OFFLINE_AGE_SEC,
+    )
+    .with_clock(clock.clone());
+    // Attempt 1 commits + records pending ACK, ACK fails in flight
+    let s1 = drainer.drain_once(NOW_S).await.unwrap();
+    assert!(matches!(
+        s1.outcomes[0],
+        DrainOutcome::RetryableError { .. }
+    ));
+    // Jump clock +30 days (far past 7-day TTL!) — attempt 2 MUST replay ACK, NOT NACK Expired!
+    clock.set_secs(NOW_S + 30 * 86_400);
+    let s2 = drainer.drain_once(NOW_S + 30 * 86_400).await.unwrap();
+    assert!(matches!(s2.outcomes[0], DrainOutcome::Acked { .. }));
+    assert!(gw.nacks.lock().unwrap().is_empty());
+    assert!(pa_sink.pending.lock().unwrap().is_empty());
+
+    // 5. P1 #5: Inactive enrollment rejected by verify_solo_confirm before touching ReplayLedger!
+    let (online_signer, bundle, mut inactive_enrollment) = make_trust_fixture();
+    inactive_enrollment.active = false;
+    let mut allowed = BTreeSet::new();
+    allowed.insert("personal".to_owned());
+    let solo = EscurelTrustPolicy::new(EscurelPolicyConfig {
+        approval_mode: ApprovalMode::SoloConfirm,
+        allowed_workspaces: allowed,
+        acl_checker: Arc::new(TestAcl::allow_all_for("alice@example.com", "personal")),
+        trust_bundle: Some(bundle.clone()),
+        read_only_tools: default_read_only_tools(),
+    });
+    let c_claims = ConfirmClaims {
+        iss: "https://gw.escurel.test".to_owned(),
+        tid: "tenant-1".to_owned(),
+        aud: "node-1:2".to_owned(),
+        res: "personal".to_owned(),
+        jti: "c-inactive".to_owned(),
+        req_id: "r-inactive".to_owned(),
+        sub: "alice@example.com".to_owned(),
+        device_id: "phone-1".to_owned(),
+        tool: "promote_draft".to_owned(),
+        args_sha256: "abc123".to_owned(),
+        policy_fp: "fp-1".to_owned(),
+        iat: NOW_S,
+        exp: NOW_S + 120,
+    };
+    let c_jwt = sign_confirm(&online_signer, &c_claims, solo.tool_grammar()).unwrap();
+    let cv = ConfirmVerifier::new(bundle, Some(Arc::new(ManualClock::from_secs(NOW_S)))).unwrap();
+    let cctx = ConfirmVerifyContext {
+        expected_node_id: "node-1".to_owned(),
+        expected_enrollment_gen: 2,
+        expected_res: "personal".to_owned(),
+        expected_sub: "alice@example.com".to_owned(),
+        expected_device_id: "phone-1".to_owned(),
+        expected_req_id: "r-inactive".to_owned(),
+        expected_tool: "promote_draft".to_owned(),
+        expected_args_sha256: "abc123".to_owned(),
+        expected_policy_fp: "fp-1".to_owned(),
+        tool_grammar: solo.tool_grammar(),
+    };
+    let replay = InMemoryReplayLedger::new(16, Some(Arc::new(ManualClock::from_secs(NOW_S))));
+    assert!(
+        solo.verify_solo_confirm(&c_jwt, &inactive_enrollment, &cctx, &cv, &replay)
+            .is_err()
+    );
 }

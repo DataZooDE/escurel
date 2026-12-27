@@ -413,7 +413,8 @@ impl HpkeContextS {
         }
         let nonce_bytes = compute_nonce(&self.base_nonce, self.seq);
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-        let mut buf = Zeroizing::new(pt.to_vec());
+        let mut buf = Zeroizing::new(Vec::with_capacity(pt.len().saturating_add(16)));
+        buf.extend_from_slice(pt);
         self.aead
             .seal_in_place_append_tag(nonce, Aad::from(aad), &mut *buf)
             .map_err(|_| DropError::CryptoError("HPKE AEAD seal failed".to_owned()))?;

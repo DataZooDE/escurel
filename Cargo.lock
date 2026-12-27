@@ -2830,6 +2830,7 @@ dependencies = [
  "datazoo-link-core",
  "datazoo-link-node",
  "escurel-offline-drop",
+ "fs2",
  "hex",
  "p256",
  "serde",

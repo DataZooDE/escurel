@@ -20,10 +20,10 @@ pub use drainer::{
 pub use errors::{AdapterError, Result};
 pub use events::{MAX_SSE_HINT_BYTES, SseHint, encode_sse_hint, validate_sse_hint_bytes};
 pub use ingest::{
-    ChunkedIngestService, CommittedBlobMeta, FileIngestStore, INGEST_CHUNK_SIZE_BYTES,
-    InMemoryIngestStore, IngestBeginRequest, IngestBeginResponse, IngestCommitRequest,
-    IngestCommitResult, IngestPartRequest, IngestPartResponse, IngestStore, MAX_ACTIVE_SESSIONS,
-    MAX_IN_FLIGHT_CHUNKS, MAX_SESSIONS_PER_WORKSPACE, MAX_STAGED_TOTAL_BYTES,
+    ChunkedIngestService, CommittedBlobMeta, DEFAULT_IDLE_SESSION_TTL, FileIngestStore,
+    INGEST_CHUNK_SIZE_BYTES, InMemoryIngestStore, IngestBeginRequest, IngestBeginResponse,
+    IngestCommitRequest, IngestCommitResult, IngestPartRequest, IngestPartResponse, IngestStore,
+    MAX_ACTIVE_SESSIONS, MAX_IN_FLIGHT_CHUNKS, MAX_SESSIONS_PER_WORKSPACE, MAX_STAGED_TOTAL_BYTES,
     MAX_TOTAL_UPLOAD_BYTES, MAX_UPLOAD_RAM_BYTES,
 };
 pub use policy::{

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use crate::ingest::{
 };
 
 pub const MAX_IN_FLIGHT_MCP_TASKS: usize = 64;
+pub const MAX_MCP_TASK_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpForwardRequest {
@@ -101,7 +103,8 @@ pub struct EscurelLinkDispatcher {
     audit_sink: Arc<dyn AuditSink>,
     approval_handler: Option<Arc<dyn ApprovalHandler>>,
     tool_grammar: ToolGrammar,
-    mcp_tasks: Arc<Mutex<HashMap<u64, AbortHandle>>>,
+    mcp_tasks: Arc<Mutex<HashMap<u64, (u64, AbortHandle)>>>,
+    next_task_id: AtomicU64,
     mcp_task_sem: Arc<Semaphore>,
 }
 
@@ -139,6 +142,7 @@ impl EscurelLinkDispatcher {
             approval_handler: None,
             tool_grammar: ToolGrammar::simple_identifier(128),
             mcp_tasks: Arc::new(Mutex::new(HashMap::new())),
+            next_task_id: AtomicU64::new(1),
             mcp_task_sem: Arc::new(Semaphore::new(MAX_IN_FLIGHT_MCP_TASKS)),
         }
     }
@@ -455,9 +459,15 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
                 .await;
             return;
         }
-        if !matches!(req_frame.method.as_str(), "POST" | "GET" | "DELETE") {
+        if !matches!(req_frame.method.as_str(), "POST" | "DELETE") {
             let _ = sender
                 .send_error(stream_id, 405, "EPL-AUTH-METHOD-DENIED")
+                .await;
+            return;
+        }
+        if req_frame.method == "DELETE" && !body.is_empty() {
+            let _ = sender
+                .send_error(stream_id, 400, "EPL-MALFORMED-INPUT")
                 .await;
             return;
         }
@@ -480,6 +490,23 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
             return;
         };
 
+        let timeout_ms = if ctx.deadline_ms > 0 {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let rem = ctx.deadline_ms.saturating_sub(now_ms);
+            if rem <= 0 {
+                let _ = sender
+                    .send_error(stream_id, 504, "ESC-DEADLINE-EXCEEDED")
+                    .await;
+                return;
+            }
+            (rem as u64).min(MAX_MCP_TASK_TIMEOUT_MS)
+        } else {
+            MAX_MCP_TASK_TIMEOUT_MS
+        };
+
         let fwd = McpForwardRequest {
             workspace: ctx.verified_res.clone(),
             method: req_frame.method.clone(),
@@ -493,33 +520,95 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
         let tasks = self.mcp_tasks.clone();
         let ws = ctx.verified_res.clone();
         let sub = authz.effective_subject.clone();
+        let task_id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
 
-        // Detached bounded task so transport disconnect / `ActiveStream::drop` does NOT abort
-        // in-flight MCP work or skip audit recording! Only explicit `notifications/cancelled` aborts.
-        let handle = tokio::spawn(async move {
-            let _permit = permit;
-            let result = backend.forward(fwd, &authz).await;
-            if let Ok(mut g) = tasks.lock() {
-                g.remove(&stream_id);
-            }
-            let status = match &result {
-                Ok(r) => r.status,
-                Err((code, _)) => *code,
-            };
-            audit.record(AuditRecord {
-                workspace: ws,
-                subject: sub,
-                tool: tool_or_method.clone(),
-                status,
-                audited_valid_tool: grammar.is_valid(&tool_or_method),
-            });
-            result
-        });
-
-        let abort_handle = handle.abort_handle();
-        if let Ok(mut g) = self.mcp_tasks.lock() {
-            g.insert(stream_id, abort_handle);
+        struct TaskGuard {
+            tasks: Arc<Mutex<HashMap<u64, (u64, AbortHandle)>>>,
+            stream_id: u64,
+            task_id: u64,
+            audit: Arc<dyn AuditSink>,
+            workspace: String,
+            subject: String,
+            tool: String,
+            audited_valid_tool: bool,
+            audited: bool,
         }
+        impl Drop for TaskGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.tasks.lock()
+                    && g.get(&self.stream_id)
+                        .is_some_and(|(id, _)| *id == self.task_id)
+                {
+                    g.remove(&self.stream_id);
+                }
+                if !self.audited {
+                    self.audit.record(AuditRecord {
+                        workspace: std::mem::take(&mut self.workspace),
+                        subject: std::mem::take(&mut self.subject),
+                        tool: std::mem::take(&mut self.tool),
+                        status: 499,
+                        audited_valid_tool: self.audited_valid_tool,
+                    });
+                }
+            }
+        }
+
+        // Hold `mcp_tasks` lock across spawn+insert so fast tasks can never race ahead of insert
+        // and leak map entries; RAII TaskGuard guarantees identity-safe cleanup & audit on cancel/panic!
+        let spawned = {
+            if let Ok(mut tasks_guard) = self.mcp_tasks.lock() {
+                let tasks_c = tasks.clone();
+                let tool_c = tool_or_method.clone();
+                let h = tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut guard = TaskGuard {
+                        tasks: tasks_c,
+                        stream_id,
+                        task_id,
+                        audit: audit.clone(),
+                        workspace: ws.clone(),
+                        subject: sub.clone(),
+                        tool: tool_c.clone(),
+                        audited_valid_tool: grammar.is_valid(&tool_c),
+                        audited: false,
+                    };
+                    let result = match tokio::time::timeout(
+                        Duration::from_millis(timeout_ms),
+                        backend.forward(fwd, &authz),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err((504, "ESC-DEADLINE-EXCEEDED".to_owned())),
+                    };
+                    let status = match &result {
+                        Ok(r) => r.status,
+                        Err((code, _)) => *code,
+                    };
+                    guard.audited = true;
+                    audit.record(AuditRecord {
+                        workspace: ws,
+                        subject: sub,
+                        tool: tool_c.clone(),
+                        status,
+                        audited_valid_tool: grammar.is_valid(&tool_c),
+                    });
+                    drop(guard);
+                    result
+                });
+                tasks_guard.insert(stream_id, (task_id, h.abort_handle()));
+                Some(h)
+            } else {
+                drop(permit);
+                None
+            }
+        };
+        let Some(handle) = spawned else {
+            let _ = sender
+                .send_error(stream_id, 500, "ESC-INTERNAL-ERROR")
+                .await;
+            return;
+        };
 
         // Wait for result to send over stream; if this future is cancelled by transport drop,
         // the detached task keeps running and still writes the audit record!
@@ -586,7 +675,7 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
                 .lock()
                 .ok()
                 .and_then(|mut g| g.remove(&stream_id));
-            if let Some(ah) = removed {
+            if let Some((_tid, ah)) = removed {
                 ah.abort();
                 "cancelled"
             } else {

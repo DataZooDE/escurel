@@ -103,6 +103,7 @@ impl DropAad {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DropInnerPayload {
     pub sender_device_id: String,
     pub sender_sub: String,
@@ -441,7 +442,7 @@ fn encode_plaintext_frame(inner: &DropInnerPayload, content: &[u8]) -> Result<Ze
     Ok(pt)
 }
 
-fn decode_plaintext_frame(pt: &[u8]) -> Result<(DropInnerPayload, Vec<u8>)> {
+fn decode_plaintext_frame(pt: &[u8]) -> Result<(DropInnerPayload, Zeroizing<Vec<u8>>)> {
     if pt.len() < 4 {
         return Err(DropError::InvalidInput(
             "truncated plaintext frame".to_owned(),
@@ -458,7 +459,7 @@ fn decode_plaintext_frame(pt: &[u8]) -> Result<(DropInnerPayload, Vec<u8>)> {
         .map_err(|e| DropError::InvalidInput(format!("invalid inner JSON: {e}")))?;
     let inner: DropInnerPayload = serde_json::from_slice(header_bytes)
         .map_err(|_| DropError::InvalidInput("inner payload schema mismatch".to_owned()))?;
-    Ok((inner, pt[4 + header_len..].to_vec()))
+    Ok((inner, Zeroizing::new(pt[4 + header_len..].to_vec())))
 }
 
 pub fn seal_drop(
@@ -599,5 +600,5 @@ pub fn open_drop(
         ));
     }
     verify_inner_signature(&inner, sender_pubkey)?;
-    Ok((inner, content))
+    Ok((inner, content.to_vec()))
 }

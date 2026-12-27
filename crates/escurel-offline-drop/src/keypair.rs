@@ -326,8 +326,11 @@ fn parse_keypair_json_strict(raw: &[u8]) -> Result<PersistedHpkeKeypair> {
                         let s: String = map.next_value()?;
                         secret_key_b64url = Some(Zeroizing::new(s));
                     }
-                    _ => {
-                        let _ignored: serde::de::IgnoredAny = map.next_value()?;
+                    other => {
+                        return Err(serde::de::Error::unknown_field(
+                            other,
+                            &["node_id", "enrollment_gen", "enc_kid", "secret_key_b64url"],
+                        ));
                     }
                 }
             }

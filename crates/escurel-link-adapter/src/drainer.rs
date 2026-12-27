@@ -171,6 +171,27 @@ pub trait SenderKeyDirectory: Send + Sync {
 }
 
 pub trait DropCommitSink: Send + Sync {
+    /// Checked BEFORE expiry/key/revocation/ACL checks so lost-ACK retries can never NACK
+    /// already-persisted data. Keyed by authenticated `(drop_id, ciphertext_sha256)`.
+    fn get_pending_ack(
+        &self,
+        _drop_id: &str,
+        _ciphertext_sha256: &str,
+    ) -> Result<Option<(String, OwnerReceipt)>> {
+        Ok(None)
+    }
+    fn record_pending_ack(
+        &self,
+        _drop_id: &str,
+        _ciphertext_sha256: &str,
+        _event_id: &str,
+        _receipt: &OwnerReceipt,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn clear_pending_ack(&self, _drop_id: &str, _ciphertext_sha256: &str) -> Result<()> {
+        Ok(())
+    }
     /// Checked BEFORE `next_revision()` so lost-ACK retries never burn revision numbers.
     fn get_committed(
         &self,
@@ -302,9 +323,40 @@ impl OfflineDropDrainer {
         };
 
         for item in pending {
-            let now_pre = self.clock.now_s();
             let env = &item.envelope;
             let event_id = env.aad.event_id.clone();
+
+            // P1 #4 invariant: replay authenticated pending-ACK BEFORE expiry/key/revocation/ACL
+            // checks so a drop already committed by the owner is never terminally NACKed on retry!
+            if let Ok(Some((acked_event_id, pending_receipt))) = self
+                .commit_sink
+                .get_pending_ack(&item.drop_id, &env.ciphertext_sha256)
+            {
+                match self
+                    .gateway
+                    .ack_drop(&item.drop_id, &acked_event_id, &pending_receipt)
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = self
+                            .commit_sink
+                            .clear_pending_ack(&item.drop_id, &env.ciphertext_sha256);
+                        outcomes.push(DrainOutcome::Acked {
+                            drop_id: item.drop_id,
+                            event_id: acked_event_id,
+                            receipt: pending_receipt,
+                        });
+                    }
+                    Err(e) => outcomes.push(DrainOutcome::RetryableError {
+                        drop_id: item.drop_id,
+                        event_id: acked_event_id,
+                        message: format!("pending ack replay failed: {e}"),
+                    }),
+                }
+                continue;
+            }
+
+            let now_pre = self.clock.now_s();
 
             // Pre-fetch checks to avoid OOM allocations or downloading ciphertext for invalid drops.
             if !ct_equals_str(&env.aad.tenant, &self.tenant)
@@ -558,22 +610,46 @@ impl OfflineDropDrainer {
                 }
             };
 
+            // Re-read clock immediately before commit (P2 polish).
+            let now_final = self.clock.now_s();
+            if now_final >= env.aad.expires_at_unix
+                || inner.issued_at_unix > now_final.saturating_add(MAX_FUTURE_CLOCK_SKEW_SEC)
+                || now_final.saturating_sub(inner.issued_at_unix) > self.max_offline_age_sec
+            {
+                outcomes.push(
+                    self.nack_item(&item.drop_id, &event_id, NackReason::Expired)
+                        .await,
+                );
+                continue;
+            }
+
             match self
                 .commit_sink
                 .commit_drop_atomic(&env.aad, &inner, &content, &receipt)
             {
                 Ok(DropCommitOutcome::Committed(final_receipt))
                 | Ok(DropCommitOutcome::AlreadyCommitted(final_receipt)) => {
+                    let _ = self.commit_sink.record_pending_ack(
+                        &item.drop_id,
+                        &env.ciphertext_sha256,
+                        &inner.event_id,
+                        &final_receipt,
+                    );
                     match self
                         .gateway
                         .ack_drop(&item.drop_id, &inner.event_id, &final_receipt)
                         .await
                     {
-                        Ok(()) => outcomes.push(DrainOutcome::Acked {
-                            drop_id: item.drop_id,
-                            event_id: inner.event_id,
-                            receipt: final_receipt,
-                        }),
+                        Ok(()) => {
+                            let _ = self
+                                .commit_sink
+                                .clear_pending_ack(&item.drop_id, &env.ciphertext_sha256);
+                            outcomes.push(DrainOutcome::Acked {
+                                drop_id: item.drop_id,
+                                event_id: inner.event_id,
+                                receipt: final_receipt,
+                            });
+                        }
                         Err(e) => outcomes.push(DrainOutcome::RetryableError {
                             drop_id: item.drop_id,
                             event_id: inner.event_id,

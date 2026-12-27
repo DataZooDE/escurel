@@ -135,6 +135,11 @@ impl EscurelTrustPolicy {
                 "confirm workspace is not permitted on this node".to_owned(),
             ));
         }
+        if !enrollment.active {
+            return Err(AdapterError::Forbidden(
+                "confirm rejected: enrollment is not active".to_owned(),
+            ));
+        }
         if !ct_equals_str(&ctx.expected_node_id, &enrollment.outpost_id)
             || ctx.expected_enrollment_gen != enrollment.enrollment_gen
         {
@@ -145,6 +150,13 @@ impl EscurelTrustPolicy {
         let claims = verifier
             .verify(token, ctx)
             .map_err(|e| AdapterError::Forbidden(e.to_string()))?;
+        if !ct_equals_str(&claims.tid, &enrollment.tenant_id)
+            || !ct_equals_str(&claims.iss, &enrollment.trust_bundle.issuer)
+        {
+            return Err(AdapterError::Forbidden(
+                "confirm token tenant or issuer does not match active enrollment".to_owned(),
+            ));
+        }
         let scope = make_enrollment_scope(&enrollment.tenant_id, &enrollment.outpost_id);
         let ns_issuer = format!("confirm:{}", claims.iss);
         let exp_ms = claims
