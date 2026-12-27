@@ -15,10 +15,16 @@ use crate::receipt::{OwnerReceipt, sign_owner_receipt};
 
 pub const INGEST_CHUNK_SIZE_BYTES: usize = 2 << 20;
 pub const MAX_IN_FLIGHT_CHUNKS: usize = 2;
-/// Hard ceiling on in-flight RAM held by `ChunkedIngestService` (<= 2 in-flight 2 MiB chunks).
+/// Hard ceiling on in-flight RAM held by `ChunkedIngestService` (<= 16 MiB across queued+active chunks).
 pub const MAX_UPLOAD_RAM_BYTES: usize = 16 << 20;
 /// Maximum logical upload size when backed by streaming `IngestStore` (256 MiB).
 pub const MAX_TOTAL_UPLOAD_BYTES: u64 = 256 << 20;
+pub const MAX_ACTIVE_SESSIONS: usize = 64;
+pub const MAX_SESSIONS_PER_WORKSPACE: usize = 16;
+pub const MAX_STAGED_TOTAL_BYTES: u64 = 512 << 20;
+const MAX_ID_LEN: usize = 256;
+const MAX_MIME_LEN: usize = 128;
+const MAX_SKILL_LEN: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestBeginRequest {
@@ -73,9 +79,28 @@ pub struct IngestCommitResult {
     pub receipt: OwnerReceipt,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedBlobMeta {
+    pub workspace: String,
+    pub event_id: String,
+    pub filename: String,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_skill: Option<String>,
+    pub total_bytes: u64,
+    pub content_sha256: String,
+    pub receipt: OwnerReceipt,
+}
+
+fn is_lower_hex_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Streaming ingest persistence backend.
-/// Parts are staged directly into the store so `ChunkedIngestService` holds ONLY the `<= 2`
-/// in-flight `<= 2 MiB` chunk buffers in RAM (never doubling or holding full 15–50 MiB uploads!).
+/// Parts are staged directly into the store and durably committed (blob + metadata + receipt +
+/// revision ledger) before staged parts are removed.
 pub trait IngestStore: Send + Sync {
     fn get_committed(&self, workspace: &str, event_id: &str) -> Result<Option<OwnerReceipt>>;
     fn stage_part(
@@ -106,18 +131,39 @@ pub trait IngestStore: Send + Sync {
 #[derive(Debug, Default)]
 struct MemoryIngestState {
     revisions: HashMap<String, u64>,
-    committed: HashMap<(String, String), (String, OwnerReceipt)>,
+    committed: HashMap<(String, String), (CommittedBlobMeta, Vec<u8>)>,
     staged: HashMap<String, BTreeMap<u32, (String, Vec<u8>)>>,
+    staged_bytes: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InMemoryIngestStore {
+    max_staged_bytes: u64,
     inner: Mutex<MemoryIngestState>,
+}
+
+impl Default for InMemoryIngestStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InMemoryIngestStore {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            max_staged_bytes: MAX_STAGED_TOTAL_BYTES,
+            inner: Mutex::new(MemoryIngestState::default()),
+        }
+    }
+
+    pub fn load_committed_blob(&self, workspace: &str, event_id: &str) -> Result<Option<Vec<u8>>> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
+        Ok(g.committed
+            .get(&(workspace.to_owned(), event_id.to_owned()))
+            .map(|(_, b)| b.clone()))
     }
 }
 
@@ -129,7 +175,7 @@ impl IngestStore for InMemoryIngestStore {
             .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
         Ok(g.committed
             .get(&(workspace.to_owned(), event_id.to_owned()))
-            .map(|(_, r)| r.clone()))
+            .map(|(m, _)| m.receipt.clone()))
     }
 
     fn stage_part(
@@ -143,8 +189,9 @@ impl IngestStore for InMemoryIngestStore {
             .inner
             .lock()
             .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
-        let parts = g.staged.entry(upload_id.to_owned()).or_default();
-        if let Some((existing_sha, _)) = parts.get(&part_index) {
+        if let Some(parts) = g.staged.get(upload_id)
+            && let Some((existing_sha, _)) = parts.get(&part_index)
+        {
             return if ct_equals_str(existing_sha, sha256) {
                 Ok(())
             } else {
@@ -153,7 +200,20 @@ impl IngestStore for InMemoryIngestStore {
                 )))
             };
         }
-        parts.insert(part_index, (sha256.to_owned(), bytes.to_vec()));
+        let next_total = g
+            .staged_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| AdapterError::ResourceExhausted("staged quota overflow".to_owned()))?;
+        if next_total > self.max_staged_bytes {
+            return Err(AdapterError::ResourceExhausted(
+                "total staged ingest quota exceeded".to_owned(),
+            ));
+        }
+        g.staged_bytes = next_total;
+        g.staged
+            .entry(upload_id.to_owned())
+            .or_default()
+            .insert(part_index, (sha256.to_owned(), bytes.to_vec()));
         Ok(())
     }
 
@@ -183,7 +243,10 @@ impl IngestStore for InMemoryIngestStore {
             .inner
             .lock()
             .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
-        g.staged.remove(upload_id);
+        if let Some(parts) = g.staged.remove(upload_id) {
+            let freed: u64 = parts.values().map(|(_, b)| b.len() as u64).sum();
+            g.staged_bytes = g.staged_bytes.saturating_sub(freed);
+        }
         Ok(())
     }
 
@@ -192,10 +255,10 @@ impl IngestStore for InMemoryIngestStore {
         workspace: &str,
         event_id: &str,
         upload_id: &str,
-        _filename: &str,
-        _mime: &str,
-        _label_skill: Option<&str>,
-        _total_parts: u32,
+        filename: &str,
+        mime: &str,
+        label_skill: Option<&str>,
+        total_parts: u32,
         content_sha256: &str,
         receipt: &OwnerReceipt,
     ) -> Result<OwnerReceipt> {
@@ -204,18 +267,47 @@ impl IngestStore for InMemoryIngestStore {
             .lock()
             .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
         let key = (workspace.to_owned(), event_id.to_owned());
-        g.staged.remove(upload_id);
-        if let Some((existing_sha, existing_receipt)) = g.committed.get(&key) {
-            return if ct_equals_str(existing_sha, content_sha256) {
-                Ok(existing_receipt.clone())
+        if let Some((existing_sha, existing_receipt)) = g
+            .committed
+            .get(&key)
+            .map(|(m, _)| (m.content_sha256.clone(), m.receipt.clone()))
+        {
+            if let Some(parts) = g.staged.remove(upload_id) {
+                let freed: u64 = parts.values().map(|(_, b)| b.len() as u64).sum();
+                g.staged_bytes = g.staged_bytes.saturating_sub(freed);
+            }
+            return if ct_equals_str(&existing_sha, content_sha256) {
+                Ok(existing_receipt)
             } else {
                 Err(AdapterError::EventIdConflict(
                     "event_id already committed with different content_sha256".to_owned(),
                 ))
             };
         }
-        g.committed
-            .insert(key, (content_sha256.to_owned(), receipt.clone()));
+        let parts = g
+            .staged
+            .remove(upload_id)
+            .ok_or_else(|| AdapterError::NotFound(format!("no staged parts for {upload_id}")))?;
+        let freed: u64 = parts.values().map(|(_, b)| b.len() as u64).sum();
+        g.staged_bytes = g.staged_bytes.saturating_sub(freed);
+        let mut blob = Vec::with_capacity(freed as usize);
+        for idx in 0..total_parts {
+            let (_sha, data) = parts
+                .get(&idx)
+                .ok_or_else(|| AdapterError::InvalidRequest(format!("missing part {idx}")))?;
+            blob.extend_from_slice(data);
+        }
+        let meta = CommittedBlobMeta {
+            workspace: workspace.to_owned(),
+            event_id: event_id.to_owned(),
+            filename: filename.to_owned(),
+            mime: mime.to_owned(),
+            label_skill: label_skill.map(str::to_owned),
+            total_bytes: blob.len() as u64,
+            content_sha256: content_sha256.to_owned(),
+            receipt: receipt.clone(),
+        };
+        g.committed.insert(key, (meta, blob));
         Ok(receipt.clone())
     }
 
@@ -230,29 +322,158 @@ impl IngestStore for InMemoryIngestStore {
     }
 }
 
-/// Disk-backed streaming `IngestStore` keeping staged chunks out of heap RAM (`0700` dir / `0600` files).
+#[derive(Debug, Default)]
+struct FileStoreIndex {
+    revisions: HashMap<String, u64>,
+    committed: HashMap<(String, String), CommittedBlobMeta>,
+    staged_bytes: u64,
+}
+
+fn atomic_write_file_0600(target: &Path, contents: &[u8]) -> Result<()> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| AdapterError::StorageError(format!("mkdir failed: {e}")))?;
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file"),
+        rand_hex(6)
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| AdapterError::StorageError(format!("create temp file: {e}")))?;
+    if let Err(e) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AdapterError::StorageError(format!(
+            "write/fsync failed: {e}"
+        )));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AdapterError::StorageError(format!("rename failed: {e}")));
+    }
+    sync_dir(parent)
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    let f = File::open(dir)
+        .map_err(|e| AdapterError::StorageError(format!("open dir for fsync: {e}")))?;
+    f.sync_all()
+        .map_err(|e| AdapterError::StorageError(format!("dir fsync failed: {e}")))?;
+    Ok(())
+}
+
+fn set_dir_0700(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)
+        .map_err(|e| AdapterError::StorageError(format!("create dir failed: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| AdapterError::StorageError(format!("chmod 0700 failed: {e}")))?;
+    }
+    Ok(())
+}
+
+fn hash_file_streaming(path: &Path) -> Result<(u64, String)> {
+    let mut f = File::open(path)
+        .map_err(|e| AdapterError::StorageError(format!("open file for hash: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 << 10];
+    let mut total = 0u64;
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| AdapterError::StorageError(format!("read file for hash: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
+/// Durable disk-backed streaming `IngestStore` (`0700` dirs / `0600` files).
+/// Stages chunks out of RAM, sweeps orphaned staging dirs on startup, atomically assembles &
+/// fsyncs committed blobs + metadata + receipts + revision ledger BEFORE deleting staged parts.
 #[derive(Debug)]
 pub struct FileIngestStore {
-    root_dir: PathBuf,
-    inner: Mutex<MemoryIngestState>,
+    staging_dir: PathBuf,
+    blobs_dir: PathBuf,
+    meta_dir: PathBuf,
+    revisions_path: PathBuf,
+    max_staged_bytes: u64,
+    index: Mutex<FileStoreIndex>,
+    upload_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl FileIngestStore {
     pub fn new(root_dir: impl Into<PathBuf>) -> Result<Self> {
         let root_dir = root_dir.into();
-        fs::create_dir_all(&root_dir)
-            .map_err(|e| AdapterError::StorageError(format!("create staging dir failed: {e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                AdapterError::StorageError(format!("chmod staging dir failed: {e}"))
-            })?;
+        let staging_dir = root_dir.join("staging");
+        let blobs_dir = root_dir.join("blobs");
+        let meta_dir = root_dir.join("meta");
+        let revisions_path = root_dir.join("revisions.json");
+        set_dir_0700(&root_dir)?;
+        // Sweep orphaned staging dirs on startup so restarts never leak disk quota!
+        if staging_dir.exists() {
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
+        set_dir_0700(&staging_dir)?;
+        set_dir_0700(&blobs_dir)?;
+        set_dir_0700(&meta_dir)?;
+
+        let mut index = FileStoreIndex::default();
+        if revisions_path.exists() {
+            let raw = fs::read(&revisions_path)
+                .map_err(|e| AdapterError::StorageError(format!("read revisions.json: {e}")))?;
+            index.revisions = serde_json::from_slice(&raw)
+                .map_err(|e| AdapterError::StorageError(format!("parse revisions.json: {e}")))?;
+        }
+        if let Ok(entries) = fs::read_dir(&meta_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json")
+                    && let Ok(raw) = fs::read(&p)
+                    && let Ok(m) = serde_json::from_slice::<CommittedBlobMeta>(&raw)
+                {
+                    index
+                        .committed
+                        .insert((m.workspace.clone(), m.event_id.clone()), m);
+                }
+            }
         }
         Ok(Self {
-            root_dir,
-            inner: Mutex::new(MemoryIngestState::default()),
+            staging_dir,
+            blobs_dir,
+            meta_dir,
+            revisions_path,
+            max_staged_bytes: MAX_STAGED_TOTAL_BYTES,
+            index: Mutex::new(index),
+            upload_locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn record_stem(workspace: &str, event_id: &str) -> String {
+        let mut h = Sha256::new();
+        h.update(workspace.as_bytes());
+        h.update(b"\0");
+        h.update(event_id.as_bytes());
+        hex::encode(h.finalize())
     }
 
     fn upload_dir(&self, upload_id: &str) -> Result<PathBuf> {
@@ -263,23 +484,89 @@ impl FileIngestStore {
         {
             return Err(AdapterError::InvalidRequest("invalid upload_id".to_owned()));
         }
-        Ok(self.root_dir.join(upload_id))
+        Ok(self.staging_dir.join(upload_id))
+    }
+
+    fn upload_lock(&self, upload_id: &str) -> Result<Arc<Mutex<()>>> {
+        let mut g = self
+            .upload_locks
+            .lock()
+            .map_err(|_| AdapterError::StorageError("upload locks poisoned".to_owned()))?;
+        Ok(g.entry(upload_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
     }
 
     fn part_path(dir: &Path, part_index: u32) -> PathBuf {
         dir.join(format!("part-{part_index:08}.bin"))
+    }
+
+    fn blob_path(&self, workspace: &str, event_id: &str) -> PathBuf {
+        self.blobs_dir
+            .join(format!("{}.bin", Self::record_stem(workspace, event_id)))
+    }
+
+    fn meta_path(&self, workspace: &str, event_id: &str) -> PathBuf {
+        self.meta_dir
+            .join(format!("{}.json", Self::record_stem(workspace, event_id)))
+    }
+
+    pub fn load_committed_meta(
+        &self,
+        workspace: &str,
+        event_id: &str,
+    ) -> Result<Option<CommittedBlobMeta>> {
+        let g = self
+            .index
+            .lock()
+            .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
+        Ok(g.committed
+            .get(&(workspace.to_owned(), event_id.to_owned()))
+            .cloned())
+    }
+
+    pub fn load_committed_blob(&self, workspace: &str, event_id: &str) -> Result<Option<Vec<u8>>> {
+        let p = self.blob_path(workspace, event_id);
+        if !p.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&p)
+            .map_err(|e| AdapterError::StorageError(format!("read committed blob: {e}")))?;
+        Ok(Some(bytes))
+    }
+
+    fn remove_staging_dir(&self, upload_id: &str) {
+        if let Ok(dir) = self.upload_dir(upload_id)
+            && dir.exists()
+        {
+            let mut freed = 0u64;
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for ent in entries.flatten() {
+                    if let Ok(m) = ent.metadata() {
+                        freed = freed.saturating_add(m.len());
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&dir);
+            if let Ok(mut g) = self.index.lock() {
+                g.staged_bytes = g.staged_bytes.saturating_sub(freed);
+            }
+        }
+        if let Ok(mut locks) = self.upload_locks.lock() {
+            locks.remove(upload_id);
+        }
     }
 }
 
 impl IngestStore for FileIngestStore {
     fn get_committed(&self, workspace: &str, event_id: &str) -> Result<Option<OwnerReceipt>> {
         let g = self
-            .inner
+            .index
             .lock()
             .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
         Ok(g.committed
             .get(&(workspace.to_owned(), event_id.to_owned()))
-            .map(|(_, r)| r.clone()))
+            .map(|m| m.receipt.clone()))
     }
 
     fn stage_part(
@@ -290,16 +577,14 @@ impl IngestStore for FileIngestStore {
         bytes: &[u8],
     ) -> Result<()> {
         let dir = self.upload_dir(upload_id)?;
-        fs::create_dir_all(&dir)
-            .map_err(|e| AdapterError::StorageError(format!("create upload dir: {e}")))?;
+        let ulock = self.upload_lock(upload_id)?;
+        let _ug = ulock
+            .lock()
+            .map_err(|_| AdapterError::StorageError("upload lock poisoned".to_owned()))?;
+        set_dir_0700(&dir)?;
         let target = Self::part_path(&dir, part_index);
         if target.exists() {
-            let mut f = File::open(&target)
-                .map_err(|e| AdapterError::StorageError(format!("open staged part: {e}")))?;
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf)
-                .map_err(|e| AdapterError::StorageError(format!("read staged part: {e}")))?;
-            let existing_sha = sha256_hex(&buf);
+            let (_len, existing_sha) = hash_file_streaming(&target)?;
             return if ct_equals_str(&existing_sha, sha256) {
                 Ok(())
             } else {
@@ -308,29 +593,29 @@ impl IngestStore for FileIngestStore {
                 )))
             };
         }
-        let tmp = dir.join(format!(".part-{part_index:08}.tmp.{}", rand_hex(6)));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            let mut g = self
+                .index
+                .lock()
+                .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
+            let next_total = g
+                .staged_bytes
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| {
+                    AdapterError::ResourceExhausted("staged disk quota overflow".to_owned())
+                })?;
+            if next_total > self.max_staged_bytes {
+                return Err(AdapterError::ResourceExhausted(
+                    "total staged ingest disk quota exceeded".to_owned(),
+                ));
+            }
+            g.staged_bytes = next_total;
         }
-        let mut file = opts
-            .open(&tmp)
-            .map_err(|e| AdapterError::StorageError(format!("create temp part: {e}")))?;
-        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(AdapterError::StorageError(format!(
-                "write part failed: {e}"
-            )));
-        }
-        drop(file);
-        if let Err(e) = fs::rename(&tmp, &target) {
-            let _ = fs::remove_file(&tmp);
-            return Err(AdapterError::StorageError(format!(
-                "rename part failed: {e}"
-            )));
+        if let Err(e) = atomic_write_file_0600(&target, bytes) {
+            if let Ok(mut g) = self.index.lock() {
+                g.staged_bytes = g.staged_bytes.saturating_sub(bytes.len() as u64);
+            }
+            return Err(e);
         }
         Ok(())
     }
@@ -359,10 +644,11 @@ impl IngestStore for FileIngestStore {
     }
 
     fn discard_staged(&self, upload_id: &str) -> Result<()> {
-        let dir = self.upload_dir(upload_id)?;
-        if dir.exists() {
-            let _ = fs::remove_dir_all(&dir);
-        }
+        let ulock = self.upload_lock(upload_id)?;
+        let _ug = ulock
+            .lock()
+            .map_err(|_| AdapterError::StorageError("upload lock poisoned".to_owned()))?;
+        self.remove_staging_dir(upload_id);
         Ok(())
     }
 
@@ -371,48 +657,157 @@ impl IngestStore for FileIngestStore {
         workspace: &str,
         event_id: &str,
         upload_id: &str,
-        _filename: &str,
-        _mime: &str,
-        _label_skill: Option<&str>,
-        _total_parts: u32,
+        filename: &str,
+        mime: &str,
+        label_skill: Option<&str>,
+        total_parts: u32,
         content_sha256: &str,
         receipt: &OwnerReceipt,
     ) -> Result<OwnerReceipt> {
-        let dir = self.upload_dir(upload_id)?;
-        let mut g = self
-            .inner
+        let stage_dir = self.upload_dir(upload_id)?;
+        let ulock = self.upload_lock(upload_id)?;
+        let _ug = ulock
             .lock()
-            .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
-        let key = (workspace.to_owned(), event_id.to_owned());
-        if let Some((existing_sha, existing_receipt)) = g.committed.get(&key) {
-            if dir.exists() {
-                let _ = fs::remove_dir_all(&dir);
+            .map_err(|_| AdapterError::StorageError("upload lock poisoned".to_owned()))?;
+
+        // Fast idempotency / conflict check under index lock.
+        {
+            let g = self
+                .index
+                .lock()
+                .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
+            let key = (workspace.to_owned(), event_id.to_owned());
+            if let Some((existing_sha, existing_receipt)) = g
+                .committed
+                .get(&key)
+                .map(|m| (m.content_sha256.clone(), m.receipt.clone()))
+            {
+                drop(g);
+                self.remove_staging_dir(upload_id);
+                return if ct_equals_str(&existing_sha, content_sha256) {
+                    Ok(existing_receipt)
+                } else {
+                    Err(AdapterError::EventIdConflict(
+                        "event_id already committed with different content_sha256".to_owned(),
+                    ))
+                };
             }
-            return if ct_equals_str(existing_sha, content_sha256) {
-                Ok(existing_receipt.clone())
-            } else {
-                Err(AdapterError::EventIdConflict(
-                    "event_id already committed with different content_sha256".to_owned(),
-                ))
-            };
         }
-        if dir.exists() {
-            let _ = fs::remove_dir_all(&dir);
+
+        // 1. Durably assemble staged parts into a 0600 temp blob in 64 KiB chunks & verify SHA-256!
+        let final_blob = self.blob_path(workspace, event_id);
+        let tmp_blob = self.blobs_dir.join(format!(
+            ".{}.tmp.{}",
+            Self::record_stem(workspace, event_id),
+            rand_hex(6)
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        g.committed
-            .insert(key, (content_sha256.to_owned(), receipt.clone()));
+        let mut out = opts
+            .open(&tmp_blob)
+            .map_err(|e| AdapterError::StorageError(format!("create committed blob: {e}")))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 << 10];
+        let mut total_bytes = 0u64;
+        for idx in 0..total_parts {
+            let p = Self::part_path(&stage_dir, idx);
+            let mut pf = File::open(&p).map_err(|e| {
+                let _ = fs::remove_file(&tmp_blob);
+                AdapterError::StorageError(format!("open staged part {idx}: {e}"))
+            })?;
+            loop {
+                let n = pf.read(&mut buf).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_blob);
+                    AdapterError::StorageError(format!("read staged part {idx}: {e}"))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                out.write_all(&buf[..n]).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_blob);
+                    AdapterError::StorageError(format!("write committed blob: {e}"))
+                })?;
+                total_bytes += n as u64;
+            }
+        }
+        let actual_sha = hex::encode(hasher.finalize());
+        if !ct_equals_str(&actual_sha, content_sha256) {
+            let _ = fs::remove_file(&tmp_blob);
+            return Err(AdapterError::InvalidRequest(
+                "assembled blob SHA-256 mismatch".to_owned(),
+            ));
+        }
+        if let Err(e) = out.sync_all() {
+            let _ = fs::remove_file(&tmp_blob);
+            return Err(AdapterError::StorageError(format!(
+                "fsync committed blob: {e}"
+            )));
+        }
+        drop(out);
+        if let Err(e) = fs::rename(&tmp_blob, &final_blob) {
+            let _ = fs::remove_file(&tmp_blob);
+            return Err(AdapterError::StorageError(format!(
+                "rename committed blob: {e}"
+            )));
+        }
+        sync_dir(&self.blobs_dir)?;
+
+        // 2. Durably persist metadata + signed receipt (atomic 0600 + fsync).
+        let meta = CommittedBlobMeta {
+            workspace: workspace.to_owned(),
+            event_id: event_id.to_owned(),
+            filename: filename.to_owned(),
+            mime: mime.to_owned(),
+            label_skill: label_skill.map(str::to_owned),
+            total_bytes,
+            content_sha256: content_sha256.to_owned(),
+            receipt: receipt.clone(),
+        };
+        let meta_bytes = serde_json::to_vec(&meta)
+            .map_err(|e| AdapterError::StorageError(format!("serialize meta: {e}")))?;
+        atomic_write_file_0600(&self.meta_path(workspace, event_id), &meta_bytes)?;
+
+        // 3. Update in-memory index and ONLY THEN remove staged parts!
+        let key = (workspace.to_owned(), event_id.to_owned());
+        {
+            let mut g = self
+                .index
+                .lock()
+                .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
+            g.committed.insert(key, meta);
+        }
+        self.remove_staging_dir(upload_id);
         Ok(receipt.clone())
     }
 
     fn next_revision(&self, workspace: &str) -> Result<u64> {
         let mut g = self
-            .inner
+            .index
             .lock()
             .map_err(|_| AdapterError::StorageError("ingest store poisoned".to_owned()))?;
-        let rev = g.revisions.entry(workspace.to_owned()).or_insert(0);
-        *rev += 1;
-        Ok(*rev)
+        let next_rev = {
+            let rev = g.revisions.entry(workspace.to_owned()).or_insert(0);
+            *rev += 1;
+            *rev
+        };
+        let raw = serde_json::to_vec(&g.revisions)
+            .map_err(|e| AdapterError::StorageError(format!("serialize revisions: {e}")))?;
+        atomic_write_file_0600(&self.revisions_path, &raw)?;
+        Ok(next_rev)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionState {
+    Active,
+    Committing,
+    Aborted,
 }
 
 struct UploadSession {
@@ -425,6 +820,7 @@ struct UploadSession {
     total_size_bytes: u64,
     content_sha256: String,
     part_hashes: BTreeMap<u32, String>,
+    state: SessionState,
 }
 
 impl UploadSession {
@@ -434,6 +830,20 @@ impl UploadSession {
             next += 1;
         }
         next
+    }
+
+    fn expected_part_len(&self, part_index: u32) -> Option<usize> {
+        let total = self.total_size_bytes;
+        let max_parts = (total as usize).div_ceil(INGEST_CHUNK_SIZE_BYTES).max(1) as u32;
+        if part_index >= max_parts {
+            return None;
+        }
+        if total == 0 {
+            return Some(0);
+        }
+        let start = (part_index as u64) * (INGEST_CHUNK_SIZE_BYTES as u64);
+        let rem = total.saturating_sub(start);
+        Some(rem.min(INGEST_CHUNK_SIZE_BYTES as u64) as usize)
     }
 }
 
@@ -562,35 +972,49 @@ impl ChunkedIngestService {
             .unwrap_or(false)
     }
 
-    /// Discards an abandoned staging session and frees its backing store data cleanly.
+    /// Discards an active staging session (refusing while `Committing`) and cleans up staged bytes.
     pub fn abort_session(&self, upload_id: &str) -> Result<bool> {
-        let removed = {
+        let should_discard = {
             let mut g = self
                 .sessions
                 .lock()
                 .map_err(|_| AdapterError::StorageError("ingest sessions poisoned".to_owned()))?;
-            if let Some(sess) = g.by_id.remove(upload_id) {
-                g.by_event.remove(&(sess.workspace, sess.event_id));
-                true
-            } else {
-                false
+            let Some(sess) = g.by_id.get_mut(upload_id) else {
+                return Ok(false);
+            };
+            if sess.state == SessionState::Committing {
+                return Err(AdapterError::EventIdConflict(
+                    "cannot abort upload while commit is in progress".to_owned(),
+                ));
             }
+            sess.state = SessionState::Aborted;
+            let key = (sess.workspace.clone(), sess.event_id.clone());
+            g.by_event.remove(&key);
+            g.by_id.remove(upload_id);
+            true
         };
-        if removed {
+        if should_discard {
             self.store.discard_staged(upload_id)?;
         }
-        Ok(removed)
+        Ok(should_discard)
     }
 
     pub fn begin(&self, req: IngestBeginRequest) -> Result<IngestBeginResponse> {
         if !is_valid_workspace_id(&req.workspace)
             || req.event_id.is_empty()
+            || req.event_id.len() > MAX_ID_LEN
             || req.filename.is_empty()
+            || req.filename.len() > MAX_ID_LEN
             || req.mime.is_empty()
-            || req.content_sha256.len() != 64
+            || req.mime.len() > MAX_MIME_LEN
+            || req
+                .label_skill
+                .as_deref()
+                .is_some_and(|s| s.len() > MAX_SKILL_LEN)
+            || !is_lower_hex_sha256(&req.content_sha256)
         {
             return Err(AdapterError::InvalidRequest(
-                "invalid ingest.begin request".to_owned(),
+                "invalid ingest.begin request or metadata bounds".to_owned(),
             ));
         }
         if req.total_size_bytes > MAX_TOTAL_UPLOAD_BYTES {
@@ -639,6 +1063,22 @@ impl ChunkedIngestService {
             });
         }
 
+        if g.by_id.len() >= MAX_ACTIVE_SESSIONS {
+            return Err(AdapterError::ResourceExhausted(
+                "global active ingest session cap reached".to_owned(),
+            ));
+        }
+        let ws_count = g
+            .by_id
+            .values()
+            .filter(|s| s.workspace == req.workspace)
+            .count();
+        if ws_count >= MAX_SESSIONS_PER_WORKSPACE {
+            return Err(AdapterError::ResourceExhausted(
+                "per-workspace active ingest session cap reached".to_owned(),
+            ));
+        }
+
         let upload_id = format!("upl-{}", rand_hex(12));
         let sess = UploadSession {
             upload_id: upload_id.clone(),
@@ -650,6 +1090,7 @@ impl ChunkedIngestService {
             total_size_bytes: req.total_size_bytes,
             content_sha256: req.content_sha256,
             part_hashes: BTreeMap::new(),
+            state: SessionState::Active,
         };
         g.by_event.insert(key, upload_id.clone());
         g.by_id.insert(upload_id.clone(), sess);
@@ -668,11 +1109,13 @@ impl ChunkedIngestService {
                 "ingest part exceeds 2 MiB maximum".to_owned(),
             ));
         }
-        if req.sha256.len() != 64 {
+        if !is_lower_hex_sha256(&req.sha256) {
             return Err(AdapterError::InvalidRequest(
-                "invalid part sha256".to_owned(),
+                "invalid part sha256 (require lowercase hex)".to_owned(),
             ));
         }
+        // Reserve RAM BEFORE awaiting semaphore so queued buffers count against <= 16 MiB!
+        let _ram_guard = self.reserve_ram(req.bytes.len())?;
         let _permit = self
             .in_flight_sem
             .acquire()
@@ -681,8 +1124,6 @@ impl ChunkedIngestService {
         let inflight = self.current_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
         update_max(&self.max_in_flight_observed, inflight);
         let _inflight_guard = InFlightGuard(&self.current_in_flight);
-        // RAII RAM guard tracks strictly the in-flight chunk buffer (ZERO `mem::forget`!).
-        let _ram_guard = self.reserve_ram(req.bytes.len())?;
 
         let actual_sha = sha256_hex(&req.bytes);
         if !ct_equals_str(&actual_sha, &req.sha256) {
@@ -691,7 +1132,7 @@ impl ChunkedIngestService {
             ));
         }
 
-        // Validate session existence, part bounds, and duplicate/conflict before staging.
+        // Validate session existence, Active state, exact expected chunk length, and conflicts.
         {
             let g = self
                 .sessions
@@ -700,13 +1141,20 @@ impl ChunkedIngestService {
             let sess = g.by_id.get(&req.upload_id).ok_or_else(|| {
                 AdapterError::NotFound(format!("unknown upload_id {}", req.upload_id))
             })?;
-            let max_parts = (sess.total_size_bytes as usize)
-                .div_ceil(INGEST_CHUNK_SIZE_BYTES)
-                .max(1) as u32;
-            if req.part_index >= max_parts {
+            if sess.state != SessionState::Active {
+                return Err(AdapterError::EventIdConflict(
+                    "upload session is no longer accepting parts".to_owned(),
+                ));
+            }
+            let expected_len = sess.expected_part_len(req.part_index).ok_or_else(|| {
+                AdapterError::InvalidRequest(format!("part_index {} out of bounds", req.part_index))
+            })?;
+            if req.bytes.len() != expected_len {
                 return Err(AdapterError::InvalidRequest(format!(
-                    "part_index {} out of bounds (expected < {max_parts})",
-                    req.part_index
+                    "part {} length {} does not match expected {}",
+                    req.part_index,
+                    req.bytes.len(),
+                    expected_len
                 )));
             }
             if let Some(existing_sha) = sess.part_hashes.get(&req.part_index) {
@@ -732,9 +1180,20 @@ impl ChunkedIngestService {
             .sessions
             .lock()
             .map_err(|_| AdapterError::StorageError("ingest sessions poisoned".to_owned()))?;
-        let sess = g.by_id.get_mut(&req.upload_id).ok_or_else(|| {
-            AdapterError::NotFound(format!("unknown upload_id {}", req.upload_id))
-        })?;
+        let Some(sess) = g.by_id.get_mut(&req.upload_id) else {
+            // Session was aborted concurrently while staging — clean up staged part!
+            drop(g);
+            let _ = self.store.discard_staged(&req.upload_id);
+            return Err(AdapterError::NotFound(format!(
+                "upload {} was aborted",
+                req.upload_id
+            )));
+        };
+        if sess.state != SessionState::Active {
+            return Err(AdapterError::EventIdConflict(
+                "upload session transitioned out of Active during stage_part".to_owned(),
+            ));
+        }
         sess.part_hashes.insert(req.part_index, actual_sha);
         Ok(IngestPartResponse {
             upload_id: sess.upload_id.clone(),
@@ -746,7 +1205,7 @@ impl ChunkedIngestService {
     pub fn commit(&self, req: IngestCommitRequest, now_unix: i64) -> Result<IngestCommitResult> {
         if !is_valid_workspace_id(&req.workspace)
             || req.event_id.is_empty()
-            || req.content_sha256.len() != 64
+            || !is_lower_hex_sha256(&req.content_sha256)
         {
             return Err(AdapterError::InvalidRequest(
                 "invalid ingest.commit request".to_owned(),
@@ -766,24 +1225,24 @@ impl ChunkedIngestService {
             };
         }
 
-        let sess = {
+        // Transition Active -> Committing WITHOUT removing session yet (allows safe retry on transient failure).
+        let (upload_id, filename, mime, label_skill, total_size_bytes) = {
             let mut g = self
                 .sessions
                 .lock()
                 .map_err(|_| AdapterError::StorageError("ingest sessions poisoned".to_owned()))?;
             let key = (req.workspace.clone(), req.event_id.clone());
-            let upload_id = req
+            let uid = req
                 .upload_id
                 .clone()
                 .or_else(|| g.by_event.get(&key).cloned())
                 .ok_or_else(|| {
                     AdapterError::NotFound("no staged upload for event_id".to_owned())
                 })?;
-            let Some(s) = g.by_id.get(&upload_id) else {
-                return Err(AdapterError::NotFound(format!(
-                    "unknown upload_id {upload_id}"
-                )));
-            };
+            let s = g
+                .by_id
+                .get_mut(&uid)
+                .ok_or_else(|| AdapterError::NotFound(format!("unknown upload_id {uid}")))?;
             if s.workspace != req.workspace || s.event_id != req.event_id {
                 return Err(AdapterError::InvalidRequest(
                     "upload_id does not match workspace/event_id".to_owned(),
@@ -792,6 +1251,11 @@ impl ChunkedIngestService {
             if !ct_equals_str(&s.content_sha256, &req.content_sha256) {
                 return Err(AdapterError::EventIdConflict(
                     "commit content_sha256 conflicts with ingest.begin".to_owned(),
+                ));
+            }
+            if s.state == SessionState::Committing {
+                return Err(AdapterError::EventIdConflict(
+                    "upload commit already in progress".to_owned(),
                 ));
             }
             if s.part_hashes.len() != req.total_parts as usize
@@ -803,30 +1267,47 @@ impl ChunkedIngestService {
                     s.next_contiguous_part()
                 )));
             }
-            g.by_event.remove(&key);
-            g.by_id.remove(&upload_id).expect("verified present")
+            s.state = SessionState::Committing;
+            (
+                s.upload_id.clone(),
+                s.filename.clone(),
+                s.mime.clone(),
+                s.label_skill.clone(),
+                s.total_size_bytes,
+            )
         };
 
-        let (total_bytes, actual_sha) = match self
-            .store
-            .verify_staged_stream(&sess.upload_id, req.total_parts)
-        {
-            Ok(res) => res,
-            Err(e) => {
-                let _ = self.store.discard_staged(&sess.upload_id);
-                return Err(e);
+        let revert_active = |this: &Self, uid: &str| {
+            if let Ok(mut g) = this.sessions.lock()
+                && let Some(s) = g.by_id.get_mut(uid)
+            {
+                s.state = SessionState::Active;
             }
         };
-        if total_bytes != sess.total_size_bytes || !ct_equals_str(&actual_sha, &req.content_sha256)
-        {
-            let _ = self.store.discard_staged(&sess.upload_id);
+
+        let (total_bytes, actual_sha) =
+            match self.store.verify_staged_stream(&upload_id, req.total_parts) {
+                Ok(res) => res,
+                Err(e) => {
+                    revert_active(self, &upload_id);
+                    return Err(e);
+                }
+            };
+        if total_bytes != total_size_bytes || !ct_equals_str(&actual_sha, &req.content_sha256) {
+            self.abort_session_force(&upload_id, &req.workspace, &req.event_id);
             return Err(AdapterError::InvalidRequest(
                 "assembled upload size or SHA-256 mismatch".to_owned(),
             ));
         }
 
-        let revision = self.store.next_revision(&req.workspace)?;
-        let receipt = sign_owner_receipt(
+        let revision = match self.store.next_revision(&req.workspace) {
+            Ok(r) => r,
+            Err(e) => {
+                revert_active(self, &upload_id);
+                return Err(e);
+            }
+        };
+        let receipt = match sign_owner_receipt(
             self.signer.as_ref(),
             &req.event_id,
             &req.workspace,
@@ -834,21 +1315,48 @@ impl ChunkedIngestService {
             revision,
             &actual_sha,
             now_unix,
-        )?;
-        let saved = self.store.commit_staged_atomic(
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                revert_active(self, &upload_id);
+                return Err(e);
+            }
+        };
+        let saved = match self.store.commit_staged_atomic(
             &req.workspace,
             &req.event_id,
-            &sess.upload_id,
-            &sess.filename,
-            &sess.mime,
-            sess.label_skill.as_deref(),
+            &upload_id,
+            &filename,
+            &mime,
+            label_skill.as_deref(),
             req.total_parts,
             &actual_sha,
             &receipt,
-        )?;
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                revert_active(self, &upload_id);
+                return Err(e);
+            }
+        };
+
+        // Durable commit succeeded — NOW remove the session!
+        if let Ok(mut g) = self.sessions.lock() {
+            g.by_event.remove(&(req.workspace, req.event_id));
+            g.by_id.remove(&upload_id);
+        }
         Ok(IngestCommitResult {
             already_committed: saved != receipt,
             receipt: saved,
         })
+    }
+
+    fn abort_session_force(&self, upload_id: &str, workspace: &str, event_id: &str) {
+        if let Ok(mut g) = self.sessions.lock() {
+            g.by_event
+                .remove(&(workspace.to_owned(), event_id.to_owned()));
+            g.by_id.remove(upload_id);
+        }
+        let _ = self.store.discard_staged(upload_id);
     }
 }

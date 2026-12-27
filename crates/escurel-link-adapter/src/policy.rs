@@ -2,11 +2,14 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datazoo_link_core::{
-    ApprovalV2Claims, AssertionClaims, ConfirmClaims, ConfirmVerifier, ConfirmVerifyContext,
-    ToolGrammar, TrustBundle, ct_equals_str, is_valid_workspace_id, jcs_sha256_hex,
-    parse_strict_json,
+    ASSERTION_EXPIRY_LEEWAY_SEC, ApprovalV2Claims, AssertionClaims, ConfirmClaims, ConfirmVerifier,
+    ConfirmVerifyContext, ToolGrammar, TrustBundle, ct_equals_str, is_valid_workspace_id,
+    jcs_sha256_hex, parse_strict_json, sha256_hex,
 };
-use datazoo_link_node::{CloudEnrollment, McpCallMeta, NodeTrustPolicy, TrustDecision};
+use datazoo_link_node::{
+    CloudEnrollment, McpCallMeta, NodeTrustPolicy, ReplayLedger, TrustDecision,
+    make_enrollment_scope,
+};
 
 use crate::errors::{AdapterError, Result};
 
@@ -104,17 +107,25 @@ impl EscurelTrustPolicy {
     }
 
     /// Verifies a live Solo second-device confirmation token (`datazoo-link-confirm+jwt`).
-    /// Strictly refused when local enrollment mode is `TeamFourEyes`.
+    /// Strictly refused when local enrollment mode is `TeamFourEyes`, rejects empty `expected_req_id`,
+    /// and atomically reserves `claims.jti` in `replay_ledger` to prevent token replay!
     pub fn verify_solo_confirm(
         &self,
         token: &str,
+        enrollment: &CloudEnrollment,
         ctx: &ConfirmVerifyContext,
         verifier: &ConfirmVerifier,
+        replay_ledger: &dyn ReplayLedger,
     ) -> Result<ConfirmClaims> {
         if self.cfg.approval_mode != ApprovalMode::SoloConfirm {
             return Err(AdapterError::Forbidden(
                 "solo confirm token rejected: enrollment requires team four-eyes approval"
                     .to_owned(),
+            ));
+        }
+        if ctx.expected_req_id.is_empty() {
+            return Err(AdapterError::InvalidRequest(
+                "confirm verification requires non-empty expected_req_id".to_owned(),
             ));
         }
         if !self.cfg.allowed_workspaces.contains(&ctx.expected_res)
@@ -124,9 +135,34 @@ impl EscurelTrustPolicy {
                 "confirm workspace is not permitted on this node".to_owned(),
             ));
         }
-        verifier
+        if !ct_equals_str(&ctx.expected_node_id, &enrollment.outpost_id)
+            || ctx.expected_enrollment_gen != enrollment.enrollment_gen
+        {
+            return Err(AdapterError::Forbidden(
+                "confirm context does not match active enrollment".to_owned(),
+            ));
+        }
+        let claims = verifier
             .verify(token, ctx)
-            .map_err(|e| AdapterError::Forbidden(e.to_string()))
+            .map_err(|e| AdapterError::Forbidden(e.to_string()))?;
+        let scope = make_enrollment_scope(&enrollment.tenant_id, &enrollment.outpost_id);
+        let ns_issuer = format!("confirm:{}", claims.iss);
+        let exp_ms = claims
+            .exp
+            .saturating_add(ASSERTION_EXPIRY_LEEWAY_SEC)
+            .saturating_mul(1000);
+        if !replay_ledger.reserve_for_scope(
+            &scope,
+            &ns_issuer,
+            enrollment.enrollment_gen,
+            &claims.jti,
+            exp_ms,
+        ) {
+            return Err(AdapterError::Forbidden(
+                "confirm token replay rejected (GW-R002)".to_owned(),
+            ));
+        }
+        Ok(claims)
     }
 
     fn check_common_workspace(
@@ -165,16 +201,22 @@ impl NodeTrustPolicy for EscurelTrustPolicy {
         channel: &str,
         body: &[u8],
     ) -> std::result::Result<String, (u16, String)> {
-        if !matches!(channel, "events" | "ingest") {
-            return Err((400, "EPL-AUTH-CHANNEL-MISMATCH".to_owned()));
+        match channel {
+            // `ingest` carries both JSON control ops (begin/commit/abort) AND raw binary `ingest.part` chunks!
+            "ingest" => Ok(sha256_hex(body)),
+            "events" => {
+                if body.is_empty() {
+                    return jcs_sha256_hex(&datazoo_link_core::JsonValue::Object(
+                        Default::default(),
+                    ))
+                    .map_err(|_| (400, "EPL-MALFORMED-INPUT".to_owned()));
+                }
+                let parsed =
+                    parse_strict_json(body).map_err(|_| (400, "EPL-MALFORMED-INPUT".to_owned()))?;
+                jcs_sha256_hex(&parsed).map_err(|_| (400, "EPL-MALFORMED-INPUT".to_owned()))
+            }
+            _ => Err((400, "EPL-AUTH-CHANNEL-MISMATCH".to_owned())),
         }
-        if body.is_empty() {
-            return jcs_sha256_hex(&datazoo_link_core::JsonValue::Object(Default::default()))
-                .map_err(|_| (400, "EPL-MALFORMED-INPUT".to_owned()));
-        }
-        let parsed =
-            parse_strict_json(body).map_err(|_| (400, "EPL-MALFORMED-INPUT".to_owned()))?;
-        jcs_sha256_hex(&parsed).map_err(|_| (400, "EPL-MALFORMED-INPUT".to_owned()))
     }
 
     fn authorize_mcp(

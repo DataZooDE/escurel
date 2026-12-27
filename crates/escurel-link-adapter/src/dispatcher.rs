@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,13 +8,16 @@ use datazoo_link_core::{
     is_valid_workspace_id, parse_strict_json,
 };
 use datazoo_link_node::{DispatchContext, FrameSender, LoopbackDispatcher, TrustDecision};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::AbortHandle;
 
 use crate::errors::AdapterError;
 use crate::events::{SseHint, encode_sse_hint};
 use crate::ingest::{
     ChunkedIngestService, IngestBeginRequest, IngestCommitRequest, IngestPartRequest,
 };
+
+pub const MAX_IN_FLIGHT_MCP_TASKS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpForwardRequest {
@@ -98,6 +101,8 @@ pub struct EscurelLinkDispatcher {
     audit_sink: Arc<dyn AuditSink>,
     approval_handler: Option<Arc<dyn ApprovalHandler>>,
     tool_grammar: ToolGrammar,
+    mcp_tasks: Arc<Mutex<HashMap<u64, AbortHandle>>>,
+    mcp_task_sem: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for EscurelLinkDispatcher {
@@ -114,6 +119,11 @@ fn header_ci(headers: &BTreeMap<String, String>, target_lower: &str) -> Option<S
         .map(|(_, v)| v.clone())
 }
 
+fn is_allowed_mcp_path(path: &str, workspace: &str) -> bool {
+    let clean = path.split('?').next().unwrap_or("");
+    clean == "/mcp" || clean == format!("/w/{workspace}/mcp")
+}
+
 impl EscurelLinkDispatcher {
     pub fn new(
         mcp_backend: Arc<dyn McpBackend>,
@@ -128,6 +138,8 @@ impl EscurelLinkDispatcher {
             audit_sink,
             approval_handler: None,
             tool_grammar: ToolGrammar::simple_identifier(128),
+            mcp_tasks: Arc::new(Mutex::new(HashMap::new())),
+            mcp_task_sem: Arc::new(Semaphore::new(MAX_IN_FLIGHT_MCP_TASKS)),
         }
     }
 
@@ -378,6 +390,26 @@ impl EscurelLinkDispatcher {
                 },
                 Err(e) => Err(AdapterError::InvalidRequest(e.to_string())),
             },
+            "ingest.abort" => {
+                let upload_id = header_ci(&req_frame.headers, "x-upload-id").unwrap_or_default();
+                if upload_id.is_empty() {
+                    Err(AdapterError::InvalidRequest(
+                        "missing x-upload-id".to_owned(),
+                    ))
+                } else if !self
+                    .ingest
+                    .upload_belongs_to_workspace(&upload_id, &ctx.verified_res)
+                {
+                    Err(AdapterError::Forbidden(
+                        "upload_id does not belong to authorized workspace".to_owned(),
+                    ))
+                } else {
+                    self.ingest.abort_session(&upload_id).and_then(|aborted| {
+                        serde_json::to_vec(&serde_json::json!({ "aborted": aborted }))
+                            .map_err(|e| AdapterError::StorageError(e.to_string()))
+                    })
+                }
+            }
             _ => Err(AdapterError::NotFound(format!("unknown ingest op '{op}'"))),
         };
 
@@ -415,7 +447,7 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
         sender: FrameSender,
         ctx: DispatchContext,
     ) {
-        // Defensive invariants: relayed calls NEVER execute as admin and MUST have a valid workspace.
+        // Defensive invariants: never admin, valid workspace, allowlisted method & path!
         authz.is_admin = false;
         if !is_valid_workspace_id(&ctx.verified_res) {
             let _ = sender
@@ -423,9 +455,27 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
                 .await;
             return;
         }
+        if !matches!(req_frame.method.as_str(), "POST" | "GET" | "DELETE") {
+            let _ = sender
+                .send_error(stream_id, 405, "EPL-AUTH-METHOD-DENIED")
+                .await;
+            return;
+        }
+        if !is_allowed_mcp_path(&req_frame.path, &ctx.verified_res) {
+            let _ = sender
+                .send_error(stream_id, 403, "EPL-AUTH-PATH-DENIED")
+                .await;
+            return;
+        }
         let Ok(tool_or_method) = Self::extract_mcp_tool(&body) else {
             let _ = sender
                 .send_error(stream_id, 400, "EPL-MALFORMED-INPUT")
+                .await;
+            return;
+        };
+        let Ok(permit) = self.mcp_task_sem.clone().try_acquire_owned() else {
+            let _ = sender
+                .send_error(stream_id, 429, "ESC-RESOURCE-EXHAUSTED")
                 .await;
             return;
         };
@@ -437,38 +487,61 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
             headers: Self::forward_mcp_headers(&req_frame.headers),
             body,
         };
+        let backend = self.mcp_backend.clone();
+        let audit = self.audit_sink.clone();
+        let grammar = self.tool_grammar;
+        let tasks = self.mcp_tasks.clone();
+        let ws = ctx.verified_res.clone();
+        let sub = authz.effective_subject.clone();
 
-        let (status, headers, resp_body) = match self.mcp_backend.forward(fwd, &authz).await {
-            Ok(r) => (r.status, Self::forward_mcp_headers(&r.headers), r.body),
-            Err((code, msg)) => {
-                self.audit_sink.record(AuditRecord {
-                    workspace: ctx.verified_res,
-                    subject: authz.effective_subject,
-                    tool: tool_or_method.clone(),
-                    status: code,
-                    audited_valid_tool: self.tool_grammar.is_valid(&tool_or_method),
-                });
-                let _ = sender.send_error(stream_id, code, &msg).await;
-                return;
+        // Detached bounded task so transport disconnect / `ActiveStream::drop` does NOT abort
+        // in-flight MCP work or skip audit recording! Only explicit `notifications/cancelled` aborts.
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            let result = backend.forward(fwd, &authz).await;
+            if let Ok(mut g) = tasks.lock() {
+                g.remove(&stream_id);
             }
-        };
-
-        self.audit_sink.record(AuditRecord {
-            workspace: ctx.verified_res,
-            subject: authz.effective_subject,
-            tool: tool_or_method.clone(),
-            status,
-            audited_valid_tool: self.tool_grammar.is_valid(&tool_or_method),
+            let status = match &result {
+                Ok(r) => r.status,
+                Err((code, _)) => *code,
+            };
+            audit.record(AuditRecord {
+                workspace: ws,
+                subject: sub,
+                tool: tool_or_method.clone(),
+                status,
+                audited_valid_tool: grammar.is_valid(&tool_or_method),
+            });
+            result
         });
-        Self::send_json_response(
-            &sender,
-            stream_id,
-            status,
-            headers,
-            &resp_body,
-            ctx.credit.as_ref(),
-        )
-        .await;
+
+        let abort_handle = handle.abort_handle();
+        if let Ok(mut g) = self.mcp_tasks.lock() {
+            g.insert(stream_id, abort_handle);
+        }
+
+        // Wait for result to send over stream; if this future is cancelled by transport drop,
+        // the detached task keeps running and still writes the audit record!
+        if let Ok(res) = handle.await {
+            match res {
+                Ok(r) => {
+                    let hdrs = Self::forward_mcp_headers(&r.headers);
+                    Self::send_json_response(
+                        &sender,
+                        stream_id,
+                        r.status,
+                        hdrs,
+                        &r.body,
+                        ctx.credit.as_ref(),
+                    )
+                    .await;
+                }
+                Err((code, msg)) => {
+                    let _ = sender.send_error(stream_id, code, &msg).await;
+                }
+            }
+        }
     }
 
     async fn dispatch_channel(
@@ -502,16 +575,36 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
         }
     }
 
-    /// MCP 2025-11-25 rule: transport disconnect MUST NOT implicitly cancel in-flight MCP work
-    /// (only an explicit `notifications/cancelled` message cancels tool execution).
+    /// MCP 2025-11-25 rule: transport disconnect MUST NOT implicitly cancel in-flight MCP work.
+    /// Uses closed `datazoo-link/1` cancel states: `cancelled | in_flight_rfc | already_done`.
     async fn cancel_stream(&self, stream_id: u64, reason: &str) -> Frame {
         let mut ack = Frame::new(FrameType::CancelAck);
         ack.stream_id = stream_id;
-        ack.cancel_state = if reason == "notifications/cancelled" {
-            "cancelled".to_owned()
+        let state = if reason == "notifications/cancelled" {
+            let removed = self
+                .mcp_tasks
+                .lock()
+                .ok()
+                .and_then(|mut g| g.remove(&stream_id));
+            if let Some(ah) = removed {
+                ah.abort();
+                "cancelled"
+            } else {
+                "already_done"
+            }
         } else {
-            "not_cancelled".to_owned()
+            let still_running = self
+                .mcp_tasks
+                .lock()
+                .ok()
+                .is_some_and(|g| g.contains_key(&stream_id));
+            if still_running {
+                "in_flight_rfc"
+            } else {
+                "already_done"
+            }
         };
+        ack.cancel_state = state.to_owned();
         ack
     }
 

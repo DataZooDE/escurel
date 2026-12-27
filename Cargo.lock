@@ -2827,7 +2827,6 @@ name = "escurel-link-adapter"
 version = "1.0.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "datazoo-link-core",
  "datazoo-link-node",
  "escurel-offline-drop",
@@ -2925,7 +2924,6 @@ dependencies = [
 name = "escurel-offline-drop"
 version = "1.0.0"
 dependencies = [
- "base64 0.22.1",
  "datazoo-link-core",
  "hex",
  "hmac 0.12.1",

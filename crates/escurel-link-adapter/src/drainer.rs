@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datazoo_link_core::{CoreSigner, ct_equals_str};
+use datazoo_link_core::{Clock, CoreSigner, SystemClock, ct_equals_str};
 use escurel_offline_drop::{
     DROP_MAX_CHUNK_BYTES, DropAad, DropEnvelope, DropError, DropInnerPayload, DropPart,
     ExpectedDropContext, HpkeKeypair, open_drop, validate_drop_metadata,
@@ -25,6 +25,7 @@ pub enum NackReason {
     KeyMismatch,
     Expired,
     InvalidPayload,
+    EventIdConflict,
 }
 
 impl NackReason {
@@ -35,6 +36,7 @@ impl NackReason {
             Self::KeyMismatch => "key_mismatch",
             Self::Expired => "expired",
             Self::InvalidPayload => "invalid_payload",
+            Self::EventIdConflict => "event_id_conflict",
         }
     }
 }
@@ -50,6 +52,13 @@ pub struct RevocationDelta {
 pub struct PendingDropSummary {
     pub drop_id: String,
     pub envelope: DropEnvelope,
+}
+
+/// Authoritative device-key binding preventing sender subject impersonation.
+#[derive(Debug, Clone)]
+pub struct SenderDeviceRecord {
+    pub verifying_key: VerifyingKey,
+    pub owner_sub: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +83,12 @@ pub enum DrainOutcome {
     Conflict {
         drop_id: String,
         event_id: String,
+        nacked: bool,
+    },
+    RetryableError {
+        drop_id: String,
+        event_id: String,
+        message: String,
     },
 }
 
@@ -150,8 +165,9 @@ impl RevocationStore for InMemoryRevocationStore {
     }
 }
 
+/// Directory binding `(tenant, device_id)` -> `(verifying_key, owner_sub)`.
 pub trait SenderKeyDirectory: Send + Sync {
-    fn lookup_device_pubkey(&self, device_id: &str) -> Option<VerifyingKey>;
+    fn lookup_device(&self, tenant: &str, device_id: &str) -> Option<SenderDeviceRecord>;
 }
 
 pub trait DropCommitSink: Send + Sync {
@@ -182,6 +198,7 @@ pub struct OfflineDropDrainer {
     acl: Arc<dyn WorkspaceAclChecker>,
     commit_sink: Arc<dyn DropCommitSink>,
     max_offline_age_sec: i64,
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for OfflineDropDrainer {
@@ -219,21 +236,47 @@ impl OfflineDropDrainer {
             acl,
             commit_sink,
             max_offline_age_sec,
+            clock: Arc::new(SystemClock),
         }
     }
 
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     async fn nack_item(&self, drop_id: &str, event_id: &str, reason: NackReason) -> DrainOutcome {
-        let _ = self.gateway.nack_drop(drop_id, event_id, reason).await;
-        DrainOutcome::Nacked {
+        match self.gateway.nack_drop(drop_id, event_id, reason).await {
+            Ok(()) => DrainOutcome::Nacked {
+                drop_id: drop_id.to_owned(),
+                event_id: event_id.to_owned(),
+                reason,
+            },
+            Err(e) => DrainOutcome::RetryableError {
+                drop_id: drop_id.to_owned(),
+                event_id: event_id.to_owned(),
+                message: format!("nack delivery failed ({}): {e}", reason.as_str()),
+            },
+        }
+    }
+
+    async fn nack_conflict(&self, drop_id: &str, event_id: &str) -> DrainOutcome {
+        let nacked = self
+            .gateway
+            .nack_drop(drop_id, event_id, NackReason::EventIdConflict)
+            .await
+            .is_ok();
+        DrainOutcome::Conflict {
             drop_id: drop_id.to_owned(),
             event_id: event_id.to_owned(),
-            reason,
+            nacked,
         }
     }
 
     /// Executes a single offline-drop drain cycle enforcing the mandatory **revocation-first barrier**:
     /// refuses to call `list_drops()` unless `sync_revocations()` succeeds with a monotonic `revocation_seq`!
-    pub async fn drain_once(&self, now_unix: i64) -> Result<DrainSummary> {
+    /// Uses `self.clock` to re-check expiry & offline acceptance window right before commit.
+    pub async fn drain_once(&self, _hint_now_unix: i64) -> Result<DrainSummary> {
         let cur_seq = self.revocations.current_seq();
         let delta = self
             .gateway
@@ -259,6 +302,7 @@ impl OfflineDropDrainer {
         };
 
         for item in pending {
+            let now_pre = self.clock.now_s();
             let env = &item.envelope;
             let event_id = env.aad.event_id.clone();
 
@@ -295,16 +339,16 @@ impl OfflineDropDrainer {
                 );
                 continue;
             }
-            if now_unix >= env.aad.expires_at_unix {
+            if now_pre >= env.aad.expires_at_unix {
                 outcomes.push(
                     self.nack_item(&item.drop_id, &event_id, NackReason::Expired)
                         .await,
                 );
                 continue;
             }
-            let Some(sender_pubkey) = self
+            let Some(sender_rec) = self
                 .sender_keys
-                .lookup_device_pubkey(&env.aad.sender_device_id)
+                .lookup_device(&self.tenant, &env.aad.sender_device_id)
             else {
                 outcomes.push(
                     self.nack_item(&item.drop_id, &event_id, NackReason::KeyMismatch)
@@ -312,9 +356,20 @@ impl OfflineDropDrainer {
                 );
                 continue;
             };
+            // Pre-check authoritative owner subject revocation too!
+            if self
+                .revocations
+                .is_revoked(&env.aad.sender_device_id, &sender_rec.owner_sub)
+            {
+                outcomes.push(
+                    self.nack_item(&item.drop_id, &event_id, NackReason::Revoked)
+                        .await,
+                );
+                continue;
+            }
 
             let mut parts = Vec::with_capacity(env.parts.len());
-            let mut fetch_failed = false;
+            let mut fetch_err: Option<String> = None;
             let mut invalid_part = false;
             for meta in &env.parts {
                 match self.gateway.fetch_part(&item.drop_id, meta.index).await {
@@ -329,8 +384,8 @@ impl OfflineDropDrainer {
                             bytes,
                         });
                     }
-                    Err(_) => {
-                        fetch_failed = true;
+                    Err(e) => {
+                        fetch_err = Some(e.to_string());
                         break;
                     }
                 }
@@ -342,17 +397,24 @@ impl OfflineDropDrainer {
                 );
                 continue;
             }
-            if fetch_failed {
+            if let Some(msg) = fetch_err {
+                outcomes.push(DrainOutcome::RetryableError {
+                    drop_id: item.drop_id,
+                    event_id,
+                    message: format!("part fetch failed: {msg}"),
+                });
                 continue;
             }
 
+            // Re-read clock right after network fetches before opening & committing!
+            let now_commit = self.clock.now_s();
             let (inner, content) = match open_drop(
                 self.hpke_keypair.as_ref(),
                 env,
                 &parts,
                 &expected_ctx,
-                &sender_pubkey,
-                now_unix,
+                &sender_rec.verifying_key,
+                now_commit,
             ) {
                 Ok(ok) => ok,
                 Err(DropError::Expired) => {
@@ -378,10 +440,19 @@ impl OfflineDropDrainer {
                 }
             };
 
-            // Live revocation check covering BOTH sender_device_id and sender_sub.
+            // P0 invariant: inner.sender_sub MUST match authoritative device owner_sub!
+            if !ct_equals_str(&inner.sender_sub, &sender_rec.owner_sub) {
+                outcomes.push(
+                    self.nack_item(&item.drop_id, &event_id, NackReason::KeyMismatch)
+                        .await,
+                );
+                continue;
+            }
+
+            // Live revocation check covering BOTH sender_device_id and authoritative owner_sub.
             if self
                 .revocations
-                .is_revoked(&inner.sender_device_id, &inner.sender_sub)
+                .is_revoked(&inner.sender_device_id, &sender_rec.owner_sub)
             {
                 outcomes.push(
                     self.nack_item(&item.drop_id, &event_id, NackReason::Revoked)
@@ -391,10 +462,11 @@ impl OfflineDropDrainer {
             }
 
             // Live workspace ACL check (owner authority!).
-            if !self
-                .acl
-                .can_write(&inner.sender_sub, &inner.sender_device_id, &inner.workspace)
-            {
+            if !self.acl.can_write(
+                &sender_rec.owner_sub,
+                &inner.sender_device_id,
+                &inner.workspace,
+            ) {
                 outcomes.push(
                     self.nack_item(&item.drop_id, &event_id, NackReason::AclDenied)
                         .await,
@@ -402,9 +474,10 @@ impl OfflineDropDrainer {
                 continue;
             }
 
-            // Offline acceptance window (default 7 days).
-            if inner.issued_at_unix > now_unix + MAX_FUTURE_CLOCK_SKEW_SEC
-                || now_unix.saturating_sub(inner.issued_at_unix) > self.max_offline_age_sec
+            // Re-check offline acceptance window immediately before commit (overflow-safe!).
+            if now_commit >= env.aad.expires_at_unix
+                || inner.issued_at_unix > now_commit.saturating_add(MAX_FUTURE_CLOCK_SKEW_SEC)
+                || now_commit.saturating_sub(inner.issued_at_unix) > self.max_offline_age_sec
             {
                 outcomes.push(
                     self.nack_item(&item.drop_id, &event_id, NackReason::Expired)
@@ -413,68 +486,109 @@ impl OfflineDropDrainer {
                 continue;
             }
 
-            // Check idempotency BEFORE calling `next_revision()` so lost-ACK retries never burn revisions.
-            if let Some((existing_sha, existing_receipt)) = self
+            // Check idempotency BEFORE `next_revision()`, handling errors per-item (never aborting batch!).
+            match self
                 .commit_sink
-                .get_committed(&inner.workspace, &inner.event_id)?
+                .get_committed(&inner.workspace, &inner.event_id)
             {
-                if ct_equals_str(&existing_sha, &inner.content_sha256) {
-                    if self
-                        .gateway
-                        .ack_drop(&item.drop_id, &inner.event_id, &existing_receipt)
-                        .await
-                        .is_ok()
-                    {
-                        outcomes.push(DrainOutcome::Acked {
-                            drop_id: item.drop_id,
-                            event_id: inner.event_id,
-                            receipt: existing_receipt,
-                        });
+                Ok(Some((existing_sha, existing_receipt))) => {
+                    if ct_equals_str(&existing_sha, &inner.content_sha256) {
+                        if self
+                            .gateway
+                            .ack_drop(&item.drop_id, &inner.event_id, &existing_receipt)
+                            .await
+                            .is_ok()
+                        {
+                            outcomes.push(DrainOutcome::Acked {
+                                drop_id: item.drop_id,
+                                event_id: inner.event_id,
+                                receipt: existing_receipt,
+                            });
+                        } else {
+                            outcomes.push(DrainOutcome::RetryableError {
+                                drop_id: item.drop_id,
+                                event_id: inner.event_id,
+                                message: "ack delivery failed on already-committed drop".to_owned(),
+                            });
+                        }
+                    } else {
+                        outcomes.push(self.nack_conflict(&item.drop_id, &inner.event_id).await);
                     }
-                } else {
-                    outcomes.push(DrainOutcome::Conflict {
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    outcomes.push(DrainOutcome::RetryableError {
                         drop_id: item.drop_id,
                         event_id: inner.event_id,
+                        message: format!("get_committed failed: {e}"),
                     });
+                    continue;
                 }
-                continue;
             }
 
-            let revision = self.commit_sink.next_revision(&inner.workspace)?;
-            let receipt = sign_owner_receipt(
+            let revision = match self.commit_sink.next_revision(&inner.workspace) {
+                Ok(r) => r,
+                Err(e) => {
+                    outcomes.push(DrainOutcome::RetryableError {
+                        drop_id: item.drop_id,
+                        event_id: inner.event_id,
+                        message: format!("next_revision failed: {e}"),
+                    });
+                    continue;
+                }
+            };
+            let receipt = match sign_owner_receipt(
                 self.receipt_signer.as_ref(),
                 &inner.event_id,
                 &inner.workspace,
                 &self.node_id,
                 revision,
                 &inner.content_sha256,
-                now_unix,
-            )?;
+                now_commit,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    outcomes.push(DrainOutcome::RetryableError {
+                        drop_id: item.drop_id,
+                        event_id: inner.event_id,
+                        message: format!("sign_owner_receipt failed: {e}"),
+                    });
+                    continue;
+                }
+            };
 
             match self
                 .commit_sink
-                .commit_drop_atomic(&env.aad, &inner, &content, &receipt)?
+                .commit_drop_atomic(&env.aad, &inner, &content, &receipt)
             {
-                DropCommitOutcome::Committed(final_receipt)
-                | DropCommitOutcome::AlreadyCommitted(final_receipt) => {
-                    // If ACK fails in flight, keep item queued for idempotent redelivery next drain.
-                    if self
+                Ok(DropCommitOutcome::Committed(final_receipt))
+                | Ok(DropCommitOutcome::AlreadyCommitted(final_receipt)) => {
+                    match self
                         .gateway
                         .ack_drop(&item.drop_id, &inner.event_id, &final_receipt)
                         .await
-                        .is_ok()
                     {
-                        outcomes.push(DrainOutcome::Acked {
+                        Ok(()) => outcomes.push(DrainOutcome::Acked {
                             drop_id: item.drop_id,
                             event_id: inner.event_id,
                             receipt: final_receipt,
-                        });
+                        }),
+                        Err(e) => outcomes.push(DrainOutcome::RetryableError {
+                            drop_id: item.drop_id,
+                            event_id: inner.event_id,
+                            message: format!("ack delivery failed: {e}"),
+                        }),
                     }
                 }
-                DropCommitOutcome::Conflict => {
-                    outcomes.push(DrainOutcome::Conflict {
+                Ok(DropCommitOutcome::Conflict) => {
+                    outcomes.push(self.nack_conflict(&item.drop_id, &inner.event_id).await);
+                }
+                Err(e) => {
+                    outcomes.push(DrainOutcome::RetryableError {
                         drop_id: item.drop_id,
                         event_id: inner.event_id,
+                        message: format!("commit_drop_atomic failed: {e}"),
                     });
                 }
             }

@@ -7,6 +7,7 @@ use datazoo_link_core::{
 use p256::PublicKey;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::errors::{DropError, Result};
 use crate::hpke::{AeadSuite, open_base_single_shot, seal_base_single_shot};
@@ -109,6 +110,9 @@ pub struct DropInnerPayload {
     pub event_id: String,
     pub issued_at_unix: i64,
     pub content_sha256: String,
+    /// SHA-256 of canonical JCS `DropAad` binding destination `(tenant, target_node_id, enc_kid,
+    /// enrollment_gen, workspace, sender_device_id, event_id, expires_at_unix)` to the sender signature.
+    pub aad_sha256: String,
     pub filename: String,
     pub mime: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +155,7 @@ fn inner_signing_bytes(p: &DropInnerPayload) -> Result<Vec<u8>> {
         || p.sender_sub.is_empty()
         || p.event_id.is_empty()
         || p.content_sha256.len() != 64
+        || p.aad_sha256.len() != 64
         || p.filename.is_empty()
         || p.mime.is_empty()
         || p.issued_at_unix <= 0
@@ -165,6 +170,10 @@ fn inner_signing_bytes(p: &DropInnerPayload) -> Result<Vec<u8>> {
         ));
     }
     let mut m = BTreeMap::new();
+    m.insert(
+        "aad_sha256".to_owned(),
+        JsonValue::String(p.aad_sha256.clone()),
+    );
     m.insert(
         "content_sha256".to_owned(),
         JsonValue::String(p.content_sha256.clone()),
@@ -203,6 +212,7 @@ fn inner_signing_bytes(p: &DropInnerPayload) -> Result<Vec<u8>> {
 #[allow(clippy::too_many_arguments)]
 pub fn sign_inner_capture_request(
     signing_key: &SigningKey,
+    aad: &DropAad,
     sender_device_id: impl Into<String>,
     sender_sub: impl Into<String>,
     workspace: impl Into<String>,
@@ -213,6 +223,8 @@ pub fn sign_inner_capture_request(
     mime: impl Into<String>,
     label_skill: Option<String>,
 ) -> Result<DropInnerPayload> {
+    let aad_bytes = aad.canonical_bytes()?;
+    let aad_sha256 = sha256_hex(&aad_bytes);
     let mut payload = DropInnerPayload {
         sender_device_id: sender_device_id.into(),
         sender_sub: sender_sub.into(),
@@ -220,6 +232,7 @@ pub fn sign_inner_capture_request(
         event_id: event_id.into(),
         issued_at_unix,
         content_sha256: sha256_hex(content),
+        aad_sha256,
         filename: filename.into(),
         mime: mime.into(),
         label_skill,
@@ -398,17 +411,30 @@ pub fn reassemble_and_verify_parts(
     Ok(out)
 }
 
-fn encode_plaintext_frame(inner: &DropInnerPayload, content: &[u8]) -> Result<Vec<u8>> {
-    let header = serde_json::to_vec(inner)
-        .map_err(|_| DropError::InvalidInput("failed to serialize inner payload".to_owned()))?;
+fn encode_plaintext_frame(inner: &DropInnerPayload, content: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let header =
+        Zeroizing::new(serde_json::to_vec(inner).map_err(|_| {
+            DropError::InvalidInput("failed to serialize inner payload".to_owned())
+        })?);
     if header.len() > MAX_INNER_HEADER_BYTES {
         return Err(DropError::InvalidInput(
             "inner header exceeds 64 KiB".to_owned(),
         ));
     }
+    let estimated_ct = 4usize
+        .saturating_add(header.len())
+        .saturating_add(content.len())
+        .saturating_add(16);
+    if estimated_ct > DROP_MAX_TOTAL_BYTES
+        || estimated_ct.div_ceil(DROP_MAX_CHUNK_BYTES) > DROP_MAX_PARTS
+    {
+        return Err(DropError::ChunkError(format!(
+            "encoded drop exceeds maximum ({DROP_MAX_TOTAL_BYTES} bytes / {DROP_MAX_PARTS} parts)"
+        )));
+    }
     let header_len = u32::try_from(header.len())
         .map_err(|_| DropError::InvalidInput("inner header too large".to_owned()))?;
-    let mut pt = Vec::with_capacity(4 + header.len() + content.len());
+    let mut pt = Zeroizing::new(Vec::with_capacity(4 + header.len() + content.len()));
     pt.extend_from_slice(&header_len.to_be_bytes());
     pt.extend_from_slice(&header);
     pt.extend_from_slice(content);
@@ -463,6 +489,12 @@ pub fn seal_drop(
     {
         return Err(DropError::InvalidAad(
             "inner payload fields do not match AAD".to_owned(),
+        ));
+    }
+    let aad_sha256 = sha256_hex(&aad_bytes);
+    if !ct_equals_str(&inner.aad_sha256, &aad_sha256) {
+        return Err(DropError::InvalidAad(
+            "inner aad_sha256 does not bind to envelope AAD".to_owned(),
         ));
     }
     if !ct_equals_str(&sha256_hex(content), &inner.content_sha256) {
@@ -524,6 +556,11 @@ pub fn open_drop(
     if now_unix >= envelope.aad.expires_at_unix {
         return Err(DropError::Expired);
     }
+    if envelope.aad.expires_at_unix.saturating_sub(now_unix) > MAX_DROP_TTL_SEC {
+        return Err(DropError::InvalidAad(
+            "envelope TTL exceeds 14-day maximum".to_owned(),
+        ));
+    }
     validate_drop_metadata(envelope)?;
 
     let ciphertext = reassemble_and_verify_parts(
@@ -549,6 +586,11 @@ pub fn open_drop(
     {
         return Err(DropError::InvalidAad(
             "decrypted inner payload does not match AAD".to_owned(),
+        ));
+    }
+    if !ct_equals_str(&inner.aad_sha256, &sha256_hex(&aad_bytes)) {
+        return Err(DropError::InvalidAad(
+            "decrypted inner aad_sha256 does not match envelope AAD (re-seal rejected)".to_owned(),
         ));
     }
     if !ct_equals_str(&sha256_hex(&content), &inner.content_sha256) {

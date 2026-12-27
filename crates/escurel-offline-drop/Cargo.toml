@@ -10,7 +10,6 @@ description = "Pure-Rust RFC 9180 Mode-Base HPKE (DHKEM(P-256, HKDF-SHA256) + HK
 workspace = true
 
 [dependencies]
-base64 = "0.22"
 datazoo-link-core = { path = "../../../../../../../Projects/datazoo/datazoo-link/crates/datazoo-link-core" }
 hex = "0.4"
 hmac = "0.12"

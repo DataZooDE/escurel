@@ -17,8 +17,19 @@ fn make_fixture() -> (
     let kp = HpkeKeypair::generate("node-laptop-1", 3).expect("hpke keypair");
     let sender_sk = ec_generate();
     let content = b"Quarterly report markdown body".to_vec();
+    let aad = DropAad {
+        tenant: "tenant-1".to_owned(),
+        target_node_id: "node-laptop-1".to_owned(),
+        enc_kid: kp.enc_kid().to_owned(),
+        enrollment_gen: 3,
+        workspace: "personal".to_owned(),
+        sender_device_id: "phone-alice-1".to_owned(),
+        event_id: "evt-001".to_owned(),
+        expires_at_unix: now + DEFAULT_DROP_TTL_SEC,
+    };
     let inner = sign_inner_capture_request(
         &sender_sk,
+        &aad,
         "phone-alice-1",
         "alice@example.com",
         "personal",
@@ -30,16 +41,6 @@ fn make_fixture() -> (
         Some("notes".to_owned()),
     )
     .expect("sign inner");
-    let aad = DropAad {
-        tenant: "tenant-1".to_owned(),
-        target_node_id: "node-laptop-1".to_owned(),
-        enc_kid: kp.enc_kid().to_owned(),
-        enrollment_gen: 3,
-        workspace: "personal".to_owned(),
-        sender_device_id: "phone-alice-1".to_owned(),
-        event_id: "evt-001".to_owned(),
-        expires_at_unix: now + DEFAULT_DROP_TTL_SEC,
-    };
     (kp, sender_sk, aad, inner, content, now)
 }
 
@@ -142,8 +143,13 @@ fn seal_and_open_drop_roundtrip_and_large_multichunk_payload() {
 
     // Multi-chunk 5 MiB payload -> 3 chunks, each <= 2 MiB
     let big = vec![0xABu8; (5 << 20) + 123];
+    let big_aad = DropAad {
+        event_id: "evt-big".to_owned(),
+        ..env.aad.clone()
+    };
     let big_inner = sign_inner_capture_request(
         &sender_sk,
+        &big_aad,
         "phone-alice-1",
         "alice@example.com",
         "personal",
@@ -155,10 +161,6 @@ fn seal_and_open_drop_roundtrip_and_large_multichunk_payload() {
         None,
     )
     .expect("sign big");
-    let big_aad = DropAad {
-        event_id: "evt-big".to_owned(),
-        ..env.aad.clone()
-    };
     let (big_env, big_parts) = seal_drop(
         kp.public_key(),
         kp.enc_kid(),
@@ -297,6 +299,60 @@ fn open_drop_rejects_wrong_key_tampered_aad_wrong_workspace_wrong_sender_expired
             now
         )
         .unwrap_err(),
+        DropError::ChunkError(_)
+    ));
+
+    // Cross-node re-seal attack: Node A tries to re-seal Alice's inner payload under Node B's HPKE key!
+    let node_b_kp = HpkeKeypair::generate("node-laptop-b", 1).expect("node b kp");
+    let reseal_aad = DropAad {
+        target_node_id: "node-laptop-b".to_owned(),
+        enc_kid: node_b_kp.enc_kid().to_owned(),
+        enrollment_gen: 1,
+        ..env.aad.clone()
+    };
+    assert!(matches!(
+        seal_drop(
+            node_b_kp.public_key(),
+            node_b_kp.enc_kid(),
+            reseal_aad,
+            &inner,
+            &content,
+            now
+        )
+        .expect_err("re-seal under Node B must be rejected by aad_sha256 binding"),
+        DropError::InvalidAad(_)
+    ));
+
+    // seal_drop rejects > DROP_MAX_TOTAL_BYTES upfront
+    let huge_content = vec![0u8; DROP_MAX_TOTAL_BYTES];
+    let huge_aad = DropAad {
+        event_id: "evt-huge".to_owned(),
+        ..env.aad.clone()
+    };
+    let huge_inner = sign_inner_capture_request(
+        &sender_sk,
+        &huge_aad,
+        "phone-alice-1",
+        "alice@example.com",
+        "personal",
+        "evt-huge",
+        now - 1,
+        &huge_content,
+        "huge.bin",
+        "application/octet-stream",
+        None,
+    )
+    .expect("sign huge");
+    assert!(matches!(
+        seal_drop(
+            kp.public_key(),
+            kp.enc_kid(),
+            huge_aad,
+            &huge_inner,
+            &huge_content,
+            now
+        )
+        .expect_err("oversized seal_drop must fail upfront"),
         DropError::ChunkError(_)
     ));
 

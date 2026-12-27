@@ -81,8 +81,8 @@ fn rfc9180_appendix_a31_dhkem_p256_hkdf_sha256_aes128gcm_kat() {
         sched_r.base_nonce.as_slice(),
         base_nonce_expected.as_slice()
     );
-    assert_eq!(ctx_r.open(aad0, &ct0).expect("open0"), pt);
-    assert_eq!(ctx_r.open(aad1, &ct1).expect("open1"), pt);
+    assert_eq!(ctx_r.open(aad0, &ct0).expect("open0").as_slice(), pt);
+    assert_eq!(ctx_r.open(aad1, &ct1).expect("open1").as_slice(), pt);
 }
 
 /// DHKEM(P-256, HKDF-SHA256) + HKDF-SHA256 + AES-256-GCM (production Escurel suite)
@@ -132,7 +132,7 @@ fn rfc9180_p256_hkdf_sha256_aes256gcm_and_openssl_interop_kat() {
     let opened =
         open_base_single_shot(AeadSuite::Aes256Gcm, &ossl_enc, &sk_rm, info, b"", &ossl_ct)
             .expect("OpenSSL 4.1.1 HPKE ciphertext must open in pure Rust");
-    assert_eq!(opened, pt);
+    assert_eq!(opened.as_slice(), pt);
 
     // Real OpenSSL 4.1.1 AES-128-GCM ciphertext too
     let ossl_enc128 = unhex(
@@ -152,13 +152,15 @@ fn rfc9180_p256_hkdf_sha256_aes256gcm_and_openssl_interop_kat() {
         &ossl_ct128,
     )
     .expect("OpenSSL 4.1.1 AES-128-GCM HPKE ciphertext must open in pure Rust");
-    assert_eq!(opened128, pt);
+    assert_eq!(opened128.as_slice(), pt);
 
     // Randomized single-shot roundtrip & wrong-key rejection
     let (enc, ct) =
         seal_base_single_shot(AeadSuite::Aes256Gcm, &pk_rm, info, b"aad", b"hello").expect("seal");
     assert_eq!(
-        open_base_single_shot(AeadSuite::Aes256Gcm, &enc, &sk_rm, info, b"aad", &ct).expect("open"),
+        open_base_single_shot(AeadSuite::Aes256Gcm, &enc, &sk_rm, info, b"aad", &ct)
+            .expect("open")
+            .as_slice(),
         b"hello"
     );
     let (wrong_sk, _) = derive_key_pair_p256(&[7u8; 32]).expect("wrong key");

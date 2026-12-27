@@ -10,19 +10,20 @@ pub mod receipt;
 
 pub use dispatcher::{
     ApprovalHandler, AuditRecord, AuditSink, EscurelLinkDispatcher, EventHintSource,
-    InMemoryAuditSink, McpBackend, McpForwardRequest, McpForwardResponse,
+    InMemoryAuditSink, MAX_IN_FLIGHT_MCP_TASKS, McpBackend, McpForwardRequest, McpForwardResponse,
 };
 pub use drainer::{
     DEFAULT_MAX_OFFLINE_AGE_SEC, DrainOutcome, DrainSummary, DropCommitOutcome, DropCommitSink,
     DropGatewayClient, InMemoryRevocationStore, NackReason, OfflineDropDrainer, PendingDropSummary,
-    RevocationDelta, RevocationStore, SenderKeyDirectory,
+    RevocationDelta, RevocationStore, SenderDeviceRecord, SenderKeyDirectory,
 };
 pub use errors::{AdapterError, Result};
 pub use events::{MAX_SSE_HINT_BYTES, SseHint, encode_sse_hint, validate_sse_hint_bytes};
 pub use ingest::{
-    ChunkedIngestService, FileIngestStore, INGEST_CHUNK_SIZE_BYTES, InMemoryIngestStore,
-    IngestBeginRequest, IngestBeginResponse, IngestCommitRequest, IngestCommitResult,
-    IngestPartRequest, IngestPartResponse, IngestStore, MAX_IN_FLIGHT_CHUNKS,
+    ChunkedIngestService, CommittedBlobMeta, FileIngestStore, INGEST_CHUNK_SIZE_BYTES,
+    InMemoryIngestStore, IngestBeginRequest, IngestBeginResponse, IngestCommitRequest,
+    IngestCommitResult, IngestPartRequest, IngestPartResponse, IngestStore, MAX_ACTIVE_SESSIONS,
+    MAX_IN_FLIGHT_CHUNKS, MAX_SESSIONS_PER_WORKSPACE, MAX_STAGED_TOTAL_BYTES,
     MAX_TOTAL_UPLOAD_BYTES, MAX_UPLOAD_RAM_BYTES,
 };
 pub use policy::{

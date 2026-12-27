@@ -11,7 +11,6 @@ workspace = true
 
 [dependencies]
 async-trait = "0.1"
-base64 = "0.22"
 datazoo-link-core = { path = "../../../../../../../Projects/datazoo/datazoo-link/crates/datazoo-link-core" }
 datazoo-link-node = { path = "../../../../../../../Projects/datazoo/datazoo-link/crates/datazoo-link-node" }
 escurel-offline-drop = { path = "../escurel-offline-drop" }

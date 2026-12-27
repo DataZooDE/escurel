@@ -129,9 +129,10 @@ fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Result<Zeroizing<[u8; N_H]>> {
     let mut mac = HmacSha256::new_from_slice(key)
         .map_err(|_| DropError::CryptoError("HKDF extract init failed".to_owned()))?;
     mac.update(ikm);
-    let bytes = mac.finalize().into_bytes();
+    let mut bytes = mac.finalize().into_bytes();
     let mut out = Zeroizing::new([0u8; N_H]);
     out.copy_from_slice(&bytes);
+    bytes.zeroize();
     Ok(out)
 }
 
@@ -150,9 +151,10 @@ fn hkdf_expand(prk: &[u8], info: &[u8], out_len: usize) -> Result<Zeroizing<Vec<
         mac.update(&t);
         mac.update(info);
         mac.update(&[counter]);
-        let block = mac.finalize().into_bytes();
+        let mut block = mac.finalize().into_bytes();
         t.clear();
         t.extend_from_slice(&block);
+        block.zeroize();
         let remaining = out_len - out.len();
         out.extend_from_slice(&t[..remaining.min(t.len())]);
         counter = counter
@@ -286,7 +288,7 @@ pub fn derive_key_pair_p256(ikm: &[u8]) -> Result<(SecretKey, PublicKey)> {
 pub fn encap_p256_deterministic(
     pk_r: &PublicKey,
     ikm_e: &[u8],
-) -> Result<([u8; N_SECRET], [u8; N_ENC_P256])> {
+) -> Result<(Zeroizing<[u8; N_SECRET]>, [u8; N_ENC_P256])> {
     let (sk_e, pk_e) = derive_key_pair_p256(ikm_e)?;
     let dh = p256_ecdh(&sk_e, pk_r)?;
     let enc = serialize_uncompressed_pk(&pk_e)?;
@@ -295,26 +297,25 @@ pub fn encap_p256_deterministic(
     kem_context[..N_ENC_P256].copy_from_slice(&enc);
     kem_context[N_ENC_P256..].copy_from_slice(&pk_rm);
     let ss = extract_and_expand(&dh, &kem_context)?;
-    Ok((*ss, enc))
+    Ok((ss, enc))
 }
 
 /// Randomized RFC 9180 `Encap` for `DHKEM(P-256, HKDF-SHA256)`.
-pub fn encap_p256(pk_r: &PublicKey) -> Result<([u8; N_SECRET], [u8; N_ENC_P256])> {
+pub fn encap_p256(pk_r: &PublicKey) -> Result<(Zeroizing<[u8; N_SECRET]>, [u8; N_ENC_P256])> {
     let mut ikm_e = Zeroizing::new([0u8; N_SK_P256]);
     OsRng.fill_bytes(ikm_e.as_mut());
     encap_p256_deterministic(pk_r, ikm_e.as_slice())
 }
 
 /// RFC 9180 `Decap` for `DHKEM(P-256, HKDF-SHA256)`.
-pub fn decap_p256(enc: &[u8], sk_r: &SecretKey) -> Result<[u8; N_SECRET]> {
+pub fn decap_p256(enc: &[u8], sk_r: &SecretKey) -> Result<Zeroizing<[u8; N_SECRET]>> {
     let pk_e = parse_uncompressed_pk(enc)?;
     let dh = p256_ecdh(sk_r, &pk_e)?;
     let pk_rm = serialize_uncompressed_pk(&sk_r.public_key())?;
     let mut kem_context = [0u8; N_ENC_P256 * 2];
     kem_context[..N_ENC_P256].copy_from_slice(enc);
     kem_context[N_ENC_P256..].copy_from_slice(&pk_rm);
-    let ss = extract_and_expand(&dh, &kem_context)?;
-    Ok(*ss)
+    extract_and_expand(&dh, &kem_context)
 }
 
 /// RFC 9180 Section 5.1 `KeySchedule` for Mode Base (`0x00`).
@@ -412,16 +413,16 @@ impl HpkeContextS {
         }
         let nonce_bytes = compute_nonce(&self.base_nonce, self.seq);
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-        let mut buf = pt.to_vec();
+        let mut buf = Zeroizing::new(pt.to_vec());
         self.aead
-            .seal_in_place_append_tag(nonce, Aad::from(aad), &mut buf)
+            .seal_in_place_append_tag(nonce, Aad::from(aad), &mut *buf)
             .map_err(|_| DropError::CryptoError("HPKE AEAD seal failed".to_owned()))?;
         if self.seq == u64::MAX {
             self.exhausted = true;
         } else {
             self.seq += 1;
         }
-        Ok(buf)
+        Ok(std::mem::take(&mut *buf))
     }
 }
 
@@ -446,7 +447,7 @@ impl HpkeContextR {
         ))
     }
 
-    pub fn open(&mut self, aad: &[u8], ct: &[u8]) -> Result<Vec<u8>> {
+    pub fn open(&mut self, aad: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         if self.exhausted {
             return Err(DropError::CryptoError(
                 "HPKE nonce sequence exhausted".to_owned(),
@@ -454,7 +455,7 @@ impl HpkeContextR {
         }
         let nonce_bytes = compute_nonce(&self.base_nonce, self.seq);
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-        let mut buf = ct.to_vec();
+        let mut buf = Zeroizing::new(ct.to_vec());
         let pt_len = self
             .aead
             .open_in_place(nonce, Aad::from(aad), &mut buf)
@@ -489,7 +490,7 @@ pub fn open_base_single_shot(
     info: &[u8],
     aad: &[u8],
     ct: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     let (mut ctx, _sched) = HpkeContextR::setup_base(suite, enc, sk_r, info)?;
     ctx.open(aad, ct)
 }

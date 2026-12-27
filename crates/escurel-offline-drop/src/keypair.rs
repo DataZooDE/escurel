@@ -2,7 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
-use datazoo_link_core::{b64url_decode, b64url_encode, parse_strict_json, rand_hex, sha256};
+use datazoo_link_core::{b64url_decode, b64url_encode, rand_hex, sha256};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{PublicKey, SecretKey};
 use rand_core::OsRng;
@@ -12,6 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::errors::{DropError, Result};
 
 pub const HPKE_ALG_LABEL: &str = "DHKEM(P-256,HKDF-SHA256)/HKDF-SHA256/AES-256-GCM";
+const MAX_KEYPAIR_FILE_BYTES: u64 = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HpkePublicKeyDescriptor {
@@ -252,21 +253,25 @@ impl HpkeKeypair {
                 )));
             }
         }
+        if meta.len() > MAX_KEYPAIR_FILE_BYTES {
+            return Err(DropError::InvalidInput(
+                "keypair file exceeds maximum allowed size".to_owned(),
+            ));
+        }
         let mut raw = Zeroizing::new(Vec::new());
         file.read_to_end(&mut raw)
             .map_err(|e| DropError::IoError(format!("keypair read failed: {e}")))?;
-        let _ = parse_strict_json(&raw)
-            .map_err(|e| DropError::InvalidInput(format!("invalid keypair JSON: {e}")))?;
-        let parsed: PersistedHpkeKeypair = serde_json::from_slice(&raw)
-            .map_err(|_| DropError::InvalidInput("keypair schema mismatch".to_owned()))?;
+        // Use a custom strict duplicate-key-rejecting Deserialize visitor via serde_json so
+        // `secret_key_b64url` is NEVER copied into a non-zeroizing `JsonValue` DOM map!
+        let parsed: PersistedHpkeKeypair = parse_keypair_json_strict(&raw)?;
         let sk_vec = Zeroizing::new(
             b64url_decode(&parsed.secret_key_b64url)
                 .map_err(|_| DropError::InvalidKey("invalid secret key base64url".to_owned()))?,
         );
-        let sk_arr: [u8; 32] = sk_vec
-            .as_slice()
-            .try_into()
-            .map_err(|_| DropError::InvalidKey("secret key must be 32 bytes".to_owned()))?;
+        let sk_arr = Zeroizing::new(
+            <[u8; 32]>::try_from(sk_vec.as_slice())
+                .map_err(|_| DropError::InvalidKey("secret key must be 32 bytes".to_owned()))?,
+        );
         let kp = Self::from_secret_bytes(parsed.node_id.clone(), parsed.enrollment_gen, &sk_arr)?;
         if kp.enc_kid != parsed.enc_kid {
             return Err(DropError::InvalidKey(
@@ -275,4 +280,74 @@ impl HpkeKeypair {
         }
         Ok(kp)
     }
+}
+
+fn parse_keypair_json_strict(raw: &[u8]) -> Result<PersistedHpkeKeypair> {
+    struct KeypairVisitor;
+    impl<'de> serde::de::Visitor<'de> for KeypairVisitor {
+        type Value = PersistedHpkeKeypair;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object representing a persisted HPKE keypair")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut node_id: Option<String> = None;
+            let mut enrollment_gen: Option<u64> = None;
+            let mut enc_kid: Option<String> = None;
+            let mut secret_key_b64url: Option<Zeroizing<String>> = None;
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "node_id" => {
+                        if node_id.is_some() {
+                            return Err(serde::de::Error::duplicate_field("node_id"));
+                        }
+                        node_id = Some(map.next_value()?);
+                    }
+                    "enrollment_gen" => {
+                        if enrollment_gen.is_some() {
+                            return Err(serde::de::Error::duplicate_field("enrollment_gen"));
+                        }
+                        enrollment_gen = Some(map.next_value()?);
+                    }
+                    "enc_kid" => {
+                        if enc_kid.is_some() {
+                            return Err(serde::de::Error::duplicate_field("enc_kid"));
+                        }
+                        enc_kid = Some(map.next_value()?);
+                    }
+                    "secret_key_b64url" => {
+                        if secret_key_b64url.is_some() {
+                            return Err(serde::de::Error::duplicate_field("secret_key_b64url"));
+                        }
+                        let s: String = map.next_value()?;
+                        secret_key_b64url = Some(Zeroizing::new(s));
+                    }
+                    _ => {
+                        let _ignored: serde::de::IgnoredAny = map.next_value()?;
+                    }
+                }
+            }
+            Ok(PersistedHpkeKeypair {
+                node_id: node_id.ok_or_else(|| serde::de::Error::missing_field("node_id"))?,
+                enrollment_gen: enrollment_gen
+                    .ok_or_else(|| serde::de::Error::missing_field("enrollment_gen"))?,
+                enc_kid: enc_kid.ok_or_else(|| serde::de::Error::missing_field("enc_kid"))?,
+                secret_key_b64url: secret_key_b64url
+                    .map(|mut z| std::mem::take(&mut *z))
+                    .ok_or_else(|| serde::de::Error::missing_field("secret_key_b64url"))?,
+            })
+        }
+    }
+    use serde::Deserializer as _;
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    let parsed = de
+        .deserialize_map(KeypairVisitor)
+        .map_err(|_| DropError::InvalidInput("invalid keypair JSON or duplicate key".to_owned()))?;
+    de.end()
+        .map_err(|_| DropError::InvalidInput("trailing data after keypair JSON".to_owned()))?;
+    Ok(parsed)
 }
