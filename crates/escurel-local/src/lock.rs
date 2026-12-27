@@ -230,7 +230,7 @@ pub fn inspect_lock(data_dir: &Path) -> Result<LockState, LockError> {
     }
 }
 
-const HELD_EOF_RETRY_ATTEMPTS: usize = 5;
+const HELD_EOF_RETRY_ATTEMPTS: usize = 25;
 const HELD_EOF_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 fn inspect_held_metadata(
@@ -699,11 +699,15 @@ mod tests {
         std::fs::write(&lock_path, "").unwrap();
 
         let writer_path = lock_path.clone();
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready_writer = std::sync::Arc::clone(&ready);
         let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(5));
+            ready_writer.wait();
+            std::thread::sleep(Duration::from_millis(20));
             write_stopped_sentinel(&writer_path).unwrap();
         });
 
+        ready.wait();
         assert_eq!(inspect_lock(dir.path()).unwrap(), LockState::NotRunning);
         writer.join().unwrap();
         let _ = guard_file.unlock();
