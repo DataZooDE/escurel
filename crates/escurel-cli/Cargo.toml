@@ -30,6 +30,7 @@ escurel-tui = { path = "../escurel-tui" }
 # signing/verification primitives (escurel_types::pack) — the CLI must
 # NOT depend on escurel-server for this.
 escurel-local = { path = "../escurel-local" }
+escurel-net = { path = "../escurel-net" }
 escurel-storage = { path = "../escurel-storage", features = ["graph-store", "drive-store"] }
 escurel-types = { path = "../escurel-types", features = ["tarball"] }
 # `admin migrate-kind-files` reuses the engine's own text edits for the type: -> kind: rewrite, so a
@@ -53,10 +54,11 @@ ulid = "1"
 # `run transcript` decodes the JSONL transcript `fetch_blob{run_id}` returns.
 base64 = "0.22"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 tempfile = "3"
+zeroize = "1.8"
 # Draining server-streams (rebuild / compact / export) + building the
 # import input stream for the admin streaming commands.
 
@@ -72,7 +74,7 @@ escurel-quota = { path = "../escurel-quota" }
 escurel-storage = { path = "../escurel-storage" }
 escurel-test-support = { path = "../escurel-test-support" }
 # The parity guard reads the live `tools/list` off the running gateway.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

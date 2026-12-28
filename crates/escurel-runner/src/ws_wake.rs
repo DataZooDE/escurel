@@ -288,25 +288,29 @@ async fn run_one_ws_session(
         request.headers_mut().insert("authorization", header);
     }
 
+    let proxy_cfg = match escurel_net::load_effective_proxy_config(None, None, None) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                target: "escurel_runner",
+                ws_url = %ws_url,
+                error = %e,
+                "ws wake proxy configuration invalid; will retry"
+            );
+            return None;
+        }
+    };
+
     let (stream, _resp) = tokio::select! {
         _ = wait_shutdown(draining, shutdown) => return None,
-        res = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request)) => match res {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => {
+        res = escurel_net::connect_ws_with_proxy(request, &proxy_cfg, CONNECT_TIMEOUT) => match res {
+            Ok(pair) => pair,
+            Err(e) => {
                 tracing::warn!(
                     target: "escurel_runner",
                     ws_url = %ws_url,
                     error = %e,
                     "ws wake connect failed; will retry"
-                );
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    target: "escurel_runner",
-                    ws_url = %ws_url,
-                    timeout_ms = CONNECT_TIMEOUT.as_millis() as u64,
-                    "ws wake connect timed out; will retry"
                 );
                 return None;
             }

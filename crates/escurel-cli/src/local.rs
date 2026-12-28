@@ -3834,6 +3834,40 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
         }));
     }
 
+    // Check: outbound network proxy & additive CA diagnostics (never prints credentials).
+    let proxy_check = {
+        let default_section = escurel_local::NetworkProxySection::default();
+        let section = cfg
+            .as_ref()
+            .and_then(|c| c.network.proxy.as_ref())
+            .unwrap_or(&default_section);
+        let probe_url = crate::proxy_cmd::default_proxy_probe_url(&data_dir);
+        match escurel_net::build_proxy_config(section, None, None).and_then(|pcfg| {
+            escurel_net::diagnose_proxy(&pcfg, &probe_url, escurel_net::has_proxy_password())
+        }) {
+            Ok((diag, detail)) => {
+                let has_warn = diag.warning.is_some();
+                json!({
+                    "name": "network_proxy",
+                    "ok": true,
+                    "status": if has_warn { "warning" } else { "ok" },
+                    "detail": detail,
+                    "proxy": diag,
+                })
+            }
+            Err(e) => {
+                all_ok = false;
+                json!({
+                    "name": "network_proxy",
+                    "ok": false,
+                    "status": "invalid",
+                    "detail": e.to_string(),
+                })
+            }
+        }
+    };
+    checks.push(proxy_check);
+
     Ok(json!({
         "ok": all_ok,
         "checks": checks,

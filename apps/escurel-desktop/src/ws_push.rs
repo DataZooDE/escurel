@@ -509,6 +509,10 @@ async fn run_single_connection<S: PushSink>(
         return false;
     };
 
+    let Ok(proxy_cfg) = escurel_net::load_effective_proxy_config(None, None, None) else {
+        return false;
+    };
+
     let connect_res = tokio::select! {
         biased;
         changed = shutdown.changed() => {
@@ -517,10 +521,10 @@ async fn run_single_connection<S: PushSink>(
             }
             return false;
         }
-        res = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request)) => res,
+        res = escurel_net::connect_ws_with_proxy(request, &proxy_cfg, CONNECT_TIMEOUT) => res,
     };
 
-    let Ok(Ok((ws_stream, _resp))) = connect_res else {
+    let Ok((ws_stream, _resp)) = connect_res else {
         return false;
     };
 

@@ -412,9 +412,12 @@ impl McpTransport {
                     .map_err(|e| Error::LiveSession(format!("auth header: {e}")))?,
             );
         }
-        let (stream, _resp) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|e| Error::LiveSession(format!("ws connect: {e}")))?;
+        let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, None)
+            .map_err(|e| Error::LiveSession(format!("proxy config: {e}")))?;
+        let (stream, _resp) =
+            escurel_net::connect_ws_with_proxy(request, &proxy_cfg, REQUEST_TIMEOUT)
+                .await
+                .map_err(|e| Error::LiveSession(format!("ws connect: {e}")))?;
         let (mut writer, mut reader) = stream.split();
 
         // The output channel the caller's stream reads from.
