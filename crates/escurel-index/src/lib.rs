@@ -75,7 +75,7 @@ pub use backend::{
     RemoteBinding, RemoteKind, RemoteOp, SQL_CONNECT_TIMEOUT, SQL_VIEW_CAPTURE_TIMEOUT, SearchMode,
     SqlConnector, SqlViewBackend, SqlViewBinding, SqlViewError,
 };
-pub use branches::{BranchInfo, BranchPage};
+pub use branches::{BranchInfo, BranchPage, BranchPageBase};
 pub use chat::{AppendChatMessage, ChatMessage, ChatPage, ListChatMessages};
 pub use citation::IndexerCitationLookup;
 pub use credential_resolver::{CredentialResolver, SharedResolver};

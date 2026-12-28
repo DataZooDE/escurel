@@ -208,3 +208,38 @@ async fn delete_page_stale_base_version_conflicts() {
     assert_eq!(del["ok"], false, "stale delete conflicts: {del}");
     assert_eq!(del["issues"][0]["code"], "conflict");
 }
+
+/// Content-hash CAS on `delete_page` (`base_sha256`): a stale hash conflicts,
+/// while the matching hash deletes cleanly.
+#[tokio::test]
+async fn delete_page_base_sha256_conflicts_when_stale_and_deletes_when_matching() {
+    let h = start().await;
+
+    let stale = structured(
+        &call(
+            &h.process,
+            "delete_page",
+            json!({ "page_id": C1_PAGE, "base_sha256": "0000000000000000000000000000000000000000000000000000000000000000" }),
+        )
+        .await,
+    );
+    assert_eq!(
+        stale["ok"], false,
+        "stale base_sha256 must conflict: {stale}"
+    );
+    assert_eq!(stale["issues"][0]["code"], "conflict");
+
+    let head_sha = stale["head_sha256"]
+        .as_str()
+        .expect("conflict reports head_sha256")
+        .to_owned();
+    let ok_del = structured(
+        &call(
+            &h.process,
+            "delete_page",
+            json!({ "page_id": C1_PAGE, "base_sha256": head_sha }),
+        )
+        .await,
+    );
+    assert_eq!(ok_del["ok"], true, "matching base_sha256 deletes: {ok_del}");
+}

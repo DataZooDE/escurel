@@ -1005,12 +1005,26 @@ async fn update_page_checked(
         // it would refuse every first write on a branch, and honouring it
         // silently against the wrong page would be worse.
         a.base_sha256 = None;
-    } else if let Some(name) = escurel_md::parse(&a.content).ok().and_then(|d| {
-        d.frontmatter
+    } else if let Some((name, skill, slug)) = escurel_md::parse(&a.content).ok().and_then(|d| {
+        let scenario = d
+            .frontmatter
             .fields
             .get("scenario")
+            .and_then(escurel_md::YamlValue::as_str)?
+            .to_owned();
+        let skill = d
+            .frontmatter
+            .fields
+            .get("skill")
             .and_then(escurel_md::YamlValue::as_str)
-            .map(str::to_owned)
+            .map(str::to_owned);
+        let slug = d
+            .frontmatter
+            .fields
+            .get("id")
+            .and_then(escurel_md::YamlValue::as_str)
+            .map(str::to_owned);
+        Some((scenario, skill, slug))
     }) && indexer
         .get_branch(&name)
         .await
@@ -1025,6 +1039,18 @@ async fn update_page_checked(
         {
             return Ok(refusal);
         }
+        // Record the fork point for hand-written scenario writes into a registered branch too,
+        // using the same base-twin lookup `merge_branch` uses.
+        let base_twin = match (skill.as_deref(), slug.as_deref()) {
+            (Some(sk), Some(sl)) => indexer
+                .base_twin(sk, sl)
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("branch fork point: {e}")))?,
+            _ => None,
+        };
+        let target = base_twin
+            .unwrap_or_else(|| crate::mcp::tools_branches::base_page_id(&a.page_id, &name));
+        crate::mcp::tools_branches::record_fork_point(state, indexer, &name, &target).await?;
     }
 
     // A page mirrored to a remote store is written conditionally on the
@@ -1649,6 +1675,11 @@ pub(super) struct DeletePageArgs {
     /// version the client last read. A stale value conflicts.
     #[serde(default)]
     base_version: Option<String>,
+    /// Content-hash CAS (symmetric with `update_page`, works on every gateway
+    /// without a CRDT backend): hex SHA-256 of the page state the caller expects
+    /// to delete. A stale hash conflicts under `update_page_gate`.
+    #[serde(default)]
+    base_sha256: Option<String>,
     /// Delete on a BRANCH (#512 §3): a tombstone, not a retraction. The base
     /// page is untouched; the branch's overlay for that slug is marked
     /// deleted, so the slug reads as absent ON THE BRANCH and lands as a real
@@ -2113,6 +2144,32 @@ pub(super) async fn tool_delete_page(
     // Deleting a skill page removes its authority keys, its ACL among them; judged on the head
     // read under the gate.
     skill_authority_refusal(indexer, &caller, write_acl, &a.page_id, None).await?;
+    // Content-hash CAS (symmetric with `update_page`): checked under the same
+    // gate so a concurrent update between pre-flight and delete is rejected.
+    if let Some(want) = a.base_sha256.as_deref() {
+        let current = indexer
+            .read_page_markdown(&a.page_id)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("delete_page hash guard: {e}")))?;
+        let head_sha256 = current
+            .as_deref()
+            .map(escurel_index::drafts::content_hash)
+            .unwrap_or_default();
+        if want != head_sha256 {
+            return Ok(json!({
+                "ok": false,
+                "issues": [{
+                    "severity": "error",
+                    "code": "conflict",
+                    "location": "base_sha256",
+                    "message": "base_sha256 is stale — the page changed since you read it; \
+                                re-read before deleting",
+                }],
+                "head_sha256": head_sha256,
+                "head_content": current,
+            }));
+        }
+    }
     if a.base_version.is_some() && state.crdt_backend.is_none() {
         // Symmetric with update_page: a guard this gateway cannot honour is
         // refused, never silently dropped. See `versioning_unavailable`.

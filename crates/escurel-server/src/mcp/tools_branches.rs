@@ -70,29 +70,37 @@ pub(super) fn stamp_scenario(content: &str, branch: &str) -> String {
         .unwrap_or_else(|_| content.to_owned())
 }
 
-/// Record the version a branch forks `base_page_id` from: the base twin's CRDT version now, kept by the branch's
-/// FIRST write to the page (a later write must not move it). A page with no base twin, or a gateway without a
-/// CRDT backend, records nothing and merges against the branch-wide `base_version` as before.
+/// Record the base page state a branch forks `base_page_id` from, kept by the branch's FIRST write
+/// to that page (a later write must not move it).
+///
+/// Always records the base page's content SHA-256 (`""` when no page exists on the base yet —
+/// matching `drafts.base_sha256` / `drafts::base_moved`) so `merge_branch` detects concurrent base
+/// edits, both-sides creates, base deletions, and mid-flight races even on gateways without a CRDT
+/// backend. When a CRDT backend is active and the base page already exists, its CRDT version
+/// (`v<hlc>`) is recorded alongside the hash for three-way auto-merge.
 pub(super) async fn record_fork_point(
     state: &crate::server::AppState,
     indexer: &Indexer,
     branch: &str,
     base_page_id: &str,
 ) -> Result<(), JsonRpcError> {
-    let Some(backend) = state.crdt_backend.as_ref() else {
-        return Ok(());
-    };
-    let has_base = indexer
+    let current = indexer
         .read_page_markdown(base_page_id)
         .await
-        .map_err(|e| JsonRpcError::internal(format!("branch fork point: {e}")))?
-        .is_some();
-    if !has_base {
-        return Ok(());
-    }
-    let hlc = u64::try_from(backend.max_hlc(base_page_id).await.unwrap_or(0)).unwrap_or(0);
+        .map_err(|e| JsonRpcError::internal(format!("branch fork point: {e}")))?;
+    let base_sha256 = current
+        .as_deref()
+        .map(escurel_index::drafts::content_hash)
+        .unwrap_or_default();
+    let base_version = match (state.crdt_backend.as_ref(), current.is_some()) {
+        (Some(backend), true) => {
+            let hlc = u64::try_from(backend.max_hlc(base_page_id).await.unwrap_or(0)).unwrap_or(0);
+            Version::from_op_count(hlc).as_str().to_owned()
+        }
+        _ => String::new(),
+    };
     indexer
-        .record_branch_page_base(branch, base_page_id, Version::from_op_count(hlc).as_str())
+        .record_branch_page_base(branch, base_page_id, &base_version, &base_sha256)
         .await
         .map_err(|e| JsonRpcError::internal(format!("branch fork point: {e}")))
 }
@@ -390,73 +398,148 @@ pub(super) async fn tool_merge_branch(
     }
 
     // ── Pre-flight. Nothing is written until every member could be. ──
+    enum MergeAction {
+        /// The base already holds the exact landed bytes (re-run after a partial merge).
+        AlreadyLanded { target: String },
+        /// Create or update `target`, guarded by `base_version` (CRDT) or `base_sha256`.
+        Write {
+            target: String,
+            content: String,
+            base_version: Option<String>,
+            base_sha256: Option<String>,
+        },
+        /// Delete `base`, guarded by `base_version` (CRDT) or `base_sha256`.
+        Delete {
+            base: String,
+            base_version: Option<String>,
+            base_sha256: Option<String>,
+        },
+        /// Tombstone for a slug the base does not have (never existed or already deleted).
+        TombstoneNoOp { target: String },
+    }
+
     let mut issues = Vec::new();
-    let mut plan = Vec::new();
+    let mut plan: Vec<(escurel_index::BranchPage, MergeAction)> = Vec::new();
     for page in &pages {
         let base_twin = indexer
             .base_twin(&page.skill, &page.slug)
             .await
             .map_err(|e| JsonRpcError::internal(format!("merge_branch: {e}")))?;
-        // The version this page forked from: its own fork point when the branch recorded one, else the
-        // branch-wide value (a page created on the branch, or a branch from before fork points existed).
-        let fork_version = match &base_twin {
-            Some(base) => indexer
-                .branch_page_base(&branch.name, base)
-                .await
-                .map_err(|e| JsonRpcError::internal(format!("merge_branch: {e}")))?,
-            None => None,
-        };
+        let target = base_twin
+            .clone()
+            .unwrap_or_else(|| base_page_id(&page.page_id, &branch.name));
+        // Look up the fork point by `target` even when `base_twin` is `None`, so a base page
+        // deleted after the fork is still recognized as having existed at fork time.
+        let fork = indexer
+            .branch_page_base(&branch.name, &target)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("merge_branch: {e}")))?;
+        let fork_version = fork
+            .as_ref()
+            .map(|f| f.base_version.clone())
+            .filter(|v| !v.is_empty());
+        let fork_sha = fork.as_ref().and_then(|f| f.base_sha256.as_deref());
+        let head_markdown = indexer
+            .read_page_markdown(&target)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("merge_branch head: {e}")))?;
+        let head_sha = head_markdown
+            .as_deref()
+            .map(escurel_index::drafts::content_hash);
+
         if page.deleted {
-            // A tombstone needs something to remove. A branch that deleted a
-            // slug the base never had is not a conflict — it is a no-op, and
-            // saying so beats refusing the whole merge over it.
-            //
-            // A tombstone of a page the base EDITED since the fork is a conflict: landing it would silently
-            // destroy the newer edit. (No recorded fork point: the branch predates fork points, so the
-            // tombstone lands as it always did.)
-            if let (Some(base), Some(forked), Some(backend)) =
-                (&base_twin, &fork_version, state.crdt_backend.as_ref())
-            {
-                let head_hlc = u64::try_from(backend.max_hlc(base).await.unwrap_or(0)).unwrap_or(0);
-                let head = Version::from_op_count(head_hlc);
-                if head.as_str() != forked {
+            // A tombstone needs something to remove. A branch that deleted a slug the base does
+            // not currently have (never existed, already deleted on base, or already landed by an
+            // earlier partial merge) is a no-op rather than a conflict.
+            let Some(base) = base_twin else {
+                plan.push((page.clone(), MergeAction::TombstoneNoOp { target }));
+                continue;
+            };
+
+            // A tombstone of a page the base EDITED since the fork is a conflict: landing it would
+            // silently destroy the newer edit.
+            let (del_version, del_sha) = if let Some(backend) = state.crdt_backend.as_ref() {
+                if let Some(forked) = fork_version.as_deref().filter(|v| v.starts_with('v')) {
+                    let head_hlc =
+                        u64::try_from(backend.max_hlc(&base).await.unwrap_or(0)).unwrap_or(0);
+                    let head = Version::from_op_count(head_hlc);
+                    if head.as_str() != forked {
+                        issues.push(json!({
+                            "severity": "error",
+                            "code": "conflict",
+                            "location": base,
+                            "message": format!(
+                                "branch `{}` deletes `{base}`, but the base edited it since the fork \
+                                 ({forked} -> {}); deleting it now would destroy that newer edit; \
+                                 nothing in the branch lands",
+                                branch.name,
+                                head.as_str()
+                            ),
+                        }));
+                        continue;
+                    }
+                    (Some(forked.to_owned()), None)
+                } else {
+                    // Pre-0020 CRDT branch without a per-page fork version.
+                    (None, None)
+                }
+            } else {
+                // Without a CRDT backend: fail closed when no content-hash fork point was recorded
+                // (e.g. a legacy branch opened before fork-point hashing), and refuse when the
+                // base page's content hash moved since the fork.
+                let Some(expected_sha) = fork_sha else {
                     issues.push(json!({
                         "severity": "error",
                         "code": "conflict",
                         "location": base,
                         "message": format!(
-                            "branch `{}` deletes `{base}`, but the base edited it since the fork \
-                             ({forked} -> {}); deleting it now would destroy that newer edit; \
-                             nothing in the branch lands",
-                            branch.name,
-                            head.as_str()
+                            "branch `{}` has no recorded fork point for `{base}` (opened before \
+                             content-hash fork tracking); cannot verify whether the base moved \
+                             without a CRDT backend; nothing in the branch lands",
+                            branch.name
+                        ),
+                    }));
+                    continue;
+                };
+                if escurel_index::drafts::base_moved(head_sha.as_deref(), Some(expected_sha)) {
+                    issues.push(json!({
+                        "severity": "error",
+                        "code": "conflict",
+                        "location": base,
+                        "message": format!(
+                            "branch `{}` deletes `{base}`, but the base changed since the fork; \
+                             deleting it now would destroy that newer edit; nothing in the branch lands",
+                            branch.name
                         ),
                     }));
                     continue;
                 }
+                (None, Some(expected_sha.to_owned()))
+            };
+
+            // Deleting a skill removes its authority keys: refused before anything lands.
+            crate::mcp::tools_write::skill_authority_refusal(
+                indexer, &caller, write_acl, &base, None,
+            )
+            .await?;
+            // And deleting a skill page is a skill-page write (`ESCUREL_SKILL_ADMIN_GROUPS`).
+            let stored = head_markdown.unwrap_or_default();
+            if let Some(issue) = crate::mcp::tools_write::skill_page_batch_issue(
+                indexer, &caller, write_acl, &base, &stored,
+            )
+            .await?
+            {
+                issues.push(issue);
+                continue;
             }
-            if let Some(base) = &base_twin {
-                // Deleting a skill removes its authority keys: refused before anything lands.
-                crate::mcp::tools_write::skill_authority_refusal(
-                    indexer, &caller, write_acl, base, None,
-                )
-                .await?;
-                // And deleting a skill page is a skill-page write (`ESCUREL_SKILL_ADMIN_GROUPS`).
-                let stored = indexer
-                    .read_page_markdown(base)
-                    .await
-                    .map_err(|e| JsonRpcError::internal(format!("merge_branch: {e}")))?
-                    .unwrap_or_default();
-                if let Some(issue) = crate::mcp::tools_write::skill_page_batch_issue(
-                    indexer, &caller, write_acl, base, &stored,
-                )
-                .await?
-                {
-                    issues.push(issue);
-                    continue;
-                }
-            }
-            plan.push((page.clone(), base_twin, None, String::new()));
+            plan.push((
+                page.clone(),
+                MergeAction::Delete {
+                    base,
+                    base_version: del_version,
+                    base_sha256: del_sha,
+                },
+            ));
             continue;
         }
         let content = indexer
@@ -482,9 +565,6 @@ pub(super) async fn tool_merge_branch(
         let landed = strip_scenario(&content);
         // A member that changes a skill's authority keys refuses the merge before anything lands;
         // each write re-judges it under the gate, on the merged bytes.
-        let target = base_twin
-            .clone()
-            .unwrap_or_else(|| base_page_id(&page.page_id, &branch.name));
         crate::mcp::tools_write::skill_authority_refusal(
             indexer,
             &caller,
@@ -510,45 +590,164 @@ pub(super) async fn tool_merge_branch(
             issues.push(crate::mcp::tools_read::issue_to_json(issue));
         }
 
+        // An already-landed member (the base already holds these exact bytes) is not a conflict on
+        // a partial-merge re-run — symmetric with `promote_draft`'s `already_applied` (#489).
+        let already_landed = head_markdown.as_deref() == Some(landed.as_str());
+
         // **Did the base twin move since the branch forked, and can the two
         // be reconciled?** (#512 §4.) This is the question a merge exists to
         // ask, and it is asked HERE — before anything is written — because a
         // branch may be hours of work and a half-landed one is far harder to
         // reason back out of than a half-landed changeset.
-        //
-        // The answer comes from the merge that already ships: base twin
-        // unchanged → land; moved with disjoint frontmatter keys →
-        // three-way merge; the same key on both sides, or an unparseable
-        // result → conflict. No second merge algorithm.
-        let page_fork = fork_version
-            .clone()
-            .unwrap_or_else(|| branch.base_version.clone());
-        if let (Some(base), Some(backend)) = (&base_twin, state.crdt_backend.as_ref())
-            && page_fork.starts_with('v')
-        {
-            let head_hlc = u64::try_from(backend.max_hlc(base).await.unwrap_or(0)).unwrap_or(0);
-            let head = Version::from_op_count(head_hlc);
-            if head.as_str() != page_fork
-                && crate::mcp::tools_write::try_auto_merge(backend, base, &page_fork, &landed)
-                    .await
-                    .is_none()
-            {
+        if let Some(backend) = state.crdt_backend.as_ref() {
+            if already_landed {
+                plan.push((page.clone(), MergeAction::AlreadyLanded { target }));
+                continue;
+            }
+            // Page created on BOTH branch and base after the fork: no common ancestor to merge.
+            if fork_sha == Some("") && head_markdown.is_some() {
                 issues.push(json!({
                     "severity": "error",
                     "code": "conflict",
-                    "location": base,
+                    "location": target,
                     "message": format!(
-                        "`{base}` moved since branch `{}` forked at {} (head is {}) and the \
-                         edits could not be auto-merged; nothing in the branch lands",
-                        branch.name,
-                        page_fork,
-                        head.as_str()
+                        "`{target}` was created on both the base and branch `{}` since the fork; \
+                         nothing in the branch lands",
+                        branch.name
                     ),
                 }));
                 continue;
             }
+            // Page existed at fork and was deleted on base since the fork.
+            if base_twin.is_none()
+                && fork_sha.is_some_and(|sha| {
+                    !sha.is_empty()
+                        && escurel_index::drafts::base_moved(head_sha.as_deref(), Some(sha))
+                })
+            {
+                issues.push(json!({
+                    "severity": "error",
+                    "code": "conflict",
+                    "location": target,
+                    "message": format!(
+                        "`{target}` was deleted on the base since branch `{}` forked; \
+                         nothing in the branch lands",
+                        branch.name
+                    ),
+                }));
+                continue;
+            }
+            let page_fork = fork_version
+                .clone()
+                .unwrap_or_else(|| branch.base_version.clone());
+            if let Some(base) = &base_twin
+                && page_fork.starts_with('v')
+            {
+                let head_hlc = u64::try_from(backend.max_hlc(base).await.unwrap_or(0)).unwrap_or(0);
+                let head = Version::from_op_count(head_hlc);
+                if head.as_str() != page_fork
+                    && crate::mcp::tools_write::try_auto_merge(backend, base, &page_fork, &landed)
+                        .await
+                        .is_none()
+                {
+                    issues.push(json!({
+                        "severity": "error",
+                        "code": "conflict",
+                        "location": base,
+                        "message": format!(
+                            "`{base}` moved since branch `{}` forked at {} (head is {}) and the \
+                             edits could not be auto-merged; nothing in the branch lands",
+                            branch.name,
+                            page_fork,
+                            head.as_str()
+                        ),
+                    }));
+                    continue;
+                }
+                plan.push((
+                    page.clone(),
+                    MergeAction::Write {
+                        target,
+                        content: landed,
+                        base_version: Some(page_fork),
+                        base_sha256: None,
+                    },
+                ));
+            } else {
+                // Page created on the branch (no base twin): send `base_sha256` (`""` for a true
+                // create, or the archived file's hash if un-archiving) so a concurrent create
+                // between pre-flight and write is refused cleanly under `update_page_gate`.
+                let create_sha = fork_sha.unwrap_or_default().to_owned();
+                plan.push((
+                    page.clone(),
+                    MergeAction::Write {
+                        target,
+                        content: landed,
+                        base_version: None,
+                        base_sha256: Some(create_sha),
+                    },
+                ));
+            }
+        } else {
+            // No CRDT backend: every branch member must carry a recorded content-hash fork point.
+            // Legacy branches opened before content-hash fork tracking have no row and fail closed
+            // so they can never silently overwrite concurrent base edits.
+            let Some(expected_sha) = fork_sha else {
+                issues.push(json!({
+                    "severity": "error",
+                    "code": "conflict",
+                    "location": target,
+                    "message": format!(
+                        "branch `{}` has no recorded fork point for `{target}` (opened before \
+                         content-hash fork tracking); cannot verify whether the base moved \
+                         without a CRDT backend; nothing in the branch lands",
+                        branch.name
+                    ),
+                }));
+                continue;
+            };
+            if already_landed {
+                plan.push((page.clone(), MergeAction::AlreadyLanded { target }));
+                continue;
+            }
+            if escurel_index::drafts::base_moved(head_sha.as_deref(), Some(expected_sha)) {
+                let reason = if expected_sha.is_empty() {
+                    format!(
+                        "`{target}` was created on both the base and branch `{}` since the fork; \
+                         nothing in the branch lands",
+                        branch.name
+                    )
+                } else if base_twin.is_none() {
+                    format!(
+                        "`{target}` was deleted on the base since branch `{}` forked; \
+                         nothing in the branch lands",
+                        branch.name
+                    )
+                } else {
+                    format!(
+                        "`{target}` moved on the base since branch `{}` forked; \
+                         nothing in the branch lands",
+                        branch.name
+                    )
+                };
+                issues.push(json!({
+                    "severity": "error",
+                    "code": "conflict",
+                    "location": target,
+                    "message": reason,
+                }));
+                continue;
+            }
+            plan.push((
+                page.clone(),
+                MergeAction::Write {
+                    target,
+                    content: landed,
+                    base_version: None,
+                    base_sha256: Some(expected_sha.to_owned()),
+                },
+            ));
         }
-        plan.push((page.clone(), base_twin, Some(landed), page_fork));
     }
     if !issues.is_empty() {
         return Ok(json!({ "ok": false, "name": branch.name, "issues": issues }));
@@ -577,78 +776,84 @@ pub(super) async fn tool_merge_branch(
     // A tombstone of a page mirrored to a remote store would be a
     // `delete_page`, which is not on the mirror's write sequence yet: refused
     // here, before anything lands, rather than after the branch's edits did.
-    for (_, base_twin, landed, _) in &plan {
-        if landed.is_none()
-            && let Some(base) = base_twin
-        {
+    for (_, action) in &plan {
+        if let MergeAction::Delete { base, .. } = action {
             crate::mcp::tools_write::refuse_mirrored(state, "merge_branch", &[base])?;
         }
     }
 
     // ── Apply. ──
     let mut results = Vec::new();
-    for (page, base_twin, landed, page_fork) in plan {
-        let target = base_twin
-            .clone()
-            .unwrap_or_else(|| base_page_id(&page.page_id, &branch.name));
-        let out = match landed {
-            Some(content) => {
-                // `base_version` travels so the write takes the SAME merge
-                // path pre-flight just simulated — including ADR-0008's
-                // re-run of the write guards on the merged artifact.
-                let mut args = json!({ "page_id": target, "content": content });
-                if base_twin.is_some() && page_fork.starts_with('v') {
-                    args["base_version"] = json!(page_fork);
-                } else if crate::mirror_write::mirror_for(state, &target).is_some() {
-                    // A mirrored page is written against a base. The branch's
-                    // fork point is used where it records one (the
-                    // `base_version` above). A page the branch creates (no
-                    // base twin) is a create: `""`, so a page someone made
-                    // meanwhile conflicts instead of being overwritten.
-                    // Otherwise no fork point is recorded (no CRDT backend):
-                    // the merge is based on the page as it stands now, read
-                    // outside the gate, which is what a merge always wrote
-                    // (`docs/spec/storage.md` §"Store proposals").
-                    let head = match &base_twin {
-                        None => None,
-                        Some(_) => indexer.read_page_markdown(&target).await.map_err(|e| {
-                            JsonRpcError::internal(format!("merge_branch head: {e}"))
-                        })?,
-                    };
-                    args["base_sha256"] = json!(
-                        head.as_deref()
-                            .map(escurel_index::drafts::content_hash)
-                            .unwrap_or_default()
-                    );
+    for (page, action) in plan {
+        let (target, out) = match action {
+            MergeAction::AlreadyLanded { target } => {
+                let reindexed = indexer
+                    .reindex_if_stale(
+                        &target,
+                        crate::mcp::tools_write::stamped_principal(caller.subject),
+                    )
+                    .await
+                    .map_err(|e| {
+                        crate::mcp::tools_write::write_error("merge_branch re-index", &e)
+                    })?;
+                if reindexed {
+                    crate::mcp::tools_write::publish_durably(state, indexer, &target).await?;
                 }
-                crate::mcp::tools_write::tool_update_page_batch_judged(
+                (target, json!({ "ok": true, "already_applied": true }))
+            }
+            MergeAction::Write {
+                target,
+                content,
+                base_version,
+                base_sha256,
+            } => {
+                // `base_version` (CRDT) or `base_sha256` (non-CRDT / create) travels with every
+                // write so the CAS gate rejects any mid-flight change between pre-flight and write.
+                let mut args = json!({ "page_id": target, "content": content });
+                if let Some(v) = base_version {
+                    args["base_version"] = json!(v);
+                }
+                if let Some(sha) = base_sha256 {
+                    args["base_sha256"] = json!(sha);
+                }
+                let out = crate::mcp::tools_write::tool_update_page_batch_judged(
                     state, indexer, caller, write_acl, args,
                 )
-                .await?
+                .await?;
+                (target, out)
             }
-            None => match &base_twin {
-                Some(base) => {
-                    crate::mcp::tools_write::tool_delete_page(
-                        state,
-                        indexer,
-                        caller,
-                        write_acl,
-                        json!({ "page_id": base }),
-                    )
-                    .await?
+            MergeAction::Delete {
+                base,
+                base_version,
+                base_sha256,
+            } => {
+                let mut args = json!({ "page_id": base });
+                if let Some(v) = base_version {
+                    args["base_version"] = json!(v);
+                } else if let Some(sha) = base_sha256 {
+                    args["base_sha256"] = json!(sha);
                 }
-                // A tombstone for a slug the base never had: nothing to do,
-                // and reported as such rather than as a failure.
-                None => json!({ "ok": true, "no_op": true }),
-            },
+                let out = crate::mcp::tools_write::tool_delete_page(
+                    state, indexer, caller, write_acl, args,
+                )
+                .await?;
+                (base, out)
+            }
+            // A tombstone for a slug the base does not have: nothing to do,
+            // and reported as such rather than as a failure.
+            MergeAction::TombstoneNoOp { target } => (target, json!({ "ok": true, "no_op": true })),
         };
         let landed_ok = out.get("ok").and_then(Value::as_bool) != Some(false);
-        results.push(json!({
+        let mut entry = json!({
             "page_id": page.page_id,
             "target": target,
             "deleted": page.deleted,
             "ok": landed_ok,
-        }));
+        });
+        if out.get("already_applied") == Some(&json!(true)) {
+            entry["already_applied"] = json!(true);
+        }
+        results.push(entry);
         if !landed_ok {
             // Pre-flight said every member could land, so this is a race or
             // an I/O fault. Stop rather than pressing on; the members already
@@ -711,9 +916,9 @@ pub(super) async fn tool_abandon_branch(
 }
 
 /// The base page id an overlay corresponds to — the inverse of
-/// [`overlay_page_id`], used only when the base twin does not exist yet (the
-/// branch CREATED the page).
-fn base_page_id(overlay: &str, branch: &str) -> String {
+/// [`overlay_page_id`], used when the base twin does not exist yet (the branch
+/// CREATED the page) or was deleted after the fork.
+pub(super) fn base_page_id(overlay: &str, branch: &str) -> String {
     let slug_safe: String = branch
         .chars()
         .map(|c| {

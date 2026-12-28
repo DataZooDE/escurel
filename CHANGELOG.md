@@ -9,6 +9,13 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 ## Unreleased
 
+Fixed:
+- **Prevent silent data loss in `merge_branch` without a CRDT backend.**
+  - *Who is affected:* Deployments and local/solo workspaces running without a CRDT backend (`live_crdt: false`, i.e., no configured CRDT backend). Deployments with an active CRDT backend were not affected for edits to existing pages.
+  - *What could be lost:* Previously, `record_fork_point` returned early when no CRDT backend was active, leaving `branch_page_bases` empty and causing `merge_branch` to skip all conflict checks. Merging a branch could silently overwrite newer edits on the base timeline, silently overwrite a page independently created on both the branch and the base, silently delete a page via a branch tombstone after the base had edited it, or silently resurrect a page the base had deleted.
+  - *Fix:* Branch writes now always record the base page's content hash (`branch_page_bases.base_sha256`, migration `0031_branch_page_base_sha256.sql`; `""` when no page existed yet on the base). `merge_branch` checks every member against its recorded fork hash in pre-flight before anything lands, passes `base_sha256` on every `update_page` and `delete_page` call so mid-flight races are rejected under `update_page_gate`, and recognises already-landed members on partial-merge re-runs so they do not count as moved. `delete_page` now also accepts optional `base_sha256` content-hash CAS.
+  - *What users should do:* Upgrade before merging open branches on gateways without a CRDT backend. Any legacy open branch created before this upgrade has no recorded `base_sha256` fork point and will now fail closed with `conflict` instead of silently overwriting base pages; inspect its diff against the base timeline, re-apply intended changes on a new branch (or directly), and abandon the pre-upgrade branch.
+
 ## v2026.12.08
 
 Added:

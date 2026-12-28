@@ -1194,3 +1194,1005 @@ async fn two_branch_names_that_share_an_overlay_file_are_refused() {
 fn admin_reviewer(p: &EscurelProcess) -> String {
     p.mint_token_with_sub(TENANT, Role::Admin, "test-reviewer")
 }
+
+/// Same fixtures as [`start`], but WITHOUT a CRDT backend (`live_crdt: false`).
+async fn start_without_crdt() -> EscurelProcess {
+    let p = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        config_overrides: ConfigOverrides {
+            live_crdt: false,
+            ..Default::default()
+        },
+        fixtures: Some(
+            FixtureBuilder::new()
+                .tenant(TENANT)
+                .skill("note", NOTE_SKILL)
+                .instance("note", "alpha", note("alpha", "base alpha.").as_str())
+                .instance("note", "beta", note("beta", "base beta.").as_str())
+                .done(),
+        ),
+    })
+    .await;
+    p.capture_run_roots(TENANT, "test:requester", &["root-a", "root-b"])
+        .await;
+    p
+}
+
+/// Without a CRDT backend, `merge_branch` must detect concurrent base edits and block the whole
+/// branch rather than silently overwriting the base timeline.
+#[tokio::test]
+async fn without_crdt_merging_a_branch_whose_base_moved_blocks_entirely() {
+    let p = start_without_crdt().await;
+    let token = p.mint_token(TENANT, Role::Agent);
+    call(&p, &token, "create_branch", json!({ "name": "stale" })).await;
+
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("alpha"),
+            "content": note("alpha", "BRANCH alpha."),
+            "branch": "stale",
+        }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("beta"),
+            "content": note("beta", "BRANCH beta."),
+            "branch": "stale",
+        }),
+    )
+    .await;
+    // The base moves on after the fork.
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("beta"),
+            "content": note("beta", "BASE beta moved."),
+        }),
+    )
+    .await;
+    // A second write to the same page on the branch MUST NOT move the recorded fork point.
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("beta"),
+            "content": note("beta", "BRANCH beta second write."),
+            "branch": "stale",
+        }),
+    )
+    .await;
+
+    let merged = call(
+        &p,
+        &admin_reviewer(&p),
+        "merge_branch",
+        json!({ "name": "stale" }),
+    )
+    .await;
+    assert_eq!(merged["ok"], json!(false), "{merged}");
+    assert!(
+        merged["issues"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["code"] == json!("conflict"))),
+        "the refusal must name the conflict: {merged}"
+    );
+    assert!(
+        base_body(&p, &token, "alpha")
+            .await
+            .unwrap_or_default()
+            .contains("base alpha."),
+        "a blocked merge must land nothing"
+    );
+    assert!(
+        base_body(&p, &token, "beta")
+            .await
+            .unwrap_or_default()
+            .contains("BASE beta moved."),
+        "the concurrent base edit must survive a refused merge"
+    );
+    let all = call(&p, &token, "list_branches", json!({})).await;
+    assert_eq!(
+        all["branches"]
+            .as_array()
+            .expect("branches")
+            .iter()
+            .find(|b| b["name"] == json!("stale"))
+            .map(|b| b["status"].clone()),
+        Some(json!("open")),
+        "{all}"
+    );
+}
+
+/// Without a CRDT backend, a page created on BOTH the branch and the base after the fork must
+/// conflict rather than silently overwriting the base's page.
+#[tokio::test]
+async fn without_crdt_a_page_created_on_both_branch_and_base_blocks_entirely() {
+    let p = start_without_crdt().await;
+    let token = p.mint_token(TENANT, Role::Agent);
+    call(
+        &p,
+        &token,
+        "create_branch",
+        json!({ "name": "both-create" }),
+    )
+    .await;
+
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("alpha"),
+            "content": note("alpha", "BRANCH alpha."),
+            "branch": "both-create",
+        }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("gamma"),
+            "content": note("gamma", "BRANCH gamma."),
+            "branch": "both-create",
+        }),
+    )
+    .await;
+    // Meanwhile the base independently creates the same page.
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("gamma"),
+            "content": note("gamma", "BASE gamma."),
+        }),
+    )
+    .await;
+
+    let merged = call(
+        &p,
+        &admin_reviewer(&p),
+        "merge_branch",
+        json!({ "name": "both-create" }),
+    )
+    .await;
+    assert_eq!(merged["ok"], json!(false), "{merged}");
+    assert!(
+        merged["issues"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["code"] == json!("conflict"))),
+        "creating the same page on both sides must conflict: {merged}"
+    );
+    assert!(
+        base_body(&p, &token, "alpha")
+            .await
+            .unwrap_or_default()
+            .contains("base alpha."),
+        "a blocked merge must land nothing"
+    );
+    assert!(
+        base_body(&p, &token, "gamma")
+            .await
+            .unwrap_or_default()
+            .contains("BASE gamma."),
+        "the base's newly created page must not be overwritten"
+    );
+}
+
+/// Without a CRDT backend, a branch tombstone must not silently delete a page the base edited
+/// since the fork.
+#[tokio::test]
+async fn without_crdt_a_branch_tombstone_does_not_silently_delete_a_page_the_base_edited() {
+    let p = start_without_crdt().await;
+    let token = p.mint_token(TENANT, Role::Agent);
+    call(&p, &token, "create_branch", json!({ "name": "dropper" })).await;
+    call(
+        &p,
+        &token,
+        "delete_page",
+        json!({ "page_id": page_id("beta"), "branch": "dropper" }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("beta"),
+            "content": note("beta", "NEWER base edit."),
+        }),
+    )
+    .await;
+
+    let merged = call(
+        &p,
+        &admin_reviewer(&p),
+        "merge_branch",
+        json!({ "name": "dropper" }),
+    )
+    .await;
+    assert_eq!(merged["ok"], json!(false), "{merged}");
+    assert!(
+        merged["issues"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["code"] == json!("conflict"))),
+        "a tombstone against a moved base page must conflict: {merged}"
+    );
+    assert!(
+        base_body(&p, &token, "beta")
+            .await
+            .unwrap_or_default()
+            .contains("NEWER base edit."),
+        "the newer base edit must survive a refused merge"
+    );
+}
+
+/// Without a CRDT backend, editing a page on a branch that the base subsequently deleted (soft-
+/// deleted or purged) must conflict rather than silently resurrecting the deleted page.
+#[tokio::test]
+async fn without_crdt_a_branch_edit_does_not_silently_resurrect_a_page_the_base_deleted() {
+    let p = start_without_crdt().await;
+    let token = p.mint_token(TENANT, Role::Agent);
+    let admin = p.mint_token(TENANT, Role::Admin);
+    call(&p, &token, "create_branch", json!({ "name": "resurrect" })).await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("alpha"),
+            "content": note("alpha", "BRANCH alpha."),
+            "branch": "resurrect",
+        }),
+    )
+    .await;
+    // Soft-delete on base.
+    let del = call(
+        &p,
+        &token,
+        "delete_page",
+        json!({ "page_id": page_id("alpha") }),
+    )
+    .await;
+    assert_eq!(del["ok"], json!(true), "{del}");
+
+    let merged = call(
+        &p,
+        &admin_reviewer(&p),
+        "merge_branch",
+        json!({ "name": "resurrect" }),
+    )
+    .await;
+    assert_eq!(merged["ok"], json!(false), "{merged}");
+    assert!(
+        merged["issues"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["code"] == json!("conflict"))),
+        "merging an edit over a soft-deleted base page must conflict: {merged}"
+    );
+    assert!(
+        !listed(&p, &token, None).await.contains(&"alpha".to_owned()),
+        "the deleted page must not be resurrected"
+    );
+
+    // Purging the archived file completely on base must still conflict.
+    let purged = call(
+        &p,
+        &admin,
+        "purge_page",
+        json!({ "page_id": page_id("alpha") }),
+    )
+    .await;
+    assert_eq!(purged["ok"], json!(true), "{purged}");
+
+    let merged_after_purge = call(
+        &p,
+        &admin_reviewer(&p),
+        "merge_branch",
+        json!({ "name": "resurrect" }),
+    )
+    .await;
+    assert_eq!(
+        merged_after_purge["ok"],
+        json!(false),
+        "{merged_after_purge}"
+    );
+    assert!(
+        merged_after_purge["issues"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["code"] == json!("conflict"))),
+        "merging an edit over a purged base page must conflict: {merged_after_purge}"
+    );
+    assert!(
+        !listed(&p, &token, None).await.contains(&"alpha".to_owned()),
+        "the purged page must not be resurrected"
+    );
+}
+
+/// A legacy branch opened before this upgrade has no row in `branch_page_bases`. Without a CRDT
+/// backend, `merge_branch` must fail closed with an explicit `conflict` instead of silently
+/// overwriting the base page.
+#[tokio::test]
+async fn without_crdt_a_legacy_branch_without_recorded_base_row_fails_closed() {
+    use std::sync::Arc;
+
+    use duckdb::Connection;
+    use escurel_embed::{Embedder, ZeroEmbedder};
+    use escurel_index::{Indexer, Migrator};
+    use escurel_storage::{FsStore, LaneStore};
+    use tempfile::TempDir;
+
+    let store_dir = TempDir::new().unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let db_path = db_dir.path().join("escurel.duckdb");
+
+    // Step 1: boot gateway, seed pages, open a branch, write to it, then shut down.
+    {
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+        let conn = Connection::open(&db_path).unwrap();
+        Migrator::up(&conn).unwrap();
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let indexer = Arc::new(Indexer::new(store, embedder, conn, TENANT).unwrap());
+        indexer
+            .update_page("markdown/skills/note.md", NOTE_SKILL)
+            .await
+            .unwrap();
+        indexer
+            .update_page(&page_id("alpha"), &note("alpha", "base alpha."))
+            .await
+            .unwrap();
+        indexer
+            .update_page(&page_id("beta"), &note("beta", "base beta."))
+            .await
+            .unwrap();
+        let p = EscurelProcess::spawn(Opts {
+            auth: AuthMode::TestIssuer,
+            fixtures: None,
+            config_overrides: ConfigOverrides {
+                indexer: Some(Arc::clone(&indexer)),
+                live_crdt: false,
+                ..Default::default()
+            },
+        })
+        .await;
+        let token = p.mint_token(TENANT, Role::Agent);
+        call(&p, &token, "create_branch", json!({ "name": "legacy" })).await;
+        call(
+            &p,
+            &token,
+            "update_page",
+            json!({
+                "page_id": page_id("alpha"),
+                "content": note("alpha", "LEGACY branch alpha."),
+                "branch": "legacy",
+            }),
+        )
+        .await;
+        call(
+            &p,
+            &token,
+            "create_branch",
+            json!({ "name": "legacy-tomb" }),
+        )
+        .await;
+        call(
+            &p,
+            &token,
+            "delete_page",
+            json!({
+                "page_id": page_id("beta"),
+                "branch": "legacy-tomb",
+            }),
+        )
+        .await;
+        p.shutdown().await;
+    }
+
+    // Step 2: erase `branch_page_bases` to match a pre-upgrade DB (where `record_fork_point`
+    // returned early when `crdt_backend` was None).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        Migrator::load_extensions(&conn).unwrap();
+        Migrator::ensure_reopen_tables(&conn).unwrap();
+        conn.execute("DELETE FROM branch_page_bases", []).unwrap();
+    }
+
+    // Step 3: reopen and try to merge — must fail closed with `conflict`, never silently overwrite.
+    {
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+        let conn = Connection::open(&db_path).unwrap();
+        Migrator::load_extensions(&conn).unwrap();
+        Migrator::ensure_reopen_tables(&conn).unwrap();
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let indexer = Arc::new(Indexer::new(store, embedder, conn, TENANT).unwrap());
+        let p = EscurelProcess::spawn(Opts {
+            auth: AuthMode::TestIssuer,
+            fixtures: None,
+            config_overrides: ConfigOverrides {
+                indexer: Some(Arc::clone(&indexer)),
+                live_crdt: false,
+                ..Default::default()
+            },
+        })
+        .await;
+        let token = p.mint_token(TENANT, Role::Agent);
+        // Even if the base moved meanwhile, it must never be overwritten.
+        call(
+            &p,
+            &token,
+            "update_page",
+            json!({
+                "page_id": page_id("alpha"),
+                "content": note("alpha", "BASE newer."),
+            }),
+        )
+        .await;
+        let merged = call(
+            &p,
+            &admin_reviewer(&p),
+            "merge_branch",
+            json!({ "name": "legacy" }),
+        )
+        .await;
+        assert_eq!(merged["ok"], json!(false), "{merged}");
+        assert!(
+            merged["issues"]
+                .as_array()
+                .is_some_and(|i| i.iter().any(|i| i["code"] == json!("conflict"))),
+            "a legacy branch without a recorded fork point must fail closed with conflict: {merged}"
+        );
+        assert!(
+            base_body(&p, &token, "alpha")
+                .await
+                .unwrap_or_default()
+                .contains("BASE newer."),
+            "base content must survive a refused legacy branch merge"
+        );
+
+        // Legacy tombstone without a recorded base row must also fail closed, never deleting base.
+        let tomb_merged = call(
+            &p,
+            &admin_reviewer(&p),
+            "merge_branch",
+            json!({ "name": "legacy-tomb" }),
+        )
+        .await;
+        assert_eq!(tomb_merged["ok"], json!(false), "{tomb_merged}");
+        assert!(
+            tomb_merged["issues"]
+                .as_array()
+                .is_some_and(|i| i.iter().any(|i| i["code"] == json!("conflict"))),
+            "a legacy tombstone without a recorded fork point must fail closed: {tomb_merged}"
+        );
+        assert!(
+            base_body(&p, &token, "beta")
+                .await
+                .unwrap_or_default()
+                .contains("base beta."),
+            "base beta must survive a refused legacy tombstone merge"
+        );
+        p.shutdown().await;
+    }
+}
+
+/// Re-running `merge_branch` after a partial merge must NOT treat already-landed members (edits,
+/// creates, or tombstones) as moved conflicts; it must land the remaining members and close the
+/// branch.
+#[tokio::test]
+async fn without_crdt_a_partial_merge_rerun_does_not_count_already_landed_members_as_moved() {
+    let p = start_without_crdt().await;
+    let token = p.mint_token(TENANT, Role::Agent);
+    // Add a third base page `delta` that the branch will tombstone.
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": page_id("delta"), "content": note("delta", "base delta.") }),
+    )
+    .await;
+
+    call(&p, &token, "create_branch", json!({ "name": "partial" })).await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("alpha"),
+            "content": note("alpha", "BRANCH alpha."),
+            "branch": "partial",
+        }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("beta"),
+            "content": note("beta", "BRANCH beta."),
+            "branch": "partial",
+        }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("gamma"),
+            "content": note("gamma", "BRANCH gamma."),
+            "branch": "partial",
+        }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "delete_page",
+        json!({ "page_id": page_id("delta"), "branch": "partial" }),
+    )
+    .await;
+
+    // Simulate the state left by a partial merge where `alpha` (edit), `gamma` (create), and
+    // `delta` (tombstone) already landed on the base, while `beta` has not landed yet.
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": page_id("alpha"), "content": note("alpha", "BRANCH alpha.") }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": page_id("gamma"), "content": note("gamma", "BRANCH gamma.") }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "delete_page",
+        json!({ "page_id": page_id("delta") }),
+    )
+    .await;
+
+    let merged = call(
+        &p,
+        &admin_reviewer(&p),
+        "merge_branch",
+        json!({ "name": "partial" }),
+    )
+    .await;
+    assert_eq!(
+        merged["ok"],
+        json!(true),
+        "already-landed members must not block a partial-merge re-run: {merged}"
+    );
+    assert!(
+        base_body(&p, &token, "alpha")
+            .await
+            .unwrap_or_default()
+            .contains("BRANCH alpha.")
+    );
+    assert!(
+        base_body(&p, &token, "beta")
+            .await
+            .unwrap_or_default()
+            .contains("BRANCH beta.")
+    );
+    assert!(
+        base_body(&p, &token, "gamma")
+            .await
+            .unwrap_or_default()
+            .contains("BRANCH gamma.")
+    );
+    assert!(
+        !listed(&p, &token, None).await.contains(&"delta".to_owned()),
+        "delta must stay deleted"
+    );
+}
+
+/// Race between pre-flight and apply: `merge_branch` must send `base_sha256` with each write (both
+/// edits and tombstones) so a concurrent base change after pre-flight passed is rejected mid-apply
+/// instead of silently overwriting or deleting the newer base content.
+#[tokio::test]
+async fn without_crdt_a_mid_flight_base_change_between_preflight_and_write_is_rejected() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use duckdb::Connection;
+    use escurel_embed::{Embedder, ZeroEmbedder};
+    use escurel_index::{Indexer, Migrator};
+    use escurel_mirror::{Mirror, MirrorOptions, MirrorScope};
+    use escurel_storage::remote::fake::{FakeRemoteStore, HoldPoint};
+    use escurel_storage::{FsStore, LaneStore, SequencedLaneStore};
+    use tempfile::TempDir;
+
+    const CUSTOMER_SKILL: &str = "---\nkind: skill\nid: customer\ndescription: A customer.\n\
+        visibility: public\n---\n# customer\n";
+    const ACME: &str = "markdown/instances/customer/acme.md";
+    let customer = |id: &str, text: &str| {
+        format!("---\nkind: instance\nskill: customer\nid: {id}\n---\n# {id}\n{text}\n")
+    };
+
+    let store_dir = TempDir::new().unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let scope = MirrorScope::new(["customer"]);
+    let store: Arc<dyn LaneStore> = Arc::new(SequencedLaneStore::new(
+        Arc::new(FsStore::new(store_dir.path().to_path_buf())),
+        scope.lane_guard(),
+    ));
+    let conn = Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
+    Migrator::up(&conn).unwrap();
+    let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+    let indexer = Arc::new(Indexer::new(store, embedder, conn, TENANT).unwrap());
+    indexer
+        .update_page("markdown/skills/customer.md", CUSTOMER_SKILL)
+        .await
+        .unwrap();
+    indexer
+        .update_page("markdown/skills/note.md", NOTE_SKILL)
+        .await
+        .unwrap();
+    indexer
+        .update_page(&page_id("zulu"), &note("zulu", "base zulu."))
+        .await
+        .unwrap();
+
+    let remote = Arc::new(FakeRemoteStore::new());
+    let mirror = Arc::new(
+        Mirror::open(
+            &db_dir.path().join("tenant"),
+            TENANT,
+            scope,
+            Arc::clone(&remote) as _,
+            MirrorOptions {
+                retry_budget: Duration::from_millis(200),
+                retry_backoff: Duration::from_millis(20),
+                ..MirrorOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    let p = Arc::new(
+        EscurelProcess::spawn(Opts {
+            auth: AuthMode::TestIssuer,
+            fixtures: None,
+            config_overrides: ConfigOverrides {
+                indexer: Some(Arc::clone(&indexer)),
+                mirror: Some(Arc::clone(&mirror)),
+                live_crdt: false,
+                ..Default::default()
+            },
+        })
+        .await,
+    );
+    let token = p.mint_token(TENANT, Role::Agent);
+    // Seed mirrored `acme` through the write sequence.
+    let seeded = call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": ACME, "content": customer("acme", "base acme."), "base_sha256": "" }),
+    )
+    .await;
+    assert_eq!(seeded["ok"], json!(true), "{seeded}");
+
+    // Case 1: Mid-flight base edit during apply of an edit member (`acme` lands first because
+    // `"acme" < "zulu"` in `branch_pages` slug order; `zulu` lands second).
+    call(&p, &token, "create_branch", json!({ "name": "edit-race" })).await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": ACME, "content": customer("acme", "BRANCH acme."), "branch": "edit-race" }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": page_id("zulu"), "content": note("zulu", "BRANCH zulu."), "branch": "edit-race" }),
+    )
+    .await;
+
+    let hold = remote.hold_next(HoldPoint::BeforeApply);
+    let reviewer = admin_reviewer(&p);
+    let p_merge = Arc::clone(&p);
+    let merge_task = tokio::spawn(async move {
+        call(
+            &p_merge,
+            &reviewer,
+            "merge_branch",
+            json!({ "name": "edit-race" }),
+        )
+        .await
+    });
+    hold.arrived().await;
+    // Pre-flight has ALREADY passed for both `acme` and `zulu`; mutate `zulu` on base now!
+    let raced = call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": page_id("zulu"), "content": note("zulu", "MID-FLIGHT base zulu.") }),
+    )
+    .await;
+    assert_eq!(raced["ok"], json!(true), "{raced}");
+    hold.release();
+
+    let merged = merge_task.await.expect("merge task");
+    assert_eq!(
+        merged["ok"],
+        json!(false),
+        "mid-flight race must fail: {merged}"
+    );
+    assert_eq!(merged["partial"], json!(true), "{merged}");
+    assert!(
+        merged["issues"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["code"] == json!("conflict"))),
+        "mid-flight write must be rejected with conflict via base_sha256: {merged}"
+    );
+    assert!(
+        base_body(&p, &token, "zulu")
+            .await
+            .unwrap_or_default()
+            .contains("MID-FLIGHT base zulu."),
+        "mid-flight base edit must survive"
+    );
+
+    // Case 2: Mid-flight base edit during apply of a tombstone member.
+    call(&p, &token, "create_branch", json!({ "name": "tomb-race" })).await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": ACME, "content": customer("acme", "BRANCH acme 2."), "branch": "tomb-race" }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "delete_page",
+        json!({ "page_id": page_id("zulu"), "branch": "tomb-race" }),
+    )
+    .await;
+
+    let hold2 = remote.hold_next(HoldPoint::BeforeApply);
+    let reviewer2 = admin_reviewer(&p);
+    let p_merge2 = Arc::clone(&p);
+    let merge_task2 = tokio::spawn(async move {
+        call(
+            &p_merge2,
+            &reviewer2,
+            "merge_branch",
+            json!({ "name": "tomb-race" }),
+        )
+        .await
+    });
+    hold2.arrived().await;
+    let raced2 = call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": page_id("zulu"), "content": note("zulu", "MID-FLIGHT base zulu v2.") }),
+    )
+    .await;
+    assert_eq!(raced2["ok"], json!(true), "{raced2}");
+    hold2.release();
+
+    let merged2 = merge_task2.await.expect("merge task 2");
+    assert_eq!(
+        merged2["ok"],
+        json!(false),
+        "mid-flight tombstone race must fail: {merged2}"
+    );
+    assert_eq!(merged2["partial"], json!(true), "{merged2}");
+    assert!(
+        merged2["issues"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["code"] == json!("conflict"))),
+        "mid-flight tombstone must be rejected with conflict via base_sha256: {merged2}"
+    );
+    assert!(
+        base_body(&p, &token, "zulu")
+            .await
+            .unwrap_or_default()
+            .contains("MID-FLIGHT base zulu v2."),
+        "mid-flight base edit must survive a racing branch tombstone"
+    );
+}
+
+/// Without a CRDT backend, a clean branch (edit + create + tombstone with no concurrent base
+/// moves) merges cleanly and closes.
+#[tokio::test]
+async fn without_crdt_clean_merge_of_edit_create_and_tombstone_lands_and_closes() {
+    let p = start_without_crdt().await;
+    let token = p.mint_token(TENANT, Role::Agent);
+    call(&p, &token, "create_branch", json!({ "name": "clean" })).await;
+
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("alpha"),
+            "content": note("alpha", "MERGED alpha."),
+            "branch": "clean",
+        }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("gamma"),
+            "content": note("gamma", "NEW gamma."),
+            "branch": "clean",
+        }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "delete_page",
+        json!({ "page_id": page_id("beta"), "branch": "clean" }),
+    )
+    .await;
+
+    let merged = call(
+        &p,
+        &admin_reviewer(&p),
+        "merge_branch",
+        json!({ "name": "clean" }),
+    )
+    .await;
+    assert_eq!(merged["ok"], json!(true), "{merged}");
+    assert!(
+        base_body(&p, &token, "alpha")
+            .await
+            .unwrap_or_default()
+            .contains("MERGED alpha.")
+    );
+    assert!(
+        base_body(&p, &token, "gamma")
+            .await
+            .unwrap_or_default()
+            .contains("NEW gamma.")
+    );
+    assert!(
+        !listed(&p, &token, None).await.contains(&"beta".to_owned()),
+        "beta must be deleted"
+    );
+}
+
+/// With a CRDT backend (`live_crdt: true`), disjoint frontmatter edits still auto-merge cleanly,
+/// while a page created on both branch and base after fork conflicts.
+#[tokio::test]
+async fn with_crdt_disjoint_merge_still_works_and_both_sides_create_conflicts() {
+    let p = start().await;
+    let token = p.mint_token(TENANT, Role::Agent);
+    // Give `alpha` a snapshot so three-way auto-merge has a base snapshot.
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("alpha"),
+            "content": "---\nkind: instance\nskill: note\nid: alpha\nstatus: draft\n---\n# alpha\nbase alpha.\n",
+        }),
+    )
+    .await;
+    call(&p, &token, "create_branch", json!({ "name": "disjoint" })).await;
+    // Branch adds `priority: high`; base updates `status: active` (disjoint keys).
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("alpha"),
+            "content": "---\nkind: instance\nskill: note\nid: alpha\nstatus: draft\npriority: high\n---\n# alpha\nbase alpha.\n",
+            "branch": "disjoint",
+        }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("alpha"),
+            "content": "---\nkind: instance\nskill: note\nid: alpha\nstatus: active\n---\n# alpha\nbase alpha.\n",
+        }),
+    )
+    .await;
+
+    let merged = call(
+        &p,
+        &admin_reviewer(&p),
+        "merge_branch",
+        json!({ "name": "disjoint" }),
+    )
+    .await;
+    assert_eq!(
+        merged["ok"],
+        json!(true),
+        "disjoint CRDT merge must still succeed: {merged}"
+    );
+    let alpha_now = call(&p, &token, "expand", json!({ "page_id": page_id("alpha") })).await;
+    assert_eq!(
+        alpha_now["frontmatter"]["status"],
+        json!("active"),
+        "{alpha_now}"
+    );
+    assert_eq!(
+        alpha_now["frontmatter"]["priority"],
+        json!("high"),
+        "{alpha_now}"
+    );
+
+    // Both-sides create with CRDT must conflict.
+    call(
+        &p,
+        &token,
+        "create_branch",
+        json!({ "name": "crdt-create" }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("gamma"),
+            "content": note("gamma", "BRANCH gamma."),
+            "branch": "crdt-create",
+        }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({
+            "page_id": page_id("gamma"),
+            "content": note("gamma", "BASE gamma."),
+        }),
+    )
+    .await;
+    let conflict = call(
+        &p,
+        &admin_reviewer(&p),
+        "merge_branch",
+        json!({ "name": "crdt-create" }),
+    )
+    .await;
+    assert_eq!(conflict["ok"], json!(false), "{conflict}");
+    assert!(
+        conflict["issues"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["code"] == json!("conflict"))),
+        "{conflict}"
+    );
+    assert!(
+        base_body(&p, &token, "gamma")
+            .await
+            .unwrap_or_default()
+            .contains("BASE gamma."),
+        "base gamma must survive"
+    );
+}

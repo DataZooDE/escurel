@@ -66,6 +66,18 @@ pub struct BranchPage {
     pub deleted: bool,
 }
 
+/// The base page state a branch forked from, recorded by the branch's first write to that page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchPageBase {
+    /// CRDT op-count version (`v<n>`) at fork time, or `""` when recorded without a CRDT backend
+    /// or for a page that did not yet exist on the base.
+    pub base_version: String,
+    /// Hex SHA-256 of the base page's markdown at fork time (`""` when no page existed on the base
+    /// yet — matching `drafts.base_sha256` / `drafts::base_moved`). `None` only for pre-upgrade
+    /// rows written before `0031_branch_page_base_sha256.sql`.
+    pub base_sha256: Option<String>,
+}
+
 fn row_to_branch(row: &duckdb::Row<'_>) -> duckdb::Result<BranchInfo> {
     Ok(BranchInfo {
         name: row.get(0)?,
@@ -208,8 +220,10 @@ impl Indexer {
         Ok(out)
     }
 
-    /// Record the version a branch forked a BASE page from: the base twin's version at the branch's first
-    /// write to it. The first write wins, so a later branch write cannot move the fork point.
+    /// Record the base state a branch forked `base_page_id` from: the base page's CRDT version
+    /// (`""` without a CRDT backend or for a page created on the branch) and its content SHA-256
+    /// (`""` when no base page existed yet). The first write wins, so a later branch write cannot
+    /// move the fork point.
     ///
     /// # Errors
     /// When the insert fails.
@@ -218,18 +232,19 @@ impl Indexer {
         branch: &str,
         base_page_id: &str,
         base_version: &str,
+        base_sha256: &str,
     ) -> Result<(), IndexerError> {
         let conn = self.conn.lock().await;
         conn.execute(
-            "INSERT INTO branch_page_bases (branch, base_page_id, base_version) VALUES (?, ?, ?) \
-             ON CONFLICT DO NOTHING",
-            duckdb::params![branch, base_page_id, base_version],
+            "INSERT INTO branch_page_bases (branch, base_page_id, base_version, base_sha256) \
+             VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            duckdb::params![branch, base_page_id, base_version, base_sha256],
         )?;
         Ok(())
     }
 
-    /// The version a branch forked a BASE page from, when it was recorded (`None` for a page created on the
-    /// branch, a branch from before the record existed, or a gateway without a CRDT backend).
+    /// The base state a branch forked `base_page_id` from, when recorded (`None` for a legacy
+    /// branch from before fork-point recording).
     ///
     /// # Errors
     /// When the query fails.
@@ -237,13 +252,19 @@ impl Indexer {
         &self,
         branch: &str,
         base_page_id: &str,
-    ) -> Result<Option<String>, IndexerError> {
+    ) -> Result<Option<BranchPageBase>, IndexerError> {
         let conn = self.conn.lock().await;
         Ok(conn
             .query_row(
-                "SELECT base_version FROM branch_page_bases WHERE branch = ? AND base_page_id = ?",
+                "SELECT base_version, base_sha256 FROM branch_page_bases \
+                 WHERE branch = ? AND base_page_id = ?",
                 duckdb::params![branch, base_page_id],
-                |row| row.get::<_, String>(0),
+                |row| {
+                    Ok(BranchPageBase {
+                        base_version: row.get(0)?,
+                        base_sha256: row.get(1)?,
+                    })
+                },
             )
             .ok())
     }

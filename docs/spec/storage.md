@@ -484,15 +484,22 @@ without any base is refused (`update_page` answers `base_required`; a
 promotion of a draft without a base is the same write): the writer must name
 the page it read (`""` to create one).
 
-`merge_branch` writes each mirrored page against the branch's fork point
-where the branch recorded one (the page's CRDT version at the fork, sent as
-`base_version`). A page the branch creates (no base twin) is written as a
-create (`base_sha256: ""`), so a page someone made meanwhile conflicts instead
-of being overwritten. Without a recorded fork point (a gateway without a CRDT
-backend) the merge is based on the page as it stands when the merge runs,
-read before the gate: what a merge always wrote, a blind write with a base
-attached. If the page moves before the gate is taken, that member is refused
-as changed (half-way through the merge, like any other member failing).
+`merge_branch` writes every page (mirrored and local alike) against the
+branch's recorded fork point in `branch_page_bases`, captured on the branch's
+first write to that page: the page's CRDT `base_version` when a CRDT backend
+is active and the page existed at fork time, and always its content hash
+`base_sha256` (`""` when no page existed yet on the base). With a CRDT
+backend, edits land with `base_version` and branch creates land with
+`base_sha256: ""`, so a page created concurrently on the base conflicts
+instead of being overwritten. Without a CRDT backend, pre-flight checks every
+member against its recorded `base_sha256` before anything lands and each
+write (and tombstone delete) sends that `base_sha256` under
+`update_page_gate`: concurrent base edits, deletions, both-sides creates, or
+mid-flight changes between pre-flight and apply are refused with `conflict`
+instead of blind-writing. Legacy branches opened before content-hash fork
+points existed (no recorded `base_sha256`) fail closed with `conflict`;
+already-landed members on a re-run after a partial merge are recognised as
+already applied rather than counted as moved.
 
 **Relation targets are not reserved yet.** The design reserves the page and
 the pages its relations need. Only the written page is reserved today: while

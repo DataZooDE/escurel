@@ -551,6 +551,19 @@ impl Migrator {
         // Per-page fork points. A plain table (no function-valued default, no ALTER), so it is idempotent
         // and replay-safe on every boot without the checkpoint the stage above needs.
         conn.execute_batch(STAGE_21_BRANCH_PAGE_BASES)?;
+        // Content-hash fork point (`branch_page_bases.base_sha256`) for gateways without a CRDT backend:
+        // presence-checked and CHECKPOINTed so reopening from the WAL is always replay-safe.
+        let has_base_sha256: i64 = conn.query_row(
+            "SELECT count(*) FROM information_schema.columns \
+             WHERE table_schema = 'main' AND table_name = 'branch_page_bases' \
+               AND column_name = 'base_sha256'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_base_sha256 != 1 {
+            conn.execute_batch(STAGE_32_BRANCH_PAGE_BASE_SHA256)?;
+            conn.execute_batch("CHECKPOINT;")?;
+        }
         Ok(())
     }
 
@@ -930,6 +943,8 @@ const STAGE_28_DRAFT_REQUESTED_BY: &str = include_str!("../sql/0027_drafts_reque
 const STAGE_29_DRAFT_STORE_PROPOSALS: &str = include_str!("../sql/0028_drafts_store_proposals.sql");
 const STAGE_30_DRAFT_STORE_AUTHORS: &str = include_str!("../sql/0029_drafts_store_authors.sql");
 const STAGE_31_DRAFT_STORE_NOTICES: &str = include_str!("../sql/0030_drafts_store_notices.sql");
+const STAGE_32_BRANCH_PAGE_BASE_SHA256: &str =
+    include_str!("../sql/0031_branch_page_base_sha256.sql");
 
 #[cfg(test)]
 mod tests {
@@ -965,6 +980,73 @@ mod tests {
             )
             .expect("old row");
         assert_eq!(old, None);
+    }
+
+    // A tenant provisioned before `branch_page_bases.base_sha256` existed has the 3-column table
+    // from 0020; reopening must add `base_sha256` in place, stay replay-safe across restarts, and
+    // preserve pre-upgrade rows with `base_sha256 = NULL`.
+    #[test]
+    fn branch_page_bases_gains_base_sha256_replay_safely_across_reopens() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("branch-bases-upgrade.duckdb");
+
+        // Boot 1: simulate a pre-upgrade DB that has `pages`, `branches`, and 0020's 3-column
+        // `branch_page_bases` (no `base_sha256`), with an existing row.
+        {
+            let conn = Connection::open(&path).expect("open old");
+            conn.execute_batch(
+                "CREATE TABLE pages (page_id VARCHAR PRIMARY KEY, deleted BOOLEAN); \
+                 CREATE TABLE branches (name VARCHAR PRIMARY KEY, base_version VARCHAR NOT NULL, \
+                   author VARCHAR NOT NULL DEFAULT '', status VARCHAR NOT NULL DEFAULT 'open', \
+                   reason VARCHAR NOT NULL DEFAULT '', decided_by VARCHAR NOT NULL DEFAULT '', \
+                   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, decided_at TIMESTAMP, \
+                   minted_by VARCHAR, requested_by VARCHAR); \
+                 CREATE TABLE branch_page_bases (branch VARCHAR NOT NULL, \
+                   base_page_id VARCHAR NOT NULL, base_version VARCHAR NOT NULL, \
+                   PRIMARY KEY (branch, base_page_id)); \
+                 INSERT INTO branch_page_bases VALUES ('old-br', 'p/a.md', 'v3');",
+            )
+            .expect("seed pre-upgrade schema");
+        }
+
+        // Boot 2: upgrade in place via `ensure_branches` (runs ALTER + CHECKPOINT), then insert a
+        // new row with `base_sha256` without manually checkpointing afterwards.
+        {
+            let conn = Connection::open(&path).expect("reopen upgrade");
+            Migrator::ensure_branches(&conn).expect("upgrade ensure_branches");
+            Migrator::ensure_branches(&conn).expect("idempotent second call");
+            conn.execute(
+                "INSERT INTO branch_page_bases (branch, base_page_id, base_version, base_sha256) \
+                 VALUES ('new-br', 'p/b.md', '', 'abc123')",
+                [],
+            )
+            .expect("insert with base_sha256");
+        }
+
+        // Boot 3: reopen from disk + WAL replay and re-run `ensure_branches`.
+        {
+            let conn = Connection::open(&path).expect("reopen after WAL replay");
+            Migrator::ensure_branches(&conn).expect("replay-safe ensure_branches");
+            let old: (String, Option<String>) = conn
+                .query_row(
+                    "SELECT base_version, base_sha256 FROM branch_page_bases \
+                     WHERE branch = 'old-br' AND base_page_id = 'p/a.md'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("old row survives");
+            assert_eq!(old, ("v3".to_owned(), None));
+
+            let new_row: (String, Option<String>) = conn
+                .query_row(
+                    "SELECT base_version, base_sha256 FROM branch_page_bases \
+                     WHERE branch = 'new-br' AND base_page_id = 'p/b.md'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("new row survives");
+            assert_eq!(new_row, (String::new(), Some("abc123".to_owned())));
+        }
     }
 
     // Regression: a restart against an EXISTING db is non-fresh, so the server
