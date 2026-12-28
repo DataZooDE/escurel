@@ -1746,6 +1746,21 @@ impl Indexer {
             tx.execute("DELETE FROM pages WHERE page_id = ?", params![from])?;
             tx.execute("DELETE FROM blocks WHERE page_id = ?", params![from])?;
             tx.execute("DELETE FROM links WHERE src_page = ?", params![from])?;
+            // Preserve per-page branch fork points across base-page renames: transfer the fork
+            // row to `to` while keeping `base_sha256` intact (and clearing `base_version` when
+            // `base_sha256` is present, because `to` does not inherit `from`'s CRDT op log).
+            tx.execute(
+                "INSERT INTO branch_page_bases (branch, base_page_id, base_version, base_sha256) \
+                 SELECT branch, ?, CASE WHEN base_sha256 IS NOT NULL THEN '' ELSE base_version END, \
+                        base_sha256 \
+                 FROM branch_page_bases WHERE base_page_id = ? \
+                 ON CONFLICT DO NOTHING",
+                params![to, from],
+            )?;
+            tx.execute(
+                "DELETE FROM branch_page_bases WHERE base_page_id = ?",
+                params![from],
+            )?;
             tx.commit()?;
         }
         self.bump_mutation_epoch();

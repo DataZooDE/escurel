@@ -485,21 +485,27 @@ promotion of a draft without a base is the same write): the writer must name
 the page it read (`""` to create one).
 
 `merge_branch` writes every page (mirrored and local alike) against the
-branch's recorded fork point in `branch_page_bases`, captured on the branch's
-first write to that page: the page's CRDT `base_version` when a CRDT backend
-is active and the page existed at fork time, and always its content hash
-`base_sha256` (`""` when no page existed yet on the base). With a CRDT
-backend, edits land with `base_version` and branch creates land with
-`base_sha256: ""`, so a page created concurrently on the base conflicts
-instead of being overwritten. Without a CRDT backend, pre-flight checks every
-member against its recorded `base_sha256` before anything lands and each
-write (and tombstone delete) sends that `base_sha256` under
+branch's recorded fork point in `branch_page_bases`, captured atomically under
+`update_page_gate` on the branch's first succeeding write (or delete) to that
+page: the page's CRDT `base_version` when a CRDT backend is active and the
+page existed at fork time, and always its content hash `base_sha256` (`""`
+when no page existed yet on the base). When the caller supplies `base_sha256`
+on that first branch write or delete, it is checked against the base page and
+refused with `conflict` on mismatch; omitting it records the base page as it
+stands at that first write. With a CRDT backend, edits land with
+`base_version` (while still checking `base_sha256` if HLC did not advance, as
+can happen on mirrored drift) and branch creates or members without a `v…`
+fork version land with `base_sha256`. Without a CRDT backend, pre-flight
+checks every member against its recorded `base_sha256` before anything lands
+and each applied write or delete sends that `base_sha256` under
 `update_page_gate`: concurrent base edits, deletions, both-sides creates, or
 mid-flight changes between pre-flight and apply are refused with `conflict`
-instead of blind-writing. Legacy branches opened before content-hash fork
-points existed (no recorded `base_sha256`) fail closed with `conflict`;
-already-landed members on a re-run after a partial merge are recognised as
-already applied rather than counted as moved.
+instead of blind-writing. Legacy branch members lacking recorded fork metadata
+fail closed with `conflict` (subsequent branch edits or re-deletes of an
+untracked member never fabricate a fresh fork point); base-page renames via
+`move_page` preserve the member's original fork hash; already-landed members
+and already-deleted tombstones on a partial-merge re-run complete durable lake
+publication rather than counting as moved.
 
 **Relation targets are not reserved yet.** The design reserves the page and
 the pages its relations need. Only the written page is reserved today: while

@@ -991,27 +991,26 @@ async fn update_page_checked(
     // write targets a different page and carries a server-stamped
     // `scenario`, so every check below must see the rewritten write rather
     // than the caller's base-timeline version of it.
-    if let Some(branch) = a.branch.clone() {
-        match crate::mcp::tools_branches::require_open_branch(indexer, &caller, &branch).await? {
-            Ok(_) => {}
-            Err(refusal) => return Ok(refusal),
-        }
-        // Where this page forks from: the base twin's version NOW, recorded by the branch's first write to it.
-        crate::mcp::tools_branches::record_fork_point(state, indexer, &branch, &a.page_id).await?;
-        a.page_id = crate::mcp::tools_branches::overlay_page_id(&a.page_id, &branch);
-        a.content = crate::mcp::tools_branches::stamp_scenario(&a.content, &branch);
-        // A byte CAS the caller computed against the BASE page cannot apply
-        // to the overlay it never saw. Dropped rather than honoured: honouring
-        // it would refuse every first write on a branch, and honouring it
-        // silently against the wrong page would be worse.
-        a.base_sha256 = None;
-    } else if let Some((name, skill, slug)) = escurel_md::parse(&a.content).ok().and_then(|d| {
+    //
+    // Fork-point sampling happens LATER, under `update_page_gate` (so CRDT
+    // `base_version` and `base_sha256` are sampled atomically), and persistence
+    // happens ONLY after the write succeeds (so a refused first write never
+    // pins a stale fork point). If the branch ALREADY holds this member (e.g.
+    // an untracked legacy pre-upgrade overlay), `pending_branch_fork` stays
+    // `None` so we never manufacture a fake fork point from the moved base.
+    struct PendingBranchFork {
+        branch: String,
+        base_page_id: String,
+        caller_base_sha256: Option<String>,
+    }
+    let mut pending_branch_fork: Option<PendingBranchFork> = None;
+    let parsed_meta = escurel_md::parse(&a.content).ok().map(|d| {
         let scenario = d
             .frontmatter
             .fields
             .get("scenario")
-            .and_then(escurel_md::YamlValue::as_str)?
-            .to_owned();
+            .and_then(escurel_md::YamlValue::as_str)
+            .map(str::to_owned);
         let skill = d
             .frontmatter
             .fields
@@ -1024,12 +1023,43 @@ async fn update_page_checked(
             .get("id")
             .and_then(escurel_md::YamlValue::as_str)
             .map(str::to_owned);
-        Some((scenario, skill, slug))
-    }) && indexer
-        .get_branch(&name)
-        .await
-        .map_err(|e| JsonRpcError::internal(format!("branch: {e}")))?
-        .is_some()
+        (scenario, skill, slug)
+    });
+    if let Some(branch) = a.branch.clone() {
+        match crate::mcp::tools_branches::require_open_branch(indexer, &caller, &branch).await? {
+            Ok(_) => {}
+            Err(refusal) => return Ok(refusal),
+        }
+        let base_target = a.page_id.clone();
+        let overlay = crate::mcp::tools_branches::overlay_page_id(&a.page_id, &branch);
+        let (skill, slug) = parsed_meta
+            .as_ref()
+            .map(|(_, sk, sl)| (sk.as_deref(), sl.as_deref()))
+            .unwrap_or((None, None));
+        let already_in_branch = crate::mcp::tools_branches::branch_already_holds_member(
+            indexer, &branch, &overlay, skill, slug,
+        )
+        .await?;
+        // On the FIRST write to a page on a branch, honour any caller-supplied
+        // `base_sha256` against the BASE page (checked under `update_page_gate`
+        // below) rather than discarding it. On subsequent writes to the same
+        // branch member, drop it (it cannot apply to the overlay).
+        let caller_base_sha256 = a.base_sha256.take();
+        if !already_in_branch {
+            pending_branch_fork = Some(PendingBranchFork {
+                branch: branch.clone(),
+                base_page_id: base_target,
+                caller_base_sha256,
+            });
+        }
+        a.page_id = overlay;
+        a.content = crate::mcp::tools_branches::stamp_scenario(&a.content, &branch);
+    } else if let Some((Some(name), skill, slug)) = parsed_meta
+        && indexer
+            .get_branch(&name)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("branch: {e}")))?
+            .is_some()
     {
         // A hand-written `scenario:` naming a REGISTERED branch is a write into that branch: it
         // answers to the same ownership rule as the `branch:` argument (the merge selects by
@@ -1039,18 +1069,31 @@ async fn update_page_checked(
         {
             return Ok(refusal);
         }
-        // Record the fork point for hand-written scenario writes into a registered branch too,
-        // using the same base-twin lookup `merge_branch` uses.
-        let base_twin = match (skill.as_deref(), slug.as_deref()) {
-            (Some(sk), Some(sl)) => indexer
-                .base_twin(sk, sl)
-                .await
-                .map_err(|e| JsonRpcError::internal(format!("branch fork point: {e}")))?,
-            _ => None,
-        };
-        let target = base_twin
-            .unwrap_or_else(|| crate::mcp::tools_branches::base_page_id(&a.page_id, &name));
-        crate::mcp::tools_branches::record_fork_point(state, indexer, &name, &target).await?;
+        let already_in_branch = crate::mcp::tools_branches::branch_already_holds_member(
+            indexer,
+            &name,
+            &a.page_id,
+            skill.as_deref(),
+            slug.as_deref(),
+        )
+        .await?;
+        if !already_in_branch {
+            let base_twin = match (skill.as_deref(), slug.as_deref()) {
+                (Some(sk), Some(sl)) => indexer
+                    .base_twin(sk, sl)
+                    .await
+                    .map_err(|e| JsonRpcError::internal(format!("branch fork point: {e}")))?,
+                _ => None,
+            };
+            let target = base_twin
+                .unwrap_or_else(|| crate::mcp::tools_branches::base_page_id(&a.page_id, &name));
+            let caller_base_sha256 = a.base_sha256.take();
+            pending_branch_fork = Some(PendingBranchFork {
+                branch: name,
+                base_page_id: target,
+                caller_base_sha256,
+            });
+        }
     }
 
     // A page mirrored to a remote store is written conditionally on the
@@ -1351,6 +1394,42 @@ async fn update_page_checked(
     // Content-hash CAS (#354): checked under the same gate as the
     // version CAS so the read-compare-write cannot interleave with a
     // concurrent update. Absent page hashes to the "" sentinel.
+    let sampled_branch_fork = if let Some(pending) = &pending_branch_fork {
+        let sampled = crate::mcp::tools_branches::sample_fork_point(
+            state,
+            indexer,
+            &pending.branch,
+            &pending.base_page_id,
+        )
+        .await?;
+        if let Some(want) = pending.caller_base_sha256.as_deref()
+            && want != sampled.base_sha256
+        {
+            return Ok(json!({
+                "ok": false,
+                "issues": [{
+                    "severity": "error",
+                    "code": "conflict",
+                    "location": "base_sha256",
+                    "message": if sampled.head_markdown.is_none() {
+                        "base_sha256 names a page state, but no base page exists yet \
+                         (send an empty base_sha256 to create on the branch)"
+                            .to_owned()
+                    } else {
+                        "base_sha256 is stale — the base page changed since you read it; \
+                         re-read before writing to the branch"
+                            .to_owned()
+                    },
+                }],
+                "head_sha256": sampled.base_sha256,
+                "head_content": sampled.head_markdown,
+            }));
+        }
+        Some(sampled)
+    } else {
+        None
+    };
+
     if let Some(want) = a.base_sha256.as_deref() {
         let current = indexer
             .read_page_markdown(&a.page_id)
@@ -1583,6 +1662,9 @@ async fn update_page_checked(
                              lake: {e}"
                         ))
                     })?;
+            }
+            if let Some(sampled) = sampled_branch_fork.as_ref() {
+                crate::mcp::tools_branches::persist_fork_point(indexer, sampled).await?;
             }
             // Advance the monotonic version: snapshot the new whole-page content
             // at the next hlc so `max_hlc` (and any later `base_version` read)
@@ -1990,9 +2072,66 @@ pub(super) async fn tool_delete_page(
             Ok(_) => {}
             Err(refusal) => return Ok(refusal),
         }
-        // The tombstone is a statement about the base twin AS IT IS NOW; the merge refuses it if the base moved.
-        crate::mcp::tools_branches::record_fork_point(state, indexer, &branch, &a.page_id).await?;
         let overlay = crate::mcp::tools_branches::overlay_page_id(&a.page_id, &branch);
+        // Sample the base page atomically under `update_page_gate` (releasing the gate BEFORE
+        // `tool_update_page_ungated` below, which acquires the same gate). If the branch already
+        // holds this member (e.g. an untracked legacy tombstone/overlay), do NOT fabricate a fresh
+        // fork point from the moved base; if `base_sha256` was supplied on the first delete, verify
+        // it against the base page and refuse on mismatch.
+        let (sampled_fork, base_for_materialise) = {
+            let _cas_gate = state.update_page_gate.lock().await;
+            let sampled =
+                crate::mcp::tools_branches::sample_fork_point(state, indexer, &branch, &a.page_id)
+                    .await?;
+            let (skill, slug) = sampled
+                .head_markdown
+                .as_deref()
+                .and_then(|md| escurel_md::parse(md).ok())
+                .map(|d| {
+                    let sk = d
+                        .frontmatter
+                        .fields
+                        .get("skill")
+                        .and_then(escurel_md::YamlValue::as_str)
+                        .map(str::to_owned);
+                    let sl = d
+                        .frontmatter
+                        .fields
+                        .get("id")
+                        .and_then(escurel_md::YamlValue::as_str)
+                        .map(str::to_owned);
+                    (sk, sl)
+                })
+                .unwrap_or((None, None));
+            let already_in_branch = crate::mcp::tools_branches::branch_already_holds_member(
+                indexer,
+                &branch,
+                &overlay,
+                skill.as_deref(),
+                slug.as_deref(),
+            )
+            .await?;
+            if !already_in_branch
+                && let Some(want) = a.base_sha256.as_deref()
+                && want != sampled.base_sha256
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "issues": [{
+                        "severity": "error",
+                        "code": "conflict",
+                        "location": "base_sha256",
+                        "message": "base_sha256 is stale — the base page changed since you read \
+                                    it; re-read before tombstoning on the branch",
+                    }],
+                    "head_sha256": sampled.base_sha256,
+                    "head_content": sampled.head_markdown,
+                }));
+            }
+            let base_md = sampled.head_markdown.clone();
+            let to_record = (!already_in_branch).then_some(sampled);
+            (to_record, base_md)
+        };
         if indexer
             .read_page_markdown(&overlay)
             .await
@@ -2002,11 +2141,7 @@ pub(super) async fn tool_delete_page(
             // Materialise the overlay from the base so the tombstone has a
             // row to mark — and so it WINS the per-slug override, which is
             // what makes the base twin invisible.
-            let Some(base) = indexer
-                .read_page_markdown(&a.page_id)
-                .await
-                .map_err(|e| JsonRpcError::internal(format!("delete_page branch read: {e}")))?
-            else {
+            let Some(base) = base_for_materialise else {
                 return Ok(json!({
                     "ok": false,
                     "issues": [{
@@ -2034,6 +2169,9 @@ pub(super) async fn tool_delete_page(
             .tombstone_page(&overlay)
             .await
             .map_err(|e| JsonRpcError::internal(format!("delete_page tombstone: {e}")))?;
+        if let Some(sampled) = sampled_fork.as_ref() {
+            crate::mcp::tools_branches::persist_fork_point(indexer, sampled).await?;
+        }
         return Ok(json!({
             "ok": true,
             "page_id": overlay,

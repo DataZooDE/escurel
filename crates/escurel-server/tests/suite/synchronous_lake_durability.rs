@@ -288,3 +288,168 @@ async fn move_page_durably_relocates_in_the_lake() {
 
     booted.handle.shutdown().await;
 }
+
+fn lake_page_body(cfg: &LakeConfig, page_id: &str) -> Option<String> {
+    let conn = reader_conn(cfg);
+    conn.query_row(
+        "SELECT body FROM lake.blocks WHERE page_id = ? LIMIT 1",
+        [page_id],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+
+/// Crew review P1 (Codex #3 / Claude #4): if `merge_branch` writes locally (edit or delete) and
+/// then fails durable lake publication, retrying `merge_branch` MUST still complete durable
+/// publication (`AlreadyLanded` and `TombstoneNoOp`) before closing the branch.
+#[tokio::test]
+async fn merge_branch_retry_after_publish_failure_completes_durable_publish_for_edit_and_delete() {
+    let data_dir = TempDir::new().unwrap();
+    let dirs = fresh_lake_dirs();
+    let lake = lake_config(&dirs);
+    let cfg = writer_cfg_no_periodic_publish(&data_dir, &dirs);
+    let booted = cfg.build().await.expect("writer boots");
+    let base = format!("http://{}", booted.handle.local_addr);
+
+    let (skill_path, skill_body) = CUSTOMER_SKILL;
+    let r = call(
+        &base,
+        "update_page",
+        serde_json::json!({ "page_id": skill_path, "content": skill_body }),
+    )
+    .await;
+    assert_eq!(r["result"]["structuredContent"]["ok"], true, "{r}");
+
+    let (p_edit, p_edit_base) = instance("acme-edit");
+    let (p_del, p_del_base) = instance("acme-del");
+    for (pid, body) in [(&p_edit, &p_edit_base), (&p_del, &p_del_base)] {
+        let r = call(
+            &base,
+            "update_page",
+            serde_json::json!({ "page_id": pid, "content": body }),
+        )
+        .await;
+        assert_eq!(r["result"]["structuredContent"]["ok"], true, "{r}");
+    }
+    assert!(lake_has_page(&lake, &p_edit));
+    assert!(lake_has_page(&lake, &p_del));
+
+    // Branch 1: edits `acme-edit`.
+    let r = call(
+        &base,
+        "create_branch",
+        serde_json::json!({ "name": "retry-edit" }),
+    )
+    .await;
+    assert_eq!(r["result"]["structuredContent"]["ok"], true, "{r}");
+    let edited_body = "---\nkind: instance\nskill: customer\nid: acme-edit\n---\n# acme-edit\n\nMERGED DURABLE EDIT.\n";
+    let r = call(
+        &base,
+        "update_page",
+        serde_json::json!({ "page_id": p_edit, "content": edited_body, "branch": "retry-edit" }),
+    )
+    .await;
+    assert_eq!(r["result"]["structuredContent"]["ok"], true, "{r}");
+
+    // Fault-inject lake publication failure by temporarily replacing the lake's `data/` directory
+    // with a regular file so DuckLake cannot write Parquet or delete files during `publish_page_sync`.
+    let lake_data = dirs.lake_dir.path().join("data");
+    let lake_data_bak = dirs.lake_dir.path().join("data.bak");
+    std::fs::rename(&lake_data, &lake_data_bak)
+        .expect("hide lake data dir to fault-inject publish");
+    std::fs::write(&lake_data, b"fault").expect("block lake data dir path");
+
+    let first_edit = call(
+        &base,
+        "merge_branch",
+        serde_json::json!({ "name": "retry-edit", "decided_by": "human-reviewer" }),
+    )
+    .await;
+    assert!(
+        first_edit.get("error").is_some(),
+        "publish failure must abort run 1: {first_edit}"
+    );
+
+    // Restore `data/` and confirm the lake STILL holds the pre-merge body.
+    std::fs::remove_file(&lake_data).expect("unblock lake data dir path");
+    std::fs::rename(&lake_data_bak, &lake_data).expect("restore lake data dir");
+    assert!(
+        !lake_page_body(&lake, &p_edit)
+            .unwrap_or_default()
+            .contains("MERGED DURABLE EDIT."),
+        "premise: lake must not yet hold the edit after failed publish"
+    );
+
+    // Retry `merge_branch`: `acme-edit` takes `AlreadyLanded` and MUST still publish durably.
+    let retry_edit = call(
+        &base,
+        "merge_branch",
+        serde_json::json!({ "name": "retry-edit", "decided_by": "human-reviewer" }),
+    )
+    .await;
+    assert_eq!(
+        retry_edit["result"]["structuredContent"]["ok"], true,
+        "retry must succeed: {retry_edit}"
+    );
+    assert!(
+        lake_page_body(&lake, &p_edit)
+            .unwrap_or_default()
+            .contains("MERGED DURABLE EDIT."),
+        "retry of AlreadyLanded must complete durable lake publication"
+    );
+
+    // Branch 2: tombstones `acme-del`.
+    let r = call(
+        &base,
+        "create_branch",
+        serde_json::json!({ "name": "retry-del" }),
+    )
+    .await;
+    assert_eq!(r["result"]["structuredContent"]["ok"], true, "{r}");
+    let r = call(
+        &base,
+        "delete_page",
+        serde_json::json!({ "page_id": p_del, "branch": "retry-del" }),
+    )
+    .await;
+    assert_eq!(r["result"]["structuredContent"]["ok"], true, "{r}");
+
+    std::fs::rename(&lake_data, &lake_data_bak).expect("hide lake data dir for delete fault");
+    std::fs::write(&lake_data, b"fault").expect("block lake data dir path for delete fault");
+
+    let first_del = call(
+        &base,
+        "merge_branch",
+        serde_json::json!({ "name": "retry-del", "decided_by": "human-reviewer" }),
+    )
+    .await;
+    assert!(
+        first_del.get("error").is_some(),
+        "publish failure on delete must abort run 1: {first_del}"
+    );
+
+    std::fs::remove_file(&lake_data).expect("unblock lake data dir path");
+    std::fs::rename(&lake_data_bak, &lake_data).expect("restore lake data dir");
+    assert!(
+        lake_has_page(&lake, &p_del),
+        "premise: lake must still hold acme-del after failed delete publish"
+    );
+
+    // Retry `merge_branch`: `acme-del` takes `TombstoneNoOp` and MUST republish the removal.
+    let retry_del = call(
+        &base,
+        "merge_branch",
+        serde_json::json!({ "name": "retry-del", "decided_by": "human-reviewer" }),
+    )
+    .await;
+    assert_eq!(
+        retry_del["result"]["structuredContent"]["ok"], true,
+        "retry delete must succeed: {retry_del}"
+    );
+    assert!(
+        !lake_has_page(&lake, &p_del),
+        "retry of TombstoneNoOp must durably remove the deleted page from the lake"
+    );
+
+    booted.handle.shutdown().await;
+}
