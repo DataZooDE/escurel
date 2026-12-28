@@ -20,6 +20,7 @@
 use escurel_storage::Key;
 
 use crate::indexer::{Indexer, IndexerError};
+use crate::skill_pages::{BASE_SKILL_ROWS, SKILL_FIRST_SQL, SKILL_LEVEL_SQL};
 
 /// The reserved page-id prefix pack import lands pages under. The agent
 /// write surface (`update_page`, `open_session`) refuses this prefix
@@ -197,18 +198,18 @@ impl Indexer {
         Ok(())
     }
 
-    /// The tenant OVERLAY skill page declaring `slug` (any page id
-    /// outside the reserved base namespace), or `None`. The rebase
-    /// conflict scan uses this instead of assuming the canonical
-    /// `markdown/skills/<id>.md` path (codex review: a shadow can live
-    /// at any page id).
+    /// The tenant OVERLAY skill page declaring `slug` (any page id under
+    /// `markdown/skills/`), or `None`. The rebase conflict scan uses this
+    /// instead of assuming the `markdown/skills/<id>.md` file name.
     pub async fn overlay_skill_page_id(&self, slug: &str) -> Result<Option<String>, IndexerError> {
         let conn = self.conn.lock().await;
         match conn.query_row(
-            "SELECT page_id FROM pages \
-             WHERE page_type = 'skill' AND slug = ? \
-               AND page_id NOT LIKE 'markdown/base/%' \
-             LIMIT 1",
+            &format!(
+                "SELECT page_id FROM pages \
+                 WHERE {BASE_SKILL_ROWS} AND slug = ? \
+                   AND starts_with(page_id, 'markdown/skills/') \
+                 ORDER BY page_id LIMIT 1"
+            ),
             duckdb::params![slug],
             |r| r.get::<_, String>(0),
         ) {
@@ -231,9 +232,11 @@ impl Indexer {
         let prefix = format!("{RESERVED_BASE_PREFIX}{pack_id}/");
         let conn = self.conn.lock().await;
         match conn.query_row(
-            "SELECT page_id FROM pages \
-             WHERE page_type = 'skill' AND slug = ? AND starts_with(page_id, ?) \
-             LIMIT 1",
+            &format!(
+                "SELECT page_id FROM pages \
+                 WHERE {BASE_SKILL_ROWS} AND slug = ? AND starts_with(page_id, ?) \
+                 LIMIT 1"
+            ),
             duckdb::params![slug, prefix],
             |r| r.get::<_, String>(0),
         ) {
@@ -256,10 +259,12 @@ impl Indexer {
     ) -> Result<Option<(String, String, serde_json::Value)>, IndexerError> {
         let conn = self.conn.lock().await;
         let row: Option<(String, String)> = match conn.query_row(
-            "SELECT page_id, frontmatter::VARCHAR FROM pages \
-             WHERE page_type = 'skill' AND slug = ? \
-               AND page_id LIKE 'markdown/base/%' AND page_id != ? \
-             LIMIT 1",
+            &format!(
+                "SELECT page_id, frontmatter::VARCHAR FROM pages \
+                 WHERE {BASE_SKILL_ROWS} AND slug = ? \
+                   AND page_id LIKE 'markdown/base/%' AND page_id != ? \
+                 LIMIT 1"
+            ),
             duckdb::params![slug, own_page_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         ) {
@@ -294,10 +299,12 @@ impl Indexer {
     ) -> Result<Option<String>, IndexerError> {
         let conn = self.conn.lock().await;
         match conn.query_row(
-            "SELECT page_id FROM pages \
-             WHERE page_type = 'skill' AND slug = ? AND page_id != ? \
-               AND page_id LIKE 'markdown/base/%' \
-             LIMIT 1",
+            &format!(
+                "SELECT page_id FROM pages \
+                 WHERE {BASE_SKILL_ROWS} AND slug = ? AND page_id != ? \
+                   AND page_id LIKE 'markdown/base/%' \
+                 LIMIT 1"
+            ),
             duckdb::params![skill_id, landing_page_id],
             |r| r.get::<_, String>(0),
         ) {
@@ -330,11 +337,13 @@ impl Indexer {
             let conn = self.conn.lock().await;
             for skill in skills {
                 let page_id: Option<String> = match conn.query_row(
-                    "SELECT page_id FROM pages \
-                     WHERE (slug = ? OR page_id = ?) \
-                     ORDER BY CASE WHEN page_type = 'skill' THEN 0 ELSE 1 END, \
-                              (page_id LIKE 'markdown/base/%') \
-                     LIMIT 1",
+                    &format!(
+                        "SELECT page_id FROM pages \
+                         WHERE (page_id = ? OR (slug = ? AND scenario IS NULL)) \
+                         ORDER BY CASE WHEN page_type = 'skill' THEN 0 ELSE 1 END, \
+                                  {SKILL_LEVEL_SQL}, page_id \
+                         LIMIT 1"
+                    ),
                     duckdb::params![skill, skill],
                     |r| r.get(0),
                 ) {
@@ -441,9 +450,11 @@ impl Indexer {
             let conn = self.conn.lock().await;
             for skill in skills {
                 let skill_page: Option<(String, String)> = match conn.query_row(
-                    "SELECT page_id, slug FROM pages \
-                     WHERE page_type = 'skill' AND (slug = ? OR page_id = ?) \
-                     LIMIT 1",
+                    &format!(
+                        "SELECT page_id, slug FROM pages \
+                         WHERE {BASE_SKILL_ROWS} AND (slug = ? OR page_id = ?) \
+                         ORDER BY {SKILL_FIRST_SQL} LIMIT 1"
+                    ),
                     duckdb::params![skill, skill],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 ) {

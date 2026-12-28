@@ -6,6 +6,11 @@ derives its version from the tag (`vYYYY.MM.DD` → `YYYY.M.D`, leading zeros dr
 
 ## Unreleased
 
+### Fixed
+
+- The inbox links the skill evidence of an event wherever the page that defines the skill lies (a pack's, or a file
+  named otherwise than the skill), not only `markdown/skills/<skill>.md`.
+
 ### Added
 
 - **Export as SKILL.md** (#825). A skill page's editor title and its Knowledge-tree row export the skill as an

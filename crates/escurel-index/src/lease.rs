@@ -82,11 +82,13 @@ impl Indexer {
         };
         let decl = {
             let conn = self.conn.lock().await;
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT frontmatter::VARCHAR FROM pages \
-                 WHERE page_type = 'skill' AND slug = ? AND NOT COALESCE(deleted, false) \
-                 ORDER BY (page_id LIKE 'markdown/base/%') ASC LIMIT 1",
-            )?;
+                 WHERE {rows} AND slug = ? AND NOT COALESCE(deleted, false) \
+                 ORDER BY {order} LIMIT 1",
+                rows = crate::skill_pages::BASE_SKILL_ROWS,
+                order = crate::skill_pages::SKILL_FIRST_SQL
+            ))?;
             let mut rows = stmt.query([skill])?;
             match rows.next()? {
                 Some(row) => match row.get::<_, Option<String>>(0)? {

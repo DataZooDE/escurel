@@ -23,6 +23,7 @@ Fixed:
     - Upgrade before merging open branches on gateways without a CRDT backend.
     - On gateways without a CRDT backend (and for any branch member lacking a usable `v…` CRDT fork version), legacy open branch members without a recorded `base_sha256` now fail closed with `conflict` — even if edited or re-deleted after upgrading — instead of silently overwriting or deleting base pages (pre-upgrade CRDT rows that already carry a `v…` fork version continue to merge normally); inspect their diff against the base timeline, re-apply intended changes on a new branch (or directly), and abandon the pre-upgrade branch.
     - If branches were already merged before upgrading on an affected deployment, audit recently merged pages for missing concurrent edits or unintended deletions and restore from backups, snapshots, or git (pages retracted by `delete_page` / branch tombstones retain an `archived: true` markdown file in the lane until `purge_page` is run).
+- **Tightened access and binding checks across page, draft, and view operations.**
 - **Mobile unpaired copy & test stability** (`#917`): Replaced local daemon copy on unpaired mobile views; added `flock` race retry in test.
 - **Windows atomic write** (`#918`): Gated Unix directory `fsync` on Windows before rename and re-synced `datazoo-link-rs`.
 - **Mobile workspace switching** (`#919`): Preserved active target across duplicate workspace names and triggered sync after switch.

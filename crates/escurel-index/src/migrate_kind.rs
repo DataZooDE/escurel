@@ -401,7 +401,8 @@ impl Indexer {
                     // are retained for audit and kept out of the derived index (#300).
                     self.store.write(&key, Bytes::from(next)).await?;
                 } else {
-                    self.update_page_as(&path, &next, attribution.get(&path).map(String::as_str))
+                    let writer = attribution.get(&path).map(String::as_str);
+                    self.write_page_bytes(&path, &next, writer, crate::indexer::Place::Stored)
                         .await?;
                 }
             }

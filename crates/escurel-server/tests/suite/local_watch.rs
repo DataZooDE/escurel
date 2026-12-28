@@ -1497,3 +1497,20 @@ async fn live_watcher_ignores_symlinks_out_of_the_folder() {
     assert_eq!(v.hits("Outsidersecret").await, 0);
     v.booted.handle.shutdown().await;
 }
+
+/// A skill file dropped anywhere in the vault is taken in as the tenant's own page for that skill,
+/// so it is never a second declaration at another path.
+#[tokio::test]
+async fn a_dropped_skill_file_becomes_the_page_under_the_skills_folder() {
+    let v = Vault::start(80).await;
+    let dir = v.sync.join("markdown/aaa");
+    std::fs::create_dir_all(&dir).unwrap();
+    let body =
+        "---\nkind: skill\nid: lonely\ndescription: Dropped.\n---\n# lonely\n\nDroppedskilltoken\n";
+    std::fs::write(dir.join("lonely.md"), body).unwrap();
+    let hits = wait_for_search_hit(&v.http, &v.mcp_url, VAULT_TOKEN, "Droppedskilltoken").await;
+    let hits = json!(hits).to_string();
+    assert!(hits.contains("markdown/skills/lonely.md"), "{hits}");
+    assert!(!hits.contains("markdown/aaa/"), "{hits}");
+    v.booted.handle.shutdown().await;
+}

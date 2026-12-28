@@ -257,6 +257,15 @@ async fn rebuild_reconstructs_mixed_corpus() {
         .await
         .unwrap();
         // sql_view
+        i1.update_page(
+            "markdown/skills/customers.md",
+            &format!(
+                "---\nkind: skill\nid: customers\ndescription: Customers.\nbackend:\n  kind: sql_view\n  source:\n    connector: json_dir\n    relation: \"{}\"\n---\n# customers\n",
+                data_dir.path().display()
+            ),
+        )
+        .await
+        .unwrap();
         let sv = SqlViewBinding {
             connector: SqlConnector::JsonDir,
             attach: None,
@@ -365,5 +374,53 @@ async fn document_skill_for_mime_is_deterministic_on_ambiguous_accepts() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn rebuild_skips_document_overlay_on_non_document_skill() {
+    let store_dir = TempDir::new().unwrap();
+    let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+    let db = TempDir::new().unwrap();
+    let i = indexer_on(Arc::clone(&store), &db);
+    let blob_id = store
+        .put_blob(TENANT, Bytes::from_static(b"OTHER-DOCUMENT-TEXT"), None)
+        .await
+        .unwrap();
+    let note_skill = "---\nkind: skill\nid: note\ndescription: plain note\n---\n# note\n";
+    let overlay_id = "markdown/instances/note/doc-ref.md";
+    let overlay_md = format!(
+        "---\n\
+         kind: instance\n\
+         skill: note\n\
+         id: doc-ref\n\
+         backend_ref:\n\
+        \x20 kind: document\n\
+        \x20 blob_id: {}\n\
+        \x20 content_type: text/plain\n\
+        \x20 status: ok\n\
+         ---\n\
+         # Note\n",
+        blob_id.as_str()
+    );
+    i.update_page("markdown/skills/note.md", note_skill)
+        .await
+        .unwrap();
+    i.update_page(overlay_id, &overlay_md).await.unwrap();
+
+    i.rebuild().await.unwrap();
+
+    let page = i
+        .expand(overlay_id, None, None)
+        .await
+        .unwrap()
+        .expect("note page");
+    assert!(
+        !page
+            .blocks
+            .iter()
+            .any(|b| b.content.contains("OTHER-DOCUMENT-TEXT")),
+        "rebuild must not extract blob text into non-document skill instance: {:?}",
+        page.blocks
     );
 }

@@ -207,3 +207,15 @@ it('links readable skill evidence using only the allowed open-page command', () 
   expect(tooltip.value).toContain('command:escurel.openPage?');
   expect(tooltip.isTrusted).toEqual({ enabledCommands: ['escurel.runtimes.focus', 'escurel.openPage'] });
 });
+
+it('links whichever page the server names as defining the skill', () => {
+  const link = (skillPageId: string) =>
+    buildInboxRows([ev('1', 'note')], Date.now(), {
+      checked_at: new Date().toISOString(), complete: true,
+      events: { '1': { state: 'requirements_unmet', reason: 'r', skill_page_id: skillPageId } },
+    })[0]!.skillPageId;
+  for (const page of ['markdown/base/acme/skills/note.md', 'markdown/skills/our-note.md', 'markdown/notes/n.md'])
+    expect(link(page)).toBe(page);
+  for (const page of ['https://x/markdown/a.md', 'markdown/../a.md', 'markdown/a.txt', ''])
+    expect(link(page)).toBeUndefined();
+});

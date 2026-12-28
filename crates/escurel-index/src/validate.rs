@@ -2426,8 +2426,10 @@ impl Indexer {
         }
         // Declared as a `kind: link` field on any skill page.
         let declared: i64 = conn.query_row(
-            "SELECT count(*) FROM pages WHERE page_type = 'skill' \
-             AND frontmatter::VARCHAR LIKE ?",
+            &format!(
+                "SELECT count(*) FROM pages WHERE {} AND frontmatter::VARCHAR LIKE ?",
+                crate::skill_pages::BASE_SKILL_ROWS
+            ),
             duckdb::params![format!("%\"name\":\"{relation}\"%")],
             |row| row.get(0),
         )?;
@@ -2501,8 +2503,10 @@ impl Indexer {
         // frontmatter overwrites it in the map below (last write wins).
         let sql = format!(
             "SELECT slug, frontmatter::VARCHAR FROM pages \
-             WHERE page_type = 'skill' AND slug IN ({placeholders}) \
-             ORDER BY (page_id LIKE 'markdown/base/%') DESC"
+             WHERE {rows} AND slug IN ({placeholders}) \
+             ORDER BY {order}",
+            rows = crate::skill_pages::BASE_SKILL_ROWS,
+            order = crate::skill_pages::SKILL_LAST_SQL
         );
         let bindings: Vec<String> = slugs.iter().map(|s| (*s).to_owned()).collect();
 

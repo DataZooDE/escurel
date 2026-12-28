@@ -223,7 +223,12 @@ at this node (see `## Writing`). Every other page is an
 - `list_skills` reports each skill's `layer`, so one call tells
   the stable, imported substrate apart from editable pages.
 - A tenant overlay skill page may **shadow** a base skill by
-  declaring the same skill id. `resolve` prefers the overlay;
+  declaring the same skill id. The overlay is
+  `markdown/skills/<id>.md`: a skill page at any other path does
+  not take the place of a tenant's or a pack's, and writing a
+  second declaration there is refused
+  `skill_defined_elsewhere`. It replaces the whole page, `acl`
+  and `fields` included. `resolve` prefers the overlay;
   `list_skills` shows ONE entry for the id, carrying a
   `shadows: base@<pack>@v<N>` pin; `expand` of the shadowing
   overlay carries a `shadow` object — `{base_page_id, pack,

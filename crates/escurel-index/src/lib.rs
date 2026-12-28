@@ -112,7 +112,9 @@ pub use run_transcripts::StoredTranscript;
 pub use schema::Migrator;
 pub use search::{Granularity, RetrievalMode, SearchHit, SearchResult};
 pub use search_visibility::{ExactScope, SearchSetting};
+pub use skill_pages::OverriddenSkillPage;
 pub use skill_pages::SkillWritePolicy;
+pub use skill_pages::scenario_of;
 pub use snapshot::{
     IndexStore, IndexerHandle, LakeConfig, ObjectStoreSecret, OpenedIndex, PublishReport,
     SingleFileStore, SnapshotError,

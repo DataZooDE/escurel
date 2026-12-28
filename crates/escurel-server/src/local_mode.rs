@@ -3812,9 +3812,9 @@ mod tests {
                 "params": {
                     "name": "create_draft",
                     "arguments": {
-                        "target_page_id": "markdown/instances/document/owner-draft.md",
+                        "target_page_id": "markdown/instances/note/owner-draft.md",
                         "base_sha256": "",
-                        "content": "---\nkind: instance\nid: owner-draft\nskill: document\ntitle: Owner Private Draft\n---\n# Private draft body\n"
+                        "content": "---\nkind: instance\nid: owner-draft\nskill: note\ntitle: Owner Private Draft\n---\n# Private draft body\n"
                     }
                 }
             }))

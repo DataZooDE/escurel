@@ -340,10 +340,15 @@ impl Indexer {
     /// When the query fails.
     pub async fn base_twin(&self, skill: &str, slug: &str) -> Result<Option<String>, IndexerError> {
         let conn = self.conn.lock().await;
-        let mut stmt = conn.prepare(
+        // Of two skill pages of one slug, the one that defines the skill is the twin.
+        let mut stmt = conn.prepare(&format!(
             "SELECT page_id FROM pages \
-             WHERE skill = ? AND slug = ? AND scenario IS NULL LIMIT 1",
-        )?;
+             WHERE skill = ? AND slug = ? AND scenario IS NULL \
+             ORDER BY CASE WHEN page_type = 'skill' THEN {level} END, \
+                      CASE WHEN page_type = 'skill' THEN page_id END \
+             LIMIT 1",
+            level = crate::skill_pages::SKILL_LEVEL_SQL
+        ))?;
         let mut rows =
             stmt.query_map(duckdb::params![skill, slug], |row| row.get::<_, String>(0))?;
         rows.next().transpose().map_err(Into::into)

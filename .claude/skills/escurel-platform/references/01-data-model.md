@@ -523,8 +523,21 @@ Orthogonal to its backend, every page carries a stability **layer**
 `list_skills` reports each skill's `layer`, so an agent can tell the
 stable, firm-authored substrate from the tenant's own editable pages.
 
+**Where a skill is defined.** A skill page is found by the `id:` it
+declares, in one order: `markdown/skills/`, then a pack's
+`markdown/base/<pack>/skills/`, then any other path. A page at another
+path never overrides or hides one of the first two, and a write that would
+declare such an id there is refused `skill_defined_elsewhere`, for every
+caller. Where several such pages are already stored, the first by page id
+speaks for the id and stays editable; an `autonomy:` on any
+skill page of the deciding level can still hold writes, so move such a
+page to `markdown/skills/<id>.md` or delete it. A skill that exists only at another
+path works, `autonomy:` included, but cannot be a workflow plan.
+`list_skills` has one entry per id. A branch's skill pages are read only on
+that branch and never decide who may read.
+
 **Shadowing** — how a tenant specialises a base skill *without* editing
-it: author an overlay skill page declaring the **same skill id**
+it: author an overlay skill page under `markdown/skills/` declaring the **same skill id**
 (curator/admin only — a non-admin write refuses
 `shadow_requires_curator`). `resolve` then prefers the overlay;
 `list_skills` shows ONE entry for the id carrying `layer` plus a

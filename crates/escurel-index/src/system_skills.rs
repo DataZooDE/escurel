@@ -87,7 +87,7 @@ pub const SYSTEM_SKILLS: &[SystemSkill] = &[
         // Operators append tenant guidance to it; its sections are protected
         // by the meta-skill rules instead.
         admin_only: false,
-        previous_sha256: &[],
+        previous_sha256: &["507443ca5f548fef9110d935f3920950b63aa48f5aaade7f5c509fa05251e466"],
         legacy: None,
     },
     SystemSkill {

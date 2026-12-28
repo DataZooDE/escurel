@@ -905,6 +905,21 @@ pub(crate) async fn rebuild_documents(indexer: &Indexer) -> Result<(), IndexerEr
         if ov.status != "ok" {
             continue;
         }
+        // Only rebuild overlays that genuinely sit under a `document`-backed
+        // skill's instance path.
+        if crate::backend::rows::split_instance_page_id(&ov.page_id)
+            .is_none_or(|(path_skill, _)| path_skill != ov.skill)
+        {
+            continue;
+        }
+        let is_doc_skill = indexer
+            .skill_backend(&ov.skill)
+            .await
+            .ok()
+            .is_some_and(|b| b.kind == crate::backend::BackendKind::Document);
+        if !is_doc_skill {
+            continue;
+        }
         let Some(blob_id) = BlobId::parse(&ov.blob_id) else {
             continue;
         };

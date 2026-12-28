@@ -442,3 +442,84 @@ async fn a_run_bound_admin_token_cannot_file_escurel_events_or_system_events() {
     .await;
     assert!(r.get("error").is_none(), "{r}");
 }
+
+/// The folder a page lies in and the `skill:` it names can differ; either asking for review holds.
+#[tokio::test]
+async fn a_page_is_held_by_the_skill_it_names_as_well_as_by_its_folder() {
+    let p = start().await;
+    let agent = machine_admin(&p);
+    for path in [page("open", "n1"), "markdown/notes/n2.md".to_owned()] {
+        let r = call(
+            &p,
+            &agent,
+            "update_page",
+            json!({ "page_id": path, "content": instance("triage", "n1", "M") }),
+        )
+        .await;
+        assert_eq!(r["held_for_review"], true, "{path}: {r}");
+    }
+    // A person's page of that shape is the machine's neither to remove nor to move.
+    let named = page("open", "n3");
+    let w = call(
+        &p,
+        &p.mint_token(TENANT, Role::Admin),
+        "update_page",
+        json!({ "page_id": named, "content": instance("triage", "n3", "P") }),
+    )
+    .await;
+    assert_eq!(w["ok"], true, "{w}");
+    for (tool, args) in [
+        ("delete_page", json!({ "page_id": named })),
+        (
+            "move_page",
+            json!({ "from": named, "to": page("open", "n4") }),
+        ),
+    ] {
+        let r = call(&p, &agent, tool, args).await;
+        assert_eq!(codes(&r), ["review_required"], "{tool}: {r}");
+    }
+    // Nor to land from a branch.
+    let author = p.mint_token(TENANT, Role::Admin);
+    call(&p, &author, "create_branch", json!({ "name": "wip" })).await;
+    let w = call(
+        &p,
+        &author,
+        "update_page",
+        json!({ "page_id": page("open", "n5"), "content": instance("triage", "n5", "B"),
+                "branch": "wip" }),
+    )
+    .await;
+    assert_eq!(w["ok"], true, "{w}");
+    let merged = call(&p, &agent, "merge_branch", json!({ "name": "wip" })).await;
+    assert_eq!(codes(&merged), ["review_required"], "{merged}");
+    p.shutdown().await;
+}
+
+/// A skill page is a person's to land, wherever it lies and whether it is new.
+#[tokio::test]
+async fn a_machine_cannot_merge_a_skill_page_of_any_path() {
+    let p = start().await;
+    let author = p.mint_token(TENANT, Role::Admin);
+    let agent = machine_admin(&p);
+    call(&p, &author, "create_branch", json!({ "name": "wip" })).await;
+    let w = call(
+        &p,
+        &author,
+        "update_page",
+        json!({ "page_id": "markdown/notes/new.md", "content": skill("new", None),
+                "branch": "wip" }),
+    )
+    .await;
+    assert_eq!(w["ok"], true, "{w}");
+    let merged = call(&p, &agent, "merge_branch", json!({ "name": "wip" })).await;
+    assert_eq!(codes(&merged), ["review_required"], "{merged}");
+    let now = rpc(
+        &p,
+        &author,
+        "expand",
+        json!({ "page_id": "markdown/notes/new.md" }),
+    )
+    .await;
+    assert!(!now.to_string().contains("description"), "{now}");
+    p.shutdown().await;
+}

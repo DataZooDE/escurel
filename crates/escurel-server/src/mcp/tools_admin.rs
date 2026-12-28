@@ -536,10 +536,22 @@ pub(super) struct CreateSqlInstanceArgs {
 /// the skill's `backend.source` block (not the caller), so this can only
 /// create instances of skills that already declare a sql_view source.
 pub(super) async fn tool_create_sql_instance(
+    state: &AppState,
     indexer: &std::sync::Arc<Indexer>,
+    caller: AclCaller<'_>,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let a: CreateSqlInstanceArgs = parse_args(args, "create_sql_instance")?;
+    // A run creating (or replacing) an instance here skips `update_page`, so the review rule is
+    // asked here, under the gate that covers the write.
+    let _gate = state.update_page_gate.lock().await;
+    let target = escurel_index::backend::rows::instance_page_id(&a.skill, &a.id);
+    if let Some(refused) =
+        super::tools_write::refuse_machine_removal(indexer, &caller, &target, None, "create")
+            .await?
+    {
+        return Ok(refused);
+    }
     let binding = indexer
         .skill_backend(&a.skill)
         .await
@@ -768,10 +780,22 @@ pub(super) struct CreateRemoteInstanceArgs {
 /// create instances of skills that already declare a remote backend whose
 /// endpoint is registered.
 pub(super) async fn tool_create_remote_instance(
+    state: &AppState,
     indexer: &Indexer,
+    caller: AclCaller<'_>,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let a: CreateRemoteInstanceArgs = parse_args(args, "create_remote_instance")?;
+    // A run creating (or replacing) an instance here skips `update_page`, so the review rule is
+    // asked here, under the gate that covers the write.
+    let _gate = state.update_page_gate.lock().await;
+    let target = escurel_index::backend::rows::instance_page_id(&a.skill, &a.id);
+    if let Some(refused) =
+        super::tools_write::refuse_machine_removal(indexer, &caller, &target, None, "create")
+            .await?
+    {
+        return Ok(refused);
+    }
     let binding = indexer
         .skill_backend(&a.skill)
         .await
@@ -944,15 +968,15 @@ pub(super) async fn tool_write_instance(
     // The autonomy gate: this forwards a write to an EXTERNAL system, with no draft in between, so a
     // machine may not do it to an instance of a skill that asks for review.
     if super::tools_write::is_machine_caller(&caller)
-        && super::tools_write::skill_requires_review(indexer, &page.skill).await?
+        && let Some((skill, by)) =
+            super::tools_write::write_review_asked(indexer, &page.page_id, None).await?
     {
         return Err(JsonRpcError::domain(
             "review_required",
             "ref",
             format!(
-                "`{}` asks for human review (`autonomy`): an agent run cannot write through to its \
-                 source on its own",
-                page.skill
+                "`{skill}` asks for human review (`autonomy` on `{by}`): an agent run cannot write \
+                 through to its source on its own"
             ),
             Some("ask a person to make the change"),
         ));

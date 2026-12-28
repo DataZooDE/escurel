@@ -99,7 +99,7 @@ Notes:
 | `open_session` | `page_id` **or** `draft_id` | `{session, head_version, snapshot, ws_url}` | live CRDT. `draft_id` opens a session on one of YOUR OWN open drafts instead of a page: the ops edit the held bytes, `close_session {commit: true}` saves them back to the draft, and the target page moves only when the draft is promoted. Name exactly one target |
 | `apply_op` | `session`, `op` | `{ok, conflicts?}` | live CRDT |
 | `close_session` | `session`, `commit=true` | `{final_version, issues}` | live CRDT |
-| `start_operation` | `wf_skill`, `input?`, `idempotency_key?`, `conversation_ref?` | `{operation_id, status:'pending'}` | begin an async workflow operation; the server owns the operation id + its workflow provenance (uncoerceable), creates an owner-scoped run board, and captures the invocation — poll with `get_operation`; `idempotency_key` makes a retry re-attach, not restart |
+| `start_operation` | `wf_skill`, `input?`, `idempotency_key?`, `conversation_ref?` | `{operation_id, status:'pending'}` | begin an async workflow operation on the `kind: workflow` skill of that id under `markdown/skills/` or in a pack; the server owns the operation id + its workflow provenance (uncoerceable), creates an owner-scoped run board, and captures the invocation — poll with `get_operation`; `idempotency_key` makes a retry re-attach, not restart |
 
 `update_page` is the path you use for seeding and for whole-page authoring
 (`references/07`). The live CRDT trio (`open_session`/`apply_op`/
@@ -316,6 +316,16 @@ Writes are layer-aware (`references/01` §Layer/stability axis):
   skill is curator work).
 - a non-admin draft carrying a truthy `promotable:` refuses
   `promotable_requires_curator` (the promotion marker is curator-set).
+- a `kind: skill` page outside `markdown/skills/` may not declare an id that a
+  page under `markdown/skills/` or in a pack declares, nor be changed while it
+  does: `skill_defined_elsewhere`, whoever writes and by whatever tool
+  (`update_page`, `move_page`, a promotion, a merge, `close_session`; `validate`
+  with `as_page_id` reports it). Such a page that is already stored can be
+  deleted; where only pages outside both declare the id, the first by page id
+  can also be edited.
+- `backend_ref` is server-managed and refused with `backend_read_only` on every
+  caller-written page, draft, changeset, session commit, merge, and move
+  (including moving an instance into a non-writable backend skill folder).
 
 ## Held writes (the `autonomy: review` gate)
 
@@ -543,6 +553,7 @@ rejections use the same shape: `layer_read_only` (write to a base-layer
 page, or a draft declaring `layer: base@…`), `shadow_requires_curator`
 (non-admin overlay declaring a pack-provided skill id),
 `promotable_requires_curator` (non-admin draft carrying `promotable:`),
+`skill_defined_elsewhere` (a second declaration of a skill's id),
 alongside the backend codes (`backend_read_only`) and `conflict`.
 
 ## Anti-patterns (carry these into your app's agent prompts too)
@@ -729,9 +740,14 @@ of the normal app surface — see `references/08` and `references/10`.
   instance is held as a draft (`held_for_review: true`, typed on `UpdatePageResponse`: `ok` is true but
   NOTHING landed, so do not mark an event processed on it); `move_page` (source AND destination) /
   `delete_page` / `merge_branch` / `/ingest` / `write_instance` answer `review_required`; people, admins on
-  a plain token and `autonomy: auto` skills write directly. **A machine is gated even when its token is
-  admin** (the runner's run tokens are), and a machine's edit of a SKILL page is held too (a run cannot
-  write `autonomy: auto` for itself). **Only a person promotes**: `promote_draft` / `promote_changeset`
+  a plain token and `autonomy: auto` skills write directly. A skill a pack ships asks the same way as the
+  tenant's own; the tenant's page under `markdown/skills/` decides over it. **A machine is gated even when its token is
+  admin** (the runner's run tokens are), and a machine's edit of a SKILL page (`kind: skill`, at any path)
+  is held too (a run cannot write `autonomy: auto` for itself). A run's write is judged by the skill of the
+  folder the page lies in and by the `skill:` it names. The same rule covers `create_remote_instance` and
+  `create_sql_instance`, and is asked again where the write is committed: a `review_required` with
+  `retryable: true` means it changed while the call waited, so send the call again. A run cannot `merge_branch`
+  any skill page. **Only a person promotes**: `promote_draft` / `promote_changeset`
   answer `promote_requires_human` to any run token (propose, then leave it in Awaiting You); a machine may
   `discard_draft` only what its own run proposed. `mint_agent_token` never carries `escurel:admin`.
 

@@ -750,7 +750,7 @@ async fn tool_expand_stored(
             // namespace: the overlay wins for display, the base value stays
             // visible, never silently masked.
             if e.page.page_kind == PageKind::Skill
-                && !e_page_id.starts_with(escurel_index::pack::RESERVED_BASE_PREFIX)
+                && escurel_types::skill_page_level(&e_page_id) == 0
                 && let Some(slug) = e.page.slug.as_deref()
                 && let Some((base_page_id, pin, base_fm)) = indexer
                     .shadowed_base(slug, &e_page_id)
@@ -938,6 +938,27 @@ pub(super) async fn resolve_readable_blob(
     if !BackendView::of(&e.frontmatter).has_fetchable_blob() || blob_id_str.is_none() {
         return Ok(None);
     }
+    // Verify the page is genuinely a `document`-backed instance at its own
+    // skill path before reading `backend_ref.blob_id`.
+    if e.page.page_kind != PageKind::Instance {
+        return Ok(None);
+    }
+    let Some((path_skill, _)) =
+        escurel_index::backend::rows::split_instance_page_id(&e.page.page_id)
+    else {
+        return Ok(None);
+    };
+    if path_skill != e.page.skill {
+        return Ok(None);
+    }
+    let is_doc_skill = indexer
+        .skill_backend(&e.page.skill)
+        .await
+        .ok()
+        .is_some_and(|b| b.kind == escurel_index::backend::BackendKind::Document);
+    if !is_doc_skill {
+        return Ok(None);
+    }
     let blob_id = escurel_storage::BlobId::parse(blob_id_str.unwrap())
         .ok_or_else(|| "blob: malformed blob_id".to_owned())?;
     // A failed extraction keeps its original in the inbox (it is not promoted,
@@ -1064,6 +1085,15 @@ pub(super) async fn sql_view_projection(
         return None;
     }
     let view = backend_ref.get("view").and_then(Value::as_str)?;
+    // Defence in depth: only project views that belong to this page's own
+    // whole-view `sql_view` skill and instance id.
+    if !indexer
+        .is_owned_sql_view(&e.page.page_id, &e.page.skill, view)
+        .await
+        .unwrap_or(false)
+    {
+        return None;
+    }
 
     // Fail closed on schema drift (REQ-NF-06): if the view's current schema
     // fingerprint no longer matches the one captured at create time, return
@@ -2372,14 +2402,24 @@ pub(super) async fn tool_validate(indexer: &Indexer, args: Value) -> Result<Valu
         .validate(a.as_page_id.as_deref(), &a.content)
         .await
         .map_err(|e| JsonRpcError::internal(format!("validate: {e}")))?;
+    // What a write at that id would refuse, which no look at the content alone can see.
+    let place = match a.as_page_id.as_deref() {
+        Some(page_id) => indexer
+            .skill_place_refusal(page_id, &a.content, None)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("validate: {e}")))?,
+        None => None,
+    };
     // `ok` is false iff any issue is error-severity, mirroring the
     // documented ValidateResponse contract (warnings/infos don't fail
     // a draft). The wire carries both `ok` and the full issue list.
-    let ok = !issues.iter().any(|i| i.severity == Severity::Error);
-    Ok(json!({
-        "ok": ok,
-        "issues": issues.iter().map(issue_to_json).collect::<Vec<_>>(),
-    }))
+    let ok = place.is_none() && !issues.iter().any(|i| i.severity == Severity::Error);
+    let mut issues: Vec<Value> = issues.iter().map(issue_to_json).collect();
+    if let Some(reason) = place {
+        let refused = super::tools_write::skill_defined_elsewhere(reason);
+        issues.extend(refused["issues"].as_array().into_iter().flatten().cloned());
+    }
+    Ok(json!({ "ok": ok, "issues": issues }))
 }
 
 /// Map a domain [`Issue`] to the MCP JSON shape from

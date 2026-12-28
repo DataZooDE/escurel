@@ -2163,7 +2163,9 @@ async fn dispatch_tools_call(
         "list_credentials" => tool_list_credentials(indexer).await,
         "delete_credential" => tool_delete_credential(indexer, params.arguments).await,
         "validate_bindings" => tool_validate_bindings(indexer).await,
-        "create_sql_instance" => tool_create_sql_instance(indexer, params.arguments).await,
+        "create_sql_instance" => {
+            tool_create_sql_instance(state, indexer, caller, params.arguments).await
+        }
         // Remote-backend endpoint registry (admin-only). Base URL + auth live
         // server-side in kb.duckdb; the secret is never echoed. This is the
         // SSRF guard — a remote instance can only reach a registered endpoint.
@@ -2178,7 +2180,9 @@ async fn dispatch_tools_call(
         }
         // Materialise a remote (openapi/mcp) overlay page from a skill that
         // declares a remote backend. Admin-only, mirroring create_sql_instance.
-        "create_remote_instance" => tool_create_remote_instance(indexer, params.arguments).await,
+        "create_remote_instance" => {
+            tool_create_remote_instance(state, indexer, caller, params.arguments).await
+        }
         // Write-back to a remote instance's upstream. Agent tool, gated by the
         // target instance's acl.update (may_write_instance, fail-closed).
         "write_instance" => {
@@ -3005,6 +3009,24 @@ async fn tool_close_session(
         // reports. Writing it would blank the page, so a no-op session stays
         // a no-op.
         if !body.trim().is_empty() {
+            // Read-only-backend / server-managed `backend_ref` guard: a session
+            // op may not inject or alter `backend_ref` or commit to a read-only
+            // backend (mirrors `update_page`).
+            if let Some(reason) = ix
+                .backend_read_only_rejection(&page_id, &body)
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("close_session backend guard: {e}")))?
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "issues": [{
+                        "severity": "error",
+                        "code": "backend_read_only",
+                        "location": "frontmatter.backend_ref",
+                        "message": reason,
+                    }],
+                }));
+            }
             // Re-check the write ACL at COMMIT time, under the same policy
             // `update_page` enforces. The open-time gate is not enough: the
             // ACL can change while a session is open (an ownership
@@ -3060,6 +3082,12 @@ async fn tool_close_session(
                 return Ok(held);
             }
             let gate = state.update_page_gate.lock().await;
+            // A refusal leaves the session OPEN: committing again files the draft.
+            if let Some(refused) =
+                tools_write::review_refusal_at_commit(ix, &caller, &page_id, Some(&body)).await?
+            {
+                return Ok(refused);
+            }
             // The page must still be what the session started from. Decided
             // under the gate, so no write can land between this check and the
             // write-through below. A refusal leaves the session OPEN, as the

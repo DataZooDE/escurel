@@ -30,6 +30,22 @@ fn dir_binding(dir: &str) -> SqlViewBinding {
     }
 }
 
+fn customers_skill(dir: &str) -> String {
+    format!(
+        "---\n\
+         kind: skill\n\
+         id: customers\n\
+         description: Customers SQL view.\n\
+         backend:\n\
+        \x20 kind: sql_view\n\
+        \x20 source:\n\
+        \x20   connector: json_dir\n\
+        \x20   relation: \"{dir}\"\n\
+         ---\n\
+         # customers\n"
+    )
+}
+
 #[tokio::test]
 async fn rebuild_reconstructs_views_from_backend_ref() {
     let store_dir = TempDir::new().unwrap();
@@ -42,6 +58,13 @@ async fn rebuild_reconstructs_views_from_backend_ref() {
     let db1 = TempDir::new().unwrap();
     let m = {
         let indexer1 = indexer_on(Arc::clone(&store), &db1);
+        indexer1
+            .update_page(
+                "markdown/skills/customers.md",
+                &customers_skill(data_dir.path().to_str().unwrap()),
+            )
+            .await
+            .unwrap();
         SqlViewBackend::new(Arc::clone(&indexer1))
             .create_instance(
                 "customers",
@@ -83,6 +106,13 @@ async fn schema_drift_marks_binding_degraded() {
     let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
     let db = TempDir::new().unwrap();
     let indexer = indexer_on(Arc::clone(&store), &db);
+    indexer
+        .update_page(
+            "markdown/skills/customers.md",
+            &customers_skill(data_dir.path().to_str().unwrap()),
+        )
+        .await
+        .unwrap();
 
     let m = SqlViewBackend::new(Arc::clone(&indexer))
         .create_instance(
