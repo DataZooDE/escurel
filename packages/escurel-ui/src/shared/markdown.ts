@@ -124,6 +124,10 @@ export interface VizFenceMeta {
   include: boolean;
   label?: string;
   caption?: string;
+  alt?: string;
+  width?: number;
+  height?: number;
+  theme?: string;
   sql: string;
 }
 
@@ -136,6 +140,12 @@ function unquoteVizDirective(raw: string): string {
     return t.slice(1, -1);
   }
   return t;
+}
+
+function parsePositiveInt(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const n = Number(raw.trim());
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : undefined;
 }
 
 /** Parse leading `#| key: value` directives from an `anofox-visualization` fence body. */
@@ -164,12 +174,48 @@ export function parseVizFence(code: string): VizFenceMeta {
   const include = opts.get('include')?.toLowerCase() !== 'false';
   const label = opts.get('label');
   const caption = opts.get('fig-cap') ?? opts.get('tbl-cap') ?? opts.get('caption');
+  const alt = opts.get('fig-alt') ?? opts.get('alt');
+  const width = parsePositiveInt(opts.get('width'));
+  const height = parsePositiveInt(opts.get('height'));
+  const theme = opts.get('theme')?.trim() || undefined;
   return {
     include,
     ...(label ? { label } : {}),
     ...(caption ? { caption } : {}),
+    ...(alt ? { alt } : {}),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+    ...(theme ? { theme } : {}),
     sql: body.join('\n'),
   };
+}
+
+/** Bucket a measured container width into discrete server cache keys (360 / 600 / 760 / 920). */
+export function bucketVizWidth(width: number, compactMobile = false): number {
+  if (!Number.isFinite(width) || width <= 0) {
+    return compactMobile ? 360 : 760;
+  }
+  if (width <= 520) return 360;
+  if (width <= 700) return 600;
+  if (width <= 860) return 760;
+  return 920;
+}
+
+/** Resolve the effective light/dark theme from explicit `data-theme` attributes or OS preference. */
+export function detectVizTheme(host?: Element | null): 'light' | 'dark' {
+  const explicit =
+    host?.getAttribute('data-theme') ??
+    host?.closest?.('[data-theme]')?.getAttribute('data-theme') ??
+    (typeof document !== 'undefined'
+      ? document.documentElement?.getAttribute('data-theme') ??
+        document.body?.getAttribute('data-theme')
+      : null);
+  if (explicit === 'dark') return 'dark';
+  if (explicit === 'light') return 'light';
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  return 'light';
 }
 
 /** True when a Markdown body contains at least one visible `anofox-visualization` fence. */

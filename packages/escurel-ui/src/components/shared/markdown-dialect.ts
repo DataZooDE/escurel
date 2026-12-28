@@ -135,6 +135,11 @@ const KNOWN_VIZ_DIRECTIVES = new Set([
   'fig-cap',
   'tbl-cap',
   'caption',
+  'fig-alt',
+  'alt',
+  'width',
+  'height',
+  'theme',
   'include',
 ]);
 
@@ -649,7 +654,7 @@ export function lintMarkdownDialect(
         from: d.keyFrom,
         to: Math.max(d.keyFrom + 1, d.keyTo),
         severity: 'warning',
-        message: `Unknown visualization directive \`#| ${d.key}:\`. Known directives: label, fig-cap, tbl-cap, caption, include.`,
+        message: `Unknown visualization directive \`#| ${d.key}:\`. Known directives: label, fig-cap, tbl-cap, caption, fig-alt, alt, width, height, theme, include.`,
         source: 'escurel-dialect',
       });
     } else if (d.key === 'include' && !d.validValue) {
@@ -724,6 +729,11 @@ export function getDialectCompletions(
             { label: '#| fig-cap: ', type: 'keyword', detail: 'figure caption', apply: '#| fig-cap: ""' },
             { label: '#| tbl-cap: ', type: 'keyword', detail: 'table caption', apply: '#| tbl-cap: ""' },
             { label: '#| caption: ', type: 'keyword', detail: 'caption alias', apply: '#| caption: ""' },
+            { label: '#| fig-alt: ', type: 'keyword', detail: 'accessible alt text', apply: '#| fig-alt: ""' },
+            { label: '#| alt: ', type: 'keyword', detail: 'accessible alt text alias', apply: '#| alt: ""' },
+            { label: '#| width: ', type: 'keyword', detail: 'chart width in px', apply: '#| width: ' },
+            { label: '#| height: ', type: 'keyword', detail: 'chart height in px', apply: '#| height: ' },
+            { label: '#| theme: ', type: 'keyword', detail: 'theme override (light|dark)', apply: '#| theme: ' },
             { label: '#| include: false', type: 'keyword', detail: 'hide setup chunk', apply: '#| include: false' },
             { label: '#| include: true', type: 'keyword', detail: 'show chunk output', apply: '#| include: true' },
           ],

@@ -1,9 +1,10 @@
 import '../components/page-as-ui/page-as-ui';
 import type { EscurelPageAsUi } from '../components/page-as-ui/page-as-ui';
 import { buildPageModel } from '../shared/page';
-import { hasVizBlocks } from '../shared/markdown';
+import { bucketVizWidth, detectVizTheme, hasVizBlocks } from '../shared/markdown';
 import type { ExpandResponse, Skill } from '../shared/types';
 import { McpAppTransport } from '../transport/mcp-app';
+import type { ExpandVizOptions } from '../transport/types';
 import type { WebviewToHost } from '../shared/protocol';
 import { errorText } from '../transport/errors';
 
@@ -14,17 +15,83 @@ el.hostCapabilities = ['open-wikilink', 'open-page', 'refresh'];
 root.replaceChildren(el);
 
 let openPageId: string | undefined;
+let openBody = '';
+let openSkillId = 'page';
+let openGeneration = 0;
+let hostTheme: 'light' | 'dark' | undefined;
+let lastVizTheme: 'light' | 'dark' | undefined;
+let lastVizWidth: number | undefined;
+let resizeTimer: number | undefined;
+
+function readThemeFromContext(ctx?: Record<string, unknown>): 'light' | 'dark' | undefined {
+  const t = ctx?.theme;
+  if (t === 'dark' || t === 'light') return t;
+  return undefined;
+}
+
+function effectiveTheme(): 'light' | 'dark' {
+  return hostTheme ?? detectVizTheme(root);
+}
+
+function effectiveWidth(): number {
+  const measured = root.clientWidth || document.documentElement?.clientWidth || window.innerWidth || 0;
+  return bucketVizWidth(measured);
+}
+
+function applyThemeAttribute(theme: 'light' | 'dark'): void {
+  document.documentElement?.setAttribute('data-theme', theme);
+  el.setAttribute('data-theme', theme);
+}
+
+function currentVizOptions(): ExpandVizOptions {
+  return {
+    renderViz: true,
+    vizTheme: effectiveTheme(),
+    vizWidth: effectiveWidth(),
+  };
+}
+
+function reloadActiveVizIfChanged(): void {
+  if (!openPageId || !hasVizBlocks(openBody)) return;
+  const opts = currentVizOptions();
+  if (opts.vizTheme === lastVizTheme && opts.vizWidth === lastVizWidth) return;
+  const targetId = openPageId;
+  const gen = ++openGeneration;
+  lastVizTheme = opts.vizTheme;
+  lastVizWidth = opts.vizWidth;
+  void transport
+    .expand(targetId, true, false, opts)
+    .then((expanded) => {
+      if (gen === openGeneration && openPageId === targetId) {
+        hydratePage(expanded, { skipVizRefetch: true });
+      }
+    })
+    .catch(() => undefined);
+}
+
+function applyHostTheme(next: 'light' | 'dark' | undefined): void {
+  if (!next) return;
+  hostTheme = next;
+  applyThemeAttribute(next);
+  reloadActiveVizIfChanged();
+}
 
 function openPage(pageId: string): void {
   openPageId = pageId;
+  const gen = ++openGeneration;
+  const opts = currentVizOptions();
+  lastVizTheme = opts.vizTheme;
+  lastVizWidth = opts.vizWidth;
   el.error = undefined;
   void transport
-    .expand(pageId, true, false, true)
+    .expand(pageId, true, false, opts)
     .then((expanded) => {
-      if (openPageId === pageId) hydratePage(expanded);
+      if (gen === openGeneration && openPageId === pageId) {
+        hydratePage(expanded, { skipVizRefetch: true });
+      }
     })
     .catch((err) => {
-      if (openPageId === pageId) el.error = errorText(err);
+      if (gen === openGeneration && openPageId === pageId) el.error = errorText(err);
     });
 }
 
@@ -83,12 +150,14 @@ function renderExpanded(expanded: ExpandResponse, skill: Skill): void {
   transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
 }
 
-function hydratePage(data: unknown): void {
+function hydratePage(data: unknown, opts: { skipVizRefetch?: boolean } = {}): void {
   const expanded = data as (ExpandResponse & { skill?: Skill }) | null;
   if (!expanded?.page) return;
   el.error = undefined;
   openPageId = expanded.page.page_id;
+  openBody = typeof expanded.body === 'string' ? expanded.body : '';
   const skillId = expanded.page.skill ?? 'page';
+  openSkillId = skillId;
   const payloadSkill =
     expanded.skill && typeof expanded.skill.id === 'string' ? expanded.skill : undefined;
   if (payloadSkill) {
@@ -103,30 +172,38 @@ function hydratePage(data: unknown): void {
       renderExpanded(expanded, fallbackSkill(skillId));
       void ensureSkillsLoaded().then(() => {
         const resolved = skillCache.get(skillId);
-        if (resolved) {
+        if (resolved && openPageId === expanded.page?.page_id) {
           renderExpanded(expanded, resolved);
         }
       });
     }
   }
-  // When Claude called `expand` without `render_viz`, fetch rendered SVGs iframe-side (0 LLM tokens).
+  // When the host called `expand` without `render_viz`, fetch rendered SVGs iframe-side (0 LLM tokens).
   if (
-    typeof expanded.body === 'string' &&
-    hasVizBlocks(expanded.body) &&
+    !opts.skipVizRefetch &&
+    hasVizBlocks(openBody) &&
     !expanded.rendered_viz?.length
   ) {
     const targetId = expanded.page.page_id;
+    const gen = ++openGeneration;
+    const vizOpts = currentVizOptions();
+    lastVizTheme = vizOpts.vizTheme;
+    lastVizWidth = vizOpts.vizWidth;
     void transport
-      .expand(targetId, true, false, true)
+      .expand(targetId, true, false, vizOpts)
       .then((withViz) => {
-        if (openPageId === targetId && withViz.rendered_viz?.length) {
-          const sk = skillCache.get(skillId) ?? fallbackSkill(skillId);
+        if (gen === openGeneration && openPageId === targetId && withViz.rendered_viz?.length) {
+          const sk = skillCache.get(openSkillId) ?? fallbackSkill(openSkillId);
           renderExpanded(withViz, sk);
         }
       })
       .catch(() => undefined);
   }
 }
+
+transport.onHostContextChange((ctx) => {
+  applyHostTheme(readThemeFromContext(ctx));
+});
 
 transport.onToolResult((result) => {
   if (result.error) el.error = result.error.message;
@@ -137,4 +214,33 @@ transport.onToolInput((params) => {
   if (typeof args.page_id === 'string') openPage(args.page_id);
 });
 
-void transport.initialize({ name: 'escurel-page', version: '0.1.0' }).catch(() => undefined);
+if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+  const mql = window.matchMedia('(prefers-color-scheme: dark)');
+  mql.addEventListener?.('change', () => {
+    if (!hostTheme) {
+      applyThemeAttribute(effectiveTheme());
+      reloadActiveVizIfChanged();
+    }
+  });
+}
+
+if (typeof ResizeObserver !== 'undefined') {
+  const ro = new ResizeObserver(() => {
+    transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
+    if (resizeTimer !== undefined) window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      resizeTimer = undefined;
+      reloadActiveVizIfChanged();
+    }, 250);
+  });
+  ro.observe(root);
+}
+
+applyThemeAttribute(effectiveTheme());
+
+void transport
+  .initialize({ name: 'escurel-page', version: '0.1.0' })
+  .then((init) => {
+    applyHostTheme(readThemeFromContext(init?.hostContext));
+  })
+  .catch(() => undefined);

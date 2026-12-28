@@ -3,8 +3,14 @@ import { expect } from '@open-wc/testing';
 type Rpc = { id?: number; method?: string; params?: { name?: string; arguments?: Record<string, unknown> }; result?: unknown };
 
 /** Hosts one BUILT app in an iframe the way an MCP host does: real postMessage, real document. */
-async function host(name: string, tools: Record<string, (args: Record<string, unknown>) => unknown> = {}) {
+async function host(
+  name: string,
+  tools: Record<string, (args: Record<string, unknown>) => unknown> = {},
+  options: { hostContext?: Record<string, unknown>; width?: number; height?: number } = {},
+) {
   const frame = document.createElement('iframe');
+  if (options.width) frame.style.width = `${options.width}px`;
+  if (options.height) frame.style.height = `${options.height}px`;
   const received: Rpc[] = [];
   let ready!: () => void;
   const initialized = new Promise<void>((r) => (ready = r));
@@ -15,7 +21,7 @@ async function host(name: string, tools: Record<string, (args: Record<string, un
     const { id, method, params } = e.data;
     if (method === 'ui/notifications/initialized') ready();
     if (id === undefined || !method) return;
-    if (method === 'ui/initialize') return post({ id, result: {} });
+    if (method === 'ui/initialize') return post({ id, result: options.hostContext ? { hostContext: options.hostContext } : {} });
     const tool = tools[params?.name ?? ''];
     post({ id, result: tool ? { structuredContent: tool(params!.arguments ?? {}) } : { isError: true, content: [{ type: 'text', text: `no ${params?.name ?? method}` }] } });
   };
@@ -445,6 +451,101 @@ describe('built MCP Apps in a host (UI-13, UI-17, UI-18)', function () {
     h.post({ id: 'bye', method: 'ui/resource-teardown', params: {} });
     await h.settle();
     expect(h.received.at(-1)).to.deep.include({ id: 'bye', result: {} });
+    h.done();
+  });
+
+  it('page app forwards SEP-1865 hostContext theme, dynamic theme switch, and bucketed width to expand', async () => {
+    const expandArgs: Array<Record<string, unknown>> = [];
+    const safeSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>');
+    const vizPage = (theme?: unknown) => ({
+      page: { page_id: 'dashboard/q3.md', skill: 'dashboard', slug: 'q3', page_kind: 'instance' },
+      frontmatter: { title: 'Q3 Viz' },
+      body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+      rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: safeSvg, alt: `Chart ${String(theme ?? 'light')}` }],
+    });
+
+    const h = await host(
+      'page',
+      {
+        list_skills: () => ({ skills: [] }),
+        expand: (a) => {
+          expandArgs.push(a);
+          return vizPage(a.viz_theme);
+        },
+      },
+      { hostContext: { theme: 'dark' }, width: 380, height: 600 },
+    );
+
+    // Compact initial result without rendered_viz triggers iframe-side expand with host theme & width.
+    await h.result({
+      content: [],
+      structuredContent: {
+        page: { page_id: 'dashboard/q3.md', skill: 'dashboard', slug: 'q3', page_kind: 'instance' },
+        frontmatter: { title: 'Q3 Viz' },
+        body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('dark');
+    expect(expandArgs.length).to.be.greaterThan(0);
+    expect(expandArgs[0]).to.deep.include({
+      page_id: 'dashboard/q3.md',
+      render_viz: true,
+      viz_theme: 'dark',
+      viz_width: 360,
+    });
+
+    // Dynamic host theme switch reloads with updated viz_theme.
+    h.post({ method: 'ui/notifications/host-context-changed', params: { theme: 'light' } });
+    await new Promise((r) => setTimeout(r, 120));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('light');
+    expect(expandArgs.at(-1)?.viz_theme).to.equal('light');
+    h.done();
+  });
+
+  it('explorer app applies SEP-1865 hostContext theme and reacts to host-context-changed', async () => {
+    const expandArgs: Array<Record<string, unknown>> = [];
+    const safeSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>');
+    const h = await host(
+      'explorer',
+      {
+        list_skills: () => ({ skills: [] }),
+        list_instances: () => ({ instances: [], next_cursor: null }),
+        neighbours: () => ({ edges: [] }),
+        expand: (a) => {
+          expandArgs.push(a);
+          return {
+            page: { page_id: String(a.page_id), skill: 'dashboard', slug: 'q3', page_kind: 'instance' },
+            frontmatter: { title: 'Q3' },
+            body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+            blocks: [],
+            wikilinks_out: [],
+            rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: safeSvg }],
+          };
+        },
+      },
+      { hostContext: { theme: 'dark' }, width: 420, height: 640 },
+    );
+
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('dark');
+    await h.result({ content: [], structuredContent: { page_id: 'dashboard/q3.md' } });
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(expandArgs.at(-1)).to.deep.include({
+      render_viz: true,
+      viz_theme: 'dark',
+      viz_width: 360,
+    });
+
+    h.post({ method: 'ui/notifications/host-context-changed', params: { theme: 'light' } });
+    await new Promise((r) => setTimeout(r, 380));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('light');
+    expect(expandArgs.at(-1)?.viz_theme).to.equal('light');
     h.done();
   });
 });

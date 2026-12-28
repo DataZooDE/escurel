@@ -556,7 +556,17 @@ export class EscurelPageAsUi extends LitElement {
     super.connectedCallback();
     // A wikilink anywhere in the page (body, a markdown field) bubbles up to here.
     this.addEventListener('escurel-wikilink', (e) => this.onWikilink(e));
+    this.addEventListener('escurel-viz-retry', this.onVizRetry);
   }
+
+  override disconnectedCallback(): void {
+    this.removeEventListener('escurel-viz-retry', this.onVizRetry);
+    super.disconnectedCallback();
+  }
+
+  private readonly onVizRetry = (): void => {
+    if (this.can('refresh')) this.send({ type: 'refresh' });
+  };
 
   private onWikilink(e: Event): void {
     this.send({ type: 'open-wikilink', wikilink: (e as CustomEvent<string>).detail });
@@ -979,6 +989,7 @@ export class EscurelPageAsUi extends LitElement {
                   m.body,
                   m.charts ? new Map(Object.entries(m.charts)) : undefined,
                   m.renderedViz,
+                  { canRetry: this.can('refresh') },
                 )}
               </div>
             </section>`

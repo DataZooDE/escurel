@@ -15,7 +15,7 @@ import {
 } from '@codemirror/view';
 import { completionKeymap, closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
 import { lintKeymap } from '@codemirror/lint';
-import type { Skill } from '../../shared/types';
+import type { RenderedVizBlock, Skill } from '../../shared/types';
 import { theme } from '../../theme/theme.css';
 import { markdownStyles, renderMarkdown } from './markdown-view';
 import {
@@ -190,6 +190,7 @@ export class EscurelMarkdownEditor extends LitElement {
   @property({ attribute: false }) skillSchema: Skill | undefined;
   @property({ attribute: false }) skills: readonly Skill[] = [];
   @property({ attribute: false }) pages: readonly EditorPageSummary[] = [];
+  @property({ attribute: false }) renderedViz?: readonly RenderedVizBlock[];
   @property({ type: String }) placeholder = '';
   @property({ type: Boolean }) readOnly = false;
   @property({ type: Boolean }) hidePreviewToggle = false;
@@ -696,7 +697,7 @@ export class EscurelMarkdownEditor extends LitElement {
             </div>`
           : nothing}
         ${body.trim()
-          ? html`<div class="preview-body md">${renderMarkdown(body)}</div>`
+          ? html`<div class="preview-body md">${renderMarkdown(body, undefined, this.renderedViz)}</div>`
           : html`<div class="preview-empty">Nothing to preview yet.</div>`}
       </div>
     `;
