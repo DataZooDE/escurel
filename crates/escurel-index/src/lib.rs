@@ -76,7 +76,7 @@ pub use backend::{
     RemoteBinding, RemoteKind, RemoteOp, SQL_CONNECT_TIMEOUT, SQL_VIEW_CAPTURE_TIMEOUT, SearchMode,
     SqlConnector, SqlViewBackend, SqlViewBinding, SqlViewError,
 };
-pub use branches::{BranchInfo, BranchPage};
+pub use branches::{BranchInfo, BranchPage, BranchPageBase};
 pub use chat::{AppendChatMessage, ChatMessage, ChatPage, ListChatMessages};
 pub use citation::IndexerCitationLookup;
 pub use credential_resolver::{CredentialResolver, SharedResolver};
@@ -113,7 +113,9 @@ pub use run_transcripts::StoredTranscript;
 pub use schema::Migrator;
 pub use search::{Granularity, RetrievalMode, SearchHit, SearchResult};
 pub use search_visibility::{ExactScope, SearchSetting};
+pub use skill_pages::OverriddenSkillPage;
 pub use skill_pages::SkillWritePolicy;
+pub use skill_pages::scenario_of;
 pub use snapshot::{
     IndexStore, IndexerHandle, LakeConfig, ObjectStoreSecret, OpenedIndex, PublishReport,
     SingleFileStore, SnapshotError,

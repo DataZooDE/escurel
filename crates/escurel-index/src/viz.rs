@@ -2757,7 +2757,7 @@ impl Indexer {
         }
 
         // 2. Hydrate referenced whole-view `sql_view` overlay instances (filter & budget while reading).
-        let overlay_candidates: Vec<(String, Option<String>, String, serde_json::Value)> =
+        let overlay_candidates: Vec<(String, String, Option<String>, String, serde_json::Value)> =
             match tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 self.conn.lock(),
@@ -2769,7 +2769,7 @@ impl Indexer {
                     if rem.is_zero() {
                         Vec::new()
                     } else {
-                        let sql = "SELECT skill, slug, json_extract_string(frontmatter, '$.backend_ref.view'), frontmatter::VARCHAR \
+                        let sql = "SELECT page_id, skill, slug, json_extract_string(frontmatter, '$.backend_ref.view'), frontmatter::VARCHAR \
                                    FROM pages WHERE page_type = 'instance' \
                                    AND json_extract_string(frontmatter, '$.backend_ref.kind') = 'sql_view'";
                         let mut matched_rows = Vec::new();
@@ -2782,14 +2782,14 @@ impl Indexer {
                                     if Instant::now() >= deadline {
                                         break;
                                     }
-                                    let view: Option<String> = r.get(2)?;
+                                    let view: Option<String> = r.get(3)?;
                                     let Some(view) = view else {
                                         continue;
                                     };
                                     if !is_managed_view(&view) {
                                         continue;
                                     }
-                                    let slug: Option<String> = r.get(1)?;
+                                    let slug: Option<String> = r.get(2)?;
                                     let view_lc = view.to_ascii_lowercase();
                                     let slug_lc = slug.as_deref().map(str::to_ascii_lowercase);
                                     let matched = refs.contains(&view_lc)
@@ -2797,19 +2797,20 @@ impl Indexer {
                                     if !matched {
                                         continue;
                                     }
-                                    let fm_s: String = r.get(3)?;
+                                    let fm_s: String = r.get(4)?;
                                     if meta_bytes.saturating_add(fm_s.len())
                                         > MAX_HYDRATE_TOTAL_BYTES
                                     {
                                         break;
                                     }
                                     meta_bytes = meta_bytes.saturating_add(fm_s.len());
-                                    let skill: String = r.get(0)?;
+                                    let page_id: String = r.get(0)?;
+                                    let skill: String = r.get(1)?;
                                     let Ok(fm) = serde_json::from_str::<serde_json::Value>(&fm_s)
                                     else {
                                         continue;
                                     };
-                                    matched_rows.push((skill, slug, view, fm));
+                                    matched_rows.push((page_id, skill, slug, view, fm));
                                 }
                                 Ok(())
                             });
@@ -2818,8 +2819,15 @@ impl Indexer {
                 }
                 Err(_) => Vec::new(),
             };
-        for (skill, slug, view, fm) in overlay_candidates {
+        for (page_id, skill, slug, view, fm) in overlay_candidates {
             let view_lc = view.to_ascii_lowercase();
+            if !self
+                .is_owned_sql_view(&page_id, &skill, &view)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if !self
                 .may_read_in_acl_ctx(acl_ctx.as_ref(), caller, &skill, &fm)
                 .await

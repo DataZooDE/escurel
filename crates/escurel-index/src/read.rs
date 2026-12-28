@@ -19,6 +19,7 @@ use duckdb::params;
 use escurel_md::PageKind;
 use escurel_md::wikilink::{WikilinkParsed, parse_wikilinks};
 
+use crate::skill_pages::{BASE_SKILL_ROWS, SKILL_FIRST_SQL, SKILL_LEVEL_SQL};
 use crate::{Indexer, IndexerError};
 
 /// One skill page, projected for the Tier-1 catalogue.
@@ -865,8 +866,23 @@ impl Indexer {
             .next())
     }
 
-    /// The skill pages matching `filter` (an SQL fragment ANDed onto the
-    /// `page_type = 'skill'` predicate, bound to `binds`), with shadows folded.
+    /// The page ids of the skill pages declaring `id`, the ones that define it
+    /// first (`skill_page_level`, then page id), for a decision that has to read
+    /// the page itself. A branch's overlay pages are not listed.
+    pub async fn skill_page_ids(&self, id: &str) -> Result<Vec<String>, IndexerError> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT page_id FROM pages \
+             WHERE {BASE_SKILL_ROWS} \
+               AND coalesce(json_extract_string(frontmatter, '$.id'), page_id) = ? \
+             ORDER BY {SKILL_FIRST_SQL}",
+        ))?;
+        let rows = stmt.query_map(duckdb::params![id], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The skills matching `filter` (an SQL fragment ANDed onto
+    /// [`BASE_SKILL_ROWS`], bound to `binds`), one entry per id.
     async fn skills_where(
         &self,
         filter: &str,
@@ -876,7 +892,7 @@ impl Indexer {
         let mut stmt = conn.prepare(&format!(
             "SELECT page_id, frontmatter::VARCHAR \
              FROM pages \
-             WHERE page_type = 'skill'{filter} \
+             WHERE {BASE_SKILL_ROWS}{filter} \
              ORDER BY page_id"
         ))?;
         let rows = stmt.query_map(duckdb::params_from_iter(binds.iter()), |row| {
@@ -884,10 +900,13 @@ impl Indexer {
         })?;
 
         let mut out = Vec::new();
+        // Each row's level, in step with `out`.
+        let mut levels = Vec::new();
         for row in rows {
             let (page_id, fm_json) = row?;
             let fm: serde_json::Value = serde_json::from_str(&fm_json)?;
             let schedule = parse_schedule(&fm);
+            levels.push(escurel_types::skill_page_level(&page_id));
             out.push(SkillInfo {
                 id: skill_id(&fm).unwrap_or(page_id),
                 description: fm
@@ -977,10 +996,20 @@ impl Indexer {
             });
         }
 
-        // Fold shadows (REQ-LAYER-03): when an overlay skill and a
-        // base-layer skill share an id, the catalogue reports ONE entry —
-        // the overlay, carrying the shadowed base's pin — so agents never
-        // see the same skill id twice.
+        // One page speaks for an id: the first by `skill_page_level`, then page id (the rows
+        // come in page-id order).
+        let mut winner: std::collections::HashMap<&str, (u8, usize)> =
+            std::collections::HashMap::new();
+        for (row, (s, level)) in out.iter().zip(&levels).enumerate() {
+            let entry = winner.entry(&s.id).or_insert((*level, row));
+            if *level < entry.0 {
+                *entry = (*level, row);
+            }
+        }
+        let winners: std::collections::HashSet<usize> =
+            winner.into_values().map(|(_, row)| row).collect();
+        // Fold shadows (REQ-LAYER-03): the tenant's page over a pack's carries the shadowed
+        // base's pin, so agents never see the same skill id twice.
         let base_pins: std::collections::HashMap<String, String> = out
             .iter()
             .filter_map(|s| {
@@ -990,15 +1019,10 @@ impl Indexer {
                     .map(|l| (s.id.clone(), l.to_owned()))
             })
             .collect();
-        let overlay_ids: std::collections::HashSet<String> = out
-            .iter()
-            .filter(|s| !s.layer.as_deref().is_some_and(|l| l.starts_with("base@")))
-            .map(|s| s.id.clone())
-            .collect();
-        out.retain(|s| {
-            // Drop a base row only when an overlay row shadows its id.
-            !(s.layer.as_deref().is_some_and(|l| l.starts_with("base@"))
-                && overlay_ids.contains(&s.id))
+        let mut row = 0;
+        out.retain(|_| {
+            row += 1;
+            winners.contains(&(row - 1))
         });
         for s in &mut out {
             if !s.layer.as_deref().is_some_and(|l| l.starts_with("base@"))
@@ -1429,16 +1453,27 @@ impl Indexer {
         // OVERLAY page wins over a pack-imported base-layer page with the
         // same slug (REQ-LAYER-03 shadowing): base pages live under the
         // reserved `markdown/base/` namespace, so the prefix is the
-        // deterministic discriminant.
+        // deterministic discriminant. Among skill pages `skill_page_level`
+        // comes before both, and the page id breaks ties.
+        let skill_link = parsed.skill.as_deref() == Some("skill");
+        let mut order = Vec::new();
+        if skill_link {
+            order.push(SKILL_LEVEL_SQL.to_owned());
+        } else {
+            // A skill page that does not define its id comes after everything else.
+            order.push(format!("(page_type = 'skill' AND {SKILL_LEVEL_SQL} = 2)"));
+        }
         if let Some(sc) = scenario {
-            sql.push_str(
-                " AND (scenario = ? OR scenario IS NULL) ORDER BY scenario NULLS LAST, \
-                 (page_id LIKE 'markdown/base/%')",
-            );
+            sql.push_str(" AND (scenario = ? OR scenario IS NULL)");
+            order.push("scenario NULLS LAST".to_owned());
             binds.push(sc.to_owned());
         } else {
-            sql.push_str(" AND scenario IS NULL ORDER BY (page_id LIKE 'markdown/base/%')");
+            sql.push_str(" AND scenario IS NULL");
         }
+        order.push("(page_id LIKE 'markdown/base/%')".to_owned());
+        order.push("CASE WHEN page_type = 'skill' THEN page_id END".to_owned());
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&order.join(", "));
         sql.push_str(" LIMIT 1");
 
         let conn = self.conn.lock().await;

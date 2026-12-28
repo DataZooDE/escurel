@@ -705,6 +705,25 @@ pub(super) async fn tool_create_draft(
         }
     }
 
+    // Read-only-backend / server-managed `backend_ref` guard (symmetric with
+    // `update_page`): a draft that carries `backend_ref` or targets a
+    // read-only backend could never be promoted.
+    if let Some(reason) = indexer
+        .backend_read_only_rejection(&a.target_page_id, &a.content)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("create_draft backend guard: {e}")))?
+    {
+        return Ok(json!({
+            "ok": false,
+            "issues": [{
+                "severity": "error",
+                "code": "backend_read_only",
+                "location": "frontmatter.backend_ref",
+                "message": reason,
+            }],
+        }));
+    }
+
     // A `write_back` intent against a row of a DATABASE `rows` skill: only a draft may carry it, only
     // for writable columns.
     if let Some(r) = crate::sql_rows::write_rejection(indexer, &a.target_page_id, &a.content, true)
@@ -2587,6 +2606,11 @@ pub(super) async fn tool_promote_changeset(
         .map(|m| (m.target_page_id.clone(), m.content.clone()))
         .collect();
     let mut issues = Vec::new();
+    let declared: Vec<(&str, &str)> = open
+        .iter()
+        .map(|m| (m.target_page_id.as_str(), m.content.as_str()))
+        .collect();
+    issues.extend(crate::mcp::tools_write::batch_skill_place_issue(&declared));
     for m in &open {
         if let Some(refused) =
             super::skill_improvement::promotion_refusal(indexer, m, &m.content).await?
@@ -2605,6 +2629,19 @@ pub(super) async fn tool_promote_changeset(
         .await?
         {
             issues.push(issue);
+            continue;
+        }
+        if let Some(reason) = indexer
+            .backend_read_only_rejection(&m.target_page_id, &m.content)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("promote_changeset backend guard: {e}")))?
+        {
+            issues.push(json!({
+                "severity": "error",
+                "code": "backend_read_only",
+                "location": m.target_page_id,
+                "message": reason,
+            }));
             continue;
         }
         // A member that changes a skill's authority keys refuses the batch before any member lands.

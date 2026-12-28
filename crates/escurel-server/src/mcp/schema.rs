@@ -715,6 +715,7 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                 "properties": {
                     "page_id": { "type": "string", "description": "Repo-relative page path, e.g. `markdown/instances/<skill>/<slug>.md` (skills live under `markdown/skills/<id>.md`)." },
                     "base_version": { "type": "string" },
+                    "base_sha256": { "type": "string", "description": "Content-hash CAS (works on every gateway without a CRDT backend): hex sha256 of the page state you expect to delete; mismatch refuses `{code: conflict}`." },
                     "branch": { "type": "string", "description": "Delete on this branch (a tombstone; lands as a real delete when the branch merges)." }
                 }
             }),

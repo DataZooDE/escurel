@@ -53,6 +53,14 @@ pub const BLOCKS_DENSE_VEC_DIM: usize = 768;
 /// option.
 pub const DEFAULT_QUERY_TIMEOUT_MS: u64 = 60_000;
 
+/// Whether a write is held to the skill-place rule.
+pub(crate) enum Place<'a> {
+    /// A caller's write; `moving_from` as [`Indexer::skill_place_refusal`] takes it.
+    Judged { moving_from: Option<&'a str> },
+    /// A migration rewriting a page that is stored already: it declares nothing new.
+    Stored,
+}
+
 /// A page write with every check and the embedding done and nothing written:
 /// [`Indexer::prepare_page`] makes one, [`Indexer::apply_prepared`] writes it.
 #[derive(Debug, Clone)]
@@ -403,6 +411,10 @@ pub enum IndexerError {
         #[source]
         source: std::io::Error,
     },
+    /// A skill page outside the places that define a skill declaring an id another page declares.
+    #[error("skill declared elsewhere: {reason}")]
+    SkillDefinedElsewhere { reason: String },
+
     #[error("meta-skill protected: {reason}")]
     MetaSkillProtected { reason: String },
     #[error("transfer rejected: {0}")]
@@ -1104,8 +1116,30 @@ impl Indexer {
         content: &str,
         principal: Option<&str>,
     ) -> Result<(), IndexerError> {
-        self.update_page_inner(page_id, content, principal, true)
-            .await?;
+        let place = Place::Judged { moving_from: None };
+        self.write_page_bytes(page_id, content, principal, place)
+            .await
+    }
+
+    /// The write of [`Self::update_page_as`], lane included. `place` says whether the
+    /// skill-place rule is asked, under the write lock, so that no other write can come between
+    /// the answer and the commit.
+    pub(crate) async fn write_page_bytes(
+        &self,
+        page_id: &str,
+        content: &str,
+        principal: Option<&str>,
+        place: Place<'_>,
+    ) -> Result<(), IndexerError> {
+        {
+            let _write = self.write_lock.lock().await;
+            if let Place::Judged { moving_from } = place {
+                self.check_skill_place(page_id, content, moving_from)
+                    .await?;
+            }
+            self.update_page_locked(page_id, content, principal, true)
+                .await?;
+        }
         // A sql_view skill page's `search_text` keys its instances' search
         // projections: re-capture them, or the SQL lane goes silently empty for
         // the skill until a rebuild. Best-effort (logged per view).
@@ -1174,6 +1208,8 @@ impl Indexer {
         content: &str,
     ) -> Result<PreparedPage, IndexerError> {
         let _write = self.write_lock.lock().await;
+        // Asked again by `apply_prepared`; here it spares a caller work that cannot land.
+        self.check_skill_place(page_id, content, None).await?;
         self.prepare_locked(page_id, content).await
     }
 
@@ -1191,6 +1227,8 @@ impl Indexer {
     ) -> Result<(), IndexerError> {
         {
             let _write = self.write_lock.lock().await;
+            self.check_skill_place(&prepared.page_id, &prepared.content, None)
+                .await?;
             self.apply_locked(prepared, principal, true).await?;
         }
         if let Some(skill) = sql_view_skill_id(&prepared.content) {
@@ -1310,12 +1348,8 @@ impl Indexer {
             .map(str::to_owned);
         // Mirror frontmatter `scenario:` into the column. NULL (absent)
         // = the shared base timeline; a value marks a what-if overlay.
-        let scenario = parsed
-            .frontmatter
-            .fields
-            .get("scenario")
-            .and_then(escurel_md::YamlValue::as_str)
-            .map(str::to_owned);
+        let scenario =
+            crate::skill_pages::scenario_of(&parsed.frontmatter.fields).map(str::to_owned);
         // `slug` is the wikilink-target id (e.g. `acme-corp`). Wikilinks
         // `[[customer::acme-corp]]` resolve via `WHERE skill = ? AND
         // slug = ?`. Skill pages declare it via the same `id:` field.
@@ -1612,11 +1646,20 @@ impl Indexer {
             let tx = conn.transaction()?;
             // A retracted sql_view instance's search projection goes with it: the
             // cached source text must not outlive the instance (#849 review F2).
+            // Never wipe a view still named by another overlay page (e.g. when
+            // an admin deletes a stale duplicate).
             tx.execute(
                 "DELETE FROM sql_view_search_text WHERE view IN (\
-                   SELECT json_extract_string(frontmatter, '$.backend_ref.view') FROM pages \
-                   WHERE page_id = ? AND json_extract_string(frontmatter, '$.backend_ref.kind') = 'sql_view')",
-                params![page_id],
+                   SELECT json_extract_string(p.frontmatter, '$.backend_ref.view') FROM pages p \
+                   WHERE p.page_id = ? \
+                     AND json_extract_string(p.frontmatter, '$.backend_ref.kind') = 'sql_view' \
+                     AND NOT EXISTS (\
+                       SELECT 1 FROM pages p2 \
+                       WHERE p2.page_id != ? \
+                         AND json_extract_string(p2.frontmatter, '$.backend_ref.kind') = 'sql_view' \
+                         AND json_extract_string(p2.frontmatter, '$.backend_ref.view') = \
+                             json_extract_string(p.frontmatter, '$.backend_ref.view')))",
+                params![page_id, page_id],
             )?;
             let removed = tx.execute("DELETE FROM pages WHERE page_id = ?", params![page_id])?;
             tx.execute("DELETE FROM blocks WHERE page_id = ?", params![page_id])?;
@@ -1734,9 +1777,12 @@ impl Indexer {
 
         // Write the destination BEFORE removing the source. A failure between
         // the two leaves the page readable at both ids, which a re-run
-        // resolves; the reverse order could lose it outright. `update_page`
+        // resolves; the reverse order could lose it outright. The write
         // takes the write lock itself, so it is called outside one.
-        self.update_page(to, &body).await?;
+        let place = Place::Judged {
+            moving_from: Some(from),
+        };
+        self.write_page_bytes(to, &body, None, place).await?;
 
         {
             let _write = self.write_lock.lock().await;
@@ -1746,6 +1792,21 @@ impl Indexer {
             tx.execute("DELETE FROM pages WHERE page_id = ?", params![from])?;
             tx.execute("DELETE FROM blocks WHERE page_id = ?", params![from])?;
             tx.execute("DELETE FROM links WHERE src_page = ?", params![from])?;
+            // Preserve per-page branch fork points across base-page renames: transfer the fork
+            // row to `to` while keeping `base_sha256` intact (and clearing `base_version` when
+            // `base_sha256` is present, because `to` does not inherit `from`'s CRDT op log).
+            tx.execute(
+                "INSERT INTO branch_page_bases (branch, base_page_id, base_version, base_sha256) \
+                 SELECT branch, ?, CASE WHEN base_sha256 IS NOT NULL THEN '' ELSE base_version END, \
+                        base_sha256 \
+                 FROM branch_page_bases WHERE base_page_id = ? \
+                 ON CONFLICT DO NOTHING",
+                params![to, from],
+            )?;
+            tx.execute(
+                "DELETE FROM branch_page_bases WHERE base_page_id = ?",
+                params![from],
+            )?;
             tx.commit()?;
         }
         self.bump_mutation_epoch();
@@ -1887,12 +1948,8 @@ impl Indexer {
             .get("at")
             .and_then(escurel_md::YamlValue::as_str)
             .map(str::to_owned);
-        let scenario = parsed
-            .frontmatter
-            .fields
-            .get("scenario")
-            .and_then(escurel_md::YamlValue::as_str)
-            .map(str::to_owned);
+        let scenario =
+            crate::skill_pages::scenario_of(&parsed.frontmatter.fields).map(str::to_owned);
 
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction()?;
@@ -2208,8 +2265,11 @@ impl Indexer {
             let existing: Option<String> = {
                 let conn = self.conn.lock().await;
                 duckdb::OptionalExt::optional(conn.query_row(
-                    "SELECT page_id FROM pages WHERE page_type = 'skill' AND slug = ? \
-                     ORDER BY page_id LIMIT 1",
+                    &format!(
+                        "SELECT page_id FROM pages WHERE {} AND slug = ? \
+                         ORDER BY page_id LIMIT 1",
+                        crate::skill_pages::BASE_SKILL_ROWS
+                    ),
                     params![row.id],
                     |r| r.get(0),
                 ))?
@@ -2653,20 +2713,39 @@ impl Indexer {
     pub async fn seed_from_dir(&self, dir: &Path) -> Result<usize, IndexerError> {
         let mut files: Vec<(String, String)> = Vec::new();
         collect_md(dir, dir, &mut files)?;
-        // Skills before instances so links resolve at index time;
-        // stable path order within each group for deterministic seeds.
-        files.sort_by(|a, b| (!is_skill(&a.1), a.0.as_str()).cmp(&(!is_skill(&b.1), b.0.as_str())));
+        // Skills before instances so links resolve at index time; among skills the pages that
+        // define one first, then page-id order, so that which second declaration is left out does
+        // not depend on how the files are named.
+        let order = |file: &(String, String)| {
+            let level = escurel_types::skill_page_level(&format!("markdown/{}", file.0));
+            (!is_skill(&file.1), level, file.0.clone())
+        };
+        files.sort_by_cached_key(order);
+        let mut left_out = 0;
 
         for (relpath, content) in &files {
             let page_id = format!("markdown/{relpath}");
-            let key = Key::new(self.tenant.as_str(), page_id.clone())?;
-            self.store.write(&key, Bytes::from(content.clone())).await?;
             // #300: retain a soft-deleted page in the lane but keep it out of
             // the index (symmetric with the rebuild skip above).
             if is_archived(content) {
+                let key = Key::new(self.tenant.as_str(), page_id)?;
+                self.store.write(&key, Bytes::from(content.clone())).await?;
                 continue;
             }
-            self.update_page(&page_id, content).await?;
+            // The write stores the file itself, and only once it is allowed. A second declaration
+            // is left out, so that a seed directory never stops the start.
+            match self.update_page(&page_id, content).await {
+                Err(IndexerError::SkillDefinedElsewhere { reason }) => {
+                    left_out += 1;
+                    tracing::warn!(
+                        tenant = %self.tenant.as_str(),
+                        %page_id,
+                        %reason,
+                        "a seed file was left out"
+                    );
+                }
+                written => written?,
+            }
         }
         // FTS has no incremental refresh PRAGMA; rebuild it over the
         // now-populated blocks (see search.rs / discovered notes).
@@ -2678,7 +2757,7 @@ impl Indexer {
         self.seed_events_file(dir).await?;
         self.seed_history_file(dir).await?;
 
-        Ok(files.len())
+        Ok(files.len() - left_out)
     }
 
     /// Load `<dir>/events.json` if present: an array of events captured

@@ -241,7 +241,7 @@ for extra_job in ("mcpb", "pypi", "desktop", "publish-pypi", "publish-taps"):
     if extra_job not in jobs:
         errors.append(f"missing job: {extra_job}")
 
-# Multi-arch build matrix: linux-amd64, linux-arm64, windows-amd64, macos-arm64, macos-amd64
+# Multi-arch build matrix: linux-amd64, linux-arm64, windows-amd64, macos-arm64 (Intel Macs excluded)
 build_matrix = ((build.get("strategy") or {}).get("matrix") or {}).get("include") or []
 build_targets = {row.get("target_name"): row for row in build_matrix}
 for expected_target, expected_os in (
@@ -249,13 +249,14 @@ for expected_target, expected_os in (
     ("linux-arm64", "ubuntu-24.04-arm"),
     ("windows-amd64", "windows-latest"),
     ("macos-arm64", "macos-latest"),
-    ("macos-amd64", "macos-15-intel"),
 ):
     row = build_targets.get(expected_target)
     if not row:
         errors.append(f"build matrix missing target {expected_target!r}")
     elif row.get("os") != expected_os:
         errors.append(f"build matrix {expected_target!r} expected os={expected_os!r}, got {row.get('os')!r}")
+if "macos-amd64" in build_targets or any(r.get("os") == "macos-15-intel" for r in build_matrix):
+    errors.append("build matrix must not include macos-amd64 / macos-15-intel")
 
 if "publish-taps" in jobs:
     pt = jobs["publish-taps"]
@@ -314,7 +315,6 @@ if "desktop" in jobs:
     for expected_target, expected_os in (
         ("linux-amd64", "ubuntu-latest"),
         ("macos-arm64", "macos-latest"),
-        ("macos-amd64", "macos-15-intel"),
         ("windows-amd64", "windows-latest"),
     ):
         row = desktop_targets.get(expected_target)
@@ -322,6 +322,8 @@ if "desktop" in jobs:
             errors.append(f"desktop matrix missing target {expected_target!r}")
         elif row.get("os") != expected_os:
             errors.append(f"desktop matrix {expected_target!r} expected os={expected_os!r}, got {row.get('os')!r}")
+    if "macos-amd64" in desktop_targets or any(r.get("os") == "macos-15-intel" for r in desktop_matrix):
+        errors.append("desktop matrix must not include macos-amd64 / macos-15-intel")
     desktop_steps = desktop_job.get("steps", [])
     desktop_run = "\n".join(s.get("run") or "" for s in desktop_steps)
     has_dl_cli = any(
@@ -842,10 +844,19 @@ cask = open(sys.argv[2], encoding="utf-8").read()
 for omitted in ("macos-amd64.tar.gz", "linux-arm64.tar.gz"):
     if omitted in rb:
         sys.exit(f"minimal rendered formula must omit absent optional asset {omitted}")
+on_macos_block = rb.split("on_macos do", 1)[1].split("end\n\n  on_linux", 1)[0]
+if "depends_on arch: :arm64" not in on_macos_block:
+    sys.exit("minimal rendered formula must declare depends_on arch: :arm64 inside on_macos")
+if "Intel Macs are not included" not in rb:
+    sys.exit("minimal rendered formula caveats must note Intel Macs are excluded")
 if "intel:" in cask or "macos-#{arch}.dmg" in cask:
     sys.exit("minimal rendered cask must be arm64-only when macos-amd64.dmg is absent")
+if "depends_on arch: :arm64" not in cask:
+    sys.exit("minimal rendered cask must declare depends_on arch: :arm64")
 if "macos-arm64.dmg" not in cask:
     sys.exit("minimal rendered cask must target macos-arm64.dmg")
+if "Intel Macs are not included" not in cask:
+    sys.exit("minimal rendered cask caveats must note Intel Macs are excluded")
 PY
   then
     ok "minimal 3-target render cleanly omits absent optional arch blocks"

@@ -9,7 +9,8 @@
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use escurel_client::{
-    CaptureEventRequest, Client, ExpandRequest, ListInstancesRequest, UpdatePageRequest,
+    CaptureEventRequest, Client, ExpandRequest, ListInstancesRequest, ResolveRequest,
+    UpdatePageRequest,
 };
 use serde_json::{Value, json};
 
@@ -128,9 +129,25 @@ async fn status(client: &Client, run_id: &str) -> Result<Value> {
         .to_owned();
 
     // The plan's phases drive the progress board.
+    // The page that defines the plan's skill, which may be a pack's.
+    let plan_page = client
+        .resolve(ResolveRequest {
+            wikilink: format!("[[skill::{wf_skill}]]"),
+            ..Default::default()
+        })
+        .await
+        .context("find the workflow plan")?
+        .page
+        .filter(|p| escurel_types::defines_skill(&p.page_id))
+        .with_context(|| {
+            format!(
+                "run `{run_id}`: no workflow plan of that name (`{wf_skill}`); a plan lies under \
+                 `markdown/skills/` or in a pack"
+            )
+        })?;
     let plan = client
         .expand(ExpandRequest {
-            page_id: format!("markdown/skills/{wf_skill}.md"),
+            page_id: plan_page.page_id,
             ..Default::default()
         })
         .await

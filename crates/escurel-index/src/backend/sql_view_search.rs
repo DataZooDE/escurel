@@ -148,23 +148,37 @@ pub(crate) async fn capture(
     Ok(Some(texts))
 }
 
-/// The `backend_ref.binding_hash` of the sql_view overlay that names `view`.
+/// The `backend_ref.binding_hash` of the unique owning `sql_view` overlay for `view`.
 async fn current_binding_hash(
     indexer: &Indexer,
     view: &str,
 ) -> Result<Option<String>, IndexerError> {
-    let conn = indexer.conn.lock().await;
-    let mut stmt = conn.prepare(
-        "SELECT json_extract_string(frontmatter, '$.backend_ref.binding_hash') FROM pages \
-         WHERE page_type = 'instance' \
-           AND json_extract_string(frontmatter, '$.backend_ref.kind') = 'sql_view' \
-           AND json_extract_string(frontmatter, '$.backend_ref.view') = ? LIMIT 1",
-    )?;
-    let mut rows = stmt.query([view])?;
-    Ok(match rows.next()? {
-        Some(r) => Some(r.get::<_, Option<String>>(0)?.unwrap_or_default()),
-        None => None,
-    })
+    let candidates: Vec<(String, String, String)> = {
+        let conn = indexer.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT page_id, skill, json_extract_string(frontmatter, '$.backend_ref.binding_hash') \
+             FROM pages \
+             WHERE page_type = 'instance' \
+               AND json_extract_string(frontmatter, '$.backend_ref.kind') = 'sql_view' \
+               AND json_extract_string(frontmatter, '$.backend_ref.view') = ?",
+        )?;
+        stmt.query_map([view], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    if candidates.len() != 1 {
+        return Ok(None);
+    }
+    let (page_id, skill, binding_hash) = candidates.into_iter().next().unwrap();
+    if !indexer.is_owned_sql_view(&page_id, &skill, view).await? {
+        return Ok(None);
+    }
+    Ok(Some(binding_hash))
 }
 
 /// Drop the projection of every view no sql_view overlay names any more (an

@@ -365,9 +365,13 @@ impl Indexer {
         let conn = self.conn.lock().await;
         let row: Option<String> = conn
             .query_row(
-                "SELECT frontmatter::VARCHAR FROM pages \
-                 WHERE page_type = 'skill' AND (slug = ? OR page_id = ?) \
-                 ORDER BY (page_id LIKE 'markdown/base/%') LIMIT 1",
+                &format!(
+                    "SELECT frontmatter::VARCHAR FROM pages \
+                     WHERE {rows} AND (slug = ? OR page_id = ?) \
+                     ORDER BY {order} LIMIT 1",
+                    rows = crate::skill_pages::BASE_SKILL_ROWS,
+                    order = crate::skill_pages::SKILL_FIRST_SQL
+                ),
                 duckdb::params![skill_id, skill_id],
                 |r| r.get(0),
             )
@@ -405,6 +409,17 @@ impl Indexer {
         let Ok(parsed) = parse(content) else {
             return Ok(None);
         };
+        // `backend_ref` is server-managed (written only by the materialise,
+        // ingest, and remote-instance pipelines, which call
+        // `Indexer::update_page` directly), so caller-written pages cannot
+        // declare one.
+        if parsed.frontmatter.fields.contains_key("backend_ref") {
+            return Ok(Some(
+                "`backend_ref` is server-managed and cannot be written directly \
+                 (backend instances are created through the materialise/ingest pipeline)"
+                    .to_owned(),
+            ));
+        }
         if parsed.frontmatter.page_kind != PageKind::Instance {
             return Ok(None);
         }
@@ -468,6 +483,61 @@ impl Indexer {
             return Ok(None);
         }
         self.backend_read_only_rejection(page_id, content).await
+    }
+
+    /// Whether a stored page carries a `backend_ref` that does not validly
+    /// belong to its `(page_id, skill)` — used so admins can delete stale
+    /// or invalid pages through `delete_page`.
+    pub async fn has_invalid_backend_ref(
+        &self,
+        page_id: &str,
+        content: &str,
+    ) -> Result<bool, IndexerError> {
+        let Ok(parsed) = parse(content) else {
+            return Ok(false);
+        };
+        let Some(bref) = parsed
+            .frontmatter
+            .fields
+            .get("backend_ref")
+            .and_then(escurel_md::YamlValue::as_mapping)
+        else {
+            return Ok(false);
+        };
+        if parsed.frontmatter.page_kind != PageKind::Instance {
+            return Ok(true);
+        }
+        let skill = parsed
+            .frontmatter
+            .fields
+            .get("skill")
+            .and_then(escurel_md::YamlValue::as_str)
+            .unwrap_or_default();
+        let kind = bref
+            .get("kind")
+            .and_then(escurel_md::YamlValue::as_str)
+            .unwrap_or_default();
+        match kind {
+            "sql_view" => {
+                let Some(view) = bref.get("view").and_then(escurel_md::YamlValue::as_str) else {
+                    return Ok(true);
+                };
+                Ok(!self.is_owned_sql_view(page_id, skill, view).await?)
+            }
+            "document" => {
+                let binding = self.skill_backend(skill).await?;
+                Ok(binding.kind != BackendKind::Document)
+            }
+            "openapi" => {
+                let binding = self.skill_backend(skill).await?;
+                Ok(binding.kind != BackendKind::OpenApi)
+            }
+            "mcp" => {
+                let binding = self.skill_backend(skill).await?;
+                Ok(binding.kind != BackendKind::Mcp)
+            }
+            _ => Ok(true),
+        }
     }
 
     /// The stored page's `layer` frontmatter, or `None` when the page does

@@ -95,12 +95,12 @@ Notes:
 | tool | inputs | output | mode |
 |---|---|---|---|
 | `validate` | `content`, `as_page_id?` | `{issues[]}` | dry run — no commit |
-| `update_page` | `page_id`, `content`, `base_version?`+`require_exact_base?` (CRDT gateways), `base_sha256?` (every gateway) | `{ok, issues[], new_version}` | whole-page write (the public write path); the `base_*` guards are the **atomic-approve** CAS — see the autonomy note. Pass `branch` to write on a branch instead of the base timeline: the server derives the overlay page id and stamps `scenario`, so you never type it (#512) |
-| `delete_page` | `page_id`, `base_version?` | `{ok, …}` | **soft**-delete / archive. With `branch`, it is a TOMBSTONE rather than a retraction: the base page is untouched, the slug reads as absent on that branch, and the delete lands for real when the branch merges (a `conflict` instead if the base edited that page after the branch's delete) |
+| `update_page` | `page_id`, `content`, `base_version?`+`require_exact_base?` (CRDT gateways), `base_sha256?` (every gateway) | `{ok, issues[], new_version}` | whole-page write (the public write path); the `base_*` guards are the **atomic-approve** CAS — see the autonomy note. Pass `branch` to write on a branch instead of the base timeline: the server derives the overlay page id and stamps `scenario`, so you never type it (#512). On the first write to a page on a branch, passing `base_sha256` checks it against the base page (refusing `conflict` if the base already moved); omitting it forks from the base page as it stands at that first write |
+| `delete_page` | `page_id`, `base_version?`, `base_sha256?` | `{ok, …}` | **soft**-delete / archive. `base_sha256` guards the delete by content hash on every gateway (including those without a CRDT backend), refusing `{code: conflict}` if the page changed. With `branch`, it is a TOMBSTONE rather than a retraction: the base page is untouched, the slug reads as absent on that branch, passing `base_sha256` on the first branch delete verifies the base page has not moved, and the delete lands for real when the branch merges (a `conflict` instead if the base edited or independently created that page since the fork) |
 | `open_session` | `page_id` **or** `draft_id` | `{session, head_version, snapshot, ws_url}` | live CRDT. `draft_id` opens a session on one of YOUR OWN open drafts instead of a page: the ops edit the held bytes, `close_session {commit: true}` saves them back to the draft, and the target page moves only when the draft is promoted. Name exactly one target |
 | `apply_op` | `session`, `op` | `{ok, conflicts?}` | live CRDT |
 | `close_session` | `session`, `commit=true` | `{final_version, issues}` | live CRDT |
-| `start_operation` | `wf_skill`, `input?`, `idempotency_key?`, `conversation_ref?` | `{operation_id, status:'pending'}` | begin an async workflow operation; the server owns the operation id + its workflow provenance (uncoerceable), creates an owner-scoped run board, and captures the invocation — poll with `get_operation`; `idempotency_key` makes a retry re-attach, not restart |
+| `start_operation` | `wf_skill`, `input?`, `idempotency_key?`, `conversation_ref?` | `{operation_id, status:'pending'}` | begin an async workflow operation on the `kind: workflow` skill of that id under `markdown/skills/` or in a pack; the server owns the operation id + its workflow provenance (uncoerceable), creates an owner-scoped run board, and captures the invocation — poll with `get_operation`; `idempotency_key` makes a retry re-attach, not restart |
 
 `update_page` is the path you use for seeding and for whole-page authoring
 (`references/07`). The live CRDT trio (`open_session`/`apply_op`/
@@ -317,6 +317,16 @@ Writes are layer-aware (`references/01` §Layer/stability axis):
   skill is curator work).
 - a non-admin draft carrying a truthy `promotable:` refuses
   `promotable_requires_curator` (the promotion marker is curator-set).
+- a `kind: skill` page outside `markdown/skills/` may not declare an id that a
+  page under `markdown/skills/` or in a pack declares, nor be changed while it
+  does: `skill_defined_elsewhere`, whoever writes and by whatever tool
+  (`update_page`, `move_page`, a promotion, a merge, `close_session`; `validate`
+  with `as_page_id` reports it). Such a page that is already stored can be
+  deleted; where only pages outside both declare the id, the first by page id
+  can also be edited.
+- `backend_ref` is server-managed and refused with `backend_read_only` on every
+  caller-written page, draft, changeset, session commit, merge, and move
+  (including moving an instance into a non-writable backend skill folder).
 
 ## Held writes (the `autonomy: review` gate)
 
@@ -334,7 +344,7 @@ privately, which put consumer-shaped objects in the knowledge base and made
 | `list_drafts` | Everything still waiting, newest first — the answer to "what is waiting for me?". |
 | `create_branch` | `name` | `{ok, branch:{name, base_version, author, status, created_at}}` | open a BRANCH — an isolated workspace whose writes never touch the base timeline (#512). Records who opened it and what it forked from; the name is also the `scenario` its pages carry. Opening an existing name is refused, never joined; so is a name whose overlay file another branch already uses (`a/b` and `a-b` both map to `@a-b`): `ok: false`, issue `name_collision` |
 | `list_branches` | — | `{branches:[{name, base_version, author, status, reason, decided_by, created_at}]}` | every branch, newest first, including decided ones |
-| `merge_branch` | `name`, `decided_by?` | `{ok, name, results:[{page_id, target, deleted, ok}], partial?, issues}` | land a branch. **All-or-nothing** — one page that cannot land blocks the whole merge. A base twin that moved since the fork is reconciled by the same three-way merge `update_page` performs — the fork point is **per page** (the base twin's version at the branch's first write to it), so a page with earlier history merges cleanly when it did not move; a tombstone lands as a real delete unless the base edited that page since the fork, which is a `conflict`. Only an **admin who is not the author** merges it (the author gets `self_review`; another non-admin `unknown_branch`, the same answer as a missing name). A machine token minted by a person (`mint_agent_token`) acts as that person, so its branches are theirs. An admin service credential merges only with `decided_by` naming a human who is not the author or minter |
+| `merge_branch` | `name`, `decided_by?` | `{ok, name, results:[{page_id, target, deleted, ok, already_applied?}], partial?, issues}` | land a branch. **All-or-nothing** — one page that cannot land blocks the whole merge. The fork point is **per page**, recorded on the branch's first succeeding write or delete: both the base page's content hash (`base_sha256`, `""` when absent) and, on CRDT gateways, its `base_version`. On CRDT gateways, a moved base twin is reconciled by the same three-way merge `update_page` performs (and a page created on both sides, deleted on base, or drifted without an HLC bump is a `conflict`). On gateways without a CRDT backend, every member is checked against its recorded `base_sha256` in pre-flight and applied with `base_sha256` CAS so concurrent base edits, deletions, both-sides creates, moved tombstone targets, or mid-flight races refuse with `conflict`; legacy branch members lacking fork metadata fail closed with `conflict`; retrying after a partial failure recognises already-landed members (`already_applied: true`) and completes durable publication. Only an **admin who is not the author** merges it (the author gets `self_review`; another non-admin `unknown_branch`, the same answer as a missing name). A machine token minted by a person (`mint_agent_token`) acts as that person, so its branches are theirs. An admin service credential merges only with `decided_by` naming a human who is not the author or minter |
 | `abandon_branch` | `name`, `reason?` | `{ok, name, reason}` | close a branch without landing anything. Its overlay pages are LEFT in place as the record of what was proposed. Author or admin only; anyone else gets `unknown_branch` |
 | `diff_draft` | `draft_id` | `{ok, target_page_id, exists, base_moved, run_id, root_event_id, frontmatter_changes:[{key,from,to}], block_changes:[{anchor,kind,preview}]}` | what approving this held write would change — only keys that MOVE, plus whether the target has shifted since the draft was taken (`base_moved`, i.e. promotion will need a merge). Read-only; a draft you may not see answers `ok:false` + `not_found`, never a refusal |
 | `list_changesets` | `limit?` | `{changesets:[{changeset_id, drafts, status, author, created_at, run_id, root_event_id, event_ids, target_page_ids}]}` | the review queue by RUN rather than by page: one row per changeset. `status` is DERIVED from the members (`open` while any is open, `mixed` when members were decided individually), so it cannot drift from them |
@@ -544,6 +554,7 @@ rejections use the same shape: `layer_read_only` (write to a base-layer
 page, or a draft declaring `layer: base@…`), `shadow_requires_curator`
 (non-admin overlay declaring a pack-provided skill id),
 `promotable_requires_curator` (non-admin draft carrying `promotable:`),
+`skill_defined_elsewhere` (a second declaration of a skill's id),
 alongside the backend codes (`backend_read_only`) and `conflict`.
 
 ## Anti-patterns (carry these into your app's agent prompts too)
@@ -730,9 +741,14 @@ of the normal app surface — see `references/08` and `references/10`.
   instance is held as a draft (`held_for_review: true`, typed on `UpdatePageResponse`: `ok` is true but
   NOTHING landed, so do not mark an event processed on it); `move_page` (source AND destination) /
   `delete_page` / `merge_branch` / `/ingest` / `write_instance` answer `review_required`; people, admins on
-  a plain token and `autonomy: auto` skills write directly. **A machine is gated even when its token is
-  admin** (the runner's run tokens are), and a machine's edit of a SKILL page is held too (a run cannot
-  write `autonomy: auto` for itself). **Only a person promotes**: `promote_draft` / `promote_changeset`
+  a plain token and `autonomy: auto` skills write directly. A skill a pack ships asks the same way as the
+  tenant's own; the tenant's page under `markdown/skills/` decides over it. **A machine is gated even when its token is
+  admin** (the runner's run tokens are), and a machine's edit of a SKILL page (`kind: skill`, at any path)
+  is held too (a run cannot write `autonomy: auto` for itself). A run's write is judged by the skill of the
+  folder the page lies in and by the `skill:` it names. The same rule covers `create_remote_instance` and
+  `create_sql_instance`, and is asked again where the write is committed: a `review_required` with
+  `retryable: true` means it changed while the call waited, so send the call again. A run cannot `merge_branch`
+  any skill page. **Only a person promotes**: `promote_draft` / `promote_changeset`
   answer `promote_requires_human` to any run token (propose, then leave it in Awaiting You); a machine may
   `discard_draft` only what its own run proposed. `mint_agent_token` never carries `escurel:admin`.
 

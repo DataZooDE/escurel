@@ -405,8 +405,10 @@ impl Indexer {
             return Ok(AclContext::default());
         }
         Ok(AclContext {
+            // Reversed, so that the first entry of an id wins, as in `Indexer::skill`.
             skills: skills
                 .iter()
+                .rev()
                 .map(|s| {
                     (
                         s.id.clone(),

@@ -80,9 +80,6 @@ jobs:
           - os: macos-latest
             target_name: macos-arm64
             archive: tar.gz
-          - os: macos-15-intel
-            target_name: macos-amd64
-            archive: tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -775,10 +772,6 @@ jobs:
             bundles: appimage,deb
           - os: macos-latest
             target_name: macos-arm64
-            archive: tar.gz
-            bundles: app
-          - os: macos-15-intel
-            target_name: macos-amd64
             archive: tar.gz
             bundles: app
           - os: windows-latest

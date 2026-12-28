@@ -50,6 +50,16 @@ async fn validate_bindings_reports_drift_and_expand_fails_closed() {
     let conn = Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
     Migrator::up(&conn).unwrap();
     let indexer = Arc::new(Indexer::new(store, embedder, conn, TENANT).unwrap());
+    indexer
+        .update_page(
+            "markdown/skills/customers.md",
+            &format!(
+                "---\nkind: skill\nid: customers\ndescription: customers\nbackend:\n  kind: sql_view\n  source:\n    connector: json_dir\n    relation: \"{}\"\n---\n# customers\n",
+                data_path.display()
+            ),
+        )
+        .await
+        .unwrap();
 
     let m = SqlViewBackend::new(Arc::clone(&indexer))
         .create_instance(
