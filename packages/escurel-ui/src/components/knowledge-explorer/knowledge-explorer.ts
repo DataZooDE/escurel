@@ -917,6 +917,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
   private vizReloadTimer: number | undefined;
   private lastVizTheme: 'light' | 'dark' | undefined;
   private lastVizWidth: number | undefined;
+  private inFlightVizKey: string | undefined;
   private vizRequestGeneration = 0;
   /** Raised by every navigation: an answer that belongs to an earlier one is dropped. */
   private loadGeneration = 0;
@@ -995,11 +996,21 @@ export class EscurelKnowledgeExplorer extends LitElement {
     return { renderViz: true, vizTheme, vizWidth };
   }
 
+  private vizKey(opts: ExpandVizOptions): string {
+    return `${opts.vizTheme ?? ''}|${opts.vizWidth ?? ''}`;
+  }
+
   private scheduleVizRefreshIfChanged(measuredWidth?: number): void {
     if (this.activeView.kind !== 'page' || !this.activePage) return;
     if (!hasVizBlocks(this.activePage.body)) return;
     const next = this.currentVizOptions(measuredWidth);
-    if (next.vizTheme === this.lastVizTheme && next.vizWidth === this.lastVizWidth) return;
+    const nextKey = this.vizKey(next);
+    const activeKey =
+      this.inFlightVizKey ??
+      (this.lastVizTheme !== undefined || this.lastVizWidth !== undefined
+        ? `${this.lastVizTheme ?? ''}|${this.lastVizWidth ?? ''}`
+        : undefined);
+    if (nextKey === activeKey) return;
     if (this.vizReloadTimer !== undefined) {
       window.clearTimeout(this.vizReloadTimer);
     }
@@ -1024,12 +1035,20 @@ export class EscurelKnowledgeExplorer extends LitElement {
       return;
     }
     const opts = this.currentVizOptions();
-    if (opts.vizTheme === this.lastVizTheme && opts.vizWidth === this.lastVizWidth) return;
-    this.lastVizTheme = opts.vizTheme;
-    this.lastVizWidth = opts.vizWidth;
+    const nextKey = this.vizKey(opts);
+    const activeKey =
+      this.inFlightVizKey ??
+      (this.lastVizTheme !== undefined || this.lastVizWidth !== undefined
+        ? `${this.lastVizTheme ?? ''}|${this.lastVizWidth ?? ''}`
+        : undefined);
+    if (nextKey === activeKey) return;
+    this.inFlightVizKey = nextKey;
     const gen = this.loadGeneration;
     const vizGen = ++this.vizRequestGeneration;
     const page = await t.expand(view.pageId, true, true, opts).catch(() => undefined);
+    if (vizGen === this.vizRequestGeneration) {
+      this.inFlightVizKey = undefined;
+    }
     if (
       !page ||
       gen !== this.loadGeneration ||
@@ -1039,6 +1058,8 @@ export class EscurelKnowledgeExplorer extends LitElement {
     ) {
       return;
     }
+    this.lastVizTheme = opts.vizTheme;
+    this.lastVizWidth = opts.vizWidth;
     this.showPage(page, view.pageId);
   }
 
@@ -1161,6 +1182,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
       window.clearTimeout(this.vizReloadTimer);
       this.vizReloadTimer = undefined;
     }
+    this.inFlightVizKey = undefined;
+    this.lastVizTheme = undefined;
+    this.lastVizWidth = undefined;
     this.vizRequestGeneration += 1;
     this.syncRailForView(view);
     return ++this.loadGeneration;
@@ -1184,26 +1208,40 @@ export class EscurelKnowledgeExplorer extends LitElement {
   async refreshLive(): Promise<void> {
     if (!this.transport || this.hasUnsavedRaw || this.saving || this.deciding) return;
     await this.bootstrap({ preserveView: true });
+    // Re-check after awaiting bootstrap so an active save/edit/decision never loses its generation.
+    if (!this.transport || this.hasUnsavedRaw || this.saving || this.deciding) return;
     const view = this.activeView;
     if (view.kind !== 'page' || !this.activePage) return;
     const gen = this.loadGeneration;
     const vizGen = ++this.vizRequestGeneration;
     const vizOpts = this.currentVizOptions();
-    this.lastVizTheme = vizOpts.vizTheme;
-    this.lastVizWidth = vizOpts.vizWidth;
+    this.inFlightVizKey = this.vizKey(vizOpts);
     const page = await this.transport
       .expand(view.pageId, true, true, vizOpts)
       .catch(() => undefined);
+    if (vizGen === this.vizRequestGeneration) {
+      this.inFlightVizKey = undefined;
+    }
     if (
       !page ||
       gen !== this.loadGeneration ||
       vizGen !== this.vizRequestGeneration ||
       this.hasUnsavedRaw ||
-      this.saving
+      this.saving ||
+      this.deciding
     ) {
       return;
     }
-    if (page.content_sha256 !== this.activePage?.content_sha256) this.showPage(page, view.pageId);
+    this.lastVizTheme = vizOpts.vizTheme;
+    this.lastVizWidth = vizOpts.vizWidth;
+    if (page.content_sha256 !== this.activePage?.content_sha256) {
+      this.showPage(page, view.pageId);
+    } else {
+      const skillId = page.page?.skill ?? view.pageId.split('/')[1] ?? '';
+      const skill = this.skills.find((s) => s.id === skillId) ?? fallbackSkill(skillId);
+      this.activePage = page;
+      this.activePageModel = buildPageModel(page, skill);
+    }
   }
 
   override updated(changed: Map<string | number | symbol, unknown>): void {
@@ -1511,6 +1549,8 @@ export class EscurelKnowledgeExplorer extends LitElement {
     if (!t || !page?.page?.page_id) return;
     const gen = this.loadGeneration;
     this.saving = true;
+    this.vizRequestGeneration += 1;
+    this.inFlightVizKey = undefined;
     this.errorMessage = '';
     this.statusMessage = '';
     try {
@@ -1528,14 +1568,19 @@ export class EscurelKnowledgeExplorer extends LitElement {
       } else {
         const vizGen = ++this.vizRequestGeneration;
         const vizOpts = this.currentVizOptions();
+        this.inFlightVizKey = this.vizKey(vizOpts);
+        const refreshed = await t.expand(page.page.page_id, true, true, vizOpts);
+        if (vizGen === this.vizRequestGeneration) {
+          this.inFlightVizKey = undefined;
+        }
+        if (gen !== this.loadGeneration || vizGen !== this.vizRequestGeneration) return;
         this.lastVizTheme = vizOpts.vizTheme;
         this.lastVizWidth = vizOpts.vizWidth;
-        const refreshed = await t.expand(page.page.page_id, true, true, vizOpts);
-        if (gen !== this.loadGeneration || vizGen !== this.vizRequestGeneration) return;
         this.showPage(refreshed, page.page.page_id);
         this.statusMessage = `Saved${res.new_version ? ` (${res.new_version})` : ''}.`;
       }
     } catch (err) {
+      this.inFlightVizKey = undefined;
       if (gen === this.loadGeneration) this.errorMessage = errorText(err);
     } finally {
       this.saving = false;

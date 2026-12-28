@@ -2,12 +2,13 @@ import '../components/page-as-ui/page-as-ui';
 import type { EscurelPageAsUi } from '../components/page-as-ui/page-as-ui';
 import { buildPageModel } from '../shared/page';
 import { bucketVizWidth, hasVizBlocks } from '../shared/markdown';
-import { detectVizTheme } from '../theme/detect-viz-theme';
 import type { ExpandResponse, Skill } from '../shared/types';
 import { McpAppTransport } from '../transport/mcp-app';
 import type { ExpandVizOptions } from '../transport/types';
 import type { WebviewToHost } from '../shared/protocol';
 import { errorText } from '../transport/errors';
+
+type ThemeProvenance = 'host' | 'user' | 'os';
 
 const root = document.getElementById('app') ?? document.body;
 const transport = new McpAppTransport();
@@ -19,10 +20,34 @@ let openPageId: string | undefined;
 let openBody = '';
 let openSkillId = 'page';
 let openGeneration = 0;
-let hostTheme: 'light' | 'dark' | undefined;
 let lastVizTheme: 'light' | 'dark' | undefined;
 let lastVizWidth: number | undefined;
+let appliedVizKey: string | undefined;
+let inFlightExpand: { key: string; gen: number } | undefined;
 let resizeTimer: number | undefined;
+
+const colorSchemeMedia =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : undefined;
+
+function detectInitialTheme(): { theme: 'light' | 'dark'; provenance: ThemeProvenance } {
+  const explicit =
+    root?.getAttribute('data-theme') ??
+    root?.closest?.('[data-theme]')?.getAttribute('data-theme') ??
+    (typeof document !== 'undefined'
+      ? document.documentElement?.getAttribute('data-theme') ??
+        document.body?.getAttribute('data-theme')
+      : null);
+  if (explicit === 'dark' || explicit === 'light') {
+    return { theme: explicit, provenance: 'user' };
+  }
+  return { theme: colorSchemeMedia?.matches ? 'dark' : 'light', provenance: 'os' };
+}
+
+const initialTheme = detectInitialTheme();
+let themeProvenance: ThemeProvenance = initialTheme.provenance;
+let currentTheme: 'light' | 'dark' = initialTheme.theme;
 
 function readThemeFromContext(ctx?: Record<string, unknown>): 'light' | 'dark' | undefined {
   const t = ctx?.theme;
@@ -31,7 +56,7 @@ function readThemeFromContext(ctx?: Record<string, unknown>): 'light' | 'dark' |
 }
 
 function effectiveTheme(): 'light' | 'dark' {
-  return hostTheme ?? detectVizTheme(root);
+  return currentTheme;
 }
 
 function effectiveWidth(): number {
@@ -52,48 +77,66 @@ function currentVizOptions(): ExpandVizOptions {
   };
 }
 
-function reloadActiveVizIfChanged(): void {
-  if (!openPageId || !hasVizBlocks(openBody)) return;
-  const opts = currentVizOptions();
-  if (opts.vizTheme === lastVizTheme && opts.vizWidth === lastVizWidth) return;
-  const targetId = openPageId;
-  const gen = ++openGeneration;
-  lastVizTheme = opts.vizTheme;
-  lastVizWidth = opts.vizWidth;
-  void transport
-    .expand(targetId, true, false, opts)
-    .then((expanded) => {
-      if (gen === openGeneration && openPageId === targetId) {
-        hydratePage(expanded, { skipVizRefetch: true });
-      }
-    })
-    .catch(() => undefined);
+function vizKey(pageId: string, opts: ExpandVizOptions): string {
+  return `${pageId}|${opts.vizTheme ?? ''}|${opts.vizWidth ?? ''}`;
 }
 
-function applyHostTheme(next: 'light' | 'dark' | undefined): void {
-  if (!next) return;
-  hostTheme = next;
-  applyThemeAttribute(next);
-  reloadActiveVizIfChanged();
-}
-
-function openPage(pageId: string): void {
-  openPageId = pageId;
+function fetchPageViz(pageId: string, opts: ExpandVizOptions, force = false): void {
+  const key = vizKey(pageId, opts);
+  if (!force && inFlightExpand?.key === key) return;
   const gen = ++openGeneration;
-  const opts = currentVizOptions();
-  lastVizTheme = opts.vizTheme;
-  lastVizWidth = opts.vizWidth;
+  inFlightExpand = { key, gen };
   el.error = undefined;
   void transport
     .expand(pageId, true, false, opts)
     .then((expanded) => {
-      if (gen === openGeneration && openPageId === pageId) {
-        hydratePage(expanded, { skipVizRefetch: true });
-      }
+      if (gen !== openGeneration || openPageId !== pageId) return;
+      inFlightExpand = undefined;
+      openGeneration += 1;
+      lastVizTheme = opts.vizTheme;
+      lastVizWidth = opts.vizWidth;
+      appliedVizKey = key;
+      hydratePage(expanded, { skipVizRefetch: true });
     })
     .catch((err) => {
-      if (gen === openGeneration && openPageId === pageId) el.error = errorText(err);
+      if (gen !== openGeneration || openPageId !== pageId) return;
+      inFlightExpand = undefined;
+      openGeneration += 1;
+      el.error = errorText(err);
     });
+}
+
+function reloadActiveVizIfChanged(): void {
+  if (!openPageId) return;
+  const pendingForPage = inFlightExpand?.key.startsWith(`${openPageId}|`) === true;
+  if (!hasVizBlocks(openBody) && !pendingForPage) return;
+  const opts = currentVizOptions();
+  const key = vizKey(openPageId, opts);
+  if (key === inFlightExpand?.key) return;
+  if (appliedVizKey === key && opts.vizTheme === lastVizTheme && opts.vizWidth === lastVizWidth) {
+    return;
+  }
+  fetchPageViz(openPageId, opts, true);
+}
+
+function applyHostTheme(next: 'light' | 'dark' | undefined): void {
+  if (!next) return;
+  themeProvenance = 'host';
+  currentTheme = next;
+  applyThemeAttribute(next);
+  reloadActiveVizIfChanged();
+}
+
+function openPage(pageId: string, options: { force?: boolean } = {}): void {
+  if (pageId !== openPageId) {
+    openBody = '';
+    appliedVizKey = undefined;
+    lastVizTheme = undefined;
+    lastVizWidth = undefined;
+    inFlightExpand = undefined;
+  }
+  openPageId = pageId;
+  fetchPageViz(pageId, currentVizOptions(), options.force === true);
 }
 
 async function openWikilink(wikilink: string): Promise<void> {
@@ -110,7 +153,7 @@ el.addEventListener('escurel-message', (e) => {
   const msg = (e as CustomEvent<WebviewToHost>).detail;
   if (msg.type === 'open-wikilink') void openWikilink(msg.wikilink);
   else if (msg.type === 'open-page') openPage(msg.pageId);
-  else if (msg.type === 'refresh' && openPageId) openPage(openPageId);
+  else if (msg.type === 'refresh' && openPageId) openPage(openPageId, { force: true });
 });
 
 const skillCache = new Map<string, Skill>();
@@ -151,55 +194,82 @@ function renderExpanded(expanded: ExpandResponse, skill: Skill): void {
   transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
 }
 
-function hydratePage(data: unknown, opts: { skipVizRefetch?: boolean } = {}): void {
-  const expanded = data as (ExpandResponse & { skill?: Skill }) | null;
-  if (!expanded?.page) return;
-  el.error = undefined;
-  openPageId = expanded.page.page_id;
-  openBody = typeof expanded.body === 'string' ? expanded.body : '';
-  const skillId = expanded.page.skill ?? 'page';
-  openSkillId = skillId;
+function renderWithSkillLookup(
+  expanded: ExpandResponse & { skill?: Skill },
+  modelGen: number,
+): void {
+  const targetId = expanded.page?.page_id;
+  const skillId = expanded.page?.skill ?? 'page';
   const payloadSkill =
     expanded.skill && typeof expanded.skill.id === 'string' ? expanded.skill : undefined;
   if (payloadSkill) {
     skillCache.set(payloadSkill.id, payloadSkill);
     renderExpanded(expanded, payloadSkill);
-  } else {
-    const cached = skillCache.get(skillId);
-    if (cached) {
-      renderExpanded(expanded, cached);
-    } else {
-      // Render immediately while resolving real skill autonomy & description via list_skills.
-      renderExpanded(expanded, fallbackSkill(skillId));
-      void ensureSkillsLoaded().then(() => {
-        const resolved = skillCache.get(skillId);
-        if (resolved && openPageId === expanded.page?.page_id) {
-          renderExpanded(expanded, resolved);
-        }
-      });
+    return;
+  }
+  const cached = skillCache.get(skillId);
+  if (cached) {
+    renderExpanded(expanded, cached);
+    return;
+  }
+  // Render immediately while resolving real skill autonomy & description via list_skills.
+  renderExpanded(expanded, fallbackSkill(skillId));
+  void ensureSkillsLoaded().then(() => {
+    const resolved = skillCache.get(skillId);
+    if (resolved && modelGen === openGeneration && openPageId === targetId) {
+      renderExpanded(expanded, resolved);
+    }
+  });
+}
+
+function hydratePage(data: unknown, opts: { skipVizRefetch?: boolean } = {}): void {
+  const expanded = data as (ExpandResponse & { skill?: Skill }) | null;
+  if (!expanded?.page) return;
+  const targetId = expanded.page.page_id;
+  const nextBody = typeof expanded.body === 'string' ? expanded.body : '';
+  const hasViz = hasVizBlocks(nextBody);
+  const hasRendered = Boolean(expanded.rendered_viz?.length);
+  const skillId = expanded.page.skill ?? 'page';
+
+  // When the host sent a compact payload (no `rendered_viz`), coalesce with any matching
+  // in-flight or already-applied expand and prevent stale skill callbacks from overwriting.
+  if (!opts.skipVizRefetch && hasViz && !hasRendered) {
+    const vizOpts = currentVizOptions();
+    const key = vizKey(targetId, vizOpts);
+    if (openPageId === targetId && appliedVizKey === key) {
+      return;
+    }
+    openPageId = targetId;
+    openBody = nextBody;
+    openSkillId = skillId;
+    if (inFlightExpand?.key === key) {
+      if (el.model?.pageId !== targetId) {
+        renderWithSkillLookup(expanded, inFlightExpand.gen);
+      }
+      return;
+    }
+    el.error = undefined;
+    const compactGen = openGeneration;
+    renderWithSkillLookup(expanded, compactGen);
+    fetchPageViz(targetId, vizOpts, true);
+    return;
+  }
+
+  if (!opts.skipVizRefetch) {
+    openGeneration += 1;
+    inFlightExpand = undefined;
+    if (targetId !== openPageId) {
+      appliedVizKey = undefined;
+      lastVizTheme = undefined;
+      lastVizWidth = undefined;
     }
   }
-  // When the host called `expand` without `render_viz`, fetch rendered SVGs iframe-side (0 LLM tokens).
-  if (
-    !opts.skipVizRefetch &&
-    hasVizBlocks(openBody) &&
-    !expanded.rendered_viz?.length
-  ) {
-    const targetId = expanded.page.page_id;
-    const gen = ++openGeneration;
-    const vizOpts = currentVizOptions();
-    lastVizTheme = vizOpts.vizTheme;
-    lastVizWidth = vizOpts.vizWidth;
-    void transport
-      .expand(targetId, true, false, vizOpts)
-      .then((withViz) => {
-        if (gen === openGeneration && openPageId === targetId && withViz.rendered_viz?.length) {
-          const sk = skillCache.get(openSkillId) ?? fallbackSkill(openSkillId);
-          renderExpanded(withViz, sk);
-        }
-      })
-      .catch(() => undefined);
-  }
+
+  el.error = undefined;
+  openPageId = targetId;
+  openBody = nextBody;
+  openSkillId = skillId;
+  renderWithSkillLookup(expanded, openGeneration);
 }
 
 transport.onHostContextChange((ctx) => {
@@ -207,23 +277,26 @@ transport.onHostContextChange((ctx) => {
 });
 
 transport.onToolResult((result) => {
-  if (result.error) el.error = result.error.message;
-  else hydratePage(result.data);
+  if (result.error) {
+    openGeneration += 1;
+    inFlightExpand = undefined;
+    el.error = result.error.message;
+  } else {
+    hydratePage(result.data);
+  }
 });
 transport.onToolInput((params) => {
   const args = (params.arguments ?? params) as Record<string, unknown>;
   if (typeof args.page_id === 'string') openPage(args.page_id);
 });
 
-if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-  const mql = window.matchMedia('(prefers-color-scheme: dark)');
-  mql.addEventListener?.('change', () => {
-    if (!hostTheme) {
-      applyThemeAttribute(effectiveTheme());
-      reloadActiveVizIfChanged();
-    }
-  });
-}
+colorSchemeMedia?.addEventListener?.('change', (ev) => {
+  if (themeProvenance === 'os') {
+    currentTheme = (ev?.matches ?? colorSchemeMedia.matches) ? 'dark' : 'light';
+    applyThemeAttribute(currentTheme);
+    reloadActiveVizIfChanged();
+  }
+});
 
 if (typeof ResizeObserver !== 'undefined') {
   const ro = new ResizeObserver(() => {

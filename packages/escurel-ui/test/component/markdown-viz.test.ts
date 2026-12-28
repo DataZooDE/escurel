@@ -146,4 +146,31 @@ describe('page-as-ui anofox-visualization rendering', () => {
     const fields = [...props!.querySelectorAll('escurel-field')].map((f) => (f as { field?: { name?: string } }).field?.name);
     expect(fields).to.deep.equal(['tags', 'notes']);
   });
+
+  it('scopes flex heading layout to app section headers so Markdown h2 with inline code flows normally', async () => {
+    const expanded: ExpandResponse = {
+      page: { page_id: 'markdown/instances/dashboard/headings.md', slug: 'headings', skill: 'dashboard', page_kind: 'instance' },
+      frontmatter: {
+        title: 'Heading Flow',
+        summary: 'Summary section header stays flex.',
+      },
+      body: '## Using `inline_code` inside heading\n\nBody text.',
+      blocks: [],
+      wikilinks_out: [],
+    };
+
+    const el = await fixture<EscurelPageAsUi>(html`<escurel-page-as-ui></escurel-page-as-ui>`);
+    el.model = buildPageModel(expanded, skill);
+    await el.updateComplete;
+
+    const root = el.shadowRoot!;
+    const sectionH2 = root.querySelector('section > h2');
+    expect(sectionH2).to.exist;
+    expect(getComputedStyle(sectionH2!).display).to.equal('flex');
+
+    const mdH2 = root.querySelector('.body.md h2');
+    expect(mdH2).to.exist;
+    expect(getComputedStyle(mdH2!).display).to.equal('block');
+    expect(mdH2!.querySelector('code')?.textContent).to.equal('inline_code');
+  });
 });

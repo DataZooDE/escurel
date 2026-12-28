@@ -205,4 +205,131 @@ describe('knowledge-explorer visualization theme, width, live refresh, and race 
       window.ResizeObserver = OrigRO;
     }
   });
+
+  it('refreshLive() applies updated rendered_viz even when content_sha256 is unchanged, while protecting dirty edits', async () => {
+    let currentSrc = safeSvg;
+    let currentAlt = 'Initial chart';
+    const transport = mockTransport(async () => {
+      const page = makePage('sha-same', currentSrc);
+      page.rendered_viz![0]!.alt = currentAlt;
+      return page;
+    });
+
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer .transport=${transport} .initialPageId=${'markdown/instances/dashboard/q3.md'}></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    await el.updateComplete;
+
+    const getRendered = () => {
+      const pageEl = el.shadowRoot!.querySelector('escurel-page-as-ui') as {
+        model?: { renderedViz?: Array<{ src?: string; alt?: string }> };
+      };
+      return pageEl?.model?.renderedViz?.[0];
+    };
+    expect(getRendered()?.src).to.equal(safeSvg);
+    expect(getRendered()?.alt).to.equal('Initial chart');
+
+    // External data changes while Markdown content_sha256 stays identical.
+    currentSrc = darkSvg;
+    currentAlt = 'Updated chart data';
+    await el.refreshLive();
+    await el.updateComplete;
+    expect(getRendered()?.src).to.equal(darkSvg);
+    expect(getRendered()?.alt).to.equal('Updated chart data');
+
+    // Enter Edit mode and dirty the editor; refreshLive must NOT overwrite unsaved edits.
+    const editBtn = el.shadowRoot!.querySelector<HTMLButtonElement>('button.toggle-raw');
+    expect(editBtn).to.exist;
+    editBtn!.click();
+    await el.updateComplete;
+
+    const editorHost = el.shadowRoot!.querySelector('textarea.raw-editor, escurel-markdown-editor');
+    expect(editorHost).to.exist;
+    (el as unknown as { rawContent: string }).rawContent = '# Unsaved edit';
+    const callsBefore = { count: 0 };
+    const origExpand = transport.expand;
+    transport.expand = async (...args) => {
+      callsBefore.count += 1;
+      return origExpand(...args);
+    };
+
+    currentSrc = safeSvg;
+    await el.refreshLive();
+    await el.updateComplete;
+    expect(callsBefore.count).to.equal(0);
+    expect((el as unknown as { rawContent: string }).rawContent).to.equal('# Unsaved edit');
+  });
+
+  it('refreshLive() awaiting bootstrap() never bumps vizRequestGeneration or drops an active save result/hash', async () => {
+    let releaseBootstrap!: () => void;
+    let bootstrapGate: Promise<void> | undefined;
+    let releaseSaveExpand!: (page: ExpandResponse) => void;
+    let saveExpandStarted = false;
+    let expandCallsDuringSave = 0;
+
+    const transport = mockTransport(async (_id, _full, _raw, _renderViz) => {
+      if (saveExpandStarted) {
+        expandCallsDuringSave += 1;
+        if (expandCallsDuringSave === 1) {
+          return new Promise<ExpandResponse>((resolve) => {
+            releaseSaveExpand = resolve;
+          });
+        }
+        return makePage('sha-stale-refresh', safeSvg);
+      }
+      return makePage('sha-v1', safeSvg);
+    });
+    const origListSkills = transport.listSkills;
+    transport.listSkills = async () => {
+      if (bootstrapGate) await bootstrapGate;
+      return origListSkills();
+    };
+    transport.updatePage = async () => ({ ok: true, new_version: 'v2', issues: [] });
+
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer .transport=${transport} .initialPageId=${'markdown/instances/dashboard/q3.md'}></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    await el.updateComplete;
+
+    // Enter Edit mode (without blocking save button).
+    el.shadowRoot!.querySelector<HTMLButtonElement>('button.toggle-raw')!.click();
+    await el.updateComplete;
+
+    // Start refreshLive() and pause it inside bootstrap().
+    bootstrapGate = new Promise<void>((resolve) => {
+      releaseBootstrap = resolve;
+    });
+    const livePromise = el.refreshLive();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Trigger Save while refreshLive() is suspended in bootstrap().
+    saveExpandStarted = true;
+    const saveBtn = el.shadowRoot!.querySelector<HTMLButtonElement>('button[data-action="save-raw"]')!;
+    expect(saveBtn).to.exist;
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Now let refreshLive()'s bootstrap finish while save's expand is still in flight.
+    releaseBootstrap();
+    await livePromise;
+
+    // Complete save's expand.
+    expect(releaseSaveExpand).to.be.a('function');
+    releaseSaveExpand(makePage('sha-saved-v2', darkSvg));
+    await new Promise((r) => setTimeout(r, 60));
+    await el.updateComplete;
+
+    const internal = el as unknown as { activePage?: ExpandResponse };
+    expect(internal.activePage?.content_sha256).to.equal('sha-saved-v2');
+    expect(internal.activePage?.rendered_viz?.[0]?.src).to.equal(darkSvg);
+    el.shadowRoot!.querySelector<HTMLButtonElement>('button[data-mode="read"]')!.click();
+    await el.updateComplete;
+    const pageEl = el.shadowRoot!.querySelector('escurel-page-as-ui') as {
+      model?: { renderedViz?: Array<{ src?: string }> };
+    };
+    expect(pageEl?.model?.renderedViz?.[0]?.src).to.equal(darkSvg);
+    expect(expandCallsDuringSave).to.equal(1);
+  });
 });

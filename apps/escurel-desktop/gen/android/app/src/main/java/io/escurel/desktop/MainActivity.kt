@@ -21,9 +21,15 @@ class MainActivity : TauriActivity() {
       navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
     )
     super.onCreate(savedInstanceState)
+    applyThemeChrome()
     applySystemBarInsets()
     exportDebugUserCaBundle()
     ShareIntentHandler.handleIntent(this, intent)
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    applyThemeChrome(newConfig)
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -37,6 +43,21 @@ class MainActivity : TauriActivity() {
     ShareIntentHandler.attachWebView(webView)
   }
 
+  private fun applyThemeChrome(config: Configuration = resources.configuration) {
+    val nightMode =
+      (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+        Configuration.UI_MODE_NIGHT_YES
+    val barStyle =
+      if (nightMode) {
+        SystemBarStyle.dark(Color.TRANSPARENT)
+      } else {
+        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+      }
+    enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+    val contentRoot: View = findViewById(android.R.id.content) ?: return
+    contentRoot.setBackgroundColor(if (nightMode) Color.parseColor("#0F172A") else Color.WHITE)
+  }
+
   /**
    * Pads the root content container by real system-bar, display-cutout, and IME insets
    * and returns [WindowInsetsCompat.CONSUMED] so Chromium WebView never overlaps system
@@ -44,10 +65,6 @@ class MainActivity : TauriActivity() {
    */
   private fun applySystemBarInsets() {
     val contentRoot: View = findViewById(android.R.id.content) ?: return
-    val nightMode =
-      (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-        Configuration.UI_MODE_NIGHT_YES
-    contentRoot.setBackgroundColor(if (nightMode) Color.parseColor("#0F172A") else Color.WHITE)
     ViewCompat.setOnApplyWindowInsetsListener(contentRoot) { view, windowInsets ->
       val bars = windowInsets.getInsets(
         WindowInsetsCompat.Type.systemBars()

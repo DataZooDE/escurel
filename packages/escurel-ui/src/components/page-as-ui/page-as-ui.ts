@@ -162,7 +162,7 @@ export class EscurelPageAsUi extends LitElement {
       section {
         margin-top: 18px;
       }
-      h2 {
+      section > h2 {
         font-size: 1em;
         margin: 0 0 6px;
         display: flex;
@@ -257,7 +257,7 @@ export class EscurelPageAsUi extends LitElement {
       details.page-meta summary {
         cursor: pointer;
       }
-      h2 .lock {
+      section > h2 .lock {
         vertical-align: -1px;
         margin-right: 4px;
       }
@@ -513,6 +513,23 @@ export class EscurelPageAsUi extends LitElement {
       .error {
         color: var(--vscode-errorForeground);
       }
+      .status.error {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px;
+      }
+      .status.error .viz-retry-btn {
+        font: inherit;
+        font-size: 0.85em;
+        font-weight: 600;
+        padding: 3px 10px;
+        border-radius: 5px;
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-button-secondaryBackground);
+        color: var(--vscode-button-secondaryForeground);
+        cursor: pointer;
+      }
     `,
   ];
   static properties = {
@@ -709,7 +726,20 @@ export class EscurelPageAsUi extends LitElement {
   }
 
   override render() {
-    if (this.error) return html`<div class="status error">${this.error}</div>`;
+    if (this.error) {
+      return html`<div class="status error" role="alert">
+        <span class="error-message">${this.error}</span>
+        ${this.can('refresh')
+          ? html`<button
+              type="button"
+              class="viz-retry-btn"
+              @click=${() => this.send({ type: 'refresh' })}
+            >
+              Retry
+            </button>`
+          : nothing}
+      </div>`;
+    }
     const m = this.model;
     if (!m) return html`<div class="status">Loading…</div>`;
     const gate = m.skill.autonomy;
