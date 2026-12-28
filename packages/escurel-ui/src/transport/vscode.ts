@@ -32,6 +32,7 @@ import type {
 } from '../shared/types';
 import {
   AGENT_SKILL_ID,
+  applyExpandVizArgs,
   buildListInstancesArgs,
   buildSearchArgs,
   deriveCapabilities,
@@ -46,6 +47,7 @@ import {
   type DismissEventResponse,
   type EscurelCapabilities,
   type EscurelTransport,
+  type ExpandVizOptions,
   type ListCredentialsResponse,
   type ListEndpointsResponse,
   type ListPacksResponse,
@@ -170,11 +172,16 @@ export class VsCodeTransport implements EscurelTransport {
     );
   }
 
-  expand(pageId: string, full?: boolean, raw?: boolean, renderViz?: boolean): Promise<ExpandResponse> {
+  expand(
+    pageId: string,
+    full?: boolean,
+    raw?: boolean,
+    renderViz?: boolean | ExpandVizOptions,
+  ): Promise<ExpandResponse> {
     const params: Record<string, unknown> = { page_id: pageId };
     if (full !== undefined) params.full = full;
     if (raw !== undefined) params.raw = raw;
-    if (renderViz) params.render_viz = true;
+    applyExpandVizArgs(params, renderViz);
     return this.request<ExpandResponse>('expand', params);
   }
 

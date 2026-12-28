@@ -151,13 +151,52 @@ export interface PageRef {
   last_written_by?: string | null;
 }
 
+export type VizErrorCode =
+  | 'timeout'
+  | 'sql_error'
+  | 'sandbox_blocked'
+  | 'safety_rejected'
+  | 'setup_failed';
+
+export interface VizActiveFilter {
+  name: string;
+  value: string;
+}
+
+export interface VizDataPreview {
+  columns: string[];
+  rows: unknown[][];
+  shown_rows: number;
+  total_rows: number;
+  truncated: boolean;
+}
+
+export interface VizBlockSummary {
+  index: number;
+  label?: string;
+  kind: string;
+  caption?: string;
+  alt_hint?: string;
+  text_summary?: string;
+  data_preview?: VizDataPreview;
+  truncated?: boolean;
+  error?: string;
+  error_code?: VizErrorCode | string;
+  hint?: string;
+}
+
 export interface RenderedVizBlock {
   index: number;
-  label: string;
+  label?: string;
   caption?: string;
-  kind: 'chart' | 'table' | 'kpi' | 'dashboard' | string;
+  kind: 'chart' | 'table' | 'kpi' | 'map' | 'diagram' | 'dashboard' | string;
   src?: string;
+  alt?: string;
+  text_summary?: string;
+  truncated?: boolean;
+  active_filters?: VizActiveFilter[];
   error?: string;
+  error_code?: VizErrorCode | string;
 }
 
 export interface ExpandRequest {
@@ -169,6 +208,8 @@ export interface ExpandRequest {
   raw?: boolean;
   /** Render embedded `anofox-visualization` blocks into SVG data URIs under `rendered_viz`. */
   render_viz?: boolean;
+  /** Return compact evaluated text/data summaries without base64 SVG bytes. */
+  viz_summary?: boolean;
   viz_theme?: 'light' | 'dark';
   viz_width?: number;
 }
@@ -310,6 +351,8 @@ export interface ExpandResponse {
   /** `document` pages: how many chunks the document has, and whether `blocks` holds only the lead. */
   chunks_total?: number;
   chunks_truncated?: boolean;
+  /** Compact visualization metadata (and optional evaluated summaries when `viz_summary: true`). */
+  visualizations?: VizBlockSummary[];
   /** Server-rendered `anofox-visualization` SVG blocks when `render_viz: true`. */
   rendered_viz?: RenderedVizBlock[];
 }

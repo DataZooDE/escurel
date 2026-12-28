@@ -1,6 +1,7 @@
 import { LitElement, css, html, nothing, svg } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import { buildPageModel } from '../../shared/page';
+import { bucketVizWidth, detectVizTheme, hasVizBlocks } from '../../shared/markdown';
 import { buildApprovalBrief, draftDecisionError } from '../../shared/draftSummary';
 import { buildSkillPageModel, isSystemSkillId } from '../../shared/skillPage';
 import { collectRecentRuns, type RecentRunEntry } from '../../shared/runModel';
@@ -11,7 +12,7 @@ import type {
   WebviewToHost,
 } from '../../shared/protocol';
 import type { DiffDraftResponse, Draft, ExpandResponse, Instance, Runtime, SearchHit, Skill } from '../../shared/types';
-import type { EscurelTransport, NeighboursResponse } from '../../transport/types';
+import type { EscurelTransport, ExpandVizOptions, NeighboursResponse } from '../../transport/types';
 import { errorText } from '../../transport/errors';
 import { hostCan, type HostCapabilities } from '../../shared/hostCapabilities';
 import { pageFile, pageSkill, pageSlug } from '../../shared/pageId';
@@ -910,6 +911,12 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
   private lastTransport: EscurelTransport | undefined;
   private resizeObserver: ResizeObserver | undefined;
+  private themeObserver: MutationObserver | undefined;
+  private colorSchemeMedia: MediaQueryList | undefined;
+  private vizReloadTimer: number | undefined;
+  private lastVizTheme: 'light' | 'dark' | undefined;
+  private lastVizWidth: number | undefined;
+  private vizRequestGeneration = 0;
   /** Raised by every navigation: an answer that belongs to an earlier one is dropped. */
   private loadGeneration = 0;
   private bootstrapGeneration = 0;
@@ -931,6 +938,10 @@ export class EscurelKnowledgeExplorer extends LitElement {
     }
   };
 
+  private readonly onColorSchemeChange = (): void => {
+    this.scheduleVizRefreshIfChanged();
+  };
+
   override connectedCallback(): void {
     super.connectedCallback();
     window.addEventListener('keydown', this.onWindowKeydown);
@@ -939,8 +950,25 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.resizeObserver = new ResizeObserver((entries) => {
         const w = entries[0]?.contentRect?.width ?? this.clientWidth;
         this.updateViewportWidth(w);
+        this.scheduleVizRefreshIfChanged(w);
       });
       this.resizeObserver.observe(this);
+    }
+    if (typeof MutationObserver !== 'undefined') {
+      this.themeObserver = new MutationObserver(() => {
+        this.scheduleVizRefreshIfChanged();
+      });
+      this.themeObserver.observe(this, { attributes: true, attributeFilter: ['data-theme'] });
+      if (typeof document !== 'undefined' && document.documentElement) {
+        this.themeObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-theme'],
+        });
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      this.colorSchemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+      this.colorSchemeMedia.addEventListener?.('change', this.onColorSchemeChange);
     }
   }
 
@@ -948,7 +976,69 @@ export class EscurelKnowledgeExplorer extends LitElement {
     window.removeEventListener('keydown', this.onWindowKeydown);
     this.resizeObserver?.disconnect();
     this.resizeObserver = undefined;
+    this.themeObserver?.disconnect();
+    this.themeObserver = undefined;
+    this.colorSchemeMedia?.removeEventListener?.('change', this.onColorSchemeChange);
+    this.colorSchemeMedia = undefined;
+    if (this.vizReloadTimer !== undefined) {
+      window.clearTimeout(this.vizReloadTimer);
+      this.vizReloadTimer = undefined;
+    }
     super.disconnectedCallback();
+  }
+
+  private currentVizOptions(measuredWidth?: number): ExpandVizOptions {
+    const rawWidth = measuredWidth ?? this.clientWidth;
+    const vizTheme = detectVizTheme(this);
+    const vizWidth = bucketVizWidth(rawWidth, this.compactMobile);
+    return { renderViz: true, vizTheme, vizWidth };
+  }
+
+  private scheduleVizRefreshIfChanged(measuredWidth?: number): void {
+    if (this.activeView.kind !== 'page' || !this.activePage) return;
+    if (!hasVizBlocks(this.activePage.body)) return;
+    const next = this.currentVizOptions(measuredWidth);
+    if (next.vizTheme === this.lastVizTheme && next.vizWidth === this.lastVizWidth) return;
+    if (this.vizReloadTimer !== undefined) {
+      window.clearTimeout(this.vizReloadTimer);
+    }
+    this.vizReloadTimer = window.setTimeout(() => {
+      this.vizReloadTimer = undefined;
+      void this.reloadActivePageViz();
+    }, 250);
+  }
+
+  private async reloadActivePageViz(): Promise<void> {
+    const t = this.transport;
+    const view = this.activeView;
+    if (
+      !t ||
+      view.kind !== 'page' ||
+      !this.activePage ||
+      !hasVizBlocks(this.activePage.body) ||
+      this.hasUnsavedRaw ||
+      this.saving ||
+      this.deciding
+    ) {
+      return;
+    }
+    const opts = this.currentVizOptions();
+    if (opts.vizTheme === this.lastVizTheme && opts.vizWidth === this.lastVizWidth) return;
+    this.lastVizTheme = opts.vizTheme;
+    this.lastVizWidth = opts.vizWidth;
+    const gen = this.loadGeneration;
+    const vizGen = ++this.vizRequestGeneration;
+    const page = await t.expand(view.pageId, true, true, opts).catch(() => undefined);
+    if (
+      !page ||
+      gen !== this.loadGeneration ||
+      vizGen !== this.vizRequestGeneration ||
+      this.hasUnsavedRaw ||
+      this.saving
+    ) {
+      return;
+    }
+    this.showPage(page, view.pageId);
   }
 
   private readRailPref(): boolean | undefined {
@@ -1066,6 +1156,11 @@ export class EscurelKnowledgeExplorer extends LitElement {
     this.confirmDiscard = false;
     this.errorMessage = '';
     this.statusMessage = '';
+    if (this.vizReloadTimer !== undefined) {
+      window.clearTimeout(this.vizReloadTimer);
+      this.vizReloadTimer = undefined;
+    }
+    this.vizRequestGeneration += 1;
     this.syncRailForView(view);
     return ++this.loadGeneration;
   }
@@ -1091,14 +1186,29 @@ export class EscurelKnowledgeExplorer extends LitElement {
     const view = this.activeView;
     if (view.kind !== 'page' || !this.activePage) return;
     const gen = this.loadGeneration;
-    const page = await this.transport.expand(view.pageId, true, true).catch(() => undefined);
-    if (!page || gen !== this.loadGeneration || this.hasUnsavedRaw || this.saving) return;
+    const vizGen = ++this.vizRequestGeneration;
+    const vizOpts = this.currentVizOptions();
+    this.lastVizTheme = vizOpts.vizTheme;
+    this.lastVizWidth = vizOpts.vizWidth;
+    const page = await this.transport
+      .expand(view.pageId, true, true, vizOpts)
+      .catch(() => undefined);
+    if (
+      !page ||
+      gen !== this.loadGeneration ||
+      vizGen !== this.vizRequestGeneration ||
+      this.hasUnsavedRaw ||
+      this.saving
+    ) {
+      return;
+    }
     if (page.content_sha256 !== this.activePage?.content_sha256) this.showPage(page, view.pageId);
   }
 
   override updated(changed: Map<string | number | symbol, unknown>): void {
     if (changed.has('compactMobile') && (this.compactMobile || changed.get('compactMobile') === true)) {
       this.syncRailForView(this.activeView);
+      this.scheduleVizRefreshIfChanged();
     }
     if (changed.has('transport') && this.transport && this.transport !== this.lastTransport) {
       this.lastTransport = this.transport;
@@ -1317,10 +1427,14 @@ export class EscurelKnowledgeExplorer extends LitElement {
     const t = this.transport;
     if (!t) return;
     const gen = this.navigate({ kind: 'page', pageId });
+    const vizGen = this.vizRequestGeneration;
+    const vizOpts = this.currentVizOptions();
+    this.lastVizTheme = vizOpts.vizTheme;
+    this.lastVizWidth = vizOpts.vizWidth;
     this.loadingPage = true;
     try {
       const [page, neighbours, runsRes] = await Promise.all([
-        t.expand(pageId, true, true, true),
+        t.expand(pageId, true, true, vizOpts),
         t.neighbours(pageId, 'both').catch(() => ({ page_id: pageId, inbound: [], outbound: [] })),
         t.listEvents
           ? t
@@ -1334,7 +1448,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
               .catch(() => ({ events: [] }))
           : Promise.resolve({ events: [] }),
       ]);
-      if (gen !== this.loadGeneration) return;
+      if (gen !== this.loadGeneration || vizGen !== this.vizRequestGeneration) return;
       this.neighbours = neighbours;
       this.recentRuns = collectRecentRuns(runsRes.events ?? []);
       this.showPage(page, pageId);
@@ -1411,8 +1525,12 @@ export class EscurelKnowledgeExplorer extends LitElement {
         this.rawBaseline = this.rawContent;
         this.statusMessage = 'Change held for review as a pending draft.';
       } else {
-        const refreshed = await t.expand(page.page.page_id, true, true, true);
-        if (gen !== this.loadGeneration) return;
+        const vizGen = ++this.vizRequestGeneration;
+        const vizOpts = this.currentVizOptions();
+        this.lastVizTheme = vizOpts.vizTheme;
+        this.lastVizWidth = vizOpts.vizWidth;
+        const refreshed = await t.expand(page.page.page_id, true, true, vizOpts);
+        if (gen !== this.loadGeneration || vizGen !== this.vizRequestGeneration) return;
         this.showPage(refreshed, page.page.page_id);
         this.statusMessage = `Saved${res.new_version ? ` (${res.new_version})` : ''}.`;
       }
@@ -2182,6 +2300,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                       .skillSchema=${pageSkillObj}
                       .skills=${this.skills}
                       .pages=${this.knownEditorPages()}
+                      .renderedViz=${this.activePage?.rendered_viz}
                       .dirty=${this.hasUnsavedRaw}
                       @escurel-change=${(e: CustomEvent<{ value: string }>) => {
                         this.rawContent = e.detail.value;

@@ -4,6 +4,7 @@ import java.io.File
 import java.security.KeyStore
 import java.util.Base64
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
 import android.view.View
@@ -16,8 +17,8 @@ import androidx.core.view.WindowInsetsCompat
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(
-      statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
-      navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+      statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+      navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
     )
     super.onCreate(savedInstanceState)
     applySystemBarInsets()
@@ -43,7 +44,10 @@ class MainActivity : TauriActivity() {
    */
   private fun applySystemBarInsets() {
     val contentRoot: View = findViewById(android.R.id.content) ?: return
-    contentRoot.setBackgroundColor(Color.WHITE)
+    val nightMode =
+      (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+        Configuration.UI_MODE_NIGHT_YES
+    contentRoot.setBackgroundColor(if (nightMode) Color.parseColor("#0F172A") else Color.WHITE)
     ViewCompat.setOnApplyWindowInsetsListener(contentRoot) { view, windowInsets ->
       val bars = windowInsets.getInsets(
         WindowInsetsCompat.Type.systemBars()
