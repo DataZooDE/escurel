@@ -287,6 +287,12 @@ async function ensureBinary() {
     const sumsText = fs.readFileSync(sumsPath, "utf8");
     const entry = parseChecksumManifest(sumsText, host.target, host.ext, pinnedVersion);
     if (!entry) {
+      if (host.target === "macos-amd64") {
+        throw new Error(
+          "Prebuilt macOS binaries in this release require Apple Silicon (M1 or later, macos-arm64). " +
+            "Intel Macs (macos-amd64) are not included; stay on an existing install, set ESCUREL_BIN, or build from source.",
+        );
+      }
       throw new Error(`no matching ${host.target}.${host.ext} entry found in SHA256SUMS`);
     }
 

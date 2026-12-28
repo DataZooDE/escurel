@@ -183,6 +183,20 @@ class TestPlatformAndCacheResolution(unittest.TestCase):
                 ):
                     self.assertIn(target, msg)
 
+    def test_intel_mac_missing_from_sums_reports_clear_apple_silicon_error(self) -> None:
+        from escurel_launcher import LauncherError, _resolve_asset_from_sums
+
+        arm_only_sums = {
+            "escurel-2026.12.28-macos-arm64.tar.gz": "a" * 64,
+            "escurel-2026.12.28-linux-amd64.tar.gz": "b" * 64,
+        }
+        with self.assertRaises(LauncherError) as ctx:
+            _resolve_asset_from_sums(arm_only_sums, "macos-amd64", "tar.gz", None)
+        msg = str(ctx.exception)
+        self.assertIn("Apple Silicon", msg)
+        self.assertIn("Intel Macs", msg)
+        self.assertIn("ESCUREL_BIN", msg)
+
     def test_resolve_cache_dir_all_os_conventions(self) -> None:
         from escurel_launcher import resolve_cache_dir
 

@@ -9,6 +9,11 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 ## Unreleased
 
+## v2026.12.28
+
+Added:
+- **`datazoo-link` unification, relay pairing & HPKE offline drop** (`#915`, `#916`): Unified `datazoo-link` protocol across server, desktop, and mobile; cloud gateway relay pairing (`gateway.escurel.io`); zero-knowledge HPKE `offline.drop` mailbox for offline desktops; Android companion UX fixes.
+
 Fixed:
 - **Prevent silent data loss in `merge_branch` without a CRDT backend (and unguarded tombstones on CRDT gateways).**
   - *Who is affected:* Deployments and local/solo workspaces running without a CRDT backend (for example single-file or embedded setups where passing `base_version` returns `versioning_unavailable`). Gateways with a CRDT backend were also affected for branch tombstones without a recorded `v…` fork version (such as a page created and then tombstoned on a branch while the base independently created the same slug) and for mirrored-page content drift that did not advance the CRDT HLC.
@@ -18,6 +23,12 @@ Fixed:
     - Upgrade before merging open branches on gateways without a CRDT backend.
     - On gateways without a CRDT backend (and for any branch member lacking a usable `v…` CRDT fork version), legacy open branch members without a recorded `base_sha256` now fail closed with `conflict` — even if edited or re-deleted after upgrading — instead of silently overwriting or deleting base pages (pre-upgrade CRDT rows that already carry a `v…` fork version continue to merge normally); inspect their diff against the base timeline, re-apply intended changes on a new branch (or directly), and abandon the pre-upgrade branch.
     - If branches were already merged before upgrading on an affected deployment, audit recently merged pages for missing concurrent edits or unintended deletions and restore from backups, snapshots, or git (pages retracted by `delete_page` / branch tombstones retain an `archived: true` markdown file in the lane until `purge_page` is run).
+- **Mobile unpaired copy & test stability** (`#917`): Replaced local daemon copy on unpaired mobile views; added `flock` race retry in test.
+- **Windows atomic write** (`#918`): Gated Unix directory `fsync` on Windows before rename and re-synced `datazoo-link-rs`.
+- **Mobile workspace switching** (`#919`): Preserved active target across duplicate workspace names and triggered sync after switch.
+
+Changed:
+- **macOS releases target Apple Silicon (`macos-arm64`, M1 and later) only**: Intel Macs (`macos-amd64`) are no longer built in `release.yml`. Homebrew formula/cask declare `depends_on arch: :arm64`, and the PyPI, MCPB, and plugin launchers fail cleanly with an Apple Silicon message instead of downloading the wrong architecture. Existing Intel Mac installs stay on `v2026.12.08`.
 
 ## v2026.12.08
 
