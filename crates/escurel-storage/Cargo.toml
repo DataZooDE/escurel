@@ -74,7 +74,7 @@ duckdb = { version = "1", default-features = false, features = ["download-lib"],
 testcontainers-modules = { version = "0.15", features = ["http_wait"], optional = true }
 
 # Remote store clients (features `graph-store`, `drive-store`).
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"], optional = true }
 jsonwebtoken = { version = "9", optional = true }
 pem = { version = "3", optional = true }
 sha1 = { version = "0.10", optional = true }
