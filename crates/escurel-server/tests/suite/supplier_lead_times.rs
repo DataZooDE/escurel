@@ -158,6 +158,13 @@ async fn supplier_lead_times_end_to_end_viz_csv_drift_umlauts_and_review() {
         let svg = decode_svg(block["src"].as_str().expect("svg src"));
         assert!(svg.contains("<svg"), "missing <svg in {}", block["label"]);
         assert!(!svg.to_ascii_lowercase().contains("<script"));
+        assert!(
+            block["text_summary"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "Q3 reliability block {} missing text_summary: {block}",
+            block["label"]
+        );
     }
     let scorecard_svg = decode_svg(rel_viz[3]["src"].as_str().unwrap());
     assert!(

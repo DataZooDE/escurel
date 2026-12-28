@@ -704,7 +704,7 @@ SELECT COALESCE(title, page_id)::XAXIS, 1::BARCHART FROM corpus_pages WHERE skil
         "alice should see her own corpus_pages secret in viz_summary: {alice_str}"
     );
 
-    // export_page also enforces the exact same ACL for bob (zero alice secrets in HTML export).
+    // export_page also enforces the exact same ACL for bob (decoding every embedded base64 SVG).
     let bob_export = call_mcp_raw(
         &p,
         &bob_tok,
@@ -716,9 +716,51 @@ SELECT COALESCE(title, page_id)::XAXIS, 1::BARCHART FROM corpus_pages WHERE skil
     )
     .await;
     let bob_html = bob_export["html"].as_str().expect("bob html");
-    assert!(!bob_html.contains("ALICE_ROW_SECRET_999"));
-    assert!(!bob_html.contains("ALICE_VIEW_SECRET_888"));
-    assert!(!bob_html.contains("ALICE_CORPUS_SECRET_777"));
+    let mut bob_html_haystack = bob_html.to_owned();
+    let mut rest = bob_html;
+    let needle = "data:image/svg+xml;base64,";
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos + needle.len()..];
+        let end = after.find('"').unwrap_or(after.len());
+        let b64 = &after[..end];
+        if let Ok(bytes) = BASE64.decode(b64.as_bytes())
+            && let Ok(svg) = String::from_utf8(bytes)
+        {
+            bob_html_haystack.push_str(&svg);
+        }
+        rest = &after[end..];
+    }
+    assert!(!bob_html_haystack.contains("ALICE_ROW_SECRET_999"));
+    assert!(!bob_html_haystack.contains("ALICE_VIEW_SECRET_888"));
+    assert!(!bob_html_haystack.contains("ALICE_CORPUS_SECRET_777"));
+
+    // Markdown export also enforces the exact same ACL (including decoded SVG assets).
+    let bob_md_export = call_mcp_raw(
+        &p,
+        &bob_tok,
+        "export_page",
+        json!({
+            "page_id": "markdown/instances/dashboard/acl-dash.md",
+            "format": "markdown"
+        }),
+    )
+    .await;
+    let mut bob_md_haystack = bob_md_export["markdown"]
+        .as_str()
+        .expect("bob markdown")
+        .to_owned();
+    for asset in bob_md_export["assets"].as_array().expect("bob md assets") {
+        if let Some(b64) = asset["svg_base64"].as_str()
+            && let Ok(bytes) = BASE64.decode(b64.as_bytes())
+            && let Ok(svg) = String::from_utf8(bytes)
+        {
+            bob_md_haystack.push_str(&svg);
+        }
+    }
+    assert!(!bob_md_haystack.contains("ALICE_ROW_SECRET_999"));
+    assert!(!bob_md_haystack.contains("ALICE_VIEW_SECRET_888"));
+    assert!(!bob_md_haystack.contains("ALICE_CORPUS_SECRET_777"));
+
     // Direct export of alice's private note is rejected fail-closed.
     let denied_resp: Value = reqwest::Client::new()
         .post(p.mcp_url())
@@ -854,6 +896,7 @@ SELECT x::XAXIS, y::BARCHART FROM (VALUES ('A', 1), ('B', 2)) t(x, y);
         ok_md,
     )
     .await;
+    escurel_index::viz::reset_peak_concurrent_sandboxes();
     let mut handles = Vec::new();
     for _ in 0..8 {
         let p_url = p.mcp_url();
@@ -887,6 +930,11 @@ SELECT x::XAXIS, y::BARCHART FROM (VALUES ('A', 1), ('B', 2)) t(x, y);
     for h in handles {
         h.await.unwrap();
     }
+    let peak = escurel_index::viz::peak_concurrent_sandboxes();
+    assert!(
+        (1..=4).contains(&peak),
+        "expected peak concurrent viz sandboxes in 1..=4, got {peak}"
+    );
 }
 
 // ---------------------------------------------------------------------------

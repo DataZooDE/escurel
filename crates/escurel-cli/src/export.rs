@@ -3,12 +3,16 @@
 //! collision-free SVG asset files.
 //!
 //! Calls the gateway's `export_page` MCP tool (keeping this CLI free of DuckDB)
-//! and writes outputs without following symlinks (`O_NOFOLLOW` on Unix plus
-//! `symlink_metadata` refusal before writes).
+//! and writes outputs without following symlinks (component-by-component
+//! ancestor symlink verification + `libc::O_NOFOLLOW` + non-regular target
+//! refusal + atomic sibling temp-file rename, all without `unsafe`).
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -124,101 +128,204 @@ pub(crate) fn normalize_assets_dir(raw: Option<&Path>) -> Result<(PathBuf, Strin
     Ok((rel, parts.join("/")))
 }
 
-/// Ensure `dir` exists and is not a symlink (creating missing segments safely).
-fn ensure_dir_no_symlink(dir: &Path) -> Result<()> {
-    if dir.as_os_str().is_empty() {
-        return Ok(());
+#[cfg(unix)]
+fn verify_dir_no_follow(dir: &Path, create: bool) -> Result<(u64, u64)> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let mut cur = PathBuf::new();
+    let mut last_id = None;
+    let comps: Vec<Component<'_>> = dir.components().collect();
+    if comps.is_empty() {
+        let meta = fs::symlink_metadata(".").with_context(|| "stat current directory")?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            bail!("current directory is not a regular directory");
+        }
+        return Ok((meta.dev(), meta.ino()));
     }
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
+    for comp in comps {
+        cur.push(comp);
+        if matches!(comp, Component::CurDir | Component::RootDir) {
+            let meta =
+                fs::symlink_metadata(&cur).with_context(|| format!("stat {}", cur.display()))?;
             if meta.file_type().is_symlink() {
-                bail!(
-                    "refusing to write through symlink directory: {}",
-                    dir.display()
-                );
+                bail!("refusing to traverse symlink directory: {}", cur.display());
             }
             if !meta.is_dir() {
-                bail!("output parent path is not a directory: {}", dir.display());
+                bail!("output parent path is not a directory: {}", cur.display());
             }
-            Ok(())
+            last_id = Some((meta.dev(), meta.ino()));
+            continue;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = dir.parent() {
-                ensure_dir_no_symlink(parent)?;
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+                if let Err(mk_err) = fs::create_dir(&cur)
+                    && mk_err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(mk_err)
+                        .with_context(|| format!("create directory {}", cur.display()));
+                }
+                fs::symlink_metadata(&cur).with_context(|| format!("stat {}", cur.display()))?
             }
-            fs::create_dir(dir).with_context(|| format!("create directory {}", dir.display()))?;
-            Ok(())
+            Err(e) => return Err(e).with_context(|| format!("stat {}", cur.display())),
+        };
+        if meta.file_type().is_symlink() {
+            bail!("refusing to traverse symlink directory: {}", cur.display());
         }
-        Err(e) => Err(e).with_context(|| format!("stat {}", dir.display())),
+        if !meta.is_dir() {
+            bail!("output parent path is not a directory: {}", cur.display());
+        }
+        // Kernel-enforced O_NOFOLLOW | O_DIRECTORY check on each component, then verify
+        // the opened directory matches symlink_metadata to narrow replacement races.
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&cur)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    anyhow::anyhow!("refusing to traverse symlink directory: {}", cur.display())
+                } else {
+                    anyhow::anyhow!("open directory {}: {e}", cur.display())
+                }
+            })?;
+        let open_meta = opened
+            .metadata()
+            .with_context(|| format!("fstat {}", cur.display()))?;
+        if open_meta.dev() != meta.dev() || open_meta.ino() != meta.ino() {
+            bail!(
+                "directory changed while checking for symlinks: {}",
+                cur.display()
+            );
+        }
+        last_id = Some((open_meta.dev(), open_meta.ino()));
     }
+    last_id.ok_or_else(|| anyhow::anyhow!("failed to verify directory {}", dir.display()))
 }
 
-/// Write `bytes` to `path`, refusing symlinks at `path` (kernel-enforced `O_NOFOLLOW` on Unix).
-pub(crate) fn write_file_no_follow(path: &Path, bytes: &[u8]) -> Result<()> {
-    let existing = match fs::symlink_metadata(path) {
+fn check_target_regular_or_missing(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 bail!("refusing to write to symlink target: {}", path.display());
             }
-            if meta.is_dir() {
-                bail!("refusing to overwrite directory: {}", path.display());
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to write to non-regular target: {}",
+                    path.display()
+                );
             }
-            true
+            Ok(())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
-    };
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        ensure_dir_no_symlink(parent)?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
     }
+}
 
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    if existing {
-        opts.truncate(true);
-    } else {
-        opts.create_new(true);
+/// Ensure `dir` exists and neither it nor any ancestor is a symlink (creating missing segments safely).
+fn ensure_dir_no_symlink(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(target_os = "linux")]
-        const O_NOFOLLOW: i32 = 0o400000;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        ))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        )))]
-        const O_NOFOLLOW: i32 = 0;
-        if O_NOFOLLOW != 0 {
-            opts.custom_flags(O_NOFOLLOW);
+        verify_dir_no_follow(dir, true).map(|_| ())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cur = PathBuf::new();
+        for comp in dir.components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        bail!(
+                            "refusing to write through symlink directory: {}",
+                            cur.display()
+                        );
+                    }
+                    if !meta.is_dir() {
+                        bail!("output parent path is not a directory: {}", cur.display());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&cur)
+                        .with_context(|| format!("create directory {}", cur.display()))?;
+                }
+                Err(e) => return Err(e).with_context(|| format!("stat {}", cur.display())),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Write `bytes` to `path`, refusing symlink ancestors, symlink targets, and non-regular targets.
+pub(crate) fn write_file_no_follow(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    #[cfg(unix)]
+    let expected_parent = verify_dir_no_follow(parent, true)?;
+    #[cfg(not(unix))]
+    ensure_dir_no_symlink(parent)?;
+
+    check_target_regular_or_missing(path)?;
+
+    // Write into a unique sibling temp file with O_CREAT | O_EXCL | O_NOFOLLOW (via create_new + custom_flags).
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..32 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".escurel-export.{pid}.{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("create temp file beside {}", path.display()));
+            }
         }
     }
+    let (tmp, mut file) = created
+        .ok_or_else(|| anyhow::anyhow!("failed to allocate temp file beside {}", path.display()))?;
 
-    let mut file = opts
-        .open(path)
-        .with_context(|| format!("open {} for writing (refusing symlinks)", path.display()))?;
     if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        if !existing {
-            let _ = fs::remove_file(path);
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write temp file for {}", path.display()));
+    }
+    drop(file);
+
+    // Re-verify parent identity and target type immediately before atomic rename.
+    #[cfg(unix)]
+    {
+        let current_parent = verify_dir_no_follow(parent, false)?;
+        if current_parent != expected_parent {
+            let _ = fs::remove_file(&tmp);
+            bail!(
+                "output directory changed during export: {}",
+                parent.display()
+            );
         }
-        return Err(e).with_context(|| format!("write {}", path.display()));
+    }
+    if let Err(e) = check_target_regular_or_missing(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("replace {}", path.display()));
     }
     Ok(())
 }
@@ -503,5 +610,47 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_no_follow_refuses_symlinked_ancestor_dir() {
+        let dir = TempDir::new().unwrap();
+        let real_dir = dir.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let link_dir = dir.path().join("linkdir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let target = link_dir.join("out.html");
+
+        let err = write_file_no_follow(&target, b"pwned").unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("symlink"),
+            "unexpected error: {err}"
+        );
+        assert!(!real_dir.join("out.html").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_no_follow_refuses_non_regular_target() {
+        let dir = TempDir::new().unwrap();
+        // Directory target.
+        let subdir = dir.path().join("sub");
+        fs::create_dir(&subdir).unwrap();
+        assert!(write_file_no_follow(&subdir, b"data").is_err());
+
+        // FIFO target.
+        let fifo = dir.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let err = write_file_no_follow(&fifo, b"data").unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("regular")
+                || err.to_string().to_ascii_lowercase().contains("non-regular"),
+            "unexpected error for fifo: {err}"
+        );
     }
 }

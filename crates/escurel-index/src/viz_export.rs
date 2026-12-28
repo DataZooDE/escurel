@@ -226,77 +226,143 @@ fn escape_md_alt(s: &str) -> String {
 fn render_inline_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        // Inline code: `...`
-        if chars[i] == '`'
-            && let Some(end_rel) = chars[i + 1..].iter().position(|&c| c == '`')
-        {
-            let code: String = chars[i + 1..i + 1 + end_rel].iter().collect();
-            out.push_str("<code>");
-            out.push_str(&escape_html(&code));
-            out.push_str("</code>");
-            i += end_rel + 2;
-            continue;
-        }
-        // Links: [label](url)
-        if chars[i] == '['
-            && let Some(close_br) = chars[i + 1..].iter().position(|&c| c == ']')
-        {
-            let after_br = i + 1 + close_br + 1;
-            if after_br < chars.len()
-                && chars[after_br] == '('
-                && let Some(close_paren) = chars[after_br + 1..].iter().position(|&c| c == ')')
-            {
-                let label: String = chars[i + 1..i + 1 + close_br].iter().collect();
-                let url: String = chars[after_br + 1..after_br + 1 + close_paren]
-                    .iter()
-                    .collect();
-                let url_trimmed = url.trim();
-                if is_allowed_link_scheme(url_trimmed) {
-                    out.push_str(r#"<a href=""#);
-                    out.push_str(&escape_html(url_trimmed));
-                    out.push_str(r#"" rel="noopener noreferrer">"#);
-                    out.push_str(&escape_html(&label));
-                    out.push_str("</a>");
-                } else {
-                    out.push_str(&escape_html(&label));
+    let n = chars.len();
+    // Precompute closing-delimiter indices so unmatched openers advance in O(n) total.
+    let mut pos_bt = Vec::new();
+    let mut pos_rb = Vec::new();
+    let mut pos_rp = Vec::new();
+    let mut pos_ds = Vec::new();
+    let mut pos_st = Vec::new();
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            '`' => pos_bt.push(idx),
+            ']' => pos_rb.push(idx),
+            ')' => pos_rp.push(idx),
+            '*' => {
+                pos_st.push(idx);
+                if idx + 1 < n && chars[idx + 1] == '*' {
+                    pos_ds.push(idx);
                 }
-                i = after_br + 1 + close_paren + 1;
+            }
+            _ => {}
+        }
+    }
+    let mut c_bt = 0usize;
+    let mut c_rb = 0usize;
+    let mut c_rp = 0usize;
+    let mut c_ds = 0usize;
+    let mut c_st = 0usize;
+
+    let mut i = 0;
+    while i < n {
+        // Inline code: `...`
+        if chars[i] == '`' {
+            while c_bt < pos_bt.len() && pos_bt[c_bt] <= i {
+                c_bt += 1;
+            }
+            if let Some(&end) = pos_bt.get(c_bt) {
+                let code: String = chars[i + 1..end].iter().collect();
+                out.push_str("<code>");
+                out.push_str(&escape_html(&code));
+                out.push_str("</code>");
+                i = end + 1;
                 continue;
             }
         }
+        // Links: [label](url)
+        if chars[i] == '[' {
+            while c_rb < pos_rb.len() && pos_rb[c_rb] <= i {
+                c_rb += 1;
+            }
+            if let Some(&close_br) = pos_rb.get(c_rb) {
+                let after_br = close_br + 1;
+                if after_br < n && chars[after_br] == '(' {
+                    while c_rp < pos_rp.len() && pos_rp[c_rp] <= after_br {
+                        c_rp += 1;
+                    }
+                    if let Some(&close_paren) = pos_rp.get(c_rp) {
+                        let label: String = chars[i + 1..close_br].iter().collect();
+                        let url: String = chars[after_br + 1..close_paren].iter().collect();
+                        let url_trimmed = url.trim();
+                        if is_allowed_link_scheme(url_trimmed) {
+                            out.push_str(r#"<a href=""#);
+                            out.push_str(&escape_html(url_trimmed));
+                            out.push_str(r#"" rel="noopener noreferrer">"#);
+                            out.push_str(&escape_html(&label));
+                            out.push_str("</a>");
+                        } else {
+                            out.push_str(&escape_html(&label));
+                        }
+                        i = close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
         // Bold: **...**
-        if i + 1 < chars.len()
-            && chars[i] == '*'
-            && chars[i + 1] == '*'
-            && let Some(end_rel) = (i + 2..chars.len().saturating_sub(1))
-                .find(|&j| chars[j] == '*' && chars[j + 1] == '*')
-        {
-            let inner: String = chars[i + 2..end_rel].iter().collect();
-            out.push_str("<strong>");
-            out.push_str(&escape_html(&inner));
-            out.push_str("</strong>");
-            i = end_rel + 2;
-            continue;
+        if i + 1 < n && chars[i] == '*' && chars[i + 1] == '*' {
+            while c_ds < pos_ds.len() && pos_ds[c_ds] < i + 2 {
+                c_ds += 1;
+            }
+            if let Some(&end) = pos_ds.get(c_ds) {
+                let inner: String = chars[i + 2..end].iter().collect();
+                out.push_str("<strong>");
+                out.push_str(&escape_html(&inner));
+                out.push_str("</strong>");
+                i = end + 2;
+                continue;
+            }
         }
         // Italic: *...*
-        if chars[i] == '*'
-            && i + 1 < chars.len()
-            && chars[i + 1] != ' '
-            && let Some(end_rel) = chars[i + 1..].iter().position(|&c| c == '*')
-            && end_rel > 0
-        {
-            let inner: String = chars[i + 1..i + 1 + end_rel].iter().collect();
-            out.push_str("<em>");
-            out.push_str(&escape_html(&inner));
-            out.push_str("</em>");
-            i += end_rel + 2;
-            continue;
+        if chars[i] == '*' && i + 1 < n && chars[i + 1] != ' ' {
+            while c_st < pos_st.len() && pos_st[c_st] <= i {
+                c_st += 1;
+            }
+            if let Some(&end) = pos_st.get(c_st)
+                && end > i + 1
+            {
+                let inner: String = chars[i + 1..end].iter().collect();
+                out.push_str("<em>");
+                out.push_str(&escape_html(&inner));
+                out.push_str("</em>");
+                i = end + 1;
+                continue;
+            }
         }
         let mut buf = [0u8; 4];
         out.push_str(&escape_html(chars[i].encode_utf8(&mut buf)));
         i += 1;
+    }
+    out
+}
+
+fn sanitize_md_callout_label(label: &str) -> String {
+    label
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            '*' | '_' | '[' | ']' | '<' | '>' => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_md_error_callout(label: &str, badge: Option<&str>, detail: &str) -> String {
+    let clean_label = sanitize_md_callout_label(label);
+    let head = match badge {
+        Some(b) => format!("**Visualization error ({clean_label} [{b}])**"),
+        None => format!("**Visualization error ({clean_label})**"),
+    };
+    let normalized = detail.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = normalized.split('\n');
+    let first = lines.next().unwrap_or("");
+    let mut out = format!("> {head}: {first}");
+    for extra in lines {
+        out.push_str("\n> ");
+        out.push_str(extra);
     }
     out
 }
@@ -767,17 +833,19 @@ pub fn export_page_markdown(
                 match block {
                     None => {
                         had_errors = true;
-                        out_lines.push(format!(
-                            "> **Visualization error (viz-{idx_for_file})**: block was not rendered."
+                        out_lines.push(format_md_error_callout(
+                            &format!("viz-{idx_for_file}"),
+                            None,
+                            "block was not rendered.",
                         ));
                     }
                     Some(r) if r.error.is_some() => {
                         had_errors = true;
                         let badge = error_category_label(r.error_code.as_deref());
-                        out_lines.push(format!(
-                            "> **Visualization error ({} [{badge}])**: {}",
-                            r.label,
-                            r.error.as_deref().unwrap_or("unknown error")
+                        out_lines.push(format_md_error_callout(
+                            &r.label,
+                            Some(badge),
+                            r.error.as_deref().unwrap_or("unknown error"),
                         ));
                     }
                     Some(r) => match r.src.as_deref().map(decode_and_validate_svg_uri) {
@@ -799,16 +867,18 @@ pub fn export_page_markdown(
                         }
                         Some(Err(why)) => {
                             had_errors = true;
-                            out_lines.push(format!(
-                                "> **Visualization error ({} [Safety check failed])**: {why}",
-                                r.label
+                            out_lines.push(format_md_error_callout(
+                                &r.label,
+                                Some("Safety check failed"),
+                                &why,
                             ));
                         }
                         None => {
                             had_errors = true;
-                            out_lines.push(format!(
-                                "> **Visualization error ({})**: visualization produced no image.",
-                                r.label
+                            out_lines.push(format_md_error_callout(
+                                &r.label,
+                                None,
+                                "visualization produced no image.",
                             ));
                         }
                     },
@@ -1070,5 +1140,45 @@ SELECT nope;
             bundle.assets[0].0.to_ascii_lowercase(),
             bundle.assets[1].0.to_ascii_lowercase()
         );
+    }
+
+    #[test]
+    fn render_inline_html_handles_many_unmatched_delimiters_fast() {
+        let hostile = format!("{}{}", "[".repeat(40_000), "`".repeat(40_000));
+        let t0 = std::time::Instant::now();
+        let out = render_inline_html(&hostile);
+        let elapsed = t0.elapsed();
+        assert!(out.len() >= hostile.len());
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "render_inline_html took {elapsed:?} (quadratic blowup?)"
+        );
+    }
+
+    #[test]
+    fn export_page_markdown_escapes_multiline_error_callouts() {
+        let body = "```{sql}\n#| label: bad\nSELECT 1;\n```\n";
+        let rendered = vec![RenderedVizBlock {
+            index: 0,
+            label: "bad\n# INJECTED".to_owned(),
+            caption: None,
+            kind: "chart".to_owned(),
+            src: None,
+            alt: None,
+            text_summary: None,
+            truncated: Some(false),
+            active_filters: vec![],
+            error: Some("line1\n# NOT A HEADING\nline3".to_owned()),
+            error_code: Some("sql_error".to_owned()),
+        }];
+        let bundle = export_page_markdown(body, &rendered, "assets").expect("md export");
+        assert!(bundle.had_errors);
+        for line in bundle.markdown.lines() {
+            assert!(
+                line.starts_with('>'),
+                "error callout broke out of blockquote: {line:?}\nfull:\n{}",
+                bundle.markdown
+            );
+        }
     }
 }

@@ -25,7 +25,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anofox_visualization::embed::{
     DashboardOptions, DataProvider, RenderLimits, Role, Value as VizValue, Variant,
@@ -39,18 +40,34 @@ use duckdb::{Connection, ToSql, params_from_iter};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
+use crate::acl::AclContext;
+use crate::backend::rows::with_statement_timeout;
 use crate::backend::sql_view::{describe, is_managed_view, is_valid_identifier, quote_ident};
 use crate::quack_session::SessionWatchdog;
 use crate::{AclCaller, BackendKind, Indexer};
 
 /// Maximum rows copied from any single authorised view into the ephemeral sandbox.
 const MAX_VIZ_HYDRATE_ROWS: usize = 50_000;
+/// Maximum columns hydrated into the ephemeral sandbox per table.
+const MAX_HYDRATE_COLUMNS: usize = 256;
+/// Maximum byte size of a single hydrated cell before refusing/bounding the read.
+const MAX_HYDRATE_CELL_BYTES: usize = 64 * 1024;
+/// Maximum aggregate hydrated bytes across all tables on a single page render (16 MiB).
+const MAX_HYDRATE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum rows returned by any single panel query inside `DataProvider::query`.
 const MAX_PANEL_ROWS: usize = 20_000;
+/// Maximum columns returned by any single panel query inside `DataProvider::query`.
+const MAX_PANEL_COLUMNS: usize = 256;
+/// Maximum byte size of a single panel cell returned by `DataProvider::query`.
+const MAX_PANEL_CELL_BYTES: usize = 64 * 1024;
+/// Maximum aggregate bytes accumulated inside a single `DataProvider` (16 MiB).
+const MAX_PANEL_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum rows copied from `corpus_pages` into the ephemeral sandbox.
 const MAX_CORPUS_PAGES_ROWS: usize = 5_000;
-/// Wall-clock timeout for all visualization chunks on a single page render.
+/// Wall-clock timeout spanning permit wait, hydration, and rendering for one page.
 const VIZ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How frequently the sandbox watchdog repeats `interrupt()` after the deadline passes.
+const WATCHDOG_REPEAT_INTERVAL: Duration = Duration::from_millis(50);
 /// Maximum size of a single rendered SVG payload (bytes, before base64).
 const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum cumulative raw SVG payload bytes across all blocks on one page.
@@ -64,6 +81,7 @@ const MAX_CONCURRENT_VIZ_SANDBOXES: usize = 4;
 /// Maximum rows / columns / chars in compact `summarize_page_viz` output.
 const SUMMARY_MAX_ROWS: usize = 10;
 const SUMMARY_MAX_COLS: usize = 8;
+const SUMMARY_MAX_CELL_CHARS: usize = 120;
 const SUMMARY_MAX_BLOCK_CHARS: usize = 1_200;
 const SUMMARY_MAX_PAGE_BYTES: usize = 8 * 1024;
 /// Viewport width at or below which dashboards force single-column stacking.
@@ -78,6 +96,39 @@ const VIZ_SUMMARY_HINT: &str =
 
 static VIZ_SEMAPHORE: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_VIZ_SANDBOXES));
+
+static ACTIVE_VIZ_SANDBOXES: AtomicUsize = AtomicUsize::new(0);
+static PEAK_VIZ_SANDBOXES: AtomicUsize = AtomicUsize::new(0);
+
+struct SandboxConcurrencyGuard;
+
+impl SandboxConcurrencyGuard {
+    fn enter() -> Self {
+        let cur = ACTIVE_VIZ_SANDBOXES.fetch_add(1, Ordering::SeqCst) + 1;
+        PEAK_VIZ_SANDBOXES.fetch_max(cur, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SandboxConcurrencyGuard {
+    fn drop(&mut self) {
+        ACTIVE_VIZ_SANDBOXES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// High-water mark of concurrently executing visualization sandboxes in this process.
+#[must_use]
+pub fn peak_concurrent_sandboxes() -> usize {
+    PEAK_VIZ_SANDBOXES.load(Ordering::SeqCst)
+}
+
+/// Reset the recorded high-water mark of concurrent visualization sandboxes (for tests).
+pub fn reset_peak_concurrent_sandboxes() {
+    PEAK_VIZ_SANDBOXES.store(
+        ACTIVE_VIZ_SANDBOXES.load(Ordering::SeqCst),
+        Ordering::SeqCst,
+    );
+}
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
@@ -438,8 +489,31 @@ fn block_identifiers(block: &VizBlock) -> HashSet<String> {
     if block.is_json_spec {
         return ids;
     }
+    let mut chars = block.content.chars().peekable();
     let mut cur = String::new();
-    for ch in block.content.chars() {
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if !cur.is_empty() {
+                ids.insert(std::mem::take(&mut cur));
+            }
+            let mut quoted = String::new();
+            while let Some(qc) = chars.next() {
+                if qc == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        quoted.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    quoted.push(qc.to_ascii_lowercase());
+                }
+            }
+            if !quoted.is_empty() {
+                ids.insert(quoted);
+            }
+            continue;
+        }
         if ch.is_ascii_alphanumeric() || ch == '_' {
             cur.push(ch.to_ascii_lowercase());
         } else if !cur.is_empty() {
@@ -798,6 +872,49 @@ fn synthesize_alt(
     }
 }
 
+fn synthesize_text_summary(
+    alt: &str,
+    preview: Option<&VizDataPreview>,
+    active_filters: &[ActiveFilter],
+) -> String {
+    let mut parts = vec![alt.to_owned()];
+    if let Some(p) = preview {
+        if !p.columns.is_empty() {
+            let cols = p
+                .columns
+                .iter()
+                .take(4)
+                .map(|c| truncate_chars(c, 28))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("{} row(s), columns: {cols}", p.total_rows));
+        }
+        if let Some(first) = p.rows.first() {
+            let sample = first
+                .iter()
+                .take(4)
+                .map(|v| match v {
+                    serde_json::Value::String(s) => truncate_chars(s, 32),
+                    other => truncate_chars(&other.to_string(), 32),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !sample.is_empty() {
+                parts.push(format!("sample: {sample}"));
+            }
+        }
+    }
+    if !active_filters.is_empty() {
+        let filt = active_filters
+            .iter()
+            .map(|f| format!("{}={}", f.name, f.value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("defaults: {filt}"));
+    }
+    truncate_chars(&parts.join(" — "), SUMMARY_MAX_BLOCK_CHARS)
+}
+
 fn classify_error_code(err: &str, watchdog_fired: bool, is_setup: bool) -> &'static str {
     if watchdog_fired {
         return "timeout";
@@ -1131,25 +1248,85 @@ fn duck_to_viz(v: DuckValue) -> VizValue {
     }
 }
 
+fn estimate_duck_value_bytes(v: &DuckValue) -> usize {
+    match v {
+        DuckValue::Text(s) | DuckValue::Enum(s) => s.len().saturating_add(24),
+        DuckValue::Blob(b) => b.len().saturating_add(24),
+        DuckValue::List(items) | DuckValue::Array(items) => items
+            .iter()
+            .map(estimate_duck_value_bytes)
+            .fold(24usize, usize::saturating_add),
+        DuckValue::Struct(fields) => fields
+            .iter()
+            .map(|(k, fv)| k.len().saturating_add(estimate_duck_value_bytes(fv)))
+            .fold(24usize, usize::saturating_add),
+        DuckValue::Map(entries) => entries
+            .iter()
+            .map(|(k, mv)| {
+                estimate_duck_value_bytes(k).saturating_add(estimate_duck_value_bytes(mv))
+            })
+            .fold(24usize, usize::saturating_add),
+        _ => 16,
+    }
+}
+
+fn estimate_viz_value_bytes(v: &VizValue) -> usize {
+    match v {
+        VizValue::Str(s) => s.len().saturating_add(24),
+        _ => 16,
+    }
+}
+
+fn cap_preview_json(v: serde_json::Value, max_chars: usize) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::Value::String(truncate_chars(&s, max_chars)),
+        other => {
+            let s = other.to_string();
+            if s.chars().count() > max_chars {
+                serde_json::Value::String(truncate_chars(&s, max_chars))
+            } else {
+                other
+            }
+        }
+    }
+}
+
 struct DuckVizProvider<'a> {
     conn: &'a Connection,
+    deadline: Instant,
+    timed_out: bool,
     errors: Vec<String>,
     truncated: bool,
+    total_bytes: usize,
     active_filters: Vec<ActiveFilter>,
     capture_preview: bool,
     preview: Option<VizDataPreview>,
 }
 
 impl<'a> DuckVizProvider<'a> {
-    fn new(conn: &'a Connection, capture_preview: bool) -> Self {
+    fn new(conn: &'a Connection, deadline: Instant, capture_preview: bool) -> Self {
         Self {
             conn,
+            deadline,
+            timed_out: false,
             errors: Vec::new(),
             truncated: false,
+            total_bytes: 0,
             active_filters: Vec::new(),
             capture_preview,
             preview: None,
         }
+    }
+
+    fn check_deadline(&mut self) -> Result<(), String> {
+        if self.timed_out || Instant::now() >= self.deadline {
+            if !self.timed_out {
+                self.timed_out = true;
+                self.errors.push("visualization timed out".to_owned());
+            }
+            return Err("visualization timed out".to_owned());
+        }
+        Ok(())
     }
 
     fn record_filter(&mut self, name: String, value: String) {
@@ -1163,7 +1340,16 @@ impl<'a> DuckVizProvider<'a> {
 
 impl DataProvider for DuckVizProvider<'_> {
     fn execute(&mut self, sql: &str) -> Result<(), String> {
+        self.check_deadline()?;
         let res = self.conn.execute_batch(sql);
+        if Instant::now() >= self.deadline {
+            self.timed_out = true;
+            let msg = "visualization timed out".to_owned();
+            if self.errors.last().map(String::as_str) != Some(msg.as_str()) {
+                self.errors.push(msg.clone());
+            }
+            return Err(msg);
+        }
         if res.is_ok()
             && let Some((name, value)) = filter_of(sql)
         {
@@ -1177,6 +1363,7 @@ impl DataProvider for DuckVizProvider<'_> {
     }
 
     fn query(&mut self, sql: &str) -> Result<Vec<(String, Vec<VizValue>)>, String> {
+        self.check_deadline()?;
         let mut stmt = self.conn.prepare(sql).map_err(|e| {
             let msg = e.to_string();
             self.errors.push(msg.clone());
@@ -1189,9 +1376,19 @@ impl DataProvider for DuckVizProvider<'_> {
         })?;
         let col_names: Vec<String> = match rows_iter.as_ref() {
             None => return Ok(Vec::new()),
-            Some(s) => (0..s.column_count())
-                .map(|i| s.column_name(i).map(ToOwned::to_owned).unwrap_or_default())
-                .collect(),
+            Some(s) => {
+                let cc = s.column_count();
+                if cc > MAX_PANEL_COLUMNS {
+                    let msg = format!(
+                        "query returned {cc} columns, exceeding maximum ({MAX_PANEL_COLUMNS})"
+                    );
+                    self.errors.push(msg.clone());
+                    return Err(msg);
+                }
+                (0..cc)
+                    .map(|i| s.column_name(i).map(ToOwned::to_owned).unwrap_or_default())
+                    .collect()
+            }
         };
         let mut cols: Vec<(String, Vec<VizValue>)> =
             col_names.iter().cloned().map(|n| (n, Vec::new())).collect();
@@ -1203,34 +1400,55 @@ impl DataProvider for DuckVizProvider<'_> {
             self.errors.push(msg.clone());
             msg
         })? {
+            self.check_deadline()?;
             if count >= MAX_PANEL_ROWS {
                 panel_truncated = true;
                 self.truncated = true;
                 break;
             }
-            if self.capture_preview && count < SUMMARY_MAX_ROWS {
-                let mut prow = Vec::with_capacity(cols.len().min(SUMMARY_MAX_COLS));
-                for (i, (_, values)) in cols.iter_mut().enumerate() {
-                    let dv: DuckValue = row.get(i).map_err(|e| {
-                        let msg = e.to_string();
-                        self.errors.push(msg.clone());
-                        msg
-                    })?;
-                    if i < SUMMARY_MAX_COLS {
-                        prow.push(duck_value_to_json(&dv));
-                    }
-                    values.push(duck_to_viz(dv));
-                }
-                preview_rows.push(prow);
+            let mut row_bytes = 0usize;
+            let mut row_vals = Vec::with_capacity(cols.len());
+            let mut prow = if self.capture_preview && count < SUMMARY_MAX_ROWS {
+                Some(Vec::with_capacity(cols.len().min(SUMMARY_MAX_COLS)))
             } else {
-                for (i, (_, values)) in cols.iter_mut().enumerate() {
-                    let dv: DuckValue = row.get(i).map_err(|e| {
-                        let msg = e.to_string();
-                        self.errors.push(msg.clone());
-                        msg
-                    })?;
-                    values.push(duck_to_viz(dv));
+                None
+            };
+            for i in 0..cols.len() {
+                let dv: DuckValue = row.get(i).map_err(|e| {
+                    let msg = e.to_string();
+                    self.errors.push(msg.clone());
+                    msg
+                })?;
+                let cbytes = estimate_duck_value_bytes(&dv);
+                if cbytes > MAX_PANEL_CELL_BYTES {
+                    let msg =
+                        format!("query cell exceeds maximum size ({MAX_PANEL_CELL_BYTES} bytes)");
+                    self.errors.push(msg.clone());
+                    return Err(msg);
                 }
+                if let Some(pr) = prow.as_mut()
+                    && i < SUMMARY_MAX_COLS
+                {
+                    pr.push(cap_preview_json(
+                        duck_value_to_json(&dv),
+                        SUMMARY_MAX_CELL_CHARS,
+                    ));
+                }
+                let vv = duck_to_viz(dv);
+                row_bytes = row_bytes.saturating_add(cbytes.max(estimate_viz_value_bytes(&vv)));
+                row_vals.push(vv);
+            }
+            if self.total_bytes.saturating_add(row_bytes) > MAX_PANEL_BYTES {
+                panel_truncated = true;
+                self.truncated = true;
+                break;
+            }
+            self.total_bytes = self.total_bytes.saturating_add(row_bytes);
+            for ((_, values), vv) in cols.iter_mut().zip(row_vals) {
+                values.push(vv);
+            }
+            if let Some(pr) = prow {
+                preview_rows.push(pr);
             }
             count += 1;
         }
@@ -1238,7 +1456,11 @@ impl DataProvider for DuckVizProvider<'_> {
             let col_trunc = col_names.len() > SUMMARY_MAX_COLS;
             let row_trunc = count > preview_rows.len() || panel_truncated;
             let candidate = VizDataPreview {
-                columns: col_names.into_iter().take(SUMMARY_MAX_COLS).collect(),
+                columns: col_names
+                    .into_iter()
+                    .take(SUMMARY_MAX_COLS)
+                    .map(|c| truncate_chars(&c, 48))
+                    .collect(),
                 shown_rows: preview_rows.len(),
                 total_rows: count,
                 truncated: row_trunc || col_trunc,
@@ -1276,11 +1498,30 @@ fn sql_literal_for_frontmatter(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+struct HydrationError {
+    aliases: HashSet<String>,
+    message: String,
+    code: &'static str,
+}
+
+struct HydrationResult {
+    tables: Vec<HydratedTable>,
+    errors: Vec<HydrationError>,
+}
+
 fn setup_locked_sandbox(
     tables: &[HydratedTable],
     frontmatter: &serde_json::Value,
 ) -> Result<(Connection, HashSet<String>), String> {
     let conn = Connection::open_in_memory().map_err(|e| format!("viz sandbox init failed: {e}"))?;
+    // Enforce resource limits BEFORE inserting any hydrated table data.
+    conn.execute_batch(
+        "SET memory_limit = '256MB'; \
+         SET threads = 2; \
+         SET max_temp_directory_size = '0B';",
+    )
+    .map_err(|e| format!("viz sandbox limits failed: {e}"))?;
+
     let mut truncated_aliases: HashSet<String> = HashSet::new();
 
     // Hydrate authorised tables preserving exact DuckDB types (DATE, DOUBLE, BIGINT, ...).
@@ -1303,7 +1544,7 @@ fn setup_locked_sandbox(
         let create_sql = format!("CREATE TABLE {} ({col_defs})", quote_ident(primary));
         if let Err(e) = conn.execute_batch(&create_sql) {
             tracing::warn!(target: "escurel", table = primary, error = %e, "failed to create viz sandbox table");
-            continue;
+            return Err(format!("failed to create sandbox table `{primary}`: {e}"));
         }
         if !table.rows.is_empty() {
             let placeholders = vec!["?"; table.columns.len()].join(", ");
@@ -1311,23 +1552,29 @@ fn setup_locked_sandbox(
                 "INSERT INTO {} VALUES ({placeholders})",
                 quote_ident(primary)
             );
-            if let Ok(mut stmt) = conn.prepare(&insert_sql) {
-                let in_tx = conn.execute_batch("BEGIN TRANSACTION;").is_ok();
-                let mut failed = 0usize;
-                for row in &table.rows {
-                    let params: Vec<&dyn ToSql> = row.iter().map(|v| v as &dyn ToSql).collect();
-                    if let Err(e) = stmt.execute(params_from_iter(params.iter())) {
-                        failed += 1;
-                        if failed == 1 {
-                            tracing::warn!(target: "escurel", table = primary, error = %e, "viz sandbox row insert failed");
-                        }
+            let mut stmt = conn.prepare(&insert_sql).map_err(|e| {
+                format!("failed to prepare insert for sandbox table `{primary}`: {e}")
+            })?;
+            let in_tx = conn.execute_batch("BEGIN TRANSACTION;").is_ok();
+            let mut failed = 0usize;
+            for row in &table.rows {
+                let params: Vec<&dyn ToSql> = row.iter().map(|v| v as &dyn ToSql).collect();
+                if let Err(e) = stmt.execute(params_from_iter(params.iter())) {
+                    failed += 1;
+                    if failed == 1 {
+                        tracing::warn!(target: "escurel", table = primary, error = %e, "viz sandbox row insert failed");
                     }
                 }
-                if in_tx {
-                    let _ = conn.execute_batch("COMMIT;");
-                }
+            }
+            if in_tx {
+                let _ = conn.execute_batch("COMMIT;");
+            }
+            if failed > 0 {
                 if failed > 1 {
                     tracing::warn!(target: "escurel", table = primary, failed, "viz sandbox skipped additional rows");
+                }
+                for a in &table.aliases {
+                    truncated_aliases.insert(a.to_ascii_lowercase());
                 }
             }
         }
@@ -1337,7 +1584,11 @@ fn setup_locked_sandbox(
                 quote_ident(alias),
                 quote_ident(primary)
             );
-            let _ = conn.execute_batch(&view_sql);
+            if let Err(e) = conn.execute_batch(&view_sql) {
+                return Err(format!(
+                    "failed to create sandbox alias view `{alias}` for `{primary}`: {e}"
+                ));
+            }
         }
     }
 
@@ -1352,12 +1603,9 @@ fn setup_locked_sandbox(
         }
     }
 
-    // Apply resource limits and lock down the sandbox BEFORE executing any page-authored SQL.
+    // Lock down the sandbox BEFORE executing any page-authored SQL.
     conn.execute_batch(
-        "SET memory_limit = '256MB'; \
-         SET threads = 2; \
-         SET max_temp_directory_size = '0B'; \
-         SET enable_external_access = false; \
+        "SET enable_external_access = false; \
          SET lock_configuration = true;",
     )
     .map_err(|e| format!("viz sandbox lock failed: {e}"))?;
@@ -1365,7 +1613,130 @@ fn setup_locked_sandbox(
     Ok((conn, truncated_aliases))
 }
 
-fn block_table_truncated(block: &VizBlock, truncated_aliases: &HashSet<String>) -> bool {
+fn extract_created_relation_names(sql: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() || ch == ';' || ch == '(' || ch == ')' || ch == ',' {
+            continue;
+        }
+        if ch == '-' && chars.peek() == Some(&'-') {
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '"' {
+            let mut quoted = String::new();
+            while let Some(qc) = chars.next() {
+                if qc == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        quoted.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    quoted.push(qc.to_ascii_lowercase());
+                }
+            }
+            if !quoted.is_empty() {
+                tokens.push(quoted);
+            }
+            continue;
+        }
+        let mut tok = String::new();
+        tok.push(ch.to_ascii_lowercase());
+        while let Some(&nc) = chars.peek() {
+            if nc.is_ascii_alphanumeric() || nc == '_' {
+                tok.push(nc.to_ascii_lowercase());
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        tokens.push(tok);
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "create" {
+            let mut j = i + 1;
+            if tokens.get(j).map(String::as_str) == Some("or")
+                && tokens.get(j + 1).map(String::as_str) == Some("replace")
+            {
+                j += 2;
+            }
+            if matches!(
+                tokens.get(j).map(String::as_str),
+                Some("temp" | "temporary")
+            ) {
+                j += 1;
+            }
+            if matches!(tokens.get(j).map(String::as_str), Some("table" | "view")) {
+                j += 1;
+                if tokens.get(j).map(String::as_str) == Some("if")
+                    && tokens.get(j + 1).map(String::as_str) == Some("not")
+                    && tokens.get(j + 2).map(String::as_str) == Some("exists")
+                {
+                    j += 3;
+                }
+                if let Some(name) = tokens.get(j) {
+                    out.push(name.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn propagate_setup_truncation(
+    blocks: &[VizBlock],
+    truncated_aliases: &mut HashSet<String>,
+) -> bool {
+    if truncated_aliases.is_empty() {
+        return false;
+    }
+    let setup_blocks: Vec<&VizBlock> = blocks
+        .iter()
+        .filter(|b| b.setup_only && !b.is_json_spec)
+        .collect();
+    let mut all_truncated = false;
+    let mut changed = true;
+    while changed && !all_truncated {
+        changed = false;
+        for b in &setup_blocks {
+            let refs = block_identifiers(b);
+            if !refs.iter().any(|id| truncated_aliases.contains(id)) {
+                continue;
+            }
+            let created = extract_created_relation_names(&b.content);
+            if created.is_empty() {
+                all_truncated = true;
+                break;
+            }
+            for name in created {
+                if truncated_aliases.insert(name) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    all_truncated
+}
+
+fn block_table_truncated(
+    block: &VizBlock,
+    truncated_aliases: &HashSet<String>,
+    all_truncated: bool,
+) -> bool {
+    if all_truncated {
+        return !block.is_json_spec;
+    }
     if truncated_aliases.is_empty() || block.is_json_spec {
         return false;
     }
@@ -1374,13 +1745,46 @@ fn block_table_truncated(block: &VizBlock, truncated_aliases: &HashSet<String>) 
         .any(|id| truncated_aliases.contains(id))
 }
 
+fn find_hydration_error<'a>(
+    block: &VizBlock,
+    hydration_errors: &'a [HydrationError],
+) -> Option<&'a HydrationError> {
+    if hydration_errors.is_empty() || block.is_json_spec {
+        return None;
+    }
+    let ids = block_identifiers(block);
+    hydration_errors
+        .iter()
+        .find(|e| e.aliases.iter().any(|a| ids.contains(a)))
+}
+
+#[cfg(test)]
 fn run_sandboxed_blocks(
     blocks: &[VizBlock],
     tables: Vec<HydratedTable>,
     frontmatter: &serde_json::Value,
     opts: VizRenderOptions,
 ) -> Vec<RenderedVizBlock> {
-    let (conn, truncated_aliases) = match setup_locked_sandbox(&tables, frontmatter) {
+    run_sandboxed_blocks_with_deadline(
+        blocks,
+        tables,
+        &[],
+        frontmatter,
+        opts,
+        Instant::now() + VIZ_TIMEOUT,
+    )
+}
+
+fn run_sandboxed_blocks_with_deadline(
+    blocks: &[VizBlock],
+    tables: Vec<HydratedTable>,
+    hydration_errors: &[HydrationError],
+    frontmatter: &serde_json::Value,
+    opts: VizRenderOptions,
+    deadline: Instant,
+) -> Vec<RenderedVizBlock> {
+    let _conc_guard = SandboxConcurrencyGuard::enter();
+    let (conn, mut truncated_aliases) = match setup_locked_sandbox(&tables, frontmatter) {
         Ok(v) => v,
         Err(msg) => {
             return blocks
@@ -1406,28 +1810,36 @@ fn run_sandboxed_blocks(
                 .collect();
         }
     };
+    let all_truncated = propagate_setup_truncation(blocks, &mut truncated_aliases);
 
-    let mut watchdog = SessionWatchdog::arm(
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let mut watchdog = SessionWatchdog::arm_repeating(
         {
             let h = conn.interrupt_handle();
             move || h.interrupt()
         },
-        VIZ_TIMEOUT,
+        remaining,
+        WATCHDOG_REPEAT_INTERVAL,
     );
 
     let mut setup_error: Option<(String, &'static str)> = None;
     for b in blocks.iter().filter(|b| b.setup_only && !b.is_json_spec) {
-        if watchdog.fired() {
+        if watchdog.fired() || Instant::now() >= deadline {
             setup_error = Some((format!("setup chunk `{}` timed out", b.label), "timeout"));
             break;
         }
+        if let Some(herr) = find_hydration_error(b, hydration_errors) {
+            setup_error = Some((herr.message.clone(), herr.code));
+            break;
+        }
         if let Err(e) = conn.execute_batch(&b.content) {
-            let msg = if watchdog.fired() {
+            let timed_out = watchdog.fired() || Instant::now() >= deadline;
+            let msg = if timed_out {
                 format!("setup chunk `{}` timed out", b.label)
             } else {
                 format!("setup chunk `{}` failed: {e}", b.label)
             };
-            let code = classify_error_code(&msg, watchdog.fired(), true);
+            let code = classify_error_code(&msg, timed_out, true);
             setup_error = Some((msg, code));
             break;
         }
@@ -1442,9 +1854,9 @@ fn run_sandboxed_blocks(
         } else {
             classify_block_kind(&b.content)
         };
-        let table_trunc = block_table_truncated(b, &truncated_aliases);
+        let table_trunc = block_table_truncated(b, &truncated_aliases, all_truncated);
 
-        if watchdog.fired() {
+        if watchdog.fired() || Instant::now() >= deadline {
             results.push(RenderedVizBlock {
                 index: b.index,
                 label: b.label.clone(),
@@ -1479,7 +1891,7 @@ fn run_sandboxed_blocks(
                 Ok((src, svg_len, desc, data_sum)) => {
                     cumulative_svg_bytes += svg_len;
                     let alt = synthesize_alt(b, &kind, desc.as_deref(), data_sum.as_deref(), None);
-                    let text_summary = desc.or(data_sum);
+                    let text_summary = desc.or(data_sum).unwrap_or_else(|| alt.clone());
                     RenderedVizBlock {
                         index: b.index,
                         label: b.label.clone(),
@@ -1487,7 +1899,7 @@ fn run_sandboxed_blocks(
                         kind,
                         src: Some(src),
                         alt: Some(alt),
-                        text_summary,
+                        text_summary: Some(truncate_chars(&text_summary, SUMMARY_MAX_BLOCK_CHARS)),
                         truncated: Some(false),
                         active_filters: Vec::new(),
                         error: None,
@@ -1495,7 +1907,8 @@ fn run_sandboxed_blocks(
                     }
                 }
                 Err(err) => {
-                    let code = classify_error_code(&err, watchdog.fired(), false);
+                    let timed_out = watchdog.fired() || Instant::now() >= deadline;
+                    let code = classify_error_code(&err, timed_out, false);
                     RenderedVizBlock {
                         index: b.index,
                         label: b.label.clone(),
@@ -1531,6 +1944,23 @@ fn run_sandboxed_blocks(
             continue;
         }
 
+        if let Some(herr) = find_hydration_error(b, hydration_errors) {
+            results.push(RenderedVizBlock {
+                index: b.index,
+                label: b.label.clone(),
+                caption: b.caption.clone(),
+                kind,
+                src: None,
+                alt: None,
+                text_summary: None,
+                truncated: Some(table_trunc),
+                active_filters: Vec::new(),
+                error: Some(herr.message.clone()),
+                error_code: Some(herr.code.to_owned()),
+            });
+            continue;
+        }
+
         let eff_width = b.width.unwrap_or(opts.width).clamp(240, 1600);
         let multi = is_multi_panel_script(&b.content);
         let explicit_columns = viz_plan(&b.content)
@@ -1554,7 +1984,7 @@ fn run_sandboxed_blocks(
             basemap: None,
             ..DashboardOptions::default()
         };
-        let mut provider = DuckVizProvider::new(&conn, false);
+        let mut provider = DuckVizProvider::new(&conn, deadline, true);
         let rendered =
             render_dashboard_svg(&b.content, &mut provider, &dash_opts).and_then(|svg| {
                 if !provider.errors.is_empty() {
@@ -1576,8 +2006,11 @@ fn run_sandboxed_blocks(
         results.push(match rendered {
             Ok((src, svg_len, desc, data_sum)) => {
                 cumulative_svg_bytes += svg_len;
-                let alt = synthesize_alt(b, &kind, desc.as_deref(), data_sum.as_deref(), None);
-                let text_summary = desc.or(data_sum);
+                let row_count = provider.preview.as_ref().map(|p| p.total_rows);
+                let alt = synthesize_alt(b, &kind, desc.as_deref(), data_sum.as_deref(), row_count);
+                let text_summary = desc.or(data_sum).unwrap_or_else(|| {
+                    synthesize_text_summary(&alt, provider.preview.as_ref(), &active_filters)
+                });
                 RenderedVizBlock {
                     index: b.index,
                     label: b.label.clone(),
@@ -1585,7 +2018,7 @@ fn run_sandboxed_blocks(
                     kind,
                     src: Some(src),
                     alt: Some(alt),
-                    text_summary,
+                    text_summary: Some(truncate_chars(&text_summary, SUMMARY_MAX_BLOCK_CHARS)),
                     truncated: Some(truncated),
                     active_filters,
                     error: None,
@@ -1593,7 +2026,7 @@ fn run_sandboxed_blocks(
                 }
             }
             Err(err) => {
-                let fired = watchdog.fired();
+                let fired = watchdog.fired() || provider.timed_out || Instant::now() >= deadline;
                 let msg = if fired {
                     format!("visualization `{}` timed out", b.label)
                 } else {
@@ -1621,16 +2054,36 @@ fn run_sandboxed_blocks(
     results
 }
 
+#[cfg(test)]
 fn summarize_sandboxed_blocks(
     blocks: &[VizBlock],
     tables: Vec<HydratedTable>,
     frontmatter: &serde_json::Value,
     opts: VizSummaryOptions,
 ) -> Vec<VizBlockSummary> {
-    let (conn, truncated_aliases) = match setup_locked_sandbox(&tables, frontmatter) {
+    summarize_sandboxed_blocks_with_deadline(
+        blocks,
+        tables,
+        &[],
+        frontmatter,
+        opts,
+        Instant::now() + VIZ_TIMEOUT,
+    )
+}
+
+fn summarize_sandboxed_blocks_with_deadline(
+    blocks: &[VizBlock],
+    tables: Vec<HydratedTable>,
+    hydration_errors: &[HydrationError],
+    frontmatter: &serde_json::Value,
+    opts: VizSummaryOptions,
+    deadline: Instant,
+) -> Vec<VizBlockSummary> {
+    let _conc_guard = SandboxConcurrencyGuard::enter();
+    let (conn, mut truncated_aliases) = match setup_locked_sandbox(&tables, frontmatter) {
         Ok(v) => v,
         Err(msg) => {
-            return blocks
+            let mut out = blocks
                 .iter()
                 .filter(|b| !b.setup_only)
                 .map(|b| {
@@ -1654,30 +2107,40 @@ fn summarize_sandboxed_blocks(
                     }
                 })
                 .collect();
+            enforce_summary_page_budget(&mut out);
+            return out;
         }
     };
+    let all_truncated = propagate_setup_truncation(blocks, &mut truncated_aliases);
 
-    let mut watchdog = SessionWatchdog::arm(
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let mut watchdog = SessionWatchdog::arm_repeating(
         {
             let h = conn.interrupt_handle();
             move || h.interrupt()
         },
-        VIZ_TIMEOUT,
+        remaining,
+        WATCHDOG_REPEAT_INTERVAL,
     );
 
     let mut setup_error: Option<(String, &'static str)> = None;
     for b in blocks.iter().filter(|b| b.setup_only && !b.is_json_spec) {
-        if watchdog.fired() {
+        if watchdog.fired() || Instant::now() >= deadline {
             setup_error = Some((format!("setup chunk `{}` timed out", b.label), "timeout"));
             break;
         }
+        if let Some(herr) = find_hydration_error(b, hydration_errors) {
+            setup_error = Some((herr.message.clone(), herr.code));
+            break;
+        }
         if let Err(e) = conn.execute_batch(&b.content) {
-            let msg = if watchdog.fired() {
+            let timed_out = watchdog.fired() || Instant::now() >= deadline;
+            let msg = if timed_out {
                 format!("setup chunk `{}` timed out", b.label)
             } else {
                 format!("setup chunk `{}` failed: {e}", b.label)
             };
-            let code = classify_error_code(&msg, watchdog.fired(), true);
+            let code = classify_error_code(&msg, timed_out, true);
             setup_error = Some((msg, code));
             break;
         }
@@ -1690,9 +2153,9 @@ fn summarize_sandboxed_blocks(
         } else {
             classify_block_kind(&b.content)
         };
-        let table_trunc = block_table_truncated(b, &truncated_aliases);
+        let table_trunc = block_table_truncated(b, &truncated_aliases, all_truncated);
 
-        if watchdog.fired() {
+        if watchdog.fired() || Instant::now() >= deadline {
             out.push(VizBlockSummary {
                 index: b.index,
                 label: b.label.clone(),
@@ -1734,7 +2197,8 @@ fn summarize_sandboxed_blocks(
                     }
                 }
                 Err(err) => {
-                    let code = classify_error_code(&err, watchdog.fired(), false);
+                    let timed_out = watchdog.fired() || Instant::now() >= deadline;
+                    let code = classify_error_code(&err, timed_out, false);
                     VizBlockSummary {
                         index: b.index,
                         label: b.label.clone(),
@@ -1770,6 +2234,23 @@ fn summarize_sandboxed_blocks(
             continue;
         }
 
+        if let Some(herr) = find_hydration_error(b, hydration_errors) {
+            out.push(VizBlockSummary {
+                index: b.index,
+                label: b.label.clone(),
+                kind,
+                caption: b.caption.clone(),
+                alt_hint: None,
+                text_summary: None,
+                data_preview: None,
+                truncated: Some(table_trunc),
+                error: Some(herr.message.clone()),
+                error_code: Some(herr.code.to_owned()),
+                hint: VIZ_SUMMARY_HINT.to_owned(),
+            });
+            continue;
+        }
+
         let eff_width = b.width.unwrap_or(opts.width).clamp(240, 1600);
         let multi = is_multi_panel_script(&b.content);
         let dash_opts = DashboardOptions {
@@ -1783,7 +2264,7 @@ fn summarize_sandboxed_blocks(
             basemap: None,
             ..DashboardOptions::default()
         };
-        let mut provider = DuckVizProvider::new(&conn, true);
+        let mut provider = DuckVizProvider::new(&conn, deadline, true);
         let rendered =
             render_dashboard_svg(&b.content, &mut provider, &dash_opts).and_then(|svg| {
                 if !provider.errors.is_empty() {
@@ -1801,16 +2282,13 @@ fn summarize_sandboxed_blocks(
                 let row_count = provider.preview.as_ref().map(|p| p.total_rows);
                 let alt_hint =
                     synthesize_alt(b, &kind, desc.as_deref(), data_sum.as_deref(), row_count);
-                let mut text_summary = desc.or(data_sum).unwrap_or_else(|| alt_hint.clone());
-                if !provider.active_filters.is_empty() {
-                    let filt = provider
-                        .active_filters
-                        .iter()
-                        .map(|f| format!("{}={}", f.name, f.value))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    text_summary = format!("{text_summary} (defaults: {filt})");
-                }
+                let text_summary = desc.or(data_sum).unwrap_or_else(|| {
+                    synthesize_text_summary(
+                        &alt_hint,
+                        provider.preview.as_ref(),
+                        &provider.active_filters,
+                    )
+                });
                 VizBlockSummary {
                     index: b.index,
                     label: b.label.clone(),
@@ -1826,7 +2304,7 @@ fn summarize_sandboxed_blocks(
                 }
             }
             Err(err) => {
-                let fired = watchdog.fired();
+                let fired = watchdog.fired() || provider.timed_out || Instant::now() >= deadline;
                 let msg = if fired {
                     format!("visualization `{}` timed out", b.label)
                 } else {
@@ -1855,16 +2333,79 @@ fn summarize_sandboxed_blocks(
     out
 }
 
-fn enforce_summary_page_budget(summaries: &mut [VizBlockSummary]) {
+fn cap_summary_fields(s: &mut VizBlockSummary, label_max: usize, meta_max: usize, err_max: usize) {
+    let mut trimmed = false;
+    let new_label = truncate_chars(&s.label, label_max);
+    if new_label != s.label {
+        s.label = new_label;
+        trimmed = true;
+    }
+    if let Some(c) = s.caption.as_mut() {
+        let nc = truncate_chars(c, meta_max);
+        if nc != *c {
+            *c = nc;
+            trimmed = true;
+        }
+    }
+    if let Some(a) = s.alt_hint.as_mut() {
+        let na = truncate_chars(a, meta_max);
+        if na != *a {
+            *a = na;
+            trimmed = true;
+        }
+    }
+    if let Some(e) = s.error.as_mut() {
+        let ne = truncate_chars(e, err_max);
+        if ne != *e {
+            *e = ne;
+            trimmed = true;
+        }
+    }
+    if let Some(p) = s.data_preview.as_mut() {
+        for col in &mut p.columns {
+            let nc = truncate_chars(col, 48);
+            if nc != *col {
+                *col = nc;
+                trimmed = true;
+            }
+        }
+        for row in &mut p.rows {
+            for cell in row.iter_mut() {
+                let capped = cap_preview_json(cell.clone(), SUMMARY_MAX_CELL_CHARS);
+                if capped != *cell {
+                    *cell = capped;
+                    p.truncated = true;
+                    trimmed = true;
+                }
+            }
+        }
+    }
+    if trimmed {
+        s.truncated = Some(true);
+    }
+}
+
+fn enforce_summary_page_budget(summaries: &mut Vec<VizBlockSummary>) {
     let serialized_len = |items: &[VizBlockSummary]| {
         serde_json::to_vec(items)
             .map(|b| b.len())
             .unwrap_or(usize::MAX)
     };
+    // Pass 0: always cap individual metadata/preview cell strings.
+    for s in summaries.iter_mut() {
+        cap_summary_fields(s, 64, 240, 240);
+        if let Some(t) = s.text_summary.as_mut() {
+            let nt = truncate_chars(t, SUMMARY_MAX_BLOCK_CHARS);
+            if nt != *t {
+                *t = nt;
+                s.truncated = Some(true);
+            }
+        }
+    }
     if serialized_len(summaries) <= SUMMARY_MAX_PAGE_BYTES {
         return;
     }
-    // First pass: trim preview rows to 3 per block.
+    // Pass 1: trim preview rows to 3 per block.
     for s in summaries.iter_mut() {
         if let Some(p) = s.data_preview.as_mut()
             && p.rows.len() > 3
@@ -1878,45 +2419,152 @@ fn enforce_summary_page_budget(summaries: &mut [VizBlockSummary]) {
     if serialized_len(summaries) <= SUMMARY_MAX_PAGE_BYTES {
         return;
     }
-    // Second pass: drop data previews entirely and cap text_summary tighter.
+    // Pass 2: drop data previews entirely and cap text/meta tighter.
     for s in summaries.iter_mut() {
         if s.data_preview.take().is_some() {
             s.truncated = Some(true);
         }
         if let Some(t) = s.text_summary.as_mut() {
-            *t = truncate_chars(t, 240);
+            *t = truncate_chars(t, 200);
+        }
+        cap_summary_fields(s, 48, 120, 120);
+    }
+    if serialized_len(summaries) <= SUMMARY_MAX_PAGE_BYTES {
+        return;
+    }
+    // Pass 3: reduce each block to a compact stub with truncated: true.
+    for s in summaries.iter_mut() {
+        s.caption = None;
+        s.alt_hint = None;
+        s.text_summary = None;
+        s.label = truncate_chars(&s.label, 32);
+        if let Some(e) = s.error.as_mut() {
+            *e = truncate_chars(e, 80);
+        }
+        s.hint = "Pass render_viz: true.".to_owned();
+        s.truncated = Some(true);
+    }
+    if serialized_len(summaries) <= SUMMARY_MAX_PAGE_BYTES {
+        return;
+    }
+    // Pass 4: too many blocks to fit even as stubs — drop trailing blocks and record an explicit marker.
+    let mut omitted = 0usize;
+    while !summaries.is_empty() && serialized_len(summaries) > SUMMARY_MAX_PAGE_BYTES {
+        summaries.pop();
+        omitted += 1;
+        if let Some(last) = summaries.last_mut() {
+            last.label = format!("... (+{omitted} omitted)");
+            last.caption = None;
+            last.alt_hint = None;
+            last.text_summary = None;
+            last.data_preview = None;
+            last.error = None;
+            last.error_code = None;
+            last.truncated = Some(true);
+            last.hint = format!("{omitted} block(s) omitted to fit 8 KiB summary budget.");
         }
     }
 }
 
+fn build_rows_acl_frontmatter(
+    columns: &[(String, String)],
+    row: &[DuckValue],
+    project: &BTreeMap<String, String>,
+) -> serde_json::Value {
+    let mut fm = serde_json::Map::new();
+    if project.is_empty() {
+        for ((col_name, _), val) in columns.iter().zip(row.iter()) {
+            fm.insert(col_name.to_ascii_lowercase(), duck_value_to_json(val));
+        }
+    } else {
+        for ((col_name, _), val) in columns.iter().zip(row.iter()) {
+            if let Some(field) = project.get(col_name) {
+                fm.insert(field.clone(), duck_value_to_json(val));
+            }
+        }
+    }
+    serde_json::Value::Object(fm)
+}
+
 impl Indexer {
+    async fn may_read_in_acl_ctx(
+        &self,
+        acl_ctx: Option<&AclContext>,
+        caller: &AclCaller<'_>,
+        skill: &str,
+        fm: &serde_json::Value,
+    ) -> bool {
+        if caller.is_admin {
+            return true;
+        }
+        let Some(ctx) = acl_ctx else {
+            return false;
+        };
+        self.may_read_instance_in(ctx, caller, skill, fm)
+            .await
+            .unwrap_or(false)
+    }
+
     async fn hydrate_viz_tables(
         &self,
         blocks: &[VizBlock],
         caller: &AclCaller<'_>,
-    ) -> Vec<HydratedTable> {
+        deadline: Instant,
+    ) -> HydrationResult {
         let refs = referenced_identifiers(blocks);
         let mut tables: Vec<HydratedTable> = Vec::new();
+        let mut errors: Vec<HydrationError> = Vec::new();
         let mut seen_aliases: HashSet<String> = HashSet::new();
+        let mut total_bytes: usize = 0;
+
+        let skills = self.list_skills().await.unwrap_or_default();
+        let acl_ctx: Option<AclContext> = if caller.is_admin {
+            None
+        } else {
+            self.acl_context(caller, &skills).await.ok()
+        };
 
         // 1. Hydrate referenced `sql_view` skills with `instances: rows`.
-        if let Ok(skills) = self.list_skills().await {
-            for s in skills {
-                if s.backend.kind != BackendKind::SqlView || s.backend.rows.is_none() {
+        for s in &skills {
+            if s.backend.kind != BackendKind::SqlView || s.backend.rows.is_none() {
+                continue;
+            }
+            let Ok(Some(src)) = self.rows_source(&s.id).await else {
+                continue;
+            };
+            let skill_lc = s.id.to_ascii_lowercase();
+            let view_lc = src.view.to_ascii_lowercase();
+            if !refs.contains(&skill_lc) && !refs.contains(&view_lc) {
+                continue;
+            }
+            let mut err_aliases = HashSet::new();
+            err_aliases.insert(skill_lc.clone());
+            err_aliases.insert(view_lc.clone());
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                errors.push(HydrationError {
+                    aliases: err_aliases,
+                    message: format!("hydration timed out for `{}`", s.id),
+                    code: "timeout",
+                });
+                continue;
+            }
+            let mat_res = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                crate::backend::sql_view::materialise_view_on(self, &src.view, &src.sql, false),
+            )
+            .await;
+            match mat_res {
+                Err(_) => {
+                    errors.push(HydrationError {
+                        aliases: err_aliases,
+                        message: format!("source materialisation timed out for `{}`", s.id),
+                        code: "timeout",
+                    });
                     continue;
                 }
-                let Ok(Some(src)) = self.rows_source(&s.id).await else {
-                    continue;
-                };
-                let skill_lc = s.id.to_ascii_lowercase();
-                let view_lc = src.view.to_ascii_lowercase();
-                if !refs.contains(&skill_lc) && !refs.contains(&view_lc) {
-                    continue;
-                }
-                if let Err(err) =
-                    crate::backend::sql_view::materialise_view_on(self, &src.view, &src.sql, false)
-                        .await
-                {
+                Ok(Err(err)) => {
                     tracing::warn!(
                         target: "escurel",
                         skill = %s.id,
@@ -1924,53 +2572,99 @@ impl Indexer {
                         error = %err,
                         "viz sandbox skipped sql_view skill materialisation"
                     );
-                    continue;
-                }
-                let Ok((columns, raw_rows, truncated)) =
-                    read_view_typed(self, &src.view, MAX_VIZ_HYDRATE_ROWS).await
-                else {
-                    continue;
-                };
-                // Enforce per-row ACL fail-closed before copying into the sandbox.
-                let allowed_rows = if caller.is_admin {
-                    raw_rows
-                } else {
-                    let mut filtered = Vec::with_capacity(raw_rows.len());
-                    for row in raw_rows {
-                        let mut fm = serde_json::Map::new();
-                        for ((col_name, _), val) in columns.iter().zip(row.iter()) {
-                            let key = src
-                                .project
-                                .get(col_name)
-                                .map(String::as_str)
-                                .unwrap_or(col_name.as_str());
-                            fm.insert(key.to_owned(), duck_value_to_json(val));
-                        }
-                        let ok = self
-                            .may_read_instance(caller, &src.skill, &serde_json::Value::Object(fm))
-                            .await
-                            .unwrap_or(false);
-                        if ok {
-                            filtered.push(row);
-                        }
-                    }
-                    filtered
-                };
-                let mut aliases = Vec::new();
-                for cand in [s.id.clone(), src.view.clone()] {
-                    let lc = cand.to_ascii_lowercase();
-                    if seen_aliases.insert(lc) {
-                        aliases.push(cand);
-                    }
-                }
-                if !aliases.is_empty() {
-                    tables.push(HydratedTable {
-                        aliases,
-                        columns,
-                        rows: allowed_rows,
-                        truncated,
+                    errors.push(HydrationError {
+                        aliases: err_aliases,
+                        message: format!("source unavailable for `{}`: {err}", s.id),
+                        code: "source_unavailable",
                     });
+                    continue;
                 }
+                Ok(Ok(_)) => {}
+            }
+
+            let projected_cols: Option<HashSet<String>> = if src.project.is_empty() {
+                None
+            } else {
+                Some(src.project.keys().cloned().collect())
+            };
+            let read_remaining = deadline.saturating_duration_since(Instant::now());
+            if read_remaining.is_zero() {
+                errors.push(HydrationError {
+                    aliases: err_aliases,
+                    message: format!("hydration timed out for `{}`", s.id),
+                    code: "timeout",
+                });
+                continue;
+            }
+            let budget_left = MAX_HYDRATE_TOTAL_BYTES.saturating_sub(total_bytes);
+            let (columns, raw_rows, truncated, read_bytes) = match read_view_typed(
+                self,
+                &src.view,
+                projected_cols.as_ref(),
+                MAX_VIZ_HYDRATE_ROWS,
+                budget_left,
+                read_remaining,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let timed_out =
+                        Instant::now() >= deadline || err.contains("did not answer within");
+                    errors.push(HydrationError {
+                        aliases: err_aliases,
+                        message: format!("failed to read `{}`: {err}", s.id),
+                        code: if timed_out {
+                            "timeout"
+                        } else {
+                            "source_unavailable"
+                        },
+                    });
+                    continue;
+                }
+            };
+            total_bytes = total_bytes.saturating_add(read_bytes);
+
+            // Enforce per-row ACL fail-closed before copying into the sandbox,
+            // matching `rows.rs::read_record` frontmatter construction.
+            let allowed_rows = if caller.is_admin {
+                raw_rows
+            } else {
+                let mut filtered = Vec::with_capacity(raw_rows.len());
+                for row in raw_rows {
+                    if Instant::now() >= deadline {
+                        errors.push(HydrationError {
+                            aliases: err_aliases,
+                            message: format!("hydration ACL check timed out for `{}`", s.id),
+                            code: "timeout",
+                        });
+                        filtered.clear();
+                        break;
+                    }
+                    let fm = build_rows_acl_frontmatter(&columns, &row, &src.project);
+                    if self
+                        .may_read_in_acl_ctx(acl_ctx.as_ref(), caller, &src.skill, &fm)
+                        .await
+                    {
+                        filtered.push(row);
+                    }
+                }
+                filtered
+            };
+            let mut aliases = Vec::new();
+            for cand in [s.id.clone(), src.view.clone()] {
+                let lc = cand.to_ascii_lowercase();
+                if seen_aliases.insert(lc) {
+                    aliases.push(cand);
+                }
+            }
+            if !aliases.is_empty() && !columns.is_empty() {
+                tables.push(HydratedTable {
+                    aliases,
+                    columns,
+                    rows: allowed_rows,
+                    truncated,
+                });
             }
         }
 
@@ -2013,17 +2707,53 @@ impl Indexer {
                 continue;
             }
             if !self
-                .may_read_instance(caller, &skill, &fm)
+                .may_read_in_acl_ctx(acl_ctx.as_ref(), caller, &skill, &fm)
                 .await
-                .unwrap_or(false)
             {
                 continue;
             }
-            let Ok((columns, rows, truncated)) =
-                read_view_typed(self, &view, MAX_VIZ_HYDRATE_ROWS).await
-            else {
+            let mut err_aliases = HashSet::new();
+            err_aliases.insert(view_lc.clone());
+            if let Some(sl) = &slug_lc {
+                err_aliases.insert(sl.clone());
+            }
+            let read_remaining = deadline.saturating_duration_since(Instant::now());
+            if read_remaining.is_zero() {
+                errors.push(HydrationError {
+                    aliases: err_aliases,
+                    message: format!("hydration timed out for `{view}`"),
+                    code: "timeout",
+                });
                 continue;
+            }
+            let budget_left = MAX_HYDRATE_TOTAL_BYTES.saturating_sub(total_bytes);
+            let (columns, rows, truncated, read_bytes) = match read_view_typed(
+                self,
+                &view,
+                None,
+                MAX_VIZ_HYDRATE_ROWS,
+                budget_left,
+                read_remaining,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let timed_out =
+                        Instant::now() >= deadline || err.contains("did not answer within");
+                    errors.push(HydrationError {
+                        aliases: err_aliases,
+                        message: format!("failed to read `{view}`: {err}"),
+                        code: if timed_out {
+                            "timeout"
+                        } else {
+                            "source_unavailable"
+                        },
+                    });
+                    continue;
+                }
             };
+            total_bytes = total_bytes.saturating_add(read_bytes);
             let mut aliases = Vec::new();
             if let Some(sl) = slug
                 && seen_aliases.insert(sl.to_ascii_lowercase())
@@ -2033,7 +2763,7 @@ impl Indexer {
             if seen_aliases.insert(view_lc) {
                 aliases.push(view);
             }
-            if !aliases.is_empty() {
+            if !aliases.is_empty() && !columns.is_empty() {
                 tables.push(HydratedTable {
                     aliases,
                     columns,
@@ -2077,16 +2807,19 @@ impl Indexer {
                 })
                 .unwrap_or_default()
             };
-            let truncated = raw_pages.len() > MAX_CORPUS_PAGES_ROWS;
+            let mut truncated = raw_pages.len() > MAX_CORPUS_PAGES_ROWS;
             if truncated {
                 raw_pages.truncate(MAX_CORPUS_PAGES_ROWS);
             }
             let mut rows = Vec::new();
             for (pid, skill, slug, title, fm) in raw_pages {
+                if Instant::now() >= deadline {
+                    truncated = true;
+                    break;
+                }
                 if self
-                    .may_read_instance(caller, &skill, &fm)
+                    .may_read_in_acl_ctx(acl_ctx.as_ref(), caller, &skill, &fm)
                     .await
-                    .unwrap_or(false)
                 {
                     let status = fm
                         .get("status")
@@ -2094,14 +2827,24 @@ impl Indexer {
                         .unwrap_or("")
                         .to_owned();
                     let fm_text = fm.to_string();
-                    rows.push(vec![
+                    let row = vec![
                         DuckValue::Text(pid),
                         DuckValue::Text(skill),
                         DuckValue::Text(slug),
                         DuckValue::Text(title),
                         DuckValue::Text(status),
                         DuckValue::Text(fm_text),
-                    ]);
+                    ];
+                    let rbytes: usize = row
+                        .iter()
+                        .map(estimate_duck_value_bytes)
+                        .fold(0usize, usize::saturating_add);
+                    if total_bytes.saturating_add(rbytes) > MAX_HYDRATE_TOTAL_BYTES {
+                        truncated = true;
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(rbytes);
+                    rows.push(row);
                 }
             }
             if seen_aliases.insert("corpus_pages".to_owned()) {
@@ -2121,7 +2864,7 @@ impl Indexer {
             }
         }
 
-        tables
+        HydrationResult { tables, errors }
     }
 
     /// Render all embedded `anofox-visualization` blocks in a Markdown page body
@@ -2138,13 +2881,51 @@ impl Indexer {
         if !blocks.iter().any(|b| !b.setup_only) {
             return Vec::new();
         }
-        let permit = VIZ_SEMAPHORE.acquire().await.ok();
-        let tables = self.hydrate_viz_tables(&blocks, caller).await;
+        let deadline = Instant::now() + VIZ_TIMEOUT;
+        let permit = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            VIZ_SEMAPHORE.acquire(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            _ => {
+                return blocks
+                    .into_iter()
+                    .filter(|b| !b.setup_only)
+                    .map(|b| RenderedVizBlock {
+                        index: b.index,
+                        label: b.label,
+                        caption: b.caption,
+                        kind: if b.is_json_spec {
+                            "chart".to_owned()
+                        } else {
+                            classify_block_kind(&b.content)
+                        },
+                        src: None,
+                        alt: None,
+                        text_summary: None,
+                        truncated: None,
+                        active_filters: Vec::new(),
+                        error: Some("visualization timed out waiting for sandbox".to_owned()),
+                        error_code: Some("timeout".to_owned()),
+                    })
+                    .collect();
+            }
+        };
+        let hydrated = self.hydrate_viz_tables(&blocks, caller, deadline).await;
         let fm_owned = frontmatter.clone();
         let opts_owned = *opts;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            run_sandboxed_blocks(&blocks, tables, &fm_owned, opts_owned)
+            run_sandboxed_blocks_with_deadline(
+                &blocks,
+                hydrated.tables,
+                &hydrated.errors,
+                &fm_owned,
+                opts_owned,
+                deadline,
+            )
         })
         .await
         .unwrap_or_else(|e| {
@@ -2177,13 +2958,53 @@ impl Indexer {
         if !blocks.iter().any(|b| !b.setup_only) {
             return Vec::new();
         }
-        let permit = VIZ_SEMAPHORE.acquire().await.ok();
-        let tables = self.hydrate_viz_tables(&blocks, caller).await;
+        let deadline = Instant::now() + VIZ_TIMEOUT;
+        let permit = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            VIZ_SEMAPHORE.acquire(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            _ => {
+                let mut out = blocks
+                    .into_iter()
+                    .filter(|b| !b.setup_only)
+                    .map(|b| VizBlockSummary {
+                        index: b.index,
+                        label: b.label,
+                        kind: if b.is_json_spec {
+                            "chart".to_owned()
+                        } else {
+                            classify_block_kind(&b.content)
+                        },
+                        caption: b.caption,
+                        alt_hint: None,
+                        text_summary: None,
+                        data_preview: None,
+                        truncated: None,
+                        error: Some("visualization timed out waiting for sandbox".to_owned()),
+                        error_code: Some("timeout".to_owned()),
+                        hint: VIZ_SUMMARY_HINT.to_owned(),
+                    })
+                    .collect();
+                enforce_summary_page_budget(&mut out);
+                return out;
+            }
+        };
+        let hydrated = self.hydrate_viz_tables(&blocks, caller, deadline).await;
         let fm_owned = frontmatter.clone();
         let opts_owned = *opts;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            summarize_sandboxed_blocks(&blocks, tables, &fm_owned, opts_owned)
+            summarize_sandboxed_blocks_with_deadline(
+                &blocks,
+                hydrated.tables,
+                &hydrated.errors,
+                &fm_owned,
+                opts_owned,
+                deadline,
+            )
         })
         .await
         .unwrap_or_else(|e| {
@@ -2207,35 +3028,81 @@ impl Indexer {
 async fn read_view_typed(
     indexer: &Indexer,
     view: &str,
+    projected_cols: Option<&HashSet<String>>,
     limit: usize,
-) -> Result<(Vec<(String, String)>, Vec<Vec<DuckValue>>, bool), String> {
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<(Vec<(String, String)>, Vec<Vec<DuckValue>>, bool, usize), String> {
     if !is_managed_view(view) {
         return Err(format!("refusing non-managed view {view:?}"));
     }
     let conn = indexer.conn.lock().await;
-    let columns = describe(&conn, view).map_err(|e| e.to_string())?;
-    if columns.is_empty() {
-        return Ok((columns, Vec::new(), false));
-    }
-    let limit_plus_one = limit.saturating_add(1);
-    let sql = format!("SELECT * FROM {view} LIMIT {limit_plus_one}");
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let mut rows_iter = stmt.query([]).map_err(|e| e.to_string())?;
-    let mut rows = Vec::new();
-    let mut truncated = false;
-    while let Some(row) = rows_iter.next().map_err(|e| e.to_string())? {
-        if rows.len() >= limit {
-            truncated = true;
-            break;
-        }
-        let mut vals = Vec::with_capacity(columns.len());
-        for i in 0..columns.len() {
-            let v: DuckValue = row.get(i).map_err(|e| e.to_string())?;
-            vals.push(v);
-        }
-        rows.push(vals);
-    }
-    Ok((columns, rows, truncated))
+    let res: Result<_, crate::backend::sql_view::SqlViewError> = with_statement_timeout(
+        &conn,
+        timeout,
+        || {
+            let all_columns = describe(&conn, view)?;
+            let columns: Vec<(String, String)> = match projected_cols {
+                None => all_columns,
+                Some(allowed) => all_columns
+                    .into_iter()
+                    .filter(|(name, _)| allowed.contains(name))
+                    .collect(),
+            };
+            if columns.is_empty() {
+                return Ok((columns, Vec::new(), false, 0usize));
+            }
+            if columns.len() > MAX_HYDRATE_COLUMNS {
+                return Err(crate::backend::sql_view::SqlViewError::InvalidBinding(
+                    format!(
+                        "view `{view}` has {} columns, exceeding maximum ({MAX_HYDRATE_COLUMNS})",
+                        columns.len()
+                    ),
+                ));
+            }
+            let select_list = columns
+                .iter()
+                .map(|(n, _)| quote_ident(n))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let limit_plus_one = limit.saturating_add(1);
+            let sql = format!("SELECT {select_list} FROM {view} LIMIT {limit_plus_one}");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows_iter = stmt.query([])?;
+            let mut rows = Vec::new();
+            let mut truncated = false;
+            let mut total_bytes = 0usize;
+            while let Some(row) = rows_iter.next()? {
+                if rows.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                let mut vals = Vec::with_capacity(columns.len());
+                let mut row_bytes = 0usize;
+                for i in 0..columns.len() {
+                    let v: DuckValue = row.get(i)?;
+                    let cbytes = estimate_duck_value_bytes(&v);
+                    if cbytes > MAX_HYDRATE_CELL_BYTES {
+                        return Err(crate::backend::sql_view::SqlViewError::InvalidBinding(
+                            format!(
+                                "view `{view}` cell exceeds maximum size ({MAX_HYDRATE_CELL_BYTES} bytes)"
+                            ),
+                        ));
+                    }
+                    row_bytes = row_bytes.saturating_add(cbytes);
+                    vals.push(v);
+                }
+                if total_bytes.saturating_add(row_bytes) > max_bytes {
+                    truncated = true;
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(row_bytes);
+                rows.push(vals);
+            }
+            Ok((columns, rows, truncated, total_bytes))
+        },
+    );
+    res.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -3008,6 +3875,317 @@ SELECT getvariable('region')::XAXIS, 7::BARCHART, 'Filtered'::TITLE;
                 .as_deref()
                 .is_some_and(|s| s.len() <= 1200),
             "text_summary must be capped at 1200 chars"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // RED tests for crew review findings
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn multi_statement_timeout_inside_single_block_render_and_summary() {
+        let slow_two_stmts = concat!(
+            "SELECT 'a'::XAXIS, count(*)::BARCHART FROM range(100000000) a CROSS JOIN range(1000) b;\n",
+            "SELECT 'b'::XAXIS, count(*)::BARCHART FROM range(100000000) a CROSS JOIN range(1000) b;\n"
+        );
+        let blocks = vec![VizBlock {
+            index: 0,
+            label: "two-slow".to_owned(),
+            caption: None,
+            alt: None,
+            width: None,
+            height: None,
+            theme: None,
+            setup_only: false,
+            is_json_spec: false,
+            content: slow_two_stmts.to_owned(),
+        }];
+
+        let t0 = std::time::Instant::now();
+        let rendered = run_sandboxed_blocks(
+            &blocks,
+            Vec::new(),
+            &serde_json::json!({}),
+            VizRenderOptions::default(),
+        );
+        let render_elapsed = t0.elapsed();
+        assert!(
+            render_elapsed < VIZ_TIMEOUT + Duration::from_secs(2),
+            "render multi-statement timeout took too long: {render_elapsed:?}"
+        );
+        assert!(rendered[0].src.is_none());
+        assert_eq!(rendered[0].error_code.as_deref(), Some("timeout"));
+
+        let t1 = std::time::Instant::now();
+        let summarized = summarize_sandboxed_blocks(
+            &blocks,
+            Vec::new(),
+            &serde_json::json!({}),
+            VizSummaryOptions::default(),
+        );
+        let sum_elapsed = t1.elapsed();
+        assert!(
+            sum_elapsed < VIZ_TIMEOUT + Duration::from_secs(2),
+            "summary multi-statement timeout took too long: {sum_elapsed:?}"
+        );
+        assert_eq!(summarized[0].error_code.as_deref(), Some("timeout"));
+    }
+
+    #[tokio::test]
+    async fn project_column_filtering_hides_unmapped_columns_from_sql_and_acl() {
+        let (idx, dir) = test_indexer();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(
+            data_dir.join("items.csv"),
+            "id,label,secret_col,owner_hidden\n1,Widget,TOP_SECRET_COL,bob\n",
+        )
+        .unwrap();
+        idx.set_workspace_data_root(data_dir);
+        let skill_md = r#"---
+kind: skill
+id: projitems
+description: Projected items
+visibility: owner
+owner_field: owner_hidden
+backend:
+  kind: sql_view
+  instances: rows
+  key: [id]
+  source:
+    connector: csv_dir
+    relation: data/items.csv
+  project:
+    id: id
+    label: label
+---
+Projected
+"#;
+        idx.update_page("markdown/skills/projitems.md", skill_md)
+            .await
+            .unwrap();
+
+        let md = r#"
+```{sql}
+#| label: probe-secret
+SELECT secret_col::XAXIS, 1::BARCHART FROM projitems;
+```
+"#;
+        // 1. Even as admin, unmapped `secret_col` MUST NOT be present in the sandbox.
+        let admin = AclCaller {
+            subject: "admin",
+            is_admin: true,
+            ..Default::default()
+        };
+        let rendered = idx
+            .render_page_viz(
+                md,
+                &serde_json::json!({}),
+                &admin,
+                &VizRenderOptions::default(),
+            )
+            .await;
+        assert_eq!(rendered.len(), 1);
+        assert!(
+            rendered[0].src.is_none() && rendered[0].error.is_some(),
+            "hidden unmapped column `secret_col` must not be queryable: {:?}",
+            rendered[0]
+        );
+
+        // 2. For bob, unmapped `owner_hidden` MUST NOT grant ACL access.
+        let md_label = r#"
+```{sql}
+#| label: probe-label
+SELECT label::XAXIS, 1::BARCHART FROM projitems;
+```
+"#;
+        let bob = AclCaller {
+            subject: "bob",
+            is_admin: false,
+            ..Default::default()
+        };
+        let bob_sum = idx
+            .summarize_page_viz(
+                md_label,
+                &serde_json::json!({}),
+                &bob,
+                &VizSummaryOptions::default(),
+            )
+            .await;
+        let bob_json = serde_json::to_string(&bob_sum).unwrap();
+        assert!(
+            !bob_json.contains("Widget"),
+            "unmapped owner_hidden must not grant ACL access to bob: {bob_json}"
+        );
+    }
+
+    #[test]
+    fn setup_derived_table_propagates_truncation() {
+        let md = r#"
+```{sql}
+#| include: false
+CREATE TEMP TABLE derived_agg AS SELECT k, sum(v) AS total FROM capped_src GROUP BY k;
+```
+
+```{sql}
+#| label: chart-derived
+SELECT k::XAXIS, total::BARCHART FROM derived_agg;
+```
+"#;
+        let blocks = extract_viz_blocks(md);
+        let tables = vec![HydratedTable {
+            aliases: vec!["capped_src".to_owned()],
+            columns: vec![
+                ("k".to_owned(), "VARCHAR".to_owned()),
+                ("v".to_owned(), "BIGINT".to_owned()),
+            ],
+            rows: vec![vec![DuckValue::Text("A".to_owned()), DuckValue::BigInt(10)]],
+            truncated: true,
+        }];
+        let out = run_sandboxed_blocks(
+            &blocks,
+            tables,
+            &serde_json::json!({}),
+            VizRenderOptions::default(),
+        );
+        assert_eq!(out.len(), 1);
+        assert!(out[0].error.is_none(), "{:?}", out[0].error);
+        assert_eq!(
+            out[0].truncated,
+            Some(true),
+            "truncation must propagate through setup-derived table"
+        );
+    }
+
+    #[test]
+    fn summary_enforces_strict_8kib_budget_with_huge_metadata_and_many_blocks() {
+        let mut summaries = (0..60)
+            .map(|i| VizBlockSummary {
+                index: i,
+                label: format!("b{i}-{}", "ÄÖÜé".repeat(40)),
+                kind: "chart".to_owned(),
+                caption: Some("caption-€-".repeat(60)),
+                alt_hint: Some("alt-🚀-".repeat(60)),
+                text_summary: Some("summary-".repeat(200)),
+                data_preview: Some(VizDataPreview {
+                    columns: vec!["col".to_owned()],
+                    rows: vec![vec![serde_json::Value::String("cell-".repeat(100))]],
+                    shown_rows: 1,
+                    total_rows: 100,
+                    truncated: false,
+                }),
+                truncated: Some(false),
+                error: Some("err-".repeat(80)),
+                error_code: Some("sql_error".to_owned()),
+                hint: VIZ_SUMMARY_HINT.to_owned(),
+            })
+            .collect::<Vec<_>>();
+        enforce_summary_page_budget(&mut summaries);
+        let bytes = serde_json::to_vec(&summaries).unwrap();
+        assert!(
+            bytes.len() <= SUMMARY_MAX_PAGE_BYTES,
+            "summary exceeded 8 KiB budget: {} bytes",
+            bytes.len()
+        );
+        assert!(
+            summaries.iter().any(|s| s.truncated == Some(true)),
+            "trimmed summary must set truncated: true"
+        );
+    }
+
+    #[test]
+    fn hyphenated_skill_id_is_recognized_when_double_quoted() {
+        let md = "```{sql}\nSELECT qty::XAXIS, 1::BARCHART FROM \"po-receipt\";\n```";
+        let blocks = extract_viz_blocks(md);
+        let ids = referenced_identifiers(&blocks);
+        assert!(
+            ids.contains("po-receipt"),
+            "double-quoted hyphenated skill id must be extracted, got {ids:?}"
+        );
+    }
+
+    #[test]
+    fn sandbox_table_create_failure_and_row_insert_failure_are_never_silent() {
+        // 1. Invalid column type fails CREATE TABLE -> must fail the block, never silently drop.
+        let bad_table = vec![HydratedTable {
+            aliases: vec!["broken_tbl".to_owned()],
+            columns: vec![("x".to_owned(), "NOT_A_REAL_TYPE".to_owned())],
+            rows: vec![],
+            truncated: false,
+        }];
+        let md = "```{sql}\n#| label: c\nSELECT 'a'::XAXIS, 1::BARCHART;\n```";
+        let blocks = extract_viz_blocks(md);
+        let out = run_sandboxed_blocks(
+            &blocks,
+            bad_table,
+            &serde_json::json!({}),
+            VizRenderOptions::default(),
+        );
+        assert!(
+            out[0].error.is_some(),
+            "CREATE TABLE failure must fail the block"
+        );
+
+        // 2. Row insert failure (wrong column count in row) -> must set truncated: true.
+        let partial_table = vec![HydratedTable {
+            aliases: vec!["partial_tbl".to_owned()],
+            columns: vec![
+                ("k".to_owned(), "VARCHAR".to_owned()),
+                ("v".to_owned(), "BIGINT".to_owned()),
+            ],
+            rows: vec![
+                vec![DuckValue::Text("ok".to_owned()), DuckValue::BigInt(1)],
+                vec![DuckValue::Text("bad_arity".to_owned())],
+            ],
+            truncated: false,
+        }];
+        let md2 = "```{sql}\n#| label: p\nSELECT k::XAXIS, v::BARCHART FROM partial_tbl;\n```";
+        let blocks2 = extract_viz_blocks(md2);
+        let out2 = run_sandboxed_blocks(
+            &blocks2,
+            partial_table,
+            &serde_json::json!({}),
+            VizRenderOptions::default(),
+        );
+        assert_eq!(
+            out2[0].truncated,
+            Some(true),
+            "row insert failure must set truncated: true"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_page_viz_emits_non_empty_text_summary_without_svg_desc() {
+        let (idx, _dir) = test_indexer();
+        let md = r#"
+```{sql}
+#| label: simple-bars
+SELECT k::XAXIS, v::BARCHART, 'Units'::TITLE
+FROM (VALUES ('Fasteners', 10), ('Castings', 24)) t(k, v);
+```
+"#;
+        let caller = AclCaller {
+            subject: "admin",
+            is_admin: true,
+            ..Default::default()
+        };
+        let rendered = idx
+            .render_page_viz(
+                md,
+                &serde_json::json!({}),
+                &caller,
+                &VizRenderOptions::default(),
+            )
+            .await;
+        assert_eq!(rendered.len(), 1);
+        assert!(rendered[0].error.is_none());
+        assert!(
+            rendered[0]
+                .text_summary
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "render_page_viz must emit non-empty text_summary: {:?}",
+            rendered[0]
         );
     }
 }

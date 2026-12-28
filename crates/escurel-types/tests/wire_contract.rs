@@ -788,6 +788,10 @@ fn roundtrip_agent() {
         content_sha256: Some("ab".repeat(32)),
         content: None,
         backend_projection: Some(json!({ "source": "crm_rest", "fields": { "tier": "gold" } })),
+        visualizations: Some(json!([{ "index": 0, "label": "viz-0", "kind": "chart" }])),
+        rendered_viz: Some(
+            json!([{ "index": 0, "label": "viz-0", "kind": "chart", "src": "data:image/svg+xml;base64,AA==" }]),
+        ),
     });
     rt(ResolveResponse {
         parsed: Some(WikilinkParsed::default()),
@@ -1124,6 +1128,19 @@ fn expand_response_guard_fields_wire_shape() {
         serde_json::to_value(&old).unwrap().get("content").is_none(),
         "absent stays absent on the way out"
     );
+    assert!(old.visualizations.is_none());
+    assert!(old.rendered_viz.is_none());
+    let req = ExpandRequest {
+        page_id: "markdown/instances/dashboard/q3.md".into(),
+        render_viz: true,
+        viz_summary: false,
+        viz_theme: Some("dark".into()),
+        viz_width: Some(920),
+        ..Default::default()
+    };
+    let req_wire = serde_json::to_value(&req).unwrap();
+    let req_rt: ExpandRequest = serde_json::from_value(req_wire).unwrap();
+    assert_eq!(req_rt, req);
 }
 
 /// `list_instances` cursor plumbing: the request omits an empty cursor

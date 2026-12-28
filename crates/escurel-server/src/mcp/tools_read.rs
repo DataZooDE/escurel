@@ -762,9 +762,15 @@ pub(super) async fn tool_export_page(
         })
         .collect();
 
+    let body_owned = body.to_owned();
     if format == "html" {
-        let html = escurel_index::viz_export::export_page_html(&title, body, &rendered, theme)
-            .map_err(|e| JsonRpcError::invalid_params(format!("export_page html: {e}")))?;
+        let title_owned = title.clone();
+        let html = tokio::task::spawn_blocking(move || {
+            escurel_index::viz_export::export_page_html(&title_owned, &body_owned, &rendered, theme)
+        })
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("export_page html worker failed: {e}")))?
+        .map_err(|e| JsonRpcError::invalid_params(format!("export_page html: {e}")))?;
         let had_errors = !viz_errors.is_empty();
         Ok(json!({
             "page_id": a.page_id,
@@ -780,10 +786,14 @@ pub(super) async fn tool_export_page(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("assets");
-        let bundle =
-            escurel_index::viz_export::export_page_markdown(body, &rendered, assets_dir)
-                .map_err(|e| JsonRpcError::invalid_params(format!("export_page markdown: {e}")))?;
+            .unwrap_or("assets")
+            .to_owned();
+        let bundle = tokio::task::spawn_blocking(move || {
+            escurel_index::viz_export::export_page_markdown(&body_owned, &rendered, &assets_dir)
+        })
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("export_page markdown worker failed: {e}")))?
+        .map_err(|e| JsonRpcError::invalid_params(format!("export_page markdown: {e}")))?;
         let had_errors = bundle.had_errors || !viz_errors.is_empty();
         let assets: Vec<Value> = bundle
             .assets
