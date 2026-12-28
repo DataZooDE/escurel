@@ -1509,9 +1509,30 @@ struct HydrationResult {
     errors: Vec<HydrationError>,
 }
 
+fn normalize_duck_value_for_insert(v: &DuckValue) -> DuckValue {
+    match v {
+        DuckValue::Enum(s) => DuckValue::Text(s.clone()),
+        DuckValue::Union(inner) => normalize_duck_value_for_insert(inner),
+        DuckValue::List(items) => {
+            DuckValue::List(items.iter().map(normalize_duck_value_for_insert).collect())
+        }
+        DuckValue::Array(items) => {
+            DuckValue::Array(items.iter().map(normalize_duck_value_for_insert).collect())
+        }
+        DuckValue::Struct(fields) => DuckValue::Struct(duckdb::types::OrderedMap::from(
+            fields
+                .iter()
+                .map(|(k, fv)| (k.clone(), normalize_duck_value_for_insert(fv)))
+                .collect::<Vec<_>>(),
+        )),
+        other => other.clone(),
+    }
+}
+
 fn setup_locked_sandbox(
     tables: &[HydratedTable],
     frontmatter: &serde_json::Value,
+    deadline: Instant,
 ) -> Result<(Connection, HashSet<String>), String> {
     let conn = Connection::open_in_memory().map_err(|e| format!("viz sandbox init failed: {e}"))?;
     // Enforce resource limits BEFORE inserting any hydrated table data.
@@ -1526,6 +1547,9 @@ fn setup_locked_sandbox(
 
     // Hydrate authorised tables preserving exact DuckDB types (DATE, DOUBLE, BIGINT, ...).
     for table in tables {
+        if Instant::now() >= deadline {
+            return Err("sandbox hydration timed out".to_owned());
+        }
         if table.aliases.is_empty() || table.columns.is_empty() {
             continue;
         }
@@ -1556,26 +1580,29 @@ fn setup_locked_sandbox(
                 format!("failed to prepare insert for sandbox table `{primary}`: {e}")
             })?;
             let in_tx = conn.execute_batch("BEGIN TRANSACTION;").is_ok();
-            let mut failed = 0usize;
-            for row in &table.rows {
-                let params: Vec<&dyn ToSql> = row.iter().map(|v| v as &dyn ToSql).collect();
-                if let Err(e) = stmt.execute(params_from_iter(params.iter())) {
-                    failed += 1;
-                    if failed == 1 {
-                        tracing::warn!(target: "escurel", table = primary, error = %e, "viz sandbox row insert failed");
+            for (row_idx, row) in table.rows.iter().enumerate() {
+                if row_idx % 64 == 0 && Instant::now() >= deadline {
+                    if in_tx {
+                        let _ = conn.execute_batch("ROLLBACK;");
                     }
+                    return Err("sandbox hydration timed out".to_owned());
+                }
+                let normalized: Vec<DuckValue> =
+                    row.iter().map(normalize_duck_value_for_insert).collect();
+                let params: Vec<&dyn ToSql> = normalized.iter().map(|v| v as &dyn ToSql).collect();
+                if let Err(e) = stmt.execute(params_from_iter(params.iter())) {
+                    if in_tx {
+                        let _ = conn.execute_batch("ROLLBACK;");
+                    }
+                    tracing::warn!(target: "escurel", table = primary, row = row_idx, error = %e, "viz sandbox row insert failed");
+                    return Err(format!(
+                        "failed to hydrate sandbox table `{primary}` at row {row_idx}: {e}"
+                    ));
                 }
             }
-            if in_tx {
-                let _ = conn.execute_batch("COMMIT;");
-            }
-            if failed > 0 {
-                if failed > 1 {
-                    tracing::warn!(target: "escurel", table = primary, failed, "viz sandbox skipped additional rows");
-                }
-                for a in &table.aliases {
-                    truncated_aliases.insert(a.to_ascii_lowercase());
-                }
+            if in_tx && let Err(e) = conn.execute_batch("COMMIT;") {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(format!("failed to commit sandbox table `{primary}`: {e}"));
             }
         }
         for alias in table.aliases.iter().skip(1) {
@@ -1613,17 +1640,36 @@ fn setup_locked_sandbox(
     Ok((conn, truncated_aliases))
 }
 
-fn extract_created_relation_names(sql: &str) -> Vec<String> {
+fn tokenize_sql_statements(sql: &str) -> Vec<Vec<String>> {
+    let mut statements = Vec::new();
     let mut tokens = Vec::new();
     let mut chars = sql.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch.is_whitespace() || ch == ';' || ch == '(' || ch == ')' || ch == ',' {
+        if ch == ';' {
+            if !tokens.is_empty() {
+                statements.push(std::mem::take(&mut tokens));
+            }
+            continue;
+        }
+        if ch.is_whitespace() || ch == '(' || ch == ')' || ch == ',' {
             continue;
         }
         if ch == '-' && chars.peek() == Some(&'-') {
             for c in chars.by_ref() {
                 if c == '\n' {
                     break;
+                }
+            }
+            continue;
+        }
+        if ch == '\'' {
+            while let Some(sc) = chars.next() {
+                if sc == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
                 }
             }
             continue;
@@ -1659,12 +1705,17 @@ fn extract_created_relation_names(sql: &str) -> Vec<String> {
         }
         tokens.push(tok);
     }
+    if !tokens.is_empty() {
+        statements.push(tokens);
+    }
+    statements
+}
 
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i] == "create" {
-            let mut j = i + 1;
+fn extract_stmt_target_relation(tokens: &[String]) -> Option<String> {
+    let first = tokens.first().map(String::as_str)?;
+    match first {
+        "create" => {
+            let mut j = 1;
             if tokens.get(j).map(String::as_str) == Some("or")
                 && tokens.get(j + 1).map(String::as_str) == Some("replace")
             {
@@ -1684,14 +1735,44 @@ fn extract_created_relation_names(sql: &str) -> Vec<String> {
                 {
                     j += 3;
                 }
-                if let Some(name) = tokens.get(j) {
-                    out.push(name.clone());
-                }
+                return tokens.get(j).cloned();
+            }
+            None
+        }
+        "insert" | "replace" => {
+            let mut j = 1;
+            if tokens.get(j).map(String::as_str) == Some("or") {
+                j += 2;
+            }
+            if tokens.get(j).map(String::as_str) == Some("into") {
+                j += 1;
+            }
+            tokens.get(j).cloned()
+        }
+        "update" => tokens.get(1).cloned(),
+        "delete" => {
+            if tokens.get(1).map(String::as_str) == Some("from") {
+                tokens.get(2).cloned()
+            } else {
+                tokens.get(1).cloned()
             }
         }
-        i += 1;
+        "merge" => {
+            if tokens.get(1).map(String::as_str) == Some("into") {
+                tokens.get(2).cloned()
+            } else {
+                tokens.get(1).cloned()
+            }
+        }
+        "alter" => {
+            if tokens.get(1).map(String::as_str) == Some("table") {
+                tokens.get(2).cloned()
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    out
 }
 
 fn propagate_setup_truncation(
@@ -1701,27 +1782,28 @@ fn propagate_setup_truncation(
     if truncated_aliases.is_empty() {
         return false;
     }
-    let setup_blocks: Vec<&VizBlock> = blocks
+    let setup_stmts: Vec<Vec<String>> = blocks
         .iter()
         .filter(|b| b.setup_only && !b.is_json_spec)
+        .flat_map(|b| tokenize_sql_statements(&b.content))
         .collect();
     let mut all_truncated = false;
     let mut changed = true;
     while changed && !all_truncated {
         changed = false;
-        for b in &setup_blocks {
-            let refs = block_identifiers(b);
-            if !refs.iter().any(|id| truncated_aliases.contains(id)) {
+        for tokens in &setup_stmts {
+            if !tokens.iter().any(|id| truncated_aliases.contains(id)) {
                 continue;
             }
-            let created = extract_created_relation_names(&b.content);
-            if created.is_empty() {
-                all_truncated = true;
-                break;
-            }
-            for name in created {
-                if truncated_aliases.insert(name) {
-                    changed = true;
+            match extract_stmt_target_relation(tokens) {
+                Some(name) => {
+                    if truncated_aliases.insert(name) {
+                        changed = true;
+                    }
+                }
+                None => {
+                    all_truncated = true;
+                    break;
                 }
             }
         }
@@ -1784,9 +1866,14 @@ fn run_sandboxed_blocks_with_deadline(
     deadline: Instant,
 ) -> Vec<RenderedVizBlock> {
     let _conc_guard = SandboxConcurrencyGuard::enter();
-    let (conn, mut truncated_aliases) = match setup_locked_sandbox(&tables, frontmatter) {
+    let (conn, mut truncated_aliases) = match setup_locked_sandbox(&tables, frontmatter, deadline) {
         Ok(v) => v,
         Err(msg) => {
+            let code = if msg.contains("timed out") {
+                "timeout"
+            } else {
+                "sandbox_blocked"
+            };
             return blocks
                 .iter()
                 .filter(|b| !b.setup_only)
@@ -1805,7 +1892,7 @@ fn run_sandboxed_blocks_with_deadline(
                     truncated: None,
                     active_filters: Vec::new(),
                     error: Some(msg.clone()),
-                    error_code: Some("sandbox_blocked".to_owned()),
+                    error_code: Some(code.to_owned()),
                 })
                 .collect();
         }
@@ -2080,9 +2167,14 @@ fn summarize_sandboxed_blocks_with_deadline(
     deadline: Instant,
 ) -> Vec<VizBlockSummary> {
     let _conc_guard = SandboxConcurrencyGuard::enter();
-    let (conn, mut truncated_aliases) = match setup_locked_sandbox(&tables, frontmatter) {
+    let (conn, mut truncated_aliases) = match setup_locked_sandbox(&tables, frontmatter, deadline) {
         Ok(v) => v,
         Err(msg) => {
+            let code = if msg.contains("timed out") {
+                "timeout"
+            } else {
+                "sandbox_blocked"
+            };
             let mut out = blocks
                 .iter()
                 .filter(|b| !b.setup_only)
@@ -2102,7 +2194,7 @@ fn summarize_sandboxed_blocks_with_deadline(
                         data_preview: None,
                         truncated: None,
                         error: Some(msg.clone()),
-                        error_code: Some("sandbox_blocked".to_owned()),
+                        error_code: Some(code.to_owned()),
                         hint: VIZ_SUMMARY_HINT.to_owned(),
                     }
                 })
@@ -2550,21 +2642,19 @@ impl Indexer {
                 });
                 continue;
             }
-            let mat_res = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                crate::backend::sql_view::materialise_view_on(self, &src.view, &src.sql, false),
+            let mat_res = crate::backend::sql_view::materialise_view_on_with_deadline(
+                self, &src.view, &src.sql, false, deadline,
             )
             .await;
-            match mat_res {
-                Err(_) => {
+            if let Err(err) = mat_res {
+                let msg = err.to_string();
+                if msg.contains("did not answer within") || Instant::now() >= deadline {
                     errors.push(HydrationError {
                         aliases: err_aliases,
                         message: format!("source materialisation timed out for `{}`", s.id),
                         code: "timeout",
                     });
-                    continue;
-                }
-                Ok(Err(err)) => {
+                } else {
                     tracing::warn!(
                         target: "escurel",
                         skill = %s.id,
@@ -2577,9 +2667,8 @@ impl Indexer {
                         message: format!("source unavailable for `{}`: {err}", s.id),
                         code: "source_unavailable",
                     });
-                    continue;
                 }
-                Ok(Ok(_)) => {}
+                continue;
             }
 
             let projected_cols: Option<HashSet<String>> = if src.project.is_empty() {
@@ -2587,8 +2676,7 @@ impl Indexer {
             } else {
                 Some(src.project.keys().cloned().collect())
             };
-            let read_remaining = deadline.saturating_duration_since(Instant::now());
-            if read_remaining.is_zero() {
+            if Instant::now() >= deadline {
                 errors.push(HydrationError {
                     aliases: err_aliases,
                     message: format!("hydration timed out for `{}`", s.id),
@@ -2603,7 +2691,7 @@ impl Indexer {
                 projected_cols.as_ref(),
                 MAX_VIZ_HYDRATE_ROWS,
                 budget_left,
-                read_remaining,
+                deadline,
             )
             .await
             {
@@ -2668,44 +2756,70 @@ impl Indexer {
             }
         }
 
-        // 2. Hydrate referenced whole-view `sql_view` overlay instances.
-        let overlay_candidates: Vec<(String, Option<String>, String, serde_json::Value)> = {
-            let conn = self.conn.lock().await;
-            let sql = "SELECT skill, slug, json_extract_string(frontmatter, '$.backend_ref.view'), frontmatter::VARCHAR \
-                       FROM pages WHERE page_type = 'instance' \
-                       AND json_extract_string(frontmatter, '$.backend_ref.kind') = 'sql_view'";
-            conn.prepare(sql)
-                .and_then(|mut stmt| {
-                    let rows = stmt
-                        .query_map([], |r| {
-                            let skill: String = r.get(0)?;
-                            let slug: Option<String> = r.get(1)?;
-                            let view: Option<String> = r.get(2)?;
-                            let fm_s: String = r.get(3)?;
-                            Ok((skill, slug, view, fm_s))
-                        })?
-                        .filter_map(Result::ok)
-                        .filter_map(|(skill, slug, view, fm_s)| {
-                            let view = view?;
-                            if !is_managed_view(&view) {
-                                return None;
-                            }
-                            let fm = serde_json::from_str::<serde_json::Value>(&fm_s).ok()?;
-                            Some((skill, slug, view, fm))
-                        })
-                        .collect();
-                    Ok(rows)
-                })
-                .unwrap_or_default()
-        };
+        // 2. Hydrate referenced whole-view `sql_view` overlay instances (filter & budget while reading).
+        let overlay_candidates: Vec<(String, Option<String>, String, serde_json::Value)> =
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.conn.lock(),
+            )
+            .await
+            {
+                Ok(conn) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        Vec::new()
+                    } else {
+                        let sql = "SELECT skill, slug, json_extract_string(frontmatter, '$.backend_ref.view'), frontmatter::VARCHAR \
+                                   FROM pages WHERE page_type = 'instance' \
+                                   AND json_extract_string(frontmatter, '$.backend_ref.kind') = 'sql_view'";
+                        let mut matched_rows = Vec::new();
+                        let mut meta_bytes = total_bytes;
+                        let _: Result<(), crate::backend::sql_view::SqlViewError> =
+                            with_statement_timeout(&conn, rem, || {
+                                let mut stmt = conn.prepare(sql)?;
+                                let mut iter = stmt.query([])?;
+                                while let Some(r) = iter.next()? {
+                                    if Instant::now() >= deadline {
+                                        break;
+                                    }
+                                    let view: Option<String> = r.get(2)?;
+                                    let Some(view) = view else {
+                                        continue;
+                                    };
+                                    if !is_managed_view(&view) {
+                                        continue;
+                                    }
+                                    let slug: Option<String> = r.get(1)?;
+                                    let view_lc = view.to_ascii_lowercase();
+                                    let slug_lc = slug.as_deref().map(str::to_ascii_lowercase);
+                                    let matched = refs.contains(&view_lc)
+                                        || slug_lc.as_deref().is_some_and(|sl| refs.contains(sl));
+                                    if !matched {
+                                        continue;
+                                    }
+                                    let fm_s: String = r.get(3)?;
+                                    if meta_bytes.saturating_add(fm_s.len())
+                                        > MAX_HYDRATE_TOTAL_BYTES
+                                    {
+                                        break;
+                                    }
+                                    meta_bytes = meta_bytes.saturating_add(fm_s.len());
+                                    let skill: String = r.get(0)?;
+                                    let Ok(fm) = serde_json::from_str::<serde_json::Value>(&fm_s)
+                                    else {
+                                        continue;
+                                    };
+                                    matched_rows.push((skill, slug, view, fm));
+                                }
+                                Ok(())
+                            });
+                        matched_rows
+                    }
+                }
+                Err(_) => Vec::new(),
+            };
         for (skill, slug, view, fm) in overlay_candidates {
             let view_lc = view.to_ascii_lowercase();
-            let slug_lc = slug.as_deref().map(str::to_ascii_lowercase);
-            let matched =
-                refs.contains(&view_lc) || slug_lc.as_deref().is_some_and(|sl| refs.contains(sl));
-            if !matched {
-                continue;
-            }
             if !self
                 .may_read_in_acl_ctx(acl_ctx.as_ref(), caller, &skill, &fm)
                 .await
@@ -2714,11 +2828,10 @@ impl Indexer {
             }
             let mut err_aliases = HashSet::new();
             err_aliases.insert(view_lc.clone());
-            if let Some(sl) = &slug_lc {
-                err_aliases.insert(sl.clone());
+            if let Some(sl) = slug.as_deref() {
+                err_aliases.insert(sl.to_ascii_lowercase());
             }
-            let read_remaining = deadline.saturating_duration_since(Instant::now());
-            if read_remaining.is_zero() {
+            if Instant::now() >= deadline {
                 errors.push(HydrationError {
                     aliases: err_aliases,
                     message: format!("hydration timed out for `{view}`"),
@@ -2733,7 +2846,7 @@ impl Indexer {
                 None,
                 MAX_VIZ_HYDRATE_ROWS,
                 budget_left,
-                read_remaining,
+                deadline,
             )
             .await
             {
@@ -2773,43 +2886,74 @@ impl Indexer {
             }
         }
 
-        // 3. Optional ACL-filtered `corpus_pages` snapshot.
+        // 3. Optional ACL-filtered `corpus_pages` snapshot (enforce deadline & byte budget while reading).
         if refs.contains("corpus_pages") {
             let limit_plus_one = MAX_CORPUS_PAGES_ROWS + 1;
-            let mut raw_pages: Vec<(String, String, String, String, serde_json::Value)> = {
-                let conn = self.conn.lock().await;
-                conn.prepare(&format!(
-                    "SELECT page_id, skill, coalesce(slug, ''), frontmatter::VARCHAR \
-                     FROM pages WHERE page_type = 'instance' LIMIT {limit_plus_one}"
-                ))
-                .and_then(|mut stmt| {
-                    let rows = stmt
-                        .query_map([], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, String>(3)?,
-                            ))
-                        })?
-                        .filter_map(Result::ok)
-                        .filter_map(|(pid, skill, slug, fm_s)| {
-                            let fm = serde_json::from_str::<serde_json::Value>(&fm_s).ok()?;
-                            let title = fm
-                                .get("title")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or(&slug)
-                                .to_owned();
-                            Some((pid, skill, slug, title, fm))
-                        })
-                        .collect();
-                    Ok(rows)
-                })
-                .unwrap_or_default()
-            };
-            let mut truncated = raw_pages.len() > MAX_CORPUS_PAGES_ROWS;
-            if truncated {
-                raw_pages.truncate(MAX_CORPUS_PAGES_ROWS);
+            let mut truncated = false;
+            let mut raw_pages: Vec<(String, String, String, String, serde_json::Value)> =
+                Vec::new();
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.conn.lock(),
+            )
+            .await
+            {
+                Ok(conn) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        truncated = true;
+                    } else {
+                        let sql = format!(
+                            "SELECT page_id, skill, coalesce(slug, ''), frontmatter::VARCHAR \
+                             FROM pages WHERE page_type = 'instance' LIMIT {limit_plus_one}"
+                        );
+                        let mut meta_bytes = total_bytes;
+                        let _: Result<(), crate::backend::sql_view::SqlViewError> =
+                            with_statement_timeout(&conn, rem, || {
+                                let mut stmt = conn.prepare(&sql)?;
+                                let mut iter = stmt.query([])?;
+                                while let Some(r) = iter.next()? {
+                                    if Instant::now() >= deadline {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    if raw_pages.len() >= MAX_CORPUS_PAGES_ROWS {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    let pid: String = r.get(0)?;
+                                    let skill: String = r.get(1)?;
+                                    let slug: String = r.get(2)?;
+                                    let fm_s: String = r.get(3)?;
+                                    let row_est = pid
+                                        .len()
+                                        .saturating_add(skill.len())
+                                        .saturating_add(slug.len())
+                                        .saturating_add(fm_s.len());
+                                    if meta_bytes.saturating_add(row_est) > MAX_HYDRATE_TOTAL_BYTES
+                                    {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    let Ok(fm) = serde_json::from_str::<serde_json::Value>(&fm_s)
+                                    else {
+                                        continue;
+                                    };
+                                    meta_bytes = meta_bytes.saturating_add(row_est);
+                                    let title = fm
+                                        .get("title")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or(&slug)
+                                        .to_owned();
+                                    raw_pages.push((pid, skill, slug, title, fm));
+                                }
+                                Ok(())
+                            });
+                    }
+                }
+                Err(_) => {
+                    truncated = true;
+                }
             }
             let mut rows = Vec::new();
             for (pid, skill, slug, title, fm) in raw_pages {
@@ -3031,12 +3175,21 @@ async fn read_view_typed(
     projected_cols: Option<&HashSet<String>>,
     limit: usize,
     max_bytes: usize,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(Vec<(String, String)>, Vec<Vec<DuckValue>>, bool, usize), String> {
     if !is_managed_view(view) {
         return Err(format!("refusing non-managed view {view:?}"));
     }
-    let conn = indexer.conn.lock().await;
+    let conn = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        indexer.conn.lock(),
+    )
+    .await
+    .map_err(|_| format!("read `{view}` did not answer within timeout"))?;
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    if timeout.is_zero() {
+        return Err(format!("read `{view}` did not answer within timeout"));
+    }
     let res: Result<_, crate::backend::sql_view::SqlViewError> = with_statement_timeout(
         &conn,
         timeout,
@@ -4126,7 +4279,8 @@ SELECT k::XAXIS, total::BARCHART FROM derived_agg;
             "CREATE TABLE failure must fail the block"
         );
 
-        // 2. Row insert failure (wrong column count in row) -> must set truncated: true.
+        // 2. Row insert failure (wrong column count in row) -> must fail the block with an explicit error
+        // (never silently render counts/KPIs over an aborted/empty table!).
         let partial_table = vec![HydratedTable {
             aliases: vec!["partial_tbl".to_owned()],
             columns: vec![
@@ -4147,10 +4301,70 @@ SELECT k::XAXIS, total::BARCHART FROM derived_agg;
             &serde_json::json!({}),
             VizRenderOptions::default(),
         );
-        assert_eq!(
-            out2[0].truncated,
-            Some(true),
-            "row insert failure must set truncated: true"
+        assert!(
+            out2[0].error.is_some(),
+            "row insert failure must fail the block explicitly: {:?}",
+            out2[0]
+        );
+        assert!(out2[0].src.is_none());
+    }
+
+    #[test]
+    fn sandbox_enum_column_hydrates_as_text_and_renders() {
+        let enum_table = vec![HydratedTable {
+            aliases: vec!["enum_tbl".to_owned()],
+            columns: vec![
+                ("status".to_owned(), "VARCHAR".to_owned()),
+                ("n".to_owned(), "BIGINT".to_owned()),
+            ],
+            rows: vec![
+                vec![DuckValue::Enum("open".to_owned()), DuckValue::BigInt(4)],
+                vec![DuckValue::Enum("closed".to_owned()), DuckValue::BigInt(9)],
+            ],
+            truncated: false,
+        }];
+        let md = "```{sql}\n#| label: e\nSELECT status::XAXIS, n::BARCHART, 'Status'::TITLE FROM enum_tbl;\n```";
+        let blocks = extract_viz_blocks(md);
+        let out = run_sandboxed_blocks(
+            &blocks,
+            enum_table,
+            &serde_json::json!({}),
+            VizRenderOptions::default(),
+        );
+        assert!(out[0].error.is_none(), "unexpected error: {:?}", out[0]);
+        assert!(out[0].src.is_some());
+    }
+
+    #[test]
+    fn mixed_setup_insert_and_create_propagates_truncation_to_modified_table() {
+        let md = r#"
+```{sql}
+#| include: false
+INSERT INTO existing_tbl SELECT * FROM capped_src;
+CREATE TABLE unrelated AS SELECT 1 AS x;
+```
+
+```{sql}
+#| label: mod
+SELECT * FROM existing_tbl;
+```
+
+```{sql}
+#| label: unr
+SELECT * FROM unrelated;
+```
+"#;
+        let blocks = extract_viz_blocks(md);
+        let mut truncated = HashSet::from(["capped_src".to_owned()]);
+        let all = propagate_setup_truncation(&blocks, &mut truncated);
+        assert!(!all);
+        assert!(
+            truncated.contains("existing_tbl"),
+            "INSERT target must be marked truncated: {truncated:?}"
+        );
+        assert!(
+            !truncated.contains("unrelated"),
+            "unrelated CREATE must stay unmarked: {truncated:?}"
         );
     }
 

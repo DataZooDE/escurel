@@ -113,7 +113,12 @@ function reloadActiveVizIfChanged(): void {
   const opts = currentVizOptions();
   const key = vizKey(openPageId, opts);
   if (key === inFlightExpand?.key) return;
-  if (appliedVizKey === key && opts.vizTheme === lastVizTheme && opts.vizWidth === lastVizWidth) {
+  if (
+    !inFlightExpand &&
+    appliedVizKey === key &&
+    opts.vizTheme === lastVizTheme &&
+    opts.vizWidth === lastVizWidth
+  ) {
     return;
   }
   fetchPageViz(openPageId, opts, true);

@@ -850,4 +850,69 @@ describe('built MCP Apps in a host (UI-13, UI-17, UI-18)', function () {
     expect(root.querySelector('figure.anofox-viz img')?.getAttribute('src')).to.equal(safeSvg);
     h.done();
   });
+
+  it('page app cancels in-flight dark fetch when toggled light -> dark -> light quickly', async () => {
+    const lightSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>LIGHT</text></svg>');
+    const darkSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>DARK</text></svg>');
+    const calls: string[] = [];
+    let releaseDark!: () => void;
+    const darkGate = new Promise<void>((resolve) => {
+      releaseDark = resolve;
+    });
+    const h = await host(
+      'page',
+      {
+        list_skills: () => ({ skills: [] }),
+        expand: async (a) => {
+          const theme = String(a.viz_theme);
+          calls.push(theme);
+          if (theme === 'dark') {
+            await darkGate;
+            return {
+              page: { page_id: 'dashboard/toggle.md', skill: 'dashboard', slug: 'toggle', page_kind: 'instance' },
+              frontmatter: { title: 'Toggle Test' },
+              body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+              rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: darkSvg }],
+            };
+          }
+          return {
+            page: { page_id: 'dashboard/toggle.md', skill: 'dashboard', slug: 'toggle', page_kind: 'instance' },
+            frontmatter: { title: 'Toggle Test' },
+            body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+            rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: lightSvg }],
+          };
+        },
+      },
+      { hostContext: { theme: 'light' }, width: 640, height: 600 },
+    );
+
+    await h.result({
+      content: [],
+      structuredContent: {
+        page: { page_id: 'dashboard/toggle.md', skill: 'dashboard', slug: 'toggle', page_kind: 'instance' },
+        frontmatter: { title: 'Toggle Test' },
+        body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Toggle dark (stays in flight), then immediately back to light before dark resolves.
+    h.post({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { theme: 'dark' } });
+    await new Promise((r) => setTimeout(r, 20));
+    h.post({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { theme: 'light' } });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Stale dark response returns late — must NOT overwrite light chart.
+    releaseDark();
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(calls).to.deep.equal(['light', 'dark', 'light']);
+    const img = h.doc().querySelector('escurel-page-as-ui')!.shadowRoot!.querySelector('figure.anofox-viz img');
+    expect(img?.getAttribute('src')).to.equal(lightSvg);
+    h.done();
+  });
 });

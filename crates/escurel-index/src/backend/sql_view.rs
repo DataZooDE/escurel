@@ -193,6 +193,61 @@ pub(crate) async fn materialise_view_on(
     schema_fingerprint(&conn, view)
 }
 
+/// Like [`materialise_view_on`], bounded by an absolute wall-clock `deadline`:
+/// wraps `prepare_source`, connection lock acquisition, and synchronous DDL/schema
+/// inspection under `with_statement_timeout` using the remaining time after lock wait.
+pub(crate) async fn materialise_view_on_with_deadline(
+    indexer: &Indexer,
+    view: &str,
+    binding: &SqlViewBinding,
+    allow_unsigned: bool,
+    deadline: std::time::Instant,
+) -> Result<String, SqlViewError> {
+    if !is_valid_identifier(view) {
+        return Err(SqlViewError::InvalidBinding(format!(
+            "not a valid view identifier: {view:?}"
+        )));
+    }
+    let async_deadline = tokio::time::Instant::from_std(deadline);
+    let source_expr = tokio::time::timeout_at(
+        async_deadline,
+        prepare_source(indexer, binding, allow_unsigned),
+    )
+    .await
+    .map_err(|_| {
+        SqlViewError::InvalidBinding("source materialisation did not answer within timeout".into())
+    })??;
+    let filter_sql = match binding.filter.as_deref() {
+        Some(f) if !f.trim().is_empty() => {
+            if !is_allowed_filter(f) {
+                return Err(SqlViewError::InvalidBinding(format!(
+                    "filter is not an allowed comparison expression: {f:?}"
+                )));
+            }
+            format!(" WHERE {f}")
+        }
+        _ => String::new(),
+    };
+    let conn = tokio::time::timeout_at(async_deadline, indexer.conn.lock())
+        .await
+        .map_err(|_| {
+            SqlViewError::InvalidBinding(
+                "source materialisation did not answer within timeout".into(),
+            )
+        })?;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(SqlViewError::InvalidBinding(
+            "source materialisation did not answer within timeout".into(),
+        ));
+    }
+    let ddl = format!("CREATE OR REPLACE VIEW {view} AS SELECT * FROM {source_expr}{filter_sql}");
+    crate::backend::rows::with_statement_timeout(&conn, remaining, || {
+        conn.execute_batch(&ddl)?;
+        schema_fingerprint(&conn, view)
+    })
+}
+
 /// The attach alias and the RESOLVED, policy-checked, injection-safe connection string of a database
 /// binding: what write-back opens its own connection with. Never used for directory connectors.
 pub(crate) async fn resolve_attach(

@@ -128,78 +128,172 @@ pub(crate) fn normalize_assets_dir(raw: Option<&Path>) -> Result<(PathBuf, Strin
     Ok((rel, parts.join("/")))
 }
 
+/// Resolve the user-chosen parent directory (allowing system symlinks such as `/tmp` on macOS
+/// or a symlinked `/home`), creating any missing trailing directory components without following
+/// symlinks beneath the nearest existing ancestor.
+fn resolve_user_parent(dir: &Path) -> Result<PathBuf> {
+    let target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let mut missing = Vec::new();
+    let mut cur = target;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = cur.file_name() {
+                    missing.push(name.to_os_string());
+                } else {
+                    break;
+                }
+                match cur.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    Some(p) => cur = p,
+                    None => {
+                        cur = Path::new(".");
+                        break;
+                    }
+                }
+            }
+            Err(e) => return Err(e).with_context(|| format!("stat {}", cur.display())),
+        }
+    }
+    let base = fs::canonicalize(cur).with_context(|| format!("resolve {}", cur.display()))?;
+    if !base.is_dir() {
+        bail!("output parent path is not a directory: {}", base.display());
+    }
+    missing.reverse();
+    if missing.is_empty() {
+        return Ok(base);
+    }
+    let mut rel = PathBuf::new();
+    for seg in missing {
+        rel.push(seg);
+    }
+    #[cfg(unix)]
+    {
+        let _handles = verify_dir_under_base_no_follow(&base, &rel, true)?;
+    }
+    #[cfg(not(unix))]
+    {
+        ensure_dir_under_base_non_unix(&base, &rel)?;
+    }
+    Ok(base.join(rel))
+}
+
 #[cfg(unix)]
-fn verify_dir_no_follow(dir: &Path, create: bool) -> Result<(u64, u64)> {
+fn verify_dir_under_base_no_follow(
+    base: &Path,
+    rel: &Path,
+    create: bool,
+) -> Result<(Vec<fs::File>, (u64, u64))> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-    let mut cur = PathBuf::new();
-    let mut last_id = None;
-    let comps: Vec<Component<'_>> = dir.components().collect();
-    if comps.is_empty() {
-        let meta = fs::symlink_metadata(".").with_context(|| "stat current directory")?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            bail!("current directory is not a regular directory");
-        }
-        return Ok((meta.dev(), meta.ino()));
-    }
-    for comp in comps {
-        cur.push(comp);
-        if matches!(comp, Component::CurDir | Component::RootDir) {
-            let meta =
-                fs::symlink_metadata(&cur).with_context(|| format!("stat {}", cur.display()))?;
-            if meta.file_type().is_symlink() {
-                bail!("refusing to traverse symlink directory: {}", cur.display());
-            }
-            if !meta.is_dir() {
-                bail!("output parent path is not a directory: {}", cur.display());
-            }
-            last_id = Some((meta.dev(), meta.ino()));
-            continue;
-        }
-        let meta = match fs::symlink_metadata(&cur) {
+    let open_dir_nofollow = |p: &Path| -> Result<(fs::File, (u64, u64))> {
+        let meta = match fs::symlink_metadata(p) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
-                if let Err(mk_err) = fs::create_dir(&cur)
+                if let Err(mk_err) = fs::create_dir(p)
                     && mk_err.kind() != std::io::ErrorKind::AlreadyExists
                 {
                     return Err(mk_err)
-                        .with_context(|| format!("create directory {}", cur.display()));
+                        .with_context(|| format!("create directory {}", p.display()));
                 }
-                fs::symlink_metadata(&cur).with_context(|| format!("stat {}", cur.display()))?
+                fs::symlink_metadata(p).with_context(|| format!("stat {}", p.display()))?
             }
-            Err(e) => return Err(e).with_context(|| format!("stat {}", cur.display())),
+            Err(e) => return Err(e).with_context(|| format!("stat {}", p.display())),
         };
         if meta.file_type().is_symlink() {
-            bail!("refusing to traverse symlink directory: {}", cur.display());
+            bail!("refusing to traverse symlink directory: {}", p.display());
         }
         if !meta.is_dir() {
-            bail!("output parent path is not a directory: {}", cur.display());
+            bail!("output path segment is not a directory: {}", p.display());
         }
-        // Kernel-enforced O_NOFOLLOW | O_DIRECTORY check on each component, then verify
-        // the opened directory matches symlink_metadata to narrow replacement races.
         let opened = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&cur)
+            .open(p)
             .map_err(|e| {
                 if e.raw_os_error() == Some(libc::ELOOP) {
-                    anyhow::anyhow!("refusing to traverse symlink directory: {}", cur.display())
+                    anyhow::anyhow!("refusing to traverse symlink directory: {}", p.display())
                 } else {
-                    anyhow::anyhow!("open directory {}: {e}", cur.display())
+                    anyhow::anyhow!("open directory {}: {e}", p.display())
                 }
             })?;
         let open_meta = opened
             .metadata()
-            .with_context(|| format!("fstat {}", cur.display()))?;
+            .with_context(|| format!("fstat {}", p.display()))?;
         if open_meta.dev() != meta.dev() || open_meta.ino() != meta.ino() {
             bail!(
                 "directory changed while checking for symlinks: {}",
-                cur.display()
+                p.display()
             );
         }
-        last_id = Some((open_meta.dev(), open_meta.ino()));
+        Ok((opened, (open_meta.dev(), open_meta.ino())))
+    };
+
+    let mut handles = Vec::new();
+    let (base_handle, mut last_id) = open_dir_nofollow(base)?;
+    handles.push(base_handle);
+
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let (h, id) = open_dir_nofollow(&cur)?;
+                handles.push(h);
+                last_id = id;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "refusing non-relative path beneath export base: {}",
+                    rel.display()
+                );
+            }
+        }
     }
-    last_id.ok_or_else(|| anyhow::anyhow!("failed to verify directory {}", dir.display()))
+    Ok((handles, last_id))
+}
+
+#[cfg(not(unix))]
+fn ensure_dir_under_base_non_unix(base: &Path, rel: &Path) -> Result<()> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            bail!(
+                                "refusing to write through symlink directory: {}",
+                                cur.display()
+                            );
+                        }
+                        if !meta.is_dir() {
+                            bail!("output parent path is not a directory: {}", cur.display());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur)
+                            .with_context(|| format!("create directory {}", cur.display()))?;
+                    }
+                    Err(e) => return Err(e).with_context(|| format!("stat {}", cur.display())),
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "refusing non-relative path beneath export base: {}",
+                    rel.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_target_regular_or_missing(path: &Path) -> Result<()> {
@@ -221,56 +315,32 @@ fn check_target_regular_or_missing(path: &Path) -> Result<()> {
     }
 }
 
-/// Ensure `dir` exists and neither it nor any ancestor is a symlink (creating missing segments safely).
-fn ensure_dir_no_symlink(dir: &Path) -> Result<()> {
-    if dir.as_os_str().is_empty() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        verify_dir_no_follow(dir, true).map(|_| ())
-    }
-    #[cfg(not(unix))]
-    {
-        let mut cur = PathBuf::new();
-        for comp in dir.components() {
-            cur.push(comp);
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        bail!(
-                            "refusing to write through symlink directory: {}",
-                            cur.display()
-                        );
-                    }
-                    if !meta.is_dir() {
-                        bail!("output parent path is not a directory: {}", cur.display());
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    fs::create_dir(&cur)
-                        .with_context(|| format!("create directory {}", cur.display()))?;
-                }
-                Err(e) => return Err(e).with_context(|| format!("stat {}", cur.display())),
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Write `bytes` to `path`, refusing symlink ancestors, symlink targets, and non-regular targets.
-pub(crate) fn write_file_no_follow(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
+/// Write `bytes` at `base.join(rel_path)`, enforcing strict no-follow directory verification
+/// (with retained directory handles) for every segment created or traversed beneath `base`,
+/// refusing symlink/non-regular targets, and replacing via sibling atomic temp file.
+pub(crate) fn write_file_under_base(base: &Path, rel_path: &Path, bytes: &[u8]) -> Result<()> {
+    let rel_parent = rel_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let file_name = rel_path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("export path missing filename: {}", rel_path.display()))?;
 
     #[cfg(unix)]
-    let expected_parent = verify_dir_no_follow(parent, true)?;
+    let (_retained_dirs, expected_parent) =
+        verify_dir_under_base_no_follow(base, rel_parent, true)?;
     #[cfg(not(unix))]
-    ensure_dir_no_symlink(parent)?;
+    ensure_dir_under_base_non_unix(base, rel_parent)?;
 
-    check_target_regular_or_missing(path)?;
+    let parent = if rel_parent == Path::new(".") {
+        base.to_path_buf()
+    } else {
+        base.join(rel_parent)
+    };
+    let path = parent.join(file_name);
+
+    check_target_regular_or_missing(&path)?;
 
     // Write into a unique sibling temp file with O_CREAT | O_EXCL | O_NOFOLLOW (via create_new + custom_flags).
     let pid = std::process::id();
@@ -306,10 +376,11 @@ pub(crate) fn write_file_no_follow(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     drop(file);
 
-    // Re-verify parent identity and target type immediately before atomic rename.
+    // Re-verify anchored parent chain identity and target type immediately before atomic rename.
     #[cfg(unix)]
     {
-        let current_parent = verify_dir_no_follow(parent, false)?;
+        let (_recheck_dirs, current_parent) =
+            verify_dir_under_base_no_follow(base, rel_parent, false)?;
         if current_parent != expected_parent {
             let _ = fs::remove_file(&tmp);
             bail!(
@@ -318,16 +389,31 @@ pub(crate) fn write_file_no_follow(path: &Path, bytes: &[u8]) -> Result<()> {
             );
         }
     }
-    if let Err(e) = check_target_regular_or_missing(path) {
+    if let Err(e) = check_target_regular_or_missing(&path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
 
-    if let Err(e) = fs::rename(&tmp, path) {
+    if let Err(e) = fs::rename(&tmp, &path) {
         let _ = fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("replace {}", path.display()));
     }
     Ok(())
+}
+
+/// Write `bytes` to `path`: resolves the user-chosen parent directory (so e.g. `/tmp` on macOS
+/// works), while refusing symlink targets, non-regular targets, and symlinked subdirectories
+/// created or traversed beneath that parent.
+pub(crate) fn write_file_no_follow(path: &Path, bytes: &[u8]) -> Result<()> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("output path must name a file: {}", path.display()))?;
+    let parent_raw = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let resolved_parent = resolve_user_parent(parent_raw)?;
+    write_file_under_base(&resolved_parent, Path::new(file_name), bytes)
 }
 
 /// Execute `escurel export` against `client` and return a JSON summary.
@@ -393,7 +479,9 @@ pub async fn cmd_export(client: &Client, args: &ExportArgs) -> Result<Value> {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let assets_abs = out_parent.join(&rel_dir);
+            let out_file = args.out.file_name().ok_or_else(|| {
+                anyhow::anyhow!("output path must name a file: {}", args.out.display())
+            })?;
 
             // Validate every asset filename and decode bytes before touching disk.
             let mut decoded: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(assets.len());
@@ -408,25 +496,15 @@ pub async fn cmd_export(client: &Client, args: &ExportArgs) -> Result<Value> {
                 let bytes = BASE64
                     .decode(b64.as_bytes())
                     .with_context(|| format!("decode svg_base64 for `{safe_name}`"))?;
-                let target = assets_abs.join(safe_name);
-                if let Ok(meta) = fs::symlink_metadata(&target)
-                    && meta.file_type().is_symlink()
-                {
-                    bail!(
-                        "refusing to write asset to symlink target: {}",
-                        target.display()
-                    );
-                }
-                decoded.push((target, bytes));
+                let rel_target = rel_dir.join(safe_name);
+                decoded.push((rel_target, bytes));
             }
 
-            if !decoded.is_empty() {
-                ensure_dir_no_symlink(&assets_abs)?;
-                for (target, bytes) in &decoded {
-                    write_file_no_follow(target, bytes)?;
-                }
+            let resolved_parent = resolve_user_parent(out_parent)?;
+            for (rel_target, bytes) in &decoded {
+                write_file_under_base(&resolved_parent, rel_target, bytes)?;
             }
-            write_file_no_follow(&args.out, markdown.as_bytes())?;
+            write_file_under_base(&resolved_parent, Path::new(out_file), markdown.as_bytes())?;
 
             Ok(json!({
                 "page_id": args.page_id,
@@ -614,7 +692,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn write_file_no_follow_refuses_symlinked_ancestor_dir() {
+    fn write_file_no_follow_allows_symlinked_user_parent_dir() {
         let dir = TempDir::new().unwrap();
         let real_dir = dir.path().join("real");
         fs::create_dir(&real_dir).unwrap();
@@ -622,12 +700,27 @@ mod tests {
         std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
         let target = link_dir.join("out.html");
 
-        let err = write_file_no_follow(&target, b"pwned").unwrap_err();
+        write_file_no_follow(&target, b"ok").unwrap();
+        assert_eq!(fs::read_to_string(real_dir.join("out.html")).unwrap(), "ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_under_base_refuses_symlinked_assets_subdir() {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().join("base");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, base.join("assets")).unwrap();
+
+        let err =
+            write_file_under_base(&base, Path::new("assets/0-chart.svg"), b"<svg/>").unwrap_err();
         assert!(
             err.to_string().to_ascii_lowercase().contains("symlink"),
             "unexpected error: {err}"
         );
-        assert!(!real_dir.join("out.html").exists());
+        assert!(!elsewhere.join("0-chart.svg").exists());
     }
 
     #[cfg(unix)]
