@@ -9519,7 +9519,9 @@
 
     if (state.platformMobile || (!localWorkspaces.length && remoteGateways.length)) {
       const seen = new Set();
-      let selectedValue = "";
+      let activeMatchIdx = -1;
+      let preferredMatchIdx = -1;
+      let activeTargetFallbackIdx = -1;
       for (const gw of remoteGateways) {
         const gwWs = gw.workspace || "personal";
         const tid = `remote:${gw.name}`;
@@ -9530,9 +9532,16 @@
         opt.value = gwWs;
         opt.dataset.targetId = tid;
         opt.textContent = remoteGateways.length > 1 ? `${gw.name} (${gwWs})` : gwWs;
+        const idx = selectEl.options.length;
         selectEl.appendChild(opt);
-        if (tid === activeTarget && (!preferred || gwWs === preferred)) {
-          selectedValue = gwWs;
+        if (tid === activeTarget && activeTargetFallbackIdx < 0) {
+          activeTargetFallbackIdx = idx;
+        }
+        if (tid === activeTarget && (!preferred || gwWs === preferred) && activeMatchIdx < 0) {
+          activeMatchIdx = idx;
+        }
+        if (preferred && gwWs === preferred && preferredMatchIdx < 0) {
+          preferredMatchIdx = idx;
         }
       }
       if (!selectEl.options.length) {
@@ -9542,9 +9551,18 @@
         opt.textContent = active;
         selectEl.appendChild(opt);
       }
-      selectEl.value = preferred && Array.from(selectEl.options).some((o) => o.value === preferred)
-        ? preferred
-        : selectedValue || selectEl.options[0].value;
+      const chosenIdx =
+        activeMatchIdx >= 0
+          ? activeMatchIdx
+          : preferredMatchIdx >= 0
+            ? preferredMatchIdx
+            : activeTargetFallbackIdx >= 0
+              ? activeTargetFallbackIdx
+              : 0;
+      for (let i = 0; i < selectEl.options.length; i += 1) {
+        selectEl.options[i].selected = i === chosenIdx;
+      }
+      selectEl.selectedIndex = chosenIdx;
       return;
     }
 
@@ -10287,8 +10305,23 @@
     }
     state.qcSubmitting = true;
     renderQuickCaptureModal(state.snapshot);
+    let switchedTarget = false;
+    const ensureSelectedTargetActive = async () => {
+      if (!selectedTargetId || selectedTargetId === getActiveTargetId(state.snapshot)) {
+        return;
+      }
+      await tauriInvoke("set_active_target_cmd", { targetId: selectedTargetId });
+      switchedTarget = true;
+      if (state.snapshot) {
+        state.snapshot = { ...state.snapshot, active_target: selectedTargetId };
+      }
+      renderMobileShell(state.snapshot);
+    };
     try {
       if (isSendTo) {
+        if (state.qcSendToMode !== "extract_index") {
+          await ensureSelectedTargetActive();
+        }
         const res = await tauriInvoke("execute_send_to_cmd", {
           paths: state.qcSendToPaths,
           workspace,
@@ -10317,9 +10350,7 @@
           desc: summary,
         };
       } else {
-        if (selectedTargetId && selectedTargetId !== getActiveTargetId(state.snapshot)) {
-          await tauriInvoke("set_active_target_cmd", { targetId: selectedTargetId });
-        }
+        await ensureSelectedTargetActive();
         if (isStagedShare) {
           const filesToSend = state.qcStagedFiles.slice();
           let enqueuedCount = 0;
@@ -10417,6 +10448,9 @@
     } finally {
       state.qcSubmitting = false;
       renderQuickCaptureModal(state.snapshot);
+      if (switchedTarget) {
+        void refresh();
+      }
     }
   }
 
