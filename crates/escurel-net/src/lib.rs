@@ -71,14 +71,36 @@ pub fn build_proxy_config_with_provider(
             "direct" | "none" => {
                 cfg.mode = ProxyMode::Direct;
                 cfg.manual_url = None;
+                cfg.username = None;
+                cfg.password_provider = None;
             }
             "automatic" | "auto" => {
                 cfg.mode = ProxyMode::Automatic;
                 cfg.manual_url = None;
+                cfg.username = None;
+                cfg.password_provider = None;
             }
             _ => {
-                // Allow transient per-run URL (including env/CLI userinfo if explicitly passed
-                // by caller without persisting to disk); `datazoo-link-node` parses & zeroizes it.
+                // Only keep saved credentials when the override resolves to the exact same
+                // configured host:port as `[network.proxy].url`. Never forward a saved proxy
+                // password to a different proxy host (e.g. stale `gateway/config.json` or `--proxy`).
+                let matches_saved_endpoint = match (
+                    section
+                        .url
+                        .as_deref()
+                        .and_then(|s| datazoo_link_node::parse_proxy_url(s).ok()),
+                    datazoo_link_node::parse_proxy_url(raw_cli).ok(),
+                ) {
+                    (Some(saved), Some(ovr)) => {
+                        saved.endpoint.host.eq_ignore_ascii_case(&ovr.endpoint.host)
+                            && saved.endpoint.port == ovr.endpoint.port
+                    }
+                    _ => false,
+                };
+                if !matches_saved_endpoint {
+                    cfg.username = None;
+                    cfg.password_provider = None;
+                }
                 cfg.mode = ProxyMode::Manual;
                 cfg.manual_url = Some(raw_cli.to_owned());
             }

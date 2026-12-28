@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use datazoo_link_core::{ErrorCode, LinkError, parse_url};
 use datazoo_link_node::{
-    ProxyConfig, ProxyOrigin, ProxyRoute, is_loopback_host_extended, make_proxy_resolver,
-    validate_ca_bundle_file,
+    ProxyConfig, ProxyMode, ProxyOrigin, ProxyRoute, is_loopback_host_extended,
+    make_proxy_resolver, parse_proxy_url, validate_ca_bundle_file,
 };
 use reqwest::redirect::Policy;
 
@@ -56,8 +56,19 @@ pub fn build_reqwest_client_for(
                             format!("configure HTTP proxy: {e}"),
                         )
                     })?;
-                // Hard WPAD boundary: NEVER attach credentials to an auto-discovered proxy.
-                if ep.origin != ProxyOrigin::Discovered
+                // Hard credential boundary: attach saved Basic auth ONLY in Manual mode when the
+                // resolved endpoint is Configured (never WPAD/PAC/env) and matches `manual_url`.
+                let matches_manual = proxy_cfg.mode == ProxyMode::Manual
+                    && ep.origin == ProxyOrigin::Configured
+                    && proxy_cfg
+                        .manual_url
+                        .as_deref()
+                        .and_then(|s| parse_proxy_url(s).ok())
+                        .is_some_and(|saved| {
+                            saved.endpoint.host.eq_ignore_ascii_case(&ep.host)
+                                && saved.endpoint.port == ep.port
+                        });
+                if matches_manual
                     && let Some(user) = proxy_cfg
                         .username
                         .as_deref()

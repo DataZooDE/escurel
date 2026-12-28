@@ -561,3 +561,54 @@ fn invalid_ca_bundle_fails_closed_and_diag_redacts_secrets() {
     assert!(diag.has_saved_password);
     assert_eq!(diag.endpoint.as_deref(), Some("proxy.corp.local:8080"));
 }
+
+#[test]
+fn cli_override_to_different_proxy_strips_saved_credentials() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let section = NetworkProxySection {
+        mode: NetworkProxyMode::Manual,
+        url: Some("http://new-proxy.corp.local:8080".to_owned()),
+        username: Some("corp-alice".to_owned()),
+        ..Default::default()
+    };
+    let provider = Arc::new(move || {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        Some(Zeroizing::new("saved-pw".to_owned()))
+    });
+
+    // Different host: MUST strip username and password_provider.
+    let diff = build_proxy_config_with_provider(
+        &section,
+        Some("http://old-proxy.corp.local:8080"),
+        None,
+        Some(provider.clone()),
+    )
+    .expect("build with override");
+    assert!(diff.username.is_none());
+    assert!(diff.password_provider.is_none());
+
+    // Same host & port: MAY keep credentials.
+    let same = build_proxy_config_with_provider(
+        &section,
+        Some("http://NEW-PROXY.corp.local:8080"),
+        None,
+        Some(provider.clone()),
+    )
+    .expect("build with matching override");
+    assert_eq!(same.username.as_deref(), Some("corp-alice"));
+    assert!(same.password_provider.is_some());
+
+    // Mode override to direct/automatic: MUST strip credentials.
+    let direct =
+        build_proxy_config_with_provider(&section, Some("direct"), None, Some(provider.clone()))
+            .unwrap();
+    assert!(direct.username.is_none());
+    assert!(direct.password_provider.is_none());
+
+    let auto = build_proxy_config_with_provider(&section, Some("automatic"), None, Some(provider))
+        .unwrap();
+    assert!(auto.username.is_none());
+    assert!(auto.password_provider.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

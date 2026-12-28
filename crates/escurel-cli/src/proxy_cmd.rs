@@ -229,12 +229,19 @@ pub async fn cmd_proxy(cmd: ProxyCmd, cli_config: Option<&Path>) -> Result<Value
                 write_file_atomic(&config_path, rendered.as_bytes())
                     .with_context(|| format!("write {}", config_path.display()))?;
             }
-            let removed_pw = delete_proxy_password().unwrap_or(false);
-            Ok(json!({
-                "ok": true,
-                "mode": "automatic",
-                "password_removed": removed_pw,
-            }))
+            match delete_proxy_password() {
+                Ok(removed_pw) => Ok(json!({
+                    "ok": true,
+                    "mode": "automatic",
+                    "password_removed": removed_pw,
+                })),
+                Err(e) => Ok(json!({
+                    "ok": false,
+                    "mode": "automatic",
+                    "password_removed": false,
+                    "error": e.to_string(),
+                })),
+            }
         }
         ProxyCmd::Test(args) => {
             let section = cfg.network.proxy.as_ref().cloned().unwrap_or_default();
