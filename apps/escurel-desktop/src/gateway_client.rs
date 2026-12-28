@@ -560,36 +560,24 @@ pub fn resolve_profile_ca_bundle_path(data_dir: &Path, profile_name: &str) -> Op
     resolve_debug_ca_bundle_path(Some(data_dir))
 }
 
-/// Build a strict `reqwest::Client` (redirects disabled, TLS verification always enabled).
+/// Build a strict `reqwest::Client` (redirects disabled, TLS verification always enabled,
+/// honoring `[network.proxy]` and OS native roots + additive custom/debug CA).
 pub fn build_gateway_http_client(
     data_dir: Option<&Path>,
     ca_bundle_override: Option<&Path>,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60));
     let owned_ca = ca_bundle_override
         .map(PathBuf::from)
         .or_else(|| resolve_debug_ca_bundle_path(data_dir));
-    if let Some(ca_path) = owned_ca {
-        let pem = std::fs::read(&ca_path)
-            .map_err(|e| format!("failed to read CA bundle {}: {e}", ca_path.display()))?;
-        let certs = reqwest::Certificate::from_pem_bundle(&pem)
-            .map_err(|e| format!("failed to parse CA bundle {}: {e}", ca_path.display()))?;
-        if certs.is_empty() {
-            return Err(format!(
-                "CA bundle {} contains no certificates",
-                ca_path.display()
-            ));
-        }
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    builder
-        .build()
-        .map_err(|e| format!("failed to build gateway HTTP client: {e}"))
+    let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, owned_ca.as_deref())
+        .map_err(|e| format!("invalid proxy configuration: {e}"))?;
+    escurel_net::build_multi_url_reqwest_client(
+        &proxy_cfg,
+        Some(Duration::from_secs(60)),
+        Duration::from_secs(10),
+        Policy::none(),
+    )
+    .map_err(|e| format!("failed to build gateway HTTP client: {e}"))
 }
 
 /// Dynamically register this client via `POST /oauth/register` (OAuth 2.1 DCR).

@@ -3,6 +3,7 @@
 //! All proxy resolution, HTTP CONNECT 407 authentication, WPAD credential refusal,
 //! Windows SSPI, and additive OS-root CA loading delegate directly to `datazoo-link-node`.
 
+pub mod android;
 pub mod http;
 pub mod keychain;
 pub mod ws;
@@ -16,6 +17,10 @@ use escurel_local::{
 };
 use serde::Serialize;
 
+pub use android::{
+    AndroidSystemProxy, current_android_system_proxy, resolve_android_system_proxy,
+    set_android_system_proxy,
+};
 pub use datazoo_link_node::{
     PasswordProvider, ProxyConfig, ProxyMode, ProxyOrigin, ProxyResolution, ProxyResolver,
     ProxyRoute, ProxySource, ProxyWarningCode, build_tls_client_config, decide_proxy_async,
@@ -23,7 +28,10 @@ pub use datazoo_link_node::{
     make_proxy_resolver, open_proxy_tunnel, proxy_source_id, proxy_source_label,
     validate_ca_bundle_file,
 };
-pub use http::{build_loopback_reqwest_client, build_reqwest_client_for};
+pub use http::{
+    build_loopback_reqwest_client, build_multi_url_reqwest_client, build_reqwest_client_for,
+    build_reqwest_client_for_opts,
+};
 pub use keychain::{
     KEYRING_ACCOUNT, KEYRING_SERVICE, KeychainError, delete_proxy_password, has_proxy_password,
     keychain_password_provider, load_proxy_password, store_proxy_password,
@@ -142,17 +150,55 @@ pub fn validate_persistable_proxy_url(raw: &str) -> Result<String, LinkError> {
     validate_proxy_url_no_userinfo(raw).map_err(|msg| LinkError::new(ErrorCode::ProxyInvalid, msg))
 }
 
-/// Load `[network.proxy]` from `config.toml` at `config_path` (or default path), returning
-/// `NetworkProxySection::default()` (`mode = Automatic`) when the config file does not exist.
+/// Construct a [`ProxyResolver`] wrapping `datazoo-link-node` and consulting the
+/// Android [`AndroidSystemProxy`] bridge whenever `Automatic` mode falls through to
+/// `DirectFallback`.
+pub fn make_effective_proxy_resolver(cfg: &ProxyConfig) -> std::sync::Arc<dyn ProxyResolver> {
+    struct EffectiveResolver {
+        inner: std::sync::Arc<dyn ProxyResolver>,
+        mode: ProxyMode,
+    }
+    impl ProxyResolver for EffectiveResolver {
+        fn resolve_detailed(&self, url: &str) -> datazoo_link_core::Result<ProxyResolution> {
+            let res = self.inner.resolve_detailed(url)?;
+            if self.mode == ProxyMode::Automatic
+                && res.source == ProxySource::DirectFallback
+                && let Some(android_res) = resolve_android_system_proxy(url)
+            {
+                return Ok(android_res);
+            }
+            Ok(res)
+        }
+        fn source_name(&self) -> &'static str {
+            self.inner.source_name()
+        }
+    }
+    std::sync::Arc::new(EffectiveResolver {
+        inner: make_proxy_resolver(cfg),
+        mode: cfg.mode,
+    })
+}
+
+/// Load `[network.proxy]` from `config.toml` at `config_path`, `ESCUREL_CONFIG` env var,
+/// or the OS default path, returning `NetworkProxySection::default()` (`mode = Automatic`)
+/// when the config file does not exist.
 pub fn load_proxy_section_from_path(
     config_path: Option<&Path>,
 ) -> Result<NetworkProxySection, LinkError> {
     let path = match config_path {
         Some(p) => p.to_path_buf(),
-        None => match default_config_path(&escurel_local::ProcessEnv) {
-            Some(p) => p,
-            None => return Ok(NetworkProxySection::default()),
-        },
+        None => {
+            if let Some(env_cfg) =
+                escurel_local::non_empty_env(&escurel_local::ProcessEnv, "ESCUREL_CONFIG")
+            {
+                PathBuf::from(env_cfg)
+            } else {
+                match default_config_path(&escurel_local::ProcessEnv) {
+                    Some(p) => p,
+                    None => return Ok(NetworkProxySection::default()),
+                }
+            }
+        }
     };
     if !path.exists() {
         return Ok(NetworkProxySection::default());
@@ -224,7 +270,7 @@ pub fn diagnose_proxy(
         None => (None, 0),
     };
 
-    let resolver = make_proxy_resolver(cfg);
+    let resolver = make_effective_proxy_resolver(cfg);
     let res = resolver.resolve_detailed(target_url)?;
     let endpoint = res.routes.iter().find_map(|r| match r {
         ProxyRoute::Via(ep) => Some(ep.display_addr()),

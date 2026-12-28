@@ -7926,6 +7926,168 @@
       if (statusEl) statusEl.textContent = String(err || "Cloud Gateway request failed.");
     }
     $("gw-refresh-btn")?.addEventListener("click", () => void refreshCloudGatewayStatus());
+
+    // Settings → Network (proxy & additional root CA; passwords live exclusively in OS keychain)
+    const netProxyState = {
+      mode: "automatic",
+      caBundlePath: "",
+      caBundleName: "",
+      keychainLabel: "Keychain",
+      hasSavedPassword: false,
+    };
+    const PROXY_MODE_DESCS = {
+      automatic: "Uses your system network settings.",
+      manual: "Routes remote traffic through the proxy server below.",
+      direct: "Connect directly without a proxy.",
+    };
+    function applyNetProxyModeUi(mode) {
+      netProxyState.mode = mode === "manual" || mode === "direct" ? mode : "automatic";
+      document.querySelectorAll("#net-proxy-mode-seg [data-proxy-mode]").forEach((btn) => {
+        const active = btn.getAttribute("data-proxy-mode") === netProxyState.mode;
+        btn.classList.toggle("btn-primary", active);
+        btn.setAttribute("aria-checked", active ? "true" : "false");
+      });
+      const descEl = $("net-proxy-mode-desc");
+      if (descEl) descEl.textContent = PROXY_MODE_DESCS[netProxyState.mode] || "";
+      $("net-proxy-manual-fields")?.classList.toggle("hidden", netProxyState.mode !== "manual");
+    }
+    function applyNetCaUi() {
+      const pill = $("net-ca-pill");
+      const clearBtn = $("net-ca-clear-btn");
+      if (netProxyState.caBundlePath) {
+        if (pill) {
+          pill.textContent = netProxyState.caBundleName || netProxyState.caBundlePath;
+          pill.classList.remove("hidden");
+        }
+        clearBtn?.classList.remove("hidden");
+      } else {
+        pill?.classList.add("hidden");
+        clearBtn?.classList.add("hidden");
+      }
+    }
+    function applyNetKeychainUi() {
+      const badge = $("net-proxy-keychain-badge");
+      const pwInput = $("net-proxy-password");
+      const clearBtn = $("net-proxy-clear-pw-btn");
+      if (netProxyState.hasSavedPassword) {
+        if (badge) {
+          badge.textContent = `· Saved in ${netProxyState.keychainLabel}`;
+          badge.classList.remove("hidden");
+        }
+        if (pwInput) pwInput.placeholder = `Saved in ${netProxyState.keychainLabel}`;
+        clearBtn?.classList.remove("hidden");
+      } else {
+        badge?.classList.add("hidden");
+        if (pwInput) pwInput.placeholder = "Enter proxy password";
+        clearBtn?.classList.add("hidden");
+      }
+    }
+    function collectNetProxyInput() {
+      const pwRaw = $("net-proxy-password")?.value || "";
+      const oauthUrl = ($("gw-oauth-url-input")?.value || "").trim();
+      return {
+        mode: netProxyState.mode,
+        host: ($("net-proxy-host")?.value || "").trim(),
+        port: ($("net-proxy-port")?.value || "").trim(),
+        no_proxy: ($("net-proxy-no-proxy")?.value || "").trim(),
+        has_auth: Boolean($("net-proxy-auth-toggle")?.checked),
+        username: ($("net-proxy-username")?.value || "").trim(),
+        password: pwRaw ? pwRaw : null,
+        clear_password: false,
+        ca_bundle_path: netProxyState.caBundlePath || "",
+        test_url: oauthUrl,
+      };
+    }
+    function showNetProxyTestResult(res) {
+      const box = $("net-proxy-test-result");
+      const headline = $("net-proxy-test-headline");
+      const detail = $("net-proxy-test-detail");
+      if (!box || !headline || !detail) return;
+      box.classList.remove("hidden");
+      const latency = res && typeof res.latency_ms === "number" ? ` (${res.latency_ms} ms)` : "";
+      headline.textContent = `${res?.ok ? "✓ " : ""}${res?.headline || "Test finished"}${res?.ok ? latency : ""}`;
+      detail.textContent = res?.detail || "";
+    }
+    function renderNetProxyView(view) {
+      if (!view) return;
+      netProxyState.keychainLabel = view.keychain_label || "Keychain";
+      netProxyState.hasSavedPassword = Boolean(view.has_saved_password);
+      netProxyState.caBundlePath = view.ca_bundle_path || "";
+      netProxyState.caBundleName = view.ca_bundle_name || "";
+      applyNetProxyModeUi(view.mode || "automatic");
+      if ($("net-proxy-host")) $("net-proxy-host").value = view.host || "";
+      if ($("net-proxy-port")) $("net-proxy-port").value = view.port || "";
+      if ($("net-proxy-no-proxy")) $("net-proxy-no-proxy").value = view.no_proxy || "";
+      const hasAuth = Boolean(view.has_auth);
+      if ($("net-proxy-auth-toggle")) $("net-proxy-auth-toggle").checked = hasAuth;
+      $("net-proxy-auth-fields")?.classList.toggle("hidden", !hasAuth);
+      if ($("net-proxy-username")) $("net-proxy-username").value = view.username || "";
+      if ($("net-proxy-password")) $("net-proxy-password").value = "";
+      applyNetKeychainUi();
+      applyNetCaUi();
+    }
+    async function refreshNetworkProxySettings() {
+      if (!$("settings-network-group")) return;
+      try {
+        const view = await tauriInvoke("get_proxy_settings_cmd");
+        renderNetProxyView(view);
+      } catch (_err) {
+        // Optional on minimal builds without Tauri IPC
+      }
+    }
+    document.querySelectorAll("#net-proxy-mode-seg [data-proxy-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        applyNetProxyModeUi(btn.getAttribute("data-proxy-mode") || "automatic");
+      });
+    });
+    $("net-proxy-auth-toggle")?.addEventListener("change", (e) => {
+      $("net-proxy-auth-fields")?.classList.toggle("hidden", !e.target.checked);
+    });
+    $("net-ca-pick-btn")?.addEventListener("click", async () => {
+      try {
+        const picked = await tauriInvoke("pick_ca_bundle_file_cmd");
+        if (picked) {
+          netProxyState.caBundlePath = String(picked);
+          netProxyState.caBundleName = String(picked).split(/[/\\]/).pop() || String(picked);
+          applyNetCaUi();
+        }
+      } catch (err) {
+        showNetProxyTestResult({ ok: false, headline: "Could not open file picker", detail: String(err) });
+      }
+    });
+    $("net-ca-clear-btn")?.addEventListener("click", () => {
+      netProxyState.caBundlePath = "";
+      netProxyState.caBundleName = "";
+      applyNetCaUi();
+    });
+    $("net-proxy-clear-pw-btn")?.addEventListener("click", async () => {
+      try {
+        const view = await tauriInvoke("clear_proxy_password_cmd");
+        renderNetProxyView(view);
+        showNetProxyTestResult({ ok: true, headline: `Removed password from ${netProxyState.keychainLabel}`, detail: "" });
+      } catch (err) {
+        showNetProxyTestResult({ ok: false, headline: "Could not clear saved password", detail: String(err) });
+      }
+    });
+    $("net-proxy-save-btn")?.addEventListener("click", async () => {
+      try {
+        const view = await tauriInvoke("save_proxy_settings_cmd", { input: collectNetProxyInput() });
+        renderNetProxyView(view);
+        showNetProxyTestResult({ ok: true, headline: "Network settings saved", detail: "Changes apply immediately to new connections." });
+      } catch (err) {
+        showNetProxyTestResult({ ok: false, headline: "Could not save settings", detail: String(err) });
+      }
+    });
+    $("net-proxy-test-btn")?.addEventListener("click", async () => {
+      showNetProxyTestResult({ ok: false, headline: "Testing connection…", detail: "" });
+      try {
+        const res = await tauriInvoke("test_proxy_connection_cmd", { input: collectNetProxyInput() });
+        showNetProxyTestResult(res);
+      } catch (err) {
+        showNetProxyTestResult({ ok: false, headline: "Test failed", detail: String(err) });
+      }
+    });
+    void refreshNetworkProxySettings();
     $("gw-pair-start-btn")?.addEventListener("click", async () => {
       const uri = ($("gw-pair-uri-input")?.value || "").trim();
       if (!uri) return;

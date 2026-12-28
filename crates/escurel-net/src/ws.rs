@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use datazoo_link_core::{ErrorCode, LinkError, parse_url};
 use datazoo_link_node::{
-    ProxyConfig, build_tls_client_config, decide_proxy_async, make_proxy_auths,
-    make_proxy_resolver, open_proxy_tunnel, server_name_for_host,
+    ProxyConfig, build_tls_client_config, decide_proxy_async, make_proxy_auths, open_proxy_tunnel,
+    server_name_for_host,
 };
 use http::Request;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -84,7 +84,7 @@ pub async fn connect_ws_with_proxy(
         ));
     }
     let port = parsed.port_u16()?;
-    let resolver = make_proxy_resolver(proxy_cfg);
+    let resolver = crate::make_effective_proxy_resolver(proxy_cfg);
     let auths = make_proxy_auths(proxy_cfg);
     let decision = decide_proxy_async(url.clone(), Some(resolver), auths, timeout).await?;
     let tcp = open_proxy_tunnel(parsed.host_unbracketed(), port, &decision, timeout).await?;

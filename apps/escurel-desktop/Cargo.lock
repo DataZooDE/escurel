@@ -1250,6 +1250,9 @@ name = "escurel-desktop"
 version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
+ "datazoo-link-core",
+ "datazoo-link-node",
+ "escurel-local",
  "escurel-net",
  "escurel-offline-drop",
  "futures-util",
@@ -1273,6 +1276,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "uuid",
+ "zeroize",
  "zip",
 ]
 

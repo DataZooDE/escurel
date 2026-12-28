@@ -612,3 +612,64 @@ fn cli_override_to_different_proxy_strips_saved_credentials() {
     assert!(auto.password_provider.is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn android_system_proxy_bridge_honors_exclusions_loopback_and_pac_guard() {
+    use escurel_net::{
+        AndroidSystemProxy, make_effective_proxy_resolver, set_android_system_proxy,
+    };
+
+    set_android_system_proxy(Some(AndroidSystemProxy {
+        host: "android-proxy.corp.local".to_owned(),
+        port: 3128,
+        exclusions: vec!["*.internal.test".to_owned(), "10.0.0.0/8".to_owned()],
+        is_pac_or_discovered: true,
+    }));
+
+    let auto_cfg = ProxyConfig {
+        mode: ProxyMode::Automatic,
+        ..Default::default()
+    };
+    let resolver = make_effective_proxy_resolver(&auto_cfg);
+
+    // Remote host uses Android proxy with Discovered origin when PAC is flagged.
+    let res = resolver
+        .resolve_detailed("https://gateway.escurel.io/ws")
+        .unwrap();
+    assert_eq!(res.source, ProxySource::OsAndroidSystem);
+    assert_eq!(res.origin, Some(ProxyOrigin::Discovered));
+    assert_eq!(res.warning_code, ProxyWarningCode::WpadCredentialsBlocked);
+    assert!(!res.sspi_allowed);
+
+    // Exclusion list bypasses Android proxy.
+    let bypass = resolver
+        .resolve_detailed("https://api.internal.test/v1")
+        .unwrap();
+    assert_eq!(bypass.source, ProxySource::OsBypass);
+    assert!(bypass.bypass_matched);
+
+    // Loopback bypasses unconditionally.
+    let loop_res = resolver
+        .resolve_detailed("http://127.0.0.1:8080/mcp")
+        .unwrap();
+    assert_eq!(loop_res.source, ProxySource::LoopbackBypass);
+
+    // Direct mode ignores Android bridge completely.
+    let direct_resolver = make_effective_proxy_resolver(&ProxyConfig {
+        mode: ProxyMode::Direct,
+        ..Default::default()
+    });
+    let dir_res = direct_resolver
+        .resolve_detailed("https://gateway.escurel.io/ws")
+        .unwrap();
+    assert_eq!(dir_res.source, ProxySource::ExplicitDirect);
+
+    // Invalid/userinfo host clears instead of storing.
+    set_android_system_proxy(Some(AndroidSystemProxy {
+        host: "user:pass@evil".to_owned(),
+        port: 8080,
+        exclusions: Vec::new(),
+        is_pac_or_discovered: false,
+    }));
+    assert!(escurel_net::current_android_system_proxy().is_none());
+}

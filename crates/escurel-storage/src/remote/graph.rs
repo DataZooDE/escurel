@@ -423,11 +423,16 @@ impl GraphStore {
         let graph_origin = url::Url::parse(&graph_url)
             .map(|u| u.origin().ascii_serialization())
             .map_err(|e| other(format!("graph: bad Graph URL: {e}")))?;
-        let http = reqwest::Client::builder()
-            .timeout(cfg.request_timeout)
-            .connect_timeout(cfg.connect_timeout)
-            .build()
-            .map_err(|e| other(format!("graph: HTTP client: {e}")))?;
+        let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, None)
+            .map_err(|e| other(format!("graph: proxy config: {e}")))?;
+        let http = escurel_net::build_reqwest_client_for_opts(
+            &graph_url,
+            &proxy_cfg,
+            Some(cfg.request_timeout),
+            cfg.connect_timeout,
+            reqwest::redirect::Policy::default(),
+        )
+        .map_err(|e| other(format!("graph: HTTP client: {e}")))?;
 
         let auth = match cfg.device_oauth {
             Some(provider) => {

@@ -115,12 +115,34 @@ pub(crate) struct McpTransport {
     /// trace id into event provenance and the client sent neither header, so
     /// no gateway line could be joined to a runner line at all.
     run_id: Option<String>,
+    /// Optional explicit path to `config.toml` for `[network.proxy]` resolution (falls back to
+    /// `ESCUREL_CONFIG` env var and then the OS default config path).
+    config_path: Option<std::path::PathBuf>,
 }
 
 impl McpTransport {
     /// Tag every subsequent request with the run it belongs to.
     pub(crate) fn set_run_id(&mut self, run_id: impl Into<String>) {
         self.run_id = Some(run_id.into());
+    }
+
+    /// Override the `config.toml` path used to load `[network.proxy]` for HTTP and WebSocket calls.
+    #[allow(dead_code)]
+    pub(crate) fn with_config_path(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.config_path = path;
+        if let Ok(proxy_cfg) =
+            escurel_net::load_effective_proxy_config(self.config_path.as_deref(), None, None)
+            && let Ok(http) = escurel_net::build_reqwest_client_for_opts(
+                &self.base,
+                &proxy_cfg,
+                Some(REQUEST_TIMEOUT),
+                std::time::Duration::from_secs(10),
+                reqwest::redirect::Policy::default(),
+            )
+        {
+            self.http = http;
+        }
+        self
     }
 
     /// The correlation headers for one outbound request, if this client is
@@ -136,11 +158,17 @@ impl McpTransport {
     /// legitimately run for minutes (`migrate_kind` on a tenant with thousands of pages), where the
     /// default would cut the request while the server is still working.
     pub(crate) fn with_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
-        let mut b = reqwest::Client::builder();
-        if let Some(t) = timeout {
-            b = b.timeout(t);
-        }
-        self.http = b.build().unwrap_or_default();
+        let proxy_cfg =
+            escurel_net::load_effective_proxy_config(self.config_path.as_deref(), None, None)
+                .unwrap_or_default();
+        self.http = escurel_net::build_reqwest_client_for_opts(
+            &self.base,
+            &proxy_cfg,
+            timeout,
+            std::time::Duration::from_secs(10),
+            reqwest::redirect::Policy::default(),
+        )
+        .unwrap_or_default();
         self
     }
 
@@ -162,17 +190,25 @@ impl McpTransport {
             value
         };
         let mcp_url = format!("{base}/mcp");
+        let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, None)
+            .map_err(|e| Error::Decode(format!("proxy config: {e}")))?;
+        let http = escurel_net::build_reqwest_client_for_opts(
+            &base,
+            &proxy_cfg,
+            Some(REQUEST_TIMEOUT),
+            std::time::Duration::from_secs(10),
+            reqwest::redirect::Policy::default(),
+        )
+        .map_err(|e| Error::Decode(format!("build http client: {e}")))?;
         Ok(Self {
-            http: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .build()
-                .unwrap_or_default(),
+            http,
             base,
             mcp_url,
             bearer,
             _token: token,
             next_id: Arc::new(AtomicI64::new(1)),
             run_id: None,
+            config_path: None,
         })
     }
 
@@ -412,8 +448,9 @@ impl McpTransport {
                     .map_err(|e| Error::LiveSession(format!("auth header: {e}")))?,
             );
         }
-        let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, None)
-            .map_err(|e| Error::LiveSession(format!("proxy config: {e}")))?;
+        let proxy_cfg =
+            escurel_net::load_effective_proxy_config(self.config_path.as_deref(), None, None)
+                .map_err(|e| Error::LiveSession(format!("proxy config: {e}")))?;
         let (stream, _resp) =
             escurel_net::connect_ws_with_proxy(request, &proxy_cfg, REQUEST_TIMEOUT)
                 .await

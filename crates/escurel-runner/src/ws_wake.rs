@@ -180,6 +180,7 @@ pub(crate) async fn ws_wake_loop(
     wakes: WakeSignals,
     draining: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
+    config_path: Option<std::path::PathBuf>,
 ) {
     let ws_url = match ws_url_from_gateway_url(&gateway_url) {
         Ok(u) => u,
@@ -210,8 +211,16 @@ pub(crate) async fn ws_wake_loop(
 
         attempt += 1;
         let sub_id = format!("runner-wake-{attempt}");
-        let acked_at =
-            run_one_ws_session(&ws_url, &sub_id, &tokens, &wakes, &draining, &shutdown).await;
+        let acked_at = run_one_ws_session(
+            &ws_url,
+            &sub_id,
+            &tokens,
+            &wakes,
+            &draining,
+            &shutdown,
+            config_path.as_deref(),
+        )
+        .await;
 
         if draining.load(Ordering::Acquire) {
             tracing::info!(target: "escurel_runner", "ws wake subscriber stopping (drain)");
@@ -248,6 +257,7 @@ async fn run_one_ws_session(
     wakes: &WakeSignals,
     draining: &AtomicBool,
     shutdown: &Notify,
+    config_path: Option<&std::path::Path>,
 ) -> Option<Instant> {
     let token = match tokens.current() {
         Ok(t) => t,
@@ -288,7 +298,7 @@ async fn run_one_ws_session(
         request.headers_mut().insert("authorization", header);
     }
 
-    let proxy_cfg = match escurel_net::load_effective_proxy_config(None, None, None) {
+    let proxy_cfg = match escurel_net::load_effective_proxy_config(config_path, None, None) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(
@@ -740,6 +750,7 @@ mod tests {
             wakes.clone(),
             Arc::clone(&draining),
             Arc::clone(&shutdown),
+            None,
         ));
 
         // 1. Initial subscribe ack wakes all 3 loops.
@@ -799,6 +810,7 @@ mod tests {
             wakes,
             Arc::clone(&draining),
             Arc::clone(&shutdown),
+            None,
         ));
 
         // Let the first connect fail and enter the 500ms backoff sleep.
@@ -913,6 +925,7 @@ mod tests {
             wakes.clone(),
             Arc::clone(&draining),
             Arc::clone(&shutdown),
+            None,
         ));
 
         // Must detect the server error frame, break out of the open unsubscribed socket,

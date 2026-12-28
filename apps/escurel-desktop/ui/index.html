@@ -1226,6 +1226,80 @@
               </div>
             </div>
 
+            <div id="settings-network-group" class="pref-group">
+              <div class="pref-group-label">Network</div>
+              <div class="pref-card">
+                <div class="pref-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Proxy Mode</div>
+                    <div id="net-proxy-mode-desc" class="pref-row-desc">Uses your system network settings.</div>
+                  </div>
+                  <div id="net-proxy-mode-seg" class="inline-actions" role="radiogroup" aria-label="Proxy mode" style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-sm btn-primary" data-proxy-mode="automatic" aria-checked="true">Automatic</button>
+                    <button type="button" class="btn btn-sm" data-proxy-mode="manual" aria-checked="false">Manual</button>
+                    <button type="button" class="btn btn-sm" data-proxy-mode="direct" aria-checked="false">None</button>
+                  </div>
+                </div>
+
+                <div id="net-proxy-manual-fields" class="pref-row hidden" style="flex-direction:column;align-items:stretch;gap:10px;">
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <label style="flex:3;min-width:180px;display:flex;flex-direction:column;gap:4px;">
+                      <span class="pref-row-desc">Server</span>
+                      <input id="net-proxy-host" type="text" class="input" placeholder="proxy.company.com" autocomplete="off" spellcheck="false" />
+                    </label>
+                    <label style="flex:1;min-width:90px;display:flex;flex-direction:column;gap:4px;">
+                      <span class="pref-row-desc">Port</span>
+                      <input id="net-proxy-port" type="number" min="1" max="65535" class="input" placeholder="8080" autocomplete="off" />
+                    </label>
+                  </div>
+                  <label style="display:flex;flex-direction:column;gap:4px;">
+                    <span class="pref-row-desc">Bypass list (optional) — local connections on this computer always connect directly.</span>
+                    <input id="net-proxy-no-proxy" type="text" class="input" placeholder="*.local, 10.0.0.0/8" autocomplete="off" spellcheck="false" />
+                  </label>
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                    <span class="pref-row-title" style="font-size:13px;">Sign-in required</span>
+                    <input id="net-proxy-auth-toggle" type="checkbox" aria-label="Proxy sign-in required" />
+                  </div>
+                  <div id="net-proxy-auth-fields" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+                    <label style="display:flex;flex-direction:column;gap:4px;">
+                      <span class="pref-row-desc">Username</span>
+                      <input id="net-proxy-username" type="text" class="input" autocomplete="off" spellcheck="false" />
+                    </label>
+                    <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+                      <label style="flex:1;min-width:160px;display:flex;flex-direction:column;gap:4px;">
+                        <span class="pref-row-desc">Password <span id="net-proxy-keychain-badge" class="hidden" style="font-weight:600;"></span></span>
+                        <input id="net-proxy-password" type="password" class="input" placeholder="Enter proxy password" autocomplete="new-password" />
+                      </label>
+                      <button id="net-proxy-clear-pw-btn" type="button" class="btn btn-sm hidden">Clear</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pref-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Additional root certificate</div>
+                    <div class="pref-row-desc">Only needed if your company inspects HTTPS traffic and doesn't install its certificate automatically.</div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <button id="net-ca-pick-btn" type="button" class="btn btn-sm">Choose .pem / .crt…</button>
+                    <span id="net-ca-pill" class="pref-row-desc hidden" style="padding:2px 8px;border:1px solid var(--border-subtle,#d0d7de);border-radius:999px;"></span>
+                    <button id="net-ca-clear-btn" type="button" class="btn btn-sm hidden" aria-label="Clear additional root certificate">×</button>
+                  </div>
+                </div>
+
+                <div class="pref-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+                  <div style="display:flex;gap:8px;align-items:center;justify-content:flex-end;flex-wrap:wrap;">
+                    <button id="net-proxy-test-btn" type="button" class="btn btn-sm">Test Connection</button>
+                    <button id="net-proxy-save-btn" type="button" class="btn btn-sm btn-primary">Save</button>
+                  </div>
+                  <div id="net-proxy-test-result" class="hidden" style="padding:10px 12px;border:1px solid var(--border-subtle,#d0d7de);border-radius:8px;font-size:12.5px;">
+                    <div id="net-proxy-test-headline" style="font-weight:600;"></div>
+                    <div id="net-proxy-test-detail" class="pref-row-desc" style="margin-top:2px;"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <div class="pref-group">
               <div class="pref-group-label">Diagnostics &amp; Version</div>
               <div class="pref-card">
