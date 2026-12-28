@@ -56,6 +56,13 @@ fn hpke_keypair_0600_persistence_and_permission_enforcement() {
     assert_eq!(loaded.node_id(), "node-1");
     assert_eq!(loaded.public_key_sec1(), kp.public_key_sec1());
 
+    // Overwrite existing keypair atomically and verify reload sees the replacement.
+    let kp2 = HpkeKeypair::generate("node-1", 8).expect("gen 2");
+    kp2.save_0600(&path).expect("overwrite save 0600");
+    let reloaded = HpkeKeypair::load_0600(&path).expect("reload overwritten");
+    assert_eq!(reloaded.enc_kid(), kp2.enc_kid());
+    assert_eq!(reloaded.enrollment_gen(), 8);
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

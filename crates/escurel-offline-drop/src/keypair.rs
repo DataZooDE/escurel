@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
@@ -70,6 +70,27 @@ fn compute_enc_kid(pk: &PublicKey) -> Result<String> {
         b64url_encode(y)
     );
     Ok(b64url_encode(&sha256(canon.as_bytes())))
+}
+
+/// Flush parent directory metadata after atomic rename on Unix.
+/// On non-Unix platforms (including Windows), directory `fsync` is skipped (best-effort):
+/// `File::open(dir)` fails without `FILE_FLAG_BACKUP_SEMANTICS`, and `FlushFileBuffers` on a
+/// directory handle requires write access. File contents are already `file.sync_all()`'d before
+/// `fs::rename`, not directory metadata; Unix permission (`0600`) and `O_NOFOLLOW` checks are
+/// Unix-only, so Windows callers should store keypairs inside a private user-profile directory.
+fn sync_parent_dir(parent: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = fs::File::open(parent)
+            .map_err(|e| DropError::IoError(format!("parent dir open failed: {e}")))?;
+        dir.sync_all()
+            .map_err(|e| DropError::IoError(format!("parent dir fsync failed: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
 }
 
 impl HpkeKeypair {
@@ -215,11 +236,7 @@ impl HpkeKeypair {
             let _ = fs::remove_file(&tmp_path);
             return Err(DropError::IoError(format!("atomic rename failed: {e}")));
         }
-        let dir = File::open(parent)
-            .map_err(|e| DropError::IoError(format!("parent dir open failed: {e}")))?;
-        dir.sync_all()
-            .map_err(|e| DropError::IoError(format!("parent dir fsync failed: {e}")))?;
-        Ok(())
+        sync_parent_dir(parent)
     }
 
     /// Safely loads an HPKE keypair enforcing `O_NOFOLLOW`, regular file check, `0600` mode,

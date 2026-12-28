@@ -276,7 +276,9 @@ impl ReplayLedger for InMemoryReplayLedger {
 }
 
 /// Thread-safe AND inter-process-safe file-backed durable `ReplayLedger` using `fs2` file locks,
-/// reload-under-lock, atomic `0600` temp-file write + `sync_all` + `rename` + parent-dir `sync_all`.
+/// reload-under-lock, and atomic temp-file write + `file.sync_all()` + `fs::rename` (with `0600`
+/// mode and parent-dir `sync_all()` on Unix; best-effort without directory fsync on non-Unix, so
+/// Windows callers must store this file inside a private user-profile directory).
 pub struct FileReplayLedger {
     path: PathBuf,
     lock_path: PathBuf,

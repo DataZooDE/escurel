@@ -444,11 +444,24 @@ fn atomic_write_file_0600(target: &Path, contents: &[u8]) -> Result<()> {
     sync_dir(parent)
 }
 
+/// Flush parent directory metadata after atomic rename on Unix.
+/// On non-Unix platforms (including Windows), directory `fsync` is skipped (best-effort):
+/// `File::open(dir)` fails without `FILE_FLAG_BACKUP_SEMANTICS`, and `FlushFileBuffers` on a
+/// directory handle requires write access. File contents are already `sync_all()`'d before
+/// `fs::rename`, not directory metadata; Unix permission (`0600`/`0700`) enforcement is Unix-only,
+/// so Windows callers should store ingest state inside a private user-profile directory.
 fn sync_dir(dir: &Path) -> Result<()> {
-    let f = File::open(dir)
-        .map_err(|e| AdapterError::StorageError(format!("open dir for fsync: {e}")))?;
-    f.sync_all()
-        .map_err(|e| AdapterError::StorageError(format!("dir fsync failed: {e}")))?;
+    #[cfg(unix)]
+    {
+        let f = File::open(dir)
+            .map_err(|e| AdapterError::StorageError(format!("open dir for fsync: {e}")))?;
+        f.sync_all()
+            .map_err(|e| AdapterError::StorageError(format!("dir fsync failed: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
     Ok(())
 }
 
