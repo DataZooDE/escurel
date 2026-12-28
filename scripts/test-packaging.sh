@@ -357,6 +357,30 @@ if "desktop" in jobs:
     if 'test ! -e "$SRC/duckdb.dll"' not in desktop_run:
         errors.append("desktop job must assert Windows CLI archive omits duckdb.dll")
 
+# vsix job must install and build packages/escurel-ui before editors/vscode builds
+vsix_steps = (jobs.get("vsix") or {}).get("steps", [])
+ui_build_idx = next(
+    (
+        i for i, s in enumerate(vsix_steps)
+        if s.get("working-directory") == "packages/escurel-ui"
+        and "npm ci" in (s.get("run") or "")
+        and "npm run build" in (s.get("run") or "")
+    ),
+    None,
+)
+vscode_build_idx = next(
+    (
+        i for i, s in enumerate(vsix_steps)
+        if (s.get("working-directory") or "editors/vscode") == "editors/vscode"
+        and "npm run build" in (s.get("run") or "")
+    ),
+    None,
+)
+if ui_build_idx is None:
+    errors.append("vsix job must run npm ci and npm run build in packages/escurel-ui")
+elif vscode_build_idx is None or ui_build_idx >= vscode_build_idx:
+    errors.append("vsix job must build packages/escurel-ui before editors/vscode runs npm run build")
+
 if "create-release" in jobs:
     cr_needs = jobs["create-release"].get("needs", [])
     if isinstance(cr_needs, str):

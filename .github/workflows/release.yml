@@ -654,7 +654,9 @@ jobs:
         with:
           node-version-file: editors/vscode/.nvmrc
           cache: npm
-          cache-dependency-path: editors/vscode/package-lock.json
+          cache-dependency-path: |
+            packages/escurel-ui/package-lock.json
+            editors/vscode/package-lock.json
       - name: Derive version
         id: ver
         shell: bash
@@ -663,6 +665,11 @@ jobs:
           # The same SemVer form Cargo gets: `npm version` rejects leading zeros AND a fourth component.
           V="$(bash ../../scripts/release-semver.sh "$V")"
           echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Build shared UI kit (@escurel/ui)
+        working-directory: packages/escurel-ui
+        run: |
+          npm ci
+          npm run build
       - run: npm ci
       - name: Set version
         run: npm version "${{ steps.ver.outputs.version }}" --no-git-tag-version --allow-same-version
