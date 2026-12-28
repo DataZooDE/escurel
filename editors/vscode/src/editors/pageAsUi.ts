@@ -20,6 +20,22 @@ import type { HostToWebview, PageModel, WebviewToHost } from '../shared/protocol
 
 export const VIEW_TYPE = 'escurel.pageAsUi';
 
+/** Default pixel width sent to `expand(render_viz: true)` when the host has no pane width. */
+export const DEFAULT_VIZ_WIDTH = 760;
+
+/** Clamp visualization width to the server's accepted range (`240..=1600`). */
+export function clampVizWidth(width: number): number {
+  if (!Number.isFinite(width)) return DEFAULT_VIZ_WIDTH;
+  return Math.max(240, Math.min(1600, Math.round(width)));
+}
+
+/** Map a VS Code color theme kind to the server visualization theme variant. */
+export function vizThemeForKind(kind: vscode.ColorThemeKind | undefined): 'light' | 'dark' {
+  return kind === vscode.ColorThemeKind.Dark || kind === vscode.ColorThemeKind.HighContrast
+    ? 'dark'
+    : 'light';
+}
+
 type PageContributions = Pick<Contributions, 'renderers' | 'gateway' | 'onDidChangeTenant'> &
   Partial<Pick<Contributions, 'augments'>>;
 
@@ -96,6 +112,7 @@ export class PageAsUiEditor implements vscode.CustomReadonlyEditorProvider {
     // Reads overlap (every event, view-state change and gateway change starts one, each several awaits):
     // only the newest is applied, so a slow old read cannot replace the model the host validates against.
     const augmentState: AugmentState = { frontmatter: {} };
+    let lastVizTheme = vizThemeForKind(vscode.window.activeColorTheme?.kind);
     const loader = latestLoader<{
       message: HostToWebview;
       model?: PageModel;
@@ -107,8 +124,15 @@ export class PageAsUiEditor implements vscode.CustomReadonlyEditorProvider {
             message: { type: 'error', message: `not an escurel page: ${doc.uri.toString()}` },
           };
         const c = this.client();
+        const vizTheme = vizThemeForKind(vscode.window.activeColorTheme?.kind);
+        lastVizTheme = vizTheme;
         const [e, skills] = await Promise.all([
-          c.expand({ page_id: pageId, render_viz: true }),
+          c.expand({
+            page_id: pageId,
+            render_viz: true,
+            viz_theme: vizTheme,
+            viz_width: clampVizWidth(DEFAULT_VIZ_WIDTH),
+          }),
           c.listSkills(),
         ]);
         if (!e.page)
@@ -233,6 +257,12 @@ export class PageAsUiEditor implements vscode.CustomReadonlyEditorProvider {
         loader.invalidate();
         current = undefined;
         shown = false;
+        void load();
+      }),
+      vscode.window.onDidChangeActiveColorTheme((theme) => {
+        const next = vizThemeForKind(theme?.kind ?? vscode.window.activeColorTheme?.kind);
+        if (next === lastVizTheme) return;
+        lastVizTheme = next;
         void load();
       }),
       panel.onDidChangeViewState((e) => {
