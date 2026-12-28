@@ -1083,10 +1083,15 @@ async fn record_and_dispatch_ingest(
     // either; a blob cannot be held as a draft, so it is refused with whom to ask.
     if let Some(sk) = handler.as_deref() {
         let machine = caller.acl();
+        // The skill it lands in, and what the page it would rewrite names.
+        let rewritten = document_page_id(sk, blob_id).unwrap_or_default();
         if super::tools_write::is_machine_caller(&machine)
-            && super::tools_write::skill_requires_review(indexer, sk)
+            && (super::tools_write::skill_requires_review(indexer, sk)
                 .await
                 .unwrap_or(true)
+                || super::tools_write::write_review_asked(indexer, &rewritten, None)
+                    .await
+                    .map_or(true, |asked| asked.is_some()))
         {
             return (
                 StatusCode::CONFLICT,

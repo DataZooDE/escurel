@@ -233,6 +233,7 @@ impl SingleFileStore {
         // docs/contract/agent-interface.md). Idempotent: a no-op when
         // the tenant already carries an `escurel` skill page.
         indexer.ensure_system_skills().await?;
+        indexer.warn_overridden_skill_pages().await?;
 
         if fresh {
             std::fs::remove_file(&building).map_err(|source| SnapshotError::DataDir {

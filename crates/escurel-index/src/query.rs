@@ -287,9 +287,8 @@ impl Indexer {
             });
         }
 
-        // 5. Recover + allow-list the managed view (`vw_…`). A target that is
-        //    not a readable sql_view instance — or a tampered backend_ref that
-        //    points at a server-side table — is refused here.
+        // 5. Recover + allow-list the managed view (`vw_…`) owned by this
+        //    instance.
         let view = expanded
             .frontmatter
             .get("backend_ref")
@@ -299,8 +298,18 @@ impl Indexer {
             .filter(|v| crate::backend::is_managed_view(v))
             .ok_or_else(|| QueryError::TargetNotSqlView {
                 id: query_id.to_owned(),
-                target: target_link,
+                target: target_link.clone(),
             })?;
+        if !self
+            .is_owned_sql_view(&expanded.page.page_id, &expanded.page.skill, view)
+            .await
+            .map_err(|err| QueryError::Indexer(Box::new(err)))?
+        {
+            return Err(QueryError::TargetNotSqlView {
+                id: query_id.to_owned(),
+                target: target_link,
+            });
+        }
 
         // 6. Splice the allow-listed view into the `{{target}}` placeholder,
         //    then bind runtime `:param` values and execute (row-capped).

@@ -432,18 +432,116 @@ fn instance_skill_of(page_id: &str) -> Option<&str> {
 /// Does `skill` ask for human review of what a machine writes? `autonomy: review | confirm` do, and so
 /// does ANY value that is not recognised (a typo must never read as `auto`); only an explicit `auto`,
 /// or no `autonomy:` at all, lands directly.
+///
+/// The pages that define the skill decide ([`escurel_types::skill_page_level`]): the tenant's under
+/// `markdown/skills/`, otherwise the pack's. The bytes are judged, not the index, and any page of the
+/// deciding level asking for review holds; so does a live `markdown/skills/<skill>.md` that does not
+/// parse. With no defining page, whatever else speaks of the id (the kept bytes of a deleted skill,
+/// a page elsewhere) can only add a hold.
 pub(super) async fn skill_requires_review(
     indexer: &Indexer,
     skill: &str,
 ) -> Result<bool, JsonRpcError> {
-    let Some(md) = indexer
-        .read_page_markdown(&format!("markdown/skills/{skill}.md"))
+    Ok(review_asked_by(indexer, skill).await?.is_some())
+}
+
+/// The page by which [`skill_requires_review`] holds, `None` when it does not.
+async fn review_asked_by(indexer: &Indexer, skill: &str) -> Result<Option<String>, JsonRpcError> {
+    let read = async |page_id: &str| {
+        indexer
+            .read_page_markdown(page_id)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("autonomy gate: {e}")))
+    };
+    let own_id = format!("markdown/skills/{skill}.md");
+    let own = read(&own_id).await?;
+    let mut own_defines = false;
+    if let Some(md) = own.as_deref().filter(|md| !is_archived(md)) {
+        let Ok(page) = escurel_md::parse(md) else {
+            return Ok(Some(own_id));
+        };
+        let fields = &page.frontmatter.fields;
+        own_defines = page.frontmatter.page_kind == PageKind::Skill
+            && fields.get("id").and_then(escurel_md::YamlValue::as_str) == Some(skill)
+            && escurel_index::scenario_of(fields).is_none();
+    }
+    let mut pages = Vec::new();
+    for page_id in indexer
+        .skill_page_ids(skill)
         .await
         .map_err(|e| JsonRpcError::internal(format!("autonomy gate: {e}")))?
-    else {
-        return Ok(false);
-    };
-    Ok(autonomy_requires_review(&md))
+    {
+        let Some(md) = read(&page_id).await? else {
+            continue;
+        };
+        if is_archived(&md) {
+            continue;
+        }
+        pages.push((page_id, md));
+    }
+    let level = escurel_types::skill_page_level;
+    let best = pages
+        .iter()
+        .map(|(p, _)| level(p))
+        .chain(own_defines.then_some(0))
+        .min()
+        .filter(|best| *best < 2);
+    // The file itself, unless another page defines the skill in its place.
+    if (own_defines || best.is_none()) && own.as_deref().is_some_and(autonomy_requires_review) {
+        return Ok(Some(own_id));
+    }
+    for (page_id, md) in pages {
+        if best.is_none_or(|best| level(&page_id) == best) && autonomy_requires_review(&md) {
+            return Ok(Some(page_id));
+        }
+    }
+    Ok(None)
+}
+
+/// The `skill:` a page names in its frontmatter.
+fn named_skill(page_markdown: &str) -> Option<String> {
+    escurel_md::parse(page_markdown)
+        .ok()?
+        .frontmatter
+        .fields
+        .get("skill")
+        .and_then(escurel_md::YamlValue::as_str)
+        .map(str::to_owned)
+}
+
+/// The first skill a write of `page_id` answers to that asks for review, with the page that asks:
+/// the skill of the folder it lies in, the one `incoming` names and the one the stored page names.
+pub(super) async fn write_review_asked(
+    indexer: &Indexer,
+    page_id: &str,
+    incoming: Option<&str>,
+) -> Result<Option<(String, String)>, JsonRpcError> {
+    let stored = indexer
+        .read_page_markdown(page_id)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("autonomy gate: {e}")))?;
+    let skills = [
+        instance_skill_of(page_id).map(str::to_owned),
+        incoming.and_then(named_skill),
+        stored.as_deref().and_then(named_skill),
+    ];
+    for skill in skills.into_iter().flatten() {
+        if let Some(by) = review_asked_by(indexer, &skill).await? {
+            return Ok(Some((skill, by)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether these bytes are a deleted page's (`delete_page` keeps them, stamped `archived: true`).
+fn is_archived(page_markdown: &str) -> bool {
+    escurel_md::parse(page_markdown).is_ok_and(|page| {
+        page.frontmatter
+            .fields
+            .get("archived")
+            .and_then(escurel_md::YamlValue::as_bool)
+            == Some(true)
+    })
 }
 
 /// The gate's decision from a skill page's bytes. A page that does not parse cannot say it is `auto`,
@@ -461,10 +559,26 @@ fn autonomy_requires_review(skill_page_markdown: &str) -> bool {
     }
 }
 
-/// Whether `page_id` is a SKILL page (`markdown/skills/<id>.md`): the page that carries the gate's own
-/// configuration (`autonomy`, `actions`, `backend`, `writable_columns`, `acl`, …).
-fn is_skill_page(page_id: &str) -> bool {
-    page_id.starts_with("markdown/skills/")
+/// The refusal of [`Indexer::skill_place_refusal`], as a write answers it.
+pub(super) fn skill_defined_elsewhere(reason: String) -> Value {
+    json!({
+        "ok": false,
+        "issues": [{
+            "severity": "error",
+            "code": "skill_defined_elsewhere",
+            "location": "frontmatter.id",
+            "message": reason,
+        }],
+    })
+}
+
+/// The issue of a batch whose members declare one skill twice (`Indexer::batch_skill_place_refusal`):
+/// found before anything lands, so that the batch never lands in part.
+pub(super) fn batch_skill_place_issue(members: &[(&str, &str)]) -> Option<Value> {
+    let (page_id, reason) = Indexer::batch_skill_place_refusal(members)?;
+    let mut issue = skill_defined_elsewhere(reason)["issues"][0].clone();
+    issue["location"] = json!(page_id);
+    Some(issue)
 }
 
 /// The base arguments a held `update_page` carried.
@@ -587,23 +701,37 @@ pub(super) async fn hold_if_review_required(
     // In Solo Local Mode (`state.local_mode`), instance writes to skills declaring `autonomy: review | confirm`
     // are also held as drafts so local governance matches the skill contract (promoting via `promote_draft`
     // bypasses this gate, and skill pages remain editable directly).
-    let hold_for_local = state.local_mode && !is_skill_page(page_id);
-    if !is_machine_caller(caller) && !hold_for_local {
+    let machine = is_machine_caller(caller);
+    if !machine && !state.local_mode {
+        return Ok(None);
+    }
+    // A skill page is one by its path or by what it declares, wherever it lies.
+    let skill_page = indexer
+        .is_skill_page_write(page_id, content)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("autonomy gate: {e}")))?;
+    // In Solo Local Mode a person's skill pages stay directly editable.
+    if !machine && skill_page {
         return Ok(None);
     }
     // A skill page is the gate's own configuration: a run that could edit it could write
     // `autonomy: auto` for itself and then land everything unreviewed. Every machine edit of a skill
     // page is held, whatever the skill says about its instances.
-    let skill = if is_skill_page(page_id) {
-        "a skill page"
+    let asked = if skill_page {
+        // A draft of a write that could never land is not worth holding.
+        if let Some(reason) = indexer
+            .skill_place_refusal(page_id, content, None)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("autonomy gate: {e}")))?
+        {
+            return Ok(Some(skill_defined_elsewhere(reason)));
+        }
+        None
     } else {
-        let Some(skill) = instance_skill_of(page_id) else {
+        let Some(asked) = write_review_asked(indexer, page_id, Some(content)).await? else {
             return Ok(None);
         };
-        if !skill_requires_review(indexer, skill).await? {
-            return Ok(None);
-        }
-        skill
+        Some(asked)
     };
     let base = match draft_base(state, indexer, page_id, content, base).await? {
         Ok(base) => base,
@@ -620,15 +748,15 @@ pub(super) async fn hold_if_review_required(
     .await?;
     if held.get("ok") == Some(&json!(true)) {
         held["held_for_review"] = json!(true);
-        held["message"] = json!(if is_skill_page(page_id) {
-            "a skill page configures what agents may do, so an agent's edit of it was held as an open \
-             draft; nothing changed until a person promotes it"
-                .to_owned()
-        } else {
-            format!(
-                "`{skill}` asks for human review (`autonomy`), so this write was held as an open draft; \
-                 nothing changed on the page until a reviewer promotes it"
-            )
+        held["message"] = json!(match asked {
+            None =>
+                "a skill page configures what agents may do, so an agent's edit of it was held as \
+                     an open draft; nothing changed until a person promotes it"
+                    .to_owned(),
+            Some((skill, by)) => format!(
+                "`{skill}` asks for human review (`autonomy` on `{by}`), so this write was held as an \
+                 open draft; nothing changed on the page until a reviewer promotes it"
+            ),
         });
     }
     Ok(Some(held))
@@ -641,21 +769,30 @@ pub(super) async fn refuse_machine_removal(
     indexer: &Indexer,
     caller: &AclCaller<'_>,
     page_id: &str,
+    incoming: Option<&str>,
     what: &str,
 ) -> Result<Option<Value>, JsonRpcError> {
     if !is_machine_caller(caller) {
         return Ok(None);
     }
-    let skill = if is_skill_page(page_id) {
-        "a skill page"
+    let message = if indexer
+        .is_skill_page_write(page_id, incoming.unwrap_or_default())
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("autonomy gate: {e}")))?
+    {
+        format!(
+            "a skill page configures what agents may do: an agent run cannot {what} `{page_id}`. \
+             Ask a person to do it"
+        )
     } else {
-        let Some(skill) = instance_skill_of(page_id) else {
+        let Some((skill, by)) = write_review_asked(indexer, page_id, incoming).await? else {
             return Ok(None);
         };
-        if !skill_requires_review(indexer, skill).await? {
-            return Ok(None);
-        }
-        skill
+        format!(
+            "`{skill}` asks for human review (`autonomy` on `{by}`): an agent run cannot {what} \
+             `{page_id}` on its own, and this cannot be held as a draft. Propose the change in a \
+             draft of the page, or ask a person to do it"
+        )
     };
     Ok(Some(json!({
         "ok": false,
@@ -663,13 +800,33 @@ pub(super) async fn refuse_machine_removal(
             "severity": "error",
             "code": "review_required",
             "location": "page_id",
-            "message": format!(
-                "`{skill}` asks for human review (`autonomy`): an agent run cannot {what} `{page_id}` \
-                 on its own, and a removal cannot be held as a draft. Propose the change in a draft of \
-                 the page, or ask a person to do it"
-            ),
+            "message": message,
         }],
     })))
+}
+
+/// The review rule asked again where a write is committed. What it asked before may have changed
+/// while the write waited: the stored page's `skill:`, a skill's `autonomy:`, or, after an automatic
+/// merge, the bytes themselves. Call with `update_page_gate` held. No draft is filed here; the answer
+/// says to send the call again, which then meets the gate as it now stands. `incoming` is `None` for
+/// a removal.
+pub(crate) async fn review_refusal_at_commit(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    page_id: &str,
+    incoming: Option<&str>,
+) -> Result<Option<Value>, JsonRpcError> {
+    let Some(mut refused) =
+        refuse_machine_removal(indexer, caller, page_id, incoming, "write").await?
+    else {
+        return Ok(None);
+    };
+    refused["issues"][0]["retryable"] = json!(true);
+    refused["issues"][0]["message"] = json!(format!(
+        "`{page_id}` needs a person's review by the time it would be committed; nothing was written. \
+         Send the call again to have it judged as things now stand"
+    ));
+    Ok(Some(refused))
 }
 
 /// The skill-authority gate (owner decision 2026-11-13): a write that adds, removes or changes an
@@ -766,6 +923,14 @@ pub(super) async fn skill_page_batch_issue(
     page_id: &str,
     content: &str,
 ) -> Result<Option<Value>, JsonRpcError> {
+    // Not part of the write ACL: it binds every caller in every mode.
+    if let Some(reason) = indexer
+        .skill_place_refusal(page_id, content, None)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("skill-page rule: {e}")))?
+    {
+        return Ok(Some(skill_defined_elsewhere(reason)["issues"][0].clone()));
+    }
     let mode = write_acl.for_page(page_id, content);
     if mode == crate::server::WriteAclMode::Off {
         return Ok(None);
@@ -934,7 +1099,19 @@ pub(super) async fn tool_update_page_ungated(
     write_acl: crate::server::WriteAclMode,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
-    update_page_checked(state, indexer, caller, write_acl, args, true, None).await
+    update_page_checked(state, indexer, caller, write_acl, args, true, false, None).await
+}
+
+/// Internal overlay materialisation for `delete_page { branch }`: the caller already passed
+/// `require_open_branch` and `record_fork_point`, and the merge is the review gate.
+async fn tool_update_page_branch_overlay(
+    state: &crate::server::AppState,
+    indexer: &Indexer,
+    caller: AclCaller<'_>,
+    write_acl: crate::server::WriteAclMode,
+    args: Value,
+) -> Result<Value, JsonRpcError> {
+    update_page_checked(state, indexer, caller, write_acl, args, true, true, None).await
 }
 
 /// `update_page` for a write whose archive was already judged as part of a batch (a changeset
@@ -948,7 +1125,7 @@ pub(super) async fn tool_update_page_batch_judged(
     write_acl: crate::server::WriteAclMode,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
-    update_page_checked(state, indexer, caller, write_acl, args, false, None).await
+    update_page_checked(state, indexer, caller, write_acl, args, false, false, None).await
 }
 
 /// Promotion uses the same write gate to recheck the evaluated bytes and suite.
@@ -968,11 +1145,13 @@ pub(super) async fn tool_update_page_promoting_draft(
         write_acl,
         args,
         false,
+        false,
         Some((draft, reviewer)),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn update_page_checked(
     state: &crate::server::AppState,
     indexer: &Indexer,
@@ -980,6 +1159,7 @@ async fn update_page_checked(
     write_acl: crate::server::WriteAclMode,
     args: Value,
     relation_guard: bool,
+    branch_overlay: bool,
     // The draft this write promotes, with the subject that accepted it.
     promoting_draft: Option<(&escurel_index::drafts::DraftInfo, &str)>,
 ) -> Result<Value, JsonRpcError> {
@@ -1495,6 +1675,21 @@ async fn update_page_checked(
     // final content, what persists must pass the same gates.
     if auto_merged {
         if let Some(reason) = indexer
+            .backend_read_only_rejection(&a.page_id, &content_to_write)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("update_page merged backend guard: {e}")))?
+        {
+            return Ok(json!({
+                "ok": false,
+                "issues": [{
+                    "severity": "error",
+                    "code": "backend_read_only",
+                    "location": "frontmatter.backend_ref",
+                    "message": reason,
+                }],
+            }));
+        }
+        if let Some(reason) = indexer
             .layer_read_only_rejection(&a.page_id, &content_to_write)
             .await
             .map_err(|e| JsonRpcError::internal(format!("update_page merged layer guard: {e}")))?
@@ -1625,6 +1820,14 @@ async fn update_page_checked(
     {
         return Ok(refused);
     }
+    if !branch_overlay
+        && a.branch.is_none()
+        && promoting_draft.is_none()
+        && let Some(refused) =
+            review_refusal_at_commit(indexer, &caller, &a.page_id, Some(&content_to_write)).await?
+    {
+        return Ok(refused);
+    }
     // The write, attributed. `stamped_principal` reads ONLY the verified
     // token subject — nothing from `a`, so no argument, frontmatter key or
     // `provenance` block the caller sent can reach the column (#357).
@@ -1749,6 +1952,7 @@ async fn update_page_checked(
                 "message": reason,
             }],
         })),
+        Err(IndexerError::SkillDefinedElsewhere { reason }) => Ok(skill_defined_elsewhere(reason)),
         Err(e) => Err(write_error("update_page", &e)),
     }
 }
@@ -1873,7 +2077,7 @@ pub(super) async fn tool_move_page(
     // A move writes BOTH ids: it removes `from` and creates `to`, so a machine may not move a page out
     // of a review skill, nor INTO one (that would land bytes in the namespace unreviewed).
     for id in [&a.from, &a.to] {
-        if let Some(refused) = refuse_machine_removal(indexer, &caller, id, "move").await? {
+        if let Some(refused) = refuse_machine_removal(indexer, &caller, id, None, "move").await? {
             return Ok(refused);
         }
     }
@@ -1898,8 +2102,15 @@ pub(super) async fn tool_move_page(
         }));
     };
 
+    for (id, incoming) in [(&a.from, None), (&a.to, Some(existing.as_str()))] {
+        if let Some(refused) = review_refusal_at_commit(indexer, &caller, id, incoming).await? {
+            return Ok(refused);
+        }
+    }
+
     // Same gates as delete_page, evaluated against the stored page: a move is
-    // a write to both ids, so a backend- or layer-managed page is off limits.
+    // a write to both ids, so a backend- or layer-managed page (or moving into
+    // a backend-managed skill folder) is off limits.
     if let Some(reason) = indexer
         .backend_read_only_rejection(&a.from, &existing)
         .await
@@ -1914,6 +2125,28 @@ pub(super) async fn tool_move_page(
                 "message": reason,
             }],
         }));
+    }
+    if let Some((to_skill, _)) = escurel_index::backend::rows::split_instance_page_id(&a.to) {
+        let binding = indexer
+            .skill_backend(to_skill)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("move_page destination backend: {e}")))?;
+        if binding.rows.is_none()
+            && !escurel_index::backend::Capabilities::for_kind(binding.kind).writable
+        {
+            return Ok(json!({
+                "ok": false,
+                "issues": [{
+                    "severity": "error",
+                    "code": "backend_read_only",
+                    "location": "to",
+                    "message": format!(
+                        "skill `{to_skill}` is a read-only `{}` backend; instances cannot be moved into it",
+                        binding.kind.as_str()
+                    ),
+                }],
+            }));
+        }
     }
     if let Some(reason) = indexer
         .layer_read_only_rejection(&a.from, &existing)
@@ -2036,6 +2269,7 @@ pub(super) async fn tool_move_page(
                 "message": reason,
             }],
         })),
+        Err(IndexerError::SkillDefinedElsewhere { reason }) => Ok(skill_defined_elsewhere(reason)),
         Err(e) => Err(write_error("move_page", &e)),
     }
 }
@@ -2055,7 +2289,7 @@ pub(super) async fn tool_delete_page(
     let a: DeletePageArgs = parse_args(args, "delete_page")?;
     if a.branch.is_none()
         && let Some(refused) =
-            refuse_machine_removal(indexer, &caller, &a.page_id, "delete").await?
+            refuse_machine_removal(indexer, &caller, &a.page_id, None, "delete").await?
     {
         return Ok(refused);
     }
@@ -2164,7 +2398,8 @@ pub(super) async fn tool_delete_page(
                 mat_args["base_sha256"] = json!(sampled.base_sha256);
             }
             let wrote =
-                tool_update_page_ungated(state, indexer, caller, write_acl, mat_args).await?;
+                tool_update_page_branch_overlay(state, indexer, caller, write_acl, mat_args)
+                    .await?;
             if wrote.get("ok").and_then(Value::as_bool) == Some(false) {
                 return Ok(wrote);
             }
@@ -2206,10 +2441,16 @@ pub(super) async fn tool_delete_page(
     // Read-only-backend guard: a sql_view/document instance is managed by its
     // backend, not the markdown write surface — deleting the overlay here
     // would desync it. Evaluated against the stored content.
-    if let Some(reason) = indexer
-        .backend_delete_rejection(&a.page_id, &existing)
-        .await
-        .map_err(|e| JsonRpcError::internal(format!("delete_page backend guard: {e}")))?
+    let allow_admin_invalid_cleanup = caller.is_admin
+        && indexer
+            .has_invalid_backend_ref(&a.page_id, &existing)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("delete_page backend check: {e}")))?;
+    if !allow_admin_invalid_cleanup
+        && let Some(reason) = indexer
+            .backend_delete_rejection(&a.page_id, &existing)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("delete_page backend guard: {e}")))?
     {
         return Ok(json!({
             "ok": false,
@@ -2311,6 +2552,11 @@ pub(super) async fn tool_delete_page(
                 "head_content": current,
             }));
         }
+    }
+    if a.branch.is_none()
+        && let Some(refused) = review_refusal_at_commit(indexer, &caller, &a.page_id, None).await?
+    {
+        return Ok(refused);
     }
     if a.base_version.is_some() && state.crdt_backend.is_none() {
         // Symmetric with update_page: a guard this gateway cannot honour is
@@ -3836,11 +4082,17 @@ pub(super) async fn tool_capture_event(
     let unknown_label = if requested.label_skill.starts_with("escurel:") {
         false
     } else {
+        // By id, so a pack's skill counts; the path as well, for a page the index does not hold.
         indexer
-            .read_page_markdown(&format!("markdown/skills/{}.md", requested.label_skill))
+            .skill(&requested.label_skill)
             .await
             .map_err(|e| JsonRpcError::internal(format!("capture_event: {e}")))?
             .is_none()
+            && indexer
+                .read_page_markdown(&format!("markdown/skills/{}.md", requested.label_skill))
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("capture_event: {e}")))?
+                .is_none()
     };
     let mut stored = match verified_revision.as_deref() {
         Some(sha256) => {
@@ -4096,10 +4348,20 @@ pub(super) async fn tool_start_operation(
             "start_operation: `wf_skill` must be a skill id (letters, digits, _-.)".to_owned(),
         ));
     }
-    let plan = indexer
-        .expand(&format!("markdown/skills/{}.md", a.wf_skill), None, None)
+    // The page that defines the skill: the tenant's, else a pack's. A page elsewhere is no plan.
+    let plan = match indexer
+        .skill_page_ids(&a.wf_skill)
         .await
-        .map_err(|e| JsonRpcError::internal(format!("start_operation: {e}")))?;
+        .map_err(|e| JsonRpcError::internal(format!("start_operation: {e}")))?
+        .into_iter()
+        .find(|p| escurel_types::defines_skill(p))
+    {
+        Some(page_id) => indexer
+            .expand(&page_id, None, None)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("start_operation: {e}")))?,
+        None => None,
+    };
     let is_workflow = plan.as_ref().is_some_and(|p| {
         p.frontmatter
             .get("backend")
@@ -4116,19 +4378,21 @@ pub(super) async fn tool_start_operation(
     let may_read_plan = if caller.is_admin {
         true
     } else {
-        let all = indexer
-            .list_skills()
+        // The entry of that same page: the catalogue ranks pages as the lookup above does.
+        let entry = indexer
+            .skill(&a.wf_skill)
             .await
             .map_err(|e| JsonRpcError::internal(format!("start_operation: {e}")))?;
-        let readable = indexer
-            .filter_readable_skills(&caller, all)
+        !indexer
+            .filter_readable_skills(&caller, entry.into_iter().collect())
             .await
-            .map_err(|e| JsonRpcError::internal(format!("start_operation acl: {e}")))?;
-        readable.iter().any(|s| s.id == a.wf_skill)
+            .map_err(|e| JsonRpcError::internal(format!("start_operation acl: {e}")))?
+            .is_empty()
     };
     if !is_workflow || !may_read_plan {
         return Err(JsonRpcError::invalid_params(format!(
-            "start_operation: `{}` is not a `kind: workflow` plan skill",
+            "start_operation: `{}` is not a `kind: workflow` plan skill (a plan lies under \
+             `markdown/skills/` or in a pack)",
             a.wf_skill
         )));
     }
@@ -4605,6 +4869,7 @@ pub(crate) fn write_error(tool: &str, e: &IndexerError) -> JsonRpcError {
             ("store_unavailable", true)
         }
         IndexerError::Store(escurel_storage::StoreError::Codec(_)) => ("store_codec", false),
+        IndexerError::SkillDefinedElsewhere { .. } => ("skill_defined_elsewhere", false),
         _ => return JsonRpcError::internal(format!("{tool}: {e}")),
     };
     JsonRpcError {

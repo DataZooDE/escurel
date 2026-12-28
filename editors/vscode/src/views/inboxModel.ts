@@ -94,8 +94,10 @@ export function buildInboxRows(events: Event[], now = Date.now(), diagnostics?: 
   return sortEventsNewestFirst(events).map((event) => {
     const row = inboxRow(event, now);
     const detail = diagnostics?.events[event.event_id];
-    if (detail?.skill_page_id === `markdown/skills/${event.label_skill}.md`)
-      row.skillPageId = detail.skill_page_id;
+    // The server names the page that defines the skill, wherever it lies; only a page id is linked.
+    const evidence = detail?.skill_page_id;
+    if (evidence && /^markdown\/.+\.md$/.test(evidence) && !evidence.split('/').includes('..'))
+      row.skillPageId = evidence;
     const checked = Date.parse(diagnostics?.checked_at ?? '');
     const stale = !Number.isFinite(checked) || now - checked > 90_000 || checked > now + 5_000;
     const states: Record<string, string> = {

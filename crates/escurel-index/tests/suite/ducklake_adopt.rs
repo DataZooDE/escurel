@@ -357,6 +357,16 @@ async fn writer_boot_reconstructs_sql_views_from_the_lake() {
 
     let data_dir = TempDir::new().unwrap();
     std::fs::write(data_dir.path().join("a.json"), br#"{"name":"Acme"}"#).unwrap();
+    h.indexer
+        .update_page(
+            "markdown/skills/customers.md",
+            &format!(
+                "---\nkind: skill\nid: customers\ndescription: customers\nbackend:\n  kind: sql_view\n  source:\n    connector: json_dir\n    relation: \"{}\"\n---\n# customers\n",
+                data_dir.path().display()
+            ),
+        )
+        .await
+        .unwrap();
     let binding = SqlViewBinding {
         connector: SqlConnector::JsonDir,
         attach: None,

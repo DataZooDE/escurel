@@ -107,9 +107,18 @@ impl SqlViewBackend {
         overlay_body: &str,
     ) -> Result<Materialized, SqlViewError> {
         let view = view_name(skill, instance_id);
+        let page_id = crate::backend::rows::instance_page_id(skill, instance_id);
+        if self
+            .indexer
+            .view_collides_with_rows_or_other_page(&page_id, &view)
+            .await?
+        {
+            return Err(SqlViewError::InvalidBinding(format!(
+                "view identifier `{view}` collides with a rows view or another instance"
+            )));
+        }
         let fingerprint = self.materialise_view(&view, binding).await?;
         let binding_hash = hash_binding(binding);
-        let page_id = crate::backend::rows::instance_page_id(skill, instance_id);
         let content = overlay_markdown(
             skill,
             instance_id,
@@ -482,23 +491,49 @@ pub(crate) async fn search_candidates(
     // columns into one U+001F-separated text, so an unescaped wildcard matched
     // across two columns. Escaped, a literal query means "some column contains it".
     let pattern = super::rows::like_contains(q);
-    let catalogue: std::collections::HashMap<&str, Vec<String>> = skills
+    let catalogue: std::collections::HashMap<&str, (&super::BackendBinding, Vec<String>)> = skills
         .iter()
         .map(|s| {
             (
                 s.id.as_str(),
-                super::sql_view_search::columns_of(&s.backend),
+                (&s.backend, super::sql_view_search::columns_of(&s.backend)),
             )
         })
         .collect();
+    let rows_views: std::collections::HashSet<String> = skills
+        .iter()
+        .filter(|s| s.backend.rows.is_some())
+        .map(|s| super::rows::rows_view_name(&s.id))
+        .collect();
+    let shared_views: std::collections::HashSet<String> = {
+        let conn = indexer.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT json_extract_string(frontmatter, '$.backend_ref.view') \
+             FROM pages \
+             WHERE page_type = 'instance' \
+               AND json_extract_string(frontmatter, '$.backend_ref.kind') = 'sql_view' \
+               AND json_extract_string(frontmatter, '$.backend_ref.view') IS NOT NULL \
+             GROUP BY 1 \
+             HAVING count(*) > 1",
+        )?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?
+    };
     let mut keyed = Vec::with_capacity(rows.len());
     for row in rows {
-        let Some(cols) = catalogue.get(row.skill.as_str()) else {
+        let Some((backend, cols)) = catalogue.get(row.skill.as_str()) else {
             tracing::debug!(target: "escurel", skill = %row.skill, page = %row.page_id,
                 "sql_view instance of a skill not in the catalogue: no SQL candidate");
             continue;
         };
-        if cols.is_empty() || !is_managed_view(&row.view) {
+        if backend.kind != super::BackendKind::SqlView
+            || backend.rows.is_some()
+            || cols.is_empty()
+            || !is_managed_view(&row.view)
+            || !matches_instance_view(&row.page_id, &row.skill, &row.view)
+            || rows_views.contains(&row.view)
+            || shared_views.contains(&row.view)
+        {
             continue;
         }
         let binding_hash = row.frontmatter["backend_ref"]["binding_hash"]
@@ -726,6 +761,76 @@ pub(crate) fn sanitize_ident(s: &str) -> String {
 /// the `{{target}}` identifier substitution (issue #205).
 pub(crate) fn is_managed_view(view: &str) -> bool {
     is_valid_identifier(view) && view.starts_with("vw_")
+}
+
+/// Whether `view` matches the deterministic `vw_<skill>__<id>` identifier for
+/// the instance page at `(page_id, skill)`.
+pub(crate) fn matches_instance_view(page_id: &str, skill: &str, view: &str) -> bool {
+    if !is_managed_view(view) {
+        return false;
+    }
+    let Some((path_skill, path_id)) = super::rows::split_instance_page_id(page_id) else {
+        return false;
+    };
+    path_skill == skill && view == view_name(skill, path_id)
+}
+
+impl Indexer {
+    /// Whether `view` collides with any `instances: rows` skill's
+    /// `vw_<skill>__rows` name or is already claimed by a different instance
+    /// page's `backend_ref.view`.
+    pub(crate) async fn view_collides_with_rows_or_other_page(
+        &self,
+        page_id: &str,
+        view: &str,
+    ) -> Result<bool, crate::IndexerError> {
+        for s in self.list_skills().await? {
+            if s.backend.rows.is_some() && super::rows::rows_view_name(&s.id) == view {
+                return Ok(true);
+            }
+        }
+        let conn = self.conn.lock().await;
+        let other: Option<i64> = match conn.query_row(
+            "SELECT 1 FROM pages \
+             WHERE page_type = 'instance' \
+               AND page_id != ? \
+               AND json_extract_string(frontmatter, '$.backend_ref.kind') = 'sql_view' \
+               AND json_extract_string(frontmatter, '$.backend_ref.view') = ? \
+             LIMIT 1",
+            duckdb::params![page_id, view],
+            |r| r.get(0),
+        ) {
+            Ok(v) => Some(v),
+            Err(duckdb::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(other.is_some())
+    }
+
+    /// Whether `view` belongs uniquely to the whole-view `sql_view` instance at
+    /// `(page_id, skill)`.
+    ///
+    /// Rejects non-`sql_view` skills, `instances: rows` skills (whose view is
+    /// accessed only through per-row ACL paths), non-managed view names, views
+    /// that do not match this page's deterministic `vw_<skill>__<id>`, and any
+    /// `view` colliding with a `rows` view or another instance page.
+    pub async fn is_owned_sql_view(
+        &self,
+        page_id: &str,
+        skill: &str,
+        view: &str,
+    ) -> Result<bool, crate::IndexerError> {
+        if !matches_instance_view(page_id, skill, view) {
+            return Ok(false);
+        }
+        let binding = self.skill_backend(skill).await?;
+        if binding.kind != super::BackendKind::SqlView || binding.rows.is_some() {
+            return Ok(false);
+        }
+        Ok(!self
+            .view_collides_with_rows_or_other_page(page_id, view)
+            .await?)
+    }
 }
 
 /// `name` as a DuckDB quoted identifier: wrapped in `"` with every embedded `"` doubled, so a column
@@ -1215,7 +1320,14 @@ async fn enumerate_sql_view_overlays(
 /// (rebuild step, REQ-NF-01). No data to rebuild — external — just the view.
 pub(crate) async fn reconstruct_views(indexer: &Indexer) -> Result<(), crate::IndexerError> {
     let overlays = enumerate_sql_view_overlays(indexer).await?;
-    for (_page_id, _skill, view, backend_ref) in overlays {
+    for (page_id, skill, view, backend_ref) in overlays {
+        if !indexer
+            .is_owned_sql_view(&page_id, &skill, &view)
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
         if let Some(binding) = parse_source_binding(&backend_ref) {
             // Best-effort: a source that is offline now is reported by
             // validate_bindings, not fatal to the whole rebuild.
@@ -1239,8 +1351,16 @@ pub(crate) async fn refresh_search_projections(
             tracing::info!(target: "escurel", pruned, "sql_view search projection: orphaned rows pruned");
         }
     }
-    for (_page_id, skill, view, _backend_ref) in enumerate_sql_view_overlays(indexer).await? {
+    for (page_id, skill, view, _backend_ref) in enumerate_sql_view_overlays(indexer).await? {
         if only_skill.is_some_and(|s| s != skill) {
+            continue;
+        }
+        if !indexer
+            .is_owned_sql_view(&page_id, &skill, &view)
+            .await
+            .unwrap_or(false)
+        {
+            report.skipped.push(view);
             continue;
         }
         match super::sql_view_search::capture(indexer, &skill, &view).await {
@@ -1268,11 +1388,20 @@ pub(crate) async fn refresh_search_projections_concurrent(
     }
     let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let mut tasks = tokio::task::JoinSet::new();
-    for (n, (_page_id, skill, view, _backend_ref)) in enumerate_sql_view_overlays(indexer)
+    let mut done = Vec::new();
+    for (n, (page_id, skill, view, _backend_ref)) in enumerate_sql_view_overlays(indexer)
         .await?
         .into_iter()
         .enumerate()
     {
+        if !indexer
+            .is_owned_sql_view(&page_id, &skill, &view)
+            .await
+            .unwrap_or(false)
+        {
+            done.push((n, view, Ok(None)));
+            continue;
+        }
         let (idx, permits) = (
             std::sync::Arc::clone(indexer),
             std::sync::Arc::clone(&permits),
@@ -1283,7 +1412,6 @@ pub(crate) async fn refresh_search_projections_concurrent(
             (n, view, out)
         });
     }
-    let mut done = Vec::new();
     while let Some(joined) = tasks.join_next().await {
         match joined {
             Ok(r) => done.push(r),
@@ -1314,7 +1442,23 @@ pub(crate) async fn validate_all_bindings(
 ) -> Result<Vec<BindingStatus>, crate::IndexerError> {
     let overlays = enumerate_sql_view_overlays(indexer).await?;
     let mut out = Vec::new();
-    for (page_id, _skill, view, backend_ref) in overlays {
+    for (page_id, skill, view, backend_ref) in overlays {
+        if !indexer
+            .is_owned_sql_view(&page_id, &skill, &view)
+            .await
+            .unwrap_or(false)
+        {
+            out.push(BindingStatus {
+                page_id,
+                view,
+                status: "backend_unavailable".to_owned(),
+                detail: Some(
+                    "backend_ref.view does not uniquely belong to this whole-view sql_view instance"
+                        .to_owned(),
+                ),
+            });
+            continue;
+        }
         let stored = backend_ref
             .get("source_schema_fingerprint")
             .and_then(serde_json::Value::as_str)

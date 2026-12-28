@@ -31,8 +31,8 @@ use escurel_runner_workflow::{
     StepIntent, Vote, WorkflowSkill, WriteMode, check_budget, is_complete, key, reduce,
 };
 use escurel_types::{
-    AssignEventRequest, CaptureEventRequest, ExpandRequest, InstanceInfo, ListEventsRequest,
-    ListInstancesRequest, WorkflowProvenance,
+    AssignEventRequest, CaptureEventRequest, ExpandRequest, ExpandResponse, InstanceInfo,
+    ListEventsRequest, ListInstancesRequest, ResolveRequest, WorkflowProvenance,
 };
 use serde_json::json;
 
@@ -115,9 +115,33 @@ pub enum WorkflowDriveError {
     Budget(#[from] BudgetExceeded),
 }
 
-/// Skill page id for a plan skill id (`markdown/skills/<id>.md`).
-fn skill_page_id(skill: &str) -> String {
-    format!("markdown/skills/{skill}.md")
+/// The plan page of the skill `id`: the page that defines it, as the gateway resolves it (the
+/// tenant's under `markdown/skills/`, else a pack's). A page elsewhere is no plan. A missing plan
+/// answers as `expand` answers a missing page.
+async fn load_plan(client: &Client, id: &str) -> Result<ExpandResponse, escurel_client::Error> {
+    if !escurel_types::is_safe_skill_id(id) {
+        return Ok(ExpandResponse::default());
+    }
+    let resolved = client
+        .resolve(ResolveRequest {
+            wikilink: format!("[[skill::{id}]]"),
+            ..Default::default()
+        })
+        .await?;
+    match resolved
+        .page
+        .filter(|p| escurel_types::defines_skill(&p.page_id))
+    {
+        Some(page) => {
+            client
+                .expand(ExpandRequest {
+                    page_id: page.page_id,
+                    ..Default::default()
+                })
+                .await
+        }
+        None => Ok(ExpandResponse::default()),
+    }
 }
 
 /// Project a `verify-vote` instance's frontmatter into a barrier [`Vote`].
@@ -195,11 +219,7 @@ pub async fn drive_workflow(
     // 1. Load the immutable plan — YAML `phases:` frontmatter or the prose
     //    dialect in the page body (crew F-1: the dialect is now wired in, so an
     //    authored `on failure: … ask a human` reaches the driver).
-    let expanded = client
-        .expand(ExpandRequest {
-            page_id: skill_page_id(&wf.wf_skill),
-            ..Default::default()
-        })
+    let expanded = load_plan(client, &wf.wf_skill)
         .await
         .map_err(WorkflowDriveError::Read)?;
     // The event that triggered this drive — the transition key that makes the
@@ -747,11 +767,7 @@ pub async fn recover_workflows(
             phase: "recover".to_owned(),
             ..Default::default()
         };
-        let expanded = client
-            .expand(ExpandRequest {
-                page_id: skill_page_id(&wf.wf_skill),
-                ..Default::default()
-            })
+        let expanded = load_plan(client, &wf.wf_skill)
             .await
             .map_err(WorkflowDriveError::Read)?;
         // Recovery skips a run whose plan is missing or unparseable — the

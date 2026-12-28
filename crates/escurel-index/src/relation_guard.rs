@@ -86,11 +86,13 @@ impl Indexer {
         let mut skills: HashMap<String, serde_json::Value> = HashMap::new();
         {
             let conn = self.conn.lock().await;
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT slug, frontmatter::VARCHAR FROM pages \
-                 WHERE page_type = 'skill' AND NOT COALESCE(deleted, false) \
-                 ORDER BY (page_id LIKE 'markdown/base/%') DESC",
-            )?;
+                 WHERE {rows} AND NOT COALESCE(deleted, false) \
+                 ORDER BY {order}",
+                rows = crate::skill_pages::BASE_SKILL_ROWS,
+                order = crate::skill_pages::SKILL_LAST_SQL
+            ))?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let slug: String = row.get(0)?;

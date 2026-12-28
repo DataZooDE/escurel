@@ -71,6 +71,7 @@ mod scenarios;
 mod search;
 mod seed;
 mod seed_events;
+mod skill_place;
 mod sql_bindings;
 mod sql_view_backend;
 mod sql_view_postgres;

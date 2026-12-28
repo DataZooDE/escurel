@@ -15,7 +15,9 @@
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use escurel_test_support::{AuthMode, EscurelProcess, FixtureBuilder, Opts, Role, free_port};
+use escurel_test_support::{
+    AuthMode, ConfigOverrides, EscurelProcess, FixtureBuilder, Opts, Role, free_port,
+};
 use serde_json::{Value, json};
 
 const TENANT: &str = "acme";
@@ -3667,4 +3669,139 @@ async fn a_delegate_operation_delivers_its_result_ref_on_the_terminal_callback()
         delivery["result_ref"], result_ref,
         "the produced result_ref must ride the terminal callback for the agent to render: {delivery}"
     );
+}
+
+// ---- a plan shipped by a skill pack -------------------------------------------------------------
+
+/// A spoke that subscribed to a pack shipping the `deep-research` plan and its produced skills; the
+/// run-board skill, the instance `fixtures` and the `stray` page are its own.
+async fn spoke_with_a_packed_plan(
+    fixtures: &[(&str, &str, &str)],
+    stray: Option<(&str, &str)>,
+) -> EscurelProcess {
+    const HUB: &str = "hub";
+    const PACK: &str = "research-ops";
+    let spawn = |fixtures: FixtureBuilder| {
+        EscurelProcess::spawn(Opts {
+            auth: AuthMode::TestIssuer,
+            fixtures: Some(fixtures),
+            config_overrides: ConfigOverrides {
+                pack_secret: Some("pack-signing-secret".to_owned()),
+                ..Default::default()
+            },
+        })
+    };
+    let hub = spawn(
+        FixtureBuilder::new()
+            .tenant(HUB)
+            .skill(WF_SKILL, WF_SKILL_BODY)
+            .skill("research-angle", ANGLE_SKILL_BODY)
+            .skill("research-report", REPORT_SKILL_BODY)
+            .done(),
+    )
+    .await;
+    let mut own = FixtureBuilder::new()
+        .tenant(TENANT)
+        .skill("workflow-run", RUN_SKILL_BODY);
+    for (skill, id, body) in fixtures {
+        own = own.instance(skill, id, *body);
+    }
+    if let Some((page_id, body)) = stray {
+        own = own.page(page_id, body);
+    }
+    let spoke = spawn(own.done()).await;
+
+    let token = hub.mint_token(HUB, Role::Admin);
+    let body: Value = reqwest::Client::new()
+        .post(hub.mcp_url())
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "export_pack", "arguments": {
+            "tenant_id": HUB, "id": PACK, "version": 1, "vertical": PACK,
+            "publisher": "hub.test",
+            "skills": [WF_SKILL, "research-angle", "research-report"],
+        }}}))
+        .send()
+        .await
+        .expect("post")
+        .json()
+        .await
+        .expect("json");
+    assert!(body.get("error").is_none(), "export: {body}");
+    let pack = &body["result"]["structuredContent"];
+    call_mcp(
+        &spoke,
+        Role::Admin,
+        "import_pack",
+        json!({ "tenant_id": TENANT, "manifest": pack["manifest"],
+                "tarball_b64": pack["tarball_b64"] }),
+    )
+    .await;
+    hub.shutdown().await;
+    spoke
+}
+
+#[tokio::test]
+async fn a_plan_shipped_by_a_pack_is_driven_to_success() {
+    let gateway = spoke_with_a_packed_plan(&[], None).await;
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
+    let _runner = spawn_echo_runner(&gateway, ledger_dir.path()).await;
+
+    let started = call_mcp(
+        &gateway,
+        Role::Agent,
+        "start_operation",
+        json!({ "wf_skill": WF_SKILL, "input": "Answer the research question." }),
+    )
+    .await;
+    let operation_id = started["operation_id"]
+        .as_str()
+        .expect("operation_id")
+        .to_owned();
+    assert!(
+        await_operation_status(&gateway, &operation_id, "succeeded", 45).await,
+        "a pack's plan must poll to `succeeded` on {operation_id}"
+    );
+}
+
+#[tokio::test]
+async fn recovery_picks_up_a_run_of_a_packs_plan_past_a_stray_skill_page() {
+    // As `recovery_re_drives_a_non_terminal_run_to_completion`, with the plan in a pack and a
+    // `kind: skill` page of the same id outside the skill folders, which must not be read as it.
+    let run_page = "markdown/instances/workflow-run/rec.md";
+    let board = "---\nkind: instance\nskill: workflow-run\nid: rec\n\
+         wf_skill: deep-research\n---\n# run rec\n";
+    let angle_page = escurel_runner_workflow::key::step_instance_page_id(
+        "research-angle",
+        run_page,
+        "scope",
+        "0",
+    );
+    let angle_id = angle_page
+        .strip_prefix("markdown/instances/research-angle/")
+        .and_then(|s| s.strip_suffix(".md"))
+        .expect("angle page id shape");
+    let angle =
+        format!("---\nkind: instance\nskill: research-angle\nid: {angle_id}\n---\n# angle\n");
+    let gateway = spoke_with_a_packed_plan(
+        &[
+            ("workflow-run", "rec", board),
+            ("research-angle", angle_id, angle.as_str()),
+        ],
+        Some((
+            "markdown/notes/deep-research.md",
+            "---\nkind: skill\nid: deep-research\ndescription: stray.\n---\n# stray\n",
+        )),
+    )
+    .await;
+
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
+    let _runner = spawn_echo_runner(&gateway, ledger_dir.path()).await;
+    await_instance(
+        &gateway,
+        "research-report",
+        "markdown/instances/research-report/rec-synthesize-",
+        45,
+    )
+    .await;
 }

@@ -33,12 +33,16 @@ struct Harness {
 }
 
 async fn start() -> Harness {
+    start_with_plan_at("markdown/skills/deep-research.md").await
+}
+
+async fn start_with_plan_at(plan_page: &str) -> Harness {
     let process = EscurelProcess::spawn(Opts {
         auth: AuthMode::TestIssuer,
         fixtures: Some(
             FixtureBuilder::new()
                 .tenant(TENANT)
-                .skill("deep-research", WF_SKILL_BODY)
+                .page(plan_page, WF_SKILL_BODY)
                 .skill("research-angle", ANGLE_SKILL_BODY)
                 .skill("research-report", REPORT_SKILL_BODY)
                 .skill("workflow-run", RUN_SKILL_BODY)
@@ -191,5 +195,47 @@ async fn workflow_run_status_stop_round_trips() {
     );
     assert_eq!(after["status"], "stopped", "stop persisted to the board");
 
+    h.process.shutdown().await;
+}
+
+/// `status` reads the plan from the page that defines the skill, whatever that page is called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_status_finds_the_plan_by_its_declared_id() {
+    let h = start_with_plan_at("markdown/skills/research-plan.md").await;
+    let args = |verb: &[&str]| {
+        ["--format", "json", "workflow"]
+            .iter()
+            .chain(verb)
+            .map(|a| (*a).to_owned())
+            .collect::<Vec<_>>()
+    };
+    json(&run(&h, args(&["run", "deep-research", "--run", "cli2"])).await);
+    let status = json(&run(&h, args(&["status", "cli2"])).await);
+    assert_eq!(
+        status["phases"].as_array().map(Vec::len),
+        Some(2),
+        "{status}"
+    );
+    h.process.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_status_names_the_run_and_the_plan_it_cannot_find() {
+    let h = start().await;
+    let args = |verb: &[&str]| {
+        ["--format", "json", "workflow"]
+            .iter()
+            .chain(verb)
+            .map(|a| (*a).to_owned())
+            .collect::<Vec<_>>()
+    };
+    json(&run(&h, args(&["run", "no-such-plan", "--run", "cli3"])).await);
+    let out = run(&h, args(&["status", "cli3"])).await;
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("no-such-plan") && err.contains("cli3"),
+        "{err}"
+    );
     h.process.shutdown().await;
 }

@@ -157,6 +157,8 @@ mod tests {
             "shadows",
             "shadow_requires_curator",
             "promotable_requires_curator",
+            "markdown/skills/<id>.md",
+            "skill_defined_elsewhere",
         ] {
             assert!(
                 META_SKILL_MD.contains(token),

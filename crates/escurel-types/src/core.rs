@@ -16,6 +16,29 @@ pub fn is_safe_skill_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Which pages declaring one skill id define the skill: the lowest level wins, and within a level
+/// the lowest page id. `0` is the tenant's own `markdown/skills/`, `1` a subscribed pack's
+/// `markdown/base/<pack>/skills/`, `2` any other path, which counts only for an id no page of the
+/// first two declares.
+#[must_use]
+pub fn skill_page_level(page_id: &str) -> u8 {
+    if page_id.starts_with("markdown/skills/") {
+        return 0;
+    }
+    let pack_skill = page_id
+        .strip_prefix("markdown/base/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(pack, path)| !pack.is_empty() && path.starts_with("skills/"));
+    if pack_skill { 1 } else { 2 }
+}
+
+/// Whether `page_id` is in one of the two places that define a skill ([`skill_page_level`] 0 or 1).
+/// A plan is taken only from one of them.
+#[must_use]
+pub fn defines_skill(page_id: &str) -> bool {
+    skill_page_level(page_id) < 2
+}
+
 /// A reference to a page. Mirrors the proto `PageRef` /
 /// escurel-index `PageRef`. `page_kind` is `"skill"` | `"instance"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

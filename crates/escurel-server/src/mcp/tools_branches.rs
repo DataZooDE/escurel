@@ -437,9 +437,18 @@ pub(super) async fn tool_merge_branch(
                 Some(base) => base,
                 None => base_page_id(&page.page_id, &branch.name),
             };
-            if let Some(refused) =
-                crate::mcp::tools_write::refuse_machine_removal(indexer, &caller, &target, "merge")
-                    .await?
+            let incoming = indexer
+                .read_page_markdown(&page.page_id)
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("merge_branch: {e}")))?;
+            if let Some(refused) = crate::mcp::tools_write::refuse_machine_removal(
+                indexer,
+                &caller,
+                &target,
+                incoming.as_deref(),
+                "merge",
+            )
+            .await?
             {
                 return Ok(refused);
             }
@@ -681,6 +690,19 @@ pub(super) async fn tool_merge_branch(
         let landed = strip_scenario(&content);
         // A member that changes a skill's authority keys refuses the merge before anything lands;
         // each write re-judges it under the gate, on the merged bytes.
+        if let Some(reason) = indexer
+            .backend_read_only_rejection(&target, &landed)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("merge_branch backend guard: {e}")))?
+        {
+            issues.push(json!({
+                "severity": "error",
+                "code": "backend_read_only",
+                "location": page.page_id,
+                "message": reason,
+            }));
+            continue;
+        }
         crate::mcp::tools_write::skill_authority_refusal(
             indexer,
             &caller,
@@ -928,6 +950,16 @@ pub(super) async fn tool_merge_branch(
             ));
         }
     }
+    let declared: Vec<(&str, &str)> = plan
+        .iter()
+        .filter_map(|(_, action)| match action {
+            MergeAction::Write {
+                target, content, ..
+            } => Some((target.as_str(), content.as_str())),
+            _ => None,
+        })
+        .collect();
+    issues.extend(crate::mcp::tools_write::batch_skill_place_issue(&declared));
     if !issues.is_empty() {
         return Ok(json!({ "ok": false, "name": branch.name, "issues": issues }));
     }

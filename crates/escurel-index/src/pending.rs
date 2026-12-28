@@ -286,11 +286,13 @@ impl Indexer {
     /// The `fields:` a skill declares; empty for an unknown skill.
     async fn declared_fields(&self, skill: &str) -> Result<Vec<SkillField>, IndexerError> {
         let conn = self.conn.lock().await;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT frontmatter::VARCHAR FROM pages \
-             WHERE page_type = 'skill' AND slug = ? \
-             ORDER BY (page_id LIKE 'markdown/base/%') DESC",
-        )?;
+             WHERE {rows} AND slug = ? \
+             ORDER BY {order}",
+            rows = crate::skill_pages::BASE_SKILL_ROWS,
+            order = crate::skill_pages::SKILL_LAST_SQL
+        ))?;
         let mut rows = stmt.query(duckdb::params![skill])?;
         let mut declared = Vec::new();
         while let Some(row) = rows.next()? {

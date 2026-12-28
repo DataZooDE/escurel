@@ -468,16 +468,17 @@ async fn a_branch_cannot_carry_an_authority_change_to_the_base() {
 async fn a_machine_with_the_admin_role_never_changes_authority_keys() {
     let p = gateway(WriteAclMode::Enforce).await;
     ok(&p, &admin(&p), "update_page", write(RUNBOOK, RUNBOOK_NOTE)).await;
-    // Not a skill path, so the autonomy gate does not hold it as a draft: the authority gate decides.
+    // Not a skill path, yet a skill page: a machine's write of it is held, and nothing changes.
+    p.capture_run_roots(TENANT, "test:requester", &["evt-1"])
+        .await;
     let run = p.mint_token_for_run(TENANT, Role::Admin, "agent:bot", "run-1", "evt-1");
-    refused(
-        &p,
-        &run,
-        "update_page",
-        write(RUNBOOK, RUNBOOK_SKILL),
-        &["autonomy", "schedule"],
-    )
-    .await;
+    let held = ok(&p, &run, "update_page", write(RUNBOOK, RUNBOOK_SKILL)).await;
+    assert_eq!(held["held_for_review"], true, "{held}");
+    let live = rpc(&p, &admin(&p), "expand", json!({ "page_id": RUNBOOK })).await;
+    assert_eq!(
+        live["result"]["structuredContent"]["page"]["page_kind"], "instance",
+        "{live}"
+    );
     // The same write by a person with the admin role lands.
     ok(&p, &admin(&p), "update_page", write(RUNBOOK, RUNBOOK_SKILL)).await;
     p.shutdown().await;

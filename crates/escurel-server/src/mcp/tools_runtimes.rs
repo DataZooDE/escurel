@@ -391,8 +391,11 @@ pub(super) async fn inbox_diagnostics(
             )
         };
         let mut row = json!({"state": state, "reason": reason});
-        if let Some(skill) = skill {
-            row["skill_page_id"] = json!(format!("markdown/skills/{}.md", skill.id));
+        if let Some(skill) = skill
+            && let Ok(pages) = indexer.skill_page_ids(&skill.id).await
+            && let Some(page_id) = pages.first()
+        {
+            row["skill_page_id"] = json!(page_id);
         }
         rows.insert(event.event_id.clone(), row);
     }

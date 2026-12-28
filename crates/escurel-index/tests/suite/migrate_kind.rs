@@ -513,3 +513,29 @@ async fn many_historical_snapshots_are_rewritten_in_one_apply() {
         .unwrap();
     assert_eq!(left, n as i64);
 }
+
+/// A migration rewrites what is stored; it declares nothing new, so the write rule for a skill's id
+/// does not stop it.
+#[tokio::test]
+async fn apply_migrates_a_stored_skill_page_whose_id_is_also_declared_in_the_skills_folder() {
+    let h = fresh();
+    put(
+        &h,
+        SKILL,
+        "---\nkind: skill\nid: customer\ndescription: A buyer.\n---\n# customer\n",
+    )
+    .await;
+    put(&h, "markdown/notes/customer.md", skill_md()).await;
+
+    let report = h.indexer.migrate_kind(true).await.unwrap();
+
+    assert_eq!(
+        report.pages_to_migrate,
+        vec!["markdown/notes/customer.md".to_owned()]
+    );
+    assert!(
+        lane(&h, "markdown/notes/customer.md")
+            .await
+            .contains("kind: skill")
+    );
+}
