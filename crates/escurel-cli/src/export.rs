@@ -1,0 +1,507 @@
+//! `escurel export` — export an ACL-readable page as standalone zero-script
+//! HTML (with embedded safe base64 SVGs and strict CSP) or Markdown +
+//! collision-free SVG asset files.
+//!
+//! Calls the gateway's `export_page` MCP tool (keeping this CLI free of DuckDB)
+//! and writes outputs without following symlinks (`O_NOFOLLOW` on Unix plus
+//! `symlink_metadata` refusal before writes).
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use clap::{Args, ValueEnum};
+use escurel_client::Client;
+use serde_json::{Value, json};
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    Html,
+    Markdown,
+}
+
+impl ExportFormat {
+    fn as_wire(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Markdown => "markdown",
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VizThemeArg {
+    Light,
+    Dark,
+}
+
+impl VizThemeArg {
+    fn as_wire(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct ExportArgs {
+    /// Repo-relative page id to export (e.g. `markdown/instances/dashboard/q3.md`).
+    pub page_id: String,
+    /// Output format: standalone `html` or `markdown` + SVG asset files (accepts `--format` or `--as`).
+    #[arg(id = "export_format", long = "as", value_enum)]
+    pub format: ExportFormat,
+    /// Output file path for the exported HTML or Markdown document.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Relative directory name for SVG assets when `--format markdown` (default: `assets`).
+    #[arg(long)]
+    pub assets_dir: Option<PathBuf>,
+    /// Visualization theme variant (`light` or `dark`).
+    #[arg(long, value_enum)]
+    pub theme: Option<VizThemeArg>,
+    /// Target visualization pixel width (clamped 240..=1600 server-side).
+    #[arg(long)]
+    pub width: Option<u32>,
+    /// Exit 0 even if one or more visualization blocks reported errors.
+    #[arg(long)]
+    pub allow_errors: bool,
+}
+
+/// Validate that a server-returned SVG asset filename is a single safe basename.
+pub(crate) fn validate_safe_basename(name: &str) -> Result<&str> {
+    if name.is_empty() || name == "." || name == ".." {
+        bail!("refusing unsafe asset filename `{name}`");
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        bail!("refusing asset filename with path separator or NUL: `{name}`");
+    }
+    if name.chars().any(char::is_control) {
+        bail!("refusing asset filename with control character: `{name}`");
+    }
+    Ok(name)
+}
+
+/// Validate and normalize `--assets-dir` as a safe relative POSIX path.
+pub(crate) fn normalize_assets_dir(raw: Option<&Path>) -> Result<(PathBuf, String)> {
+    let input = raw.unwrap_or_else(|| Path::new("assets"));
+    if input.as_os_str().is_empty() {
+        bail!("--assets-dir must not be empty");
+    }
+    let mut parts = Vec::new();
+    let mut rel = PathBuf::new();
+    for comp in input.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("--assets-dir must be valid UTF-8"))?;
+                if s.is_empty()
+                    || s.contains('\\')
+                    || s.contains('\0')
+                    || s.chars().any(char::is_control)
+                {
+                    bail!("refusing unsafe --assets-dir segment `{s}`");
+                }
+                parts.push(s.to_owned());
+                rel.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "--assets-dir must be a relative path without `..`: {}",
+                    input.display()
+                );
+            }
+        }
+    }
+    if parts.is_empty() {
+        bail!("--assets-dir must name at least one directory segment");
+    }
+    Ok((rel, parts.join("/")))
+}
+
+/// Ensure `dir` exists and is not a symlink (creating missing segments safely).
+fn ensure_dir_no_symlink(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to write through symlink directory: {}",
+                    dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!("output parent path is not a directory: {}", dir.display());
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                ensure_dir_no_symlink(parent)?;
+            }
+            fs::create_dir(dir).with_context(|| format!("create directory {}", dir.display()))?;
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("stat {}", dir.display())),
+    }
+}
+
+/// Write `bytes` to `path`, refusing symlinks at `path` (kernel-enforced `O_NOFOLLOW` on Unix).
+pub(crate) fn write_file_no_follow(path: &Path, bytes: &[u8]) -> Result<()> {
+    let existing = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to write to symlink target: {}", path.display());
+            }
+            if meta.is_dir() {
+                bail!("refusing to overwrite directory: {}", path.display());
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+    };
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_dir_no_symlink(parent)?;
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if existing {
+        opts.truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        const O_NOFOLLOW: i32 = 0;
+        if O_NOFOLLOW != 0 {
+            opts.custom_flags(O_NOFOLLOW);
+        }
+    }
+
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("open {} for writing (refusing symlinks)", path.display()))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        if !existing {
+            let _ = fs::remove_file(path);
+        }
+        return Err(e).with_context(|| format!("write {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Execute `escurel export` against `client` and return a JSON summary.
+///
+/// The caller (`main.rs`) emits the summary and exits non-zero when
+/// `had_errors` is true and `--allow-errors` was not set.
+pub async fn cmd_export(client: &Client, args: &ExportArgs) -> Result<Value> {
+    let fmt = args.format.as_wire();
+    let theme = args.theme.map(VizThemeArg::as_wire);
+    let assets_rel = if args.format == ExportFormat::Markdown {
+        Some(normalize_assets_dir(args.assets_dir.as_deref())?)
+    } else {
+        None
+    };
+
+    // Refuse symlink on `--out` before even hitting the network.
+    if let Ok(meta) = fs::symlink_metadata(&args.out)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to write to symlink target: {}",
+            args.out.display()
+        );
+    }
+
+    let resp = client
+        .export_page(
+            &args.page_id,
+            fmt,
+            assets_rel.as_ref().map(|(_, wire)| wire.as_str()),
+            theme,
+            args.width,
+        )
+        .await?;
+
+    let had_errors = resp["had_errors"].as_bool().unwrap_or(false);
+    let viz_errors = resp["viz_errors"].clone();
+
+    match args.format {
+        ExportFormat::Html => {
+            let html = resp["html"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("server export_page response missing `html`"))?;
+            write_file_no_follow(&args.out, html.as_bytes())?;
+            Ok(json!({
+                "page_id": args.page_id,
+                "format": "html",
+                "out": args.out.display().to_string(),
+                "had_errors": had_errors,
+                "viz_errors": viz_errors,
+            }))
+        }
+        ExportFormat::Markdown => {
+            let markdown = resp["markdown"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("server export_page response missing `markdown`"))?;
+            let assets = resp["assets"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("server export_page response missing `assets`"))?;
+            let (rel_dir, wire_dir) = assets_rel.expect("assets_rel set for markdown");
+            let out_parent = args
+                .out
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let assets_abs = out_parent.join(&rel_dir);
+
+            // Validate every asset filename and decode bytes before touching disk.
+            let mut decoded: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(assets.len());
+            for item in assets {
+                let name = item["filename"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("export asset missing `filename`"))?;
+                let safe_name = validate_safe_basename(name)?;
+                let b64 = item["svg_base64"].as_str().ok_or_else(|| {
+                    anyhow::anyhow!("export asset `{safe_name}` missing `svg_base64`")
+                })?;
+                let bytes = BASE64
+                    .decode(b64.as_bytes())
+                    .with_context(|| format!("decode svg_base64 for `{safe_name}`"))?;
+                let target = assets_abs.join(safe_name);
+                if let Ok(meta) = fs::symlink_metadata(&target)
+                    && meta.file_type().is_symlink()
+                {
+                    bail!(
+                        "refusing to write asset to symlink target: {}",
+                        target.display()
+                    );
+                }
+                decoded.push((target, bytes));
+            }
+
+            if !decoded.is_empty() {
+                ensure_dir_no_symlink(&assets_abs)?;
+                for (target, bytes) in &decoded {
+                    write_file_no_follow(target, bytes)?;
+                }
+            }
+            write_file_no_follow(&args.out, markdown.as_bytes())?;
+
+            Ok(json!({
+                "page_id": args.page_id,
+                "format": "markdown",
+                "out": args.out.display().to_string(),
+                "assets_dir": wire_dir,
+                "assets_written": decoded.len(),
+                "had_errors": had_errors,
+                "viz_errors": viz_errors,
+            }))
+        }
+    }
+}
+
+/// Rewrite `--format` / `--format=<val>` appearing after the `export` subcommand
+/// to `--as` so `escurel export ... --format html|markdown` coexists cleanly with
+/// the global `--format json|table` output switch (matching `skill export --as`).
+pub(crate) fn normalize_export_format_args(
+    args: Vec<std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut it = args.into_iter().enumerate();
+    let mut in_export = false;
+    while let Some((idx, arg)) = it.next() {
+        if idx == 0 {
+            out.push(arg);
+            continue;
+        }
+        if !in_export {
+            if let Some(s) = arg.to_str() {
+                if s == "--" {
+                    out.push(arg);
+                    out.extend(it.map(|(_, a)| a));
+                    break;
+                }
+                if matches!(
+                    s,
+                    "--server" | "--token" | "--workspace" | "--config" | "--format"
+                ) {
+                    out.push(arg);
+                    if let Some((_, val)) = it.next() {
+                        out.push(val);
+                    }
+                    continue;
+                }
+                if !s.starts_with('-') {
+                    let is_export = s == "export";
+                    in_export = is_export;
+                    out.push(arg);
+                    if !is_export {
+                        out.extend(it.map(|(_, a)| a));
+                        break;
+                    }
+                    continue;
+                }
+            }
+            out.push(arg);
+            continue;
+        }
+        if let Some(s) = arg.to_str() {
+            if s == "--" {
+                out.push(arg);
+                out.extend(it.map(|(_, a)| a));
+                break;
+            }
+            if s == "--format" {
+                out.push(std::ffi::OsString::from("--as"));
+                if let Some((_, val)) = it.next() {
+                    out.push(val);
+                }
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("--format=") {
+                out.push(std::ffi::OsString::from(format!("--as={rest}")));
+                continue;
+            }
+        }
+        out.push(arg);
+    }
+    out
+}
+
+/// Returns an error message when `escurel export` should exit non-zero for viz errors.
+pub fn export_error_message(value: &Value) -> Option<String> {
+    if value["had_errors"].as_bool() != Some(true) {
+        return None;
+    }
+    let count = value["viz_errors"].as_array().map_or(0, std::vec::Vec::len);
+    if count > 0 {
+        Some(format!(
+            "export completed with {count} visualization error(s) (pass --allow-errors to exit 0)"
+        ))
+    } else {
+        Some(
+            "export completed with visualization errors (pass --allow-errors to exit 0)".to_owned(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn validates_basenames_and_relative_assets_dir() {
+        assert!(validate_safe_basename("0-chart.svg").is_ok());
+        assert!(validate_safe_basename("").is_err());
+        assert!(validate_safe_basename(".").is_err());
+        assert!(validate_safe_basename("..").is_err());
+        assert!(validate_safe_basename("../evil.svg").is_err());
+        assert!(validate_safe_basename("sub/chart.svg").is_err());
+        assert!(validate_safe_basename("sub\\chart.svg").is_err());
+
+        assert_eq!(normalize_assets_dir(None).unwrap().1, "assets");
+        assert_eq!(
+            normalize_assets_dir(Some(Path::new("charts/svg")))
+                .unwrap()
+                .1,
+            "charts/svg"
+        );
+        assert!(normalize_assets_dir(Some(Path::new("../escape"))).is_err());
+        assert!(normalize_assets_dir(Some(Path::new("/abs/dir"))).is_err());
+    }
+
+    #[test]
+    fn normalize_export_format_rewrites_only_subcommand_flag() {
+        let to_os = |xs: &[&str]| xs.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let to_str = |xs: Vec<std::ffi::OsString>| {
+            xs.into_iter()
+                .map(|x| x.into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            to_str(normalize_export_format_args(to_os(&[
+                "escurel", "export", "p.md", "--format", "html", "--out", "p.html"
+            ]))),
+            vec![
+                "escurel", "export", "p.md", "--as", "html", "--out", "p.html"
+            ]
+        );
+        assert_eq!(
+            to_str(normalize_export_format_args(to_os(&[
+                "escurel",
+                "--format",
+                "table",
+                "export",
+                "p.md",
+                "--format=markdown"
+            ]))),
+            vec![
+                "escurel",
+                "--format",
+                "table",
+                "export",
+                "p.md",
+                "--as=markdown"
+            ]
+        );
+        assert_eq!(
+            to_str(normalize_export_format_args(to_os(&[
+                "escurel", "skill", "list", "--format", "table"
+            ]))),
+            vec!["escurel", "skill", "list", "--format", "table"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_no_follow_refuses_symlink_target() {
+        let dir = TempDir::new().unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let link = dir.path().join("out.html");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let err = write_file_no_follow(&link, b"pwned").unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    }
+}

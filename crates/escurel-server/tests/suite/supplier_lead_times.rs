@@ -398,3 +398,125 @@ Approve calibration proposal `SUP-04:2026-05-27:12` moving `supplier.lead_time_m
     let diff = call_tool(&p, "diff_draft", json!({ "draft_id": draft_id })).await;
     assert_eq!(diff["draft_id"].as_str(), Some(draft_id));
 }
+
+#[tokio::test]
+async fn expand_default_stays_compact_and_notes_visualizations() {
+    let (p, _indexer, _dirs) = spawn_supplier_gateway().await;
+
+    let rel_plain = call_tool(
+        &p,
+        "expand",
+        json!({ "page_id": "markdown/instances/dashboard/q3-2026-supplier-reliability.md" }),
+    )
+    .await;
+    assert!(
+        rel_plain.get("rendered_viz").is_none(),
+        "default expand must omit rendered_viz"
+    );
+    let viz_meta = rel_plain["visualizations"]
+        .as_array()
+        .expect("default expand on viz page must emit compact visualizations array");
+    assert_eq!(viz_meta.len(), 5, "expected 5 visualization entries");
+    let serialized = serde_json::to_string(viz_meta).expect("serialize visualizations");
+    assert!(
+        serialized.len() < 2048,
+        "visualizations metadata must stay compact (< 2 KiB), got {} bytes: {serialized}",
+        serialized.len()
+    );
+    assert!(
+        !serialized.contains("data:image/svg+xml"),
+        "default expand must never contain base64 SVG"
+    );
+    for (idx, item) in viz_meta.iter().enumerate() {
+        assert_eq!(item["index"].as_u64(), Some(idx as u64));
+        assert!(item["label"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(item["kind"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(item["hint"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(item.get("src").is_none());
+        assert!(item.get("text_summary").is_none());
+        assert!(item.get("data_preview").is_none());
+    }
+}
+
+#[tokio::test]
+async fn expand_viz_summary_returns_evaluated_data_without_svg() {
+    let (p, _indexer, _dirs) = spawn_supplier_gateway().await;
+
+    let summary_resp = call_tool(
+        &p,
+        "expand",
+        json!({
+            "page_id": "markdown/instances/dashboard/q3-2026-supplier-reliability.md",
+            "render_viz": false,
+            "viz_summary": true,
+            "viz_width": 920
+        }),
+    )
+    .await;
+    assert!(
+        summary_resp.get("rendered_viz").is_none(),
+        "viz_summary must omit rendered_viz"
+    );
+    let viz = summary_resp["visualizations"]
+        .as_array()
+        .expect("viz_summary must return visualizations array");
+    assert_eq!(viz.len(), 5, "expected 5 visualization summaries");
+    let serialized = serde_json::to_string(viz).expect("serialize viz summaries");
+    assert!(
+        !serialized.contains("data:image/svg+xml"),
+        "viz_summary must contain zero SVG bytes"
+    );
+    let mut saw_text_summary = false;
+    let mut saw_data_preview = false;
+    for item in viz {
+        assert!(item.get("src").is_none(), "viz_summary must omit src");
+        assert!(
+            item.get("error").is_none(),
+            "unexpected error on {}: {:?}",
+            item["label"],
+            item.get("error")
+        );
+        if item["text_summary"].as_str().is_some_and(|s| !s.is_empty()) {
+            saw_text_summary = true;
+        }
+        if let Some(preview) = item.get("data_preview") {
+            saw_data_preview = true;
+            let cols = preview["columns"].as_array().expect("preview columns");
+            let rows = preview["rows"].as_array().expect("preview rows");
+            assert!(cols.len() <= 8, "data_preview columns exceed cap of 8");
+            assert!(rows.len() <= 10, "data_preview rows exceed cap of 10");
+            assert!(preview["shown_rows"].as_u64().unwrap() <= 10);
+            assert!(preview["truncated"].is_boolean());
+        }
+    }
+    assert!(saw_text_summary, "expected at least one text_summary");
+    assert!(saw_data_preview, "expected at least one data_preview");
+
+    // Precedence: render_viz: true + viz_summary: true => render_viz wins!
+    let both = call_tool(
+        &p,
+        "expand",
+        json!({
+            "page_id": "markdown/instances/dashboard/q3-2026-supplier-reliability.md",
+            "render_viz": true,
+            "viz_summary": true,
+            "viz_width": 920
+        }),
+    )
+    .await;
+    let rendered = both["rendered_viz"]
+        .as_array()
+        .expect("render_viz: true must win over viz_summary: true");
+    assert_eq!(rendered.len(), 5);
+    assert!(
+        both.get("visualizations").is_none(),
+        "when render_viz: true wins, visualizations must be omitted"
+    );
+    for b in rendered {
+        assert!(
+            b["src"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("data:image/svg+xml;base64,"))
+        );
+    }
+}

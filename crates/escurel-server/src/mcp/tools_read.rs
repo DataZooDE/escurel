@@ -610,12 +610,201 @@ pub(super) struct ExpandArgs {
     /// Default false so agent tool calls stay compact; UI hosts opt in.
     #[serde(default)]
     render_viz: bool,
-    /// Theme variant for `render_viz` (`"light"` or `"dark"`).
+    /// Evaluate embedded `anofox-visualization` blocks and return compact text summaries and
+    /// capped data previews under `visualizations` without SVG bytes. Ignored when `render_viz` is true.
+    #[serde(default)]
+    viz_summary: bool,
+    /// Theme variant for `render_viz` / `viz_summary` (`"light"` or `"dark"`).
     #[serde(default)]
     viz_theme: Option<String>,
-    /// Target pixel width for `render_viz` (clamped 240..=1600).
+    /// Target pixel width for `render_viz` / `viz_summary` (clamped 240..=1600).
     #[serde(default)]
     viz_width: Option<u32>,
+}
+
+/// Attach `rendered_viz` or compact `visualizations` metadata to an expanded page JSON object.
+///
+/// Precedence:
+/// - `render_viz: true` wins even when `viz_summary: true` is also set (emits `rendered_viz`).
+/// - `viz_summary: true` (with `render_viz: false`) evaluates blocks without SVG output and emits `visualizations`.
+/// - Otherwise, when the body contains visible viz fences, emits static compact `visualizations` metadata with zero DuckDB startup.
+async fn attach_page_viz(
+    page: &mut Value,
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    render_viz: bool,
+    viz_summary: bool,
+    viz_theme: Option<&str>,
+    viz_width: Option<u32>,
+) {
+    let Some(body) = page["body"].as_str().map(str::to_owned) else {
+        return;
+    };
+    if !escurel_index::viz::has_viz_blocks(&body) {
+        return;
+    }
+    let width = viz_width
+        .unwrap_or(escurel_index::viz::DEFAULT_VIZ_WIDTH)
+        .clamp(240, 1600);
+    let theme = escurel_index::viz::VizTheme::from_wire(viz_theme);
+    if render_viz {
+        let fm = page["frontmatter"].clone();
+        let viz_opts = escurel_index::viz::VizRenderOptions { width, theme };
+        let rendered = indexer.render_page_viz(&body, &fm, caller, &viz_opts).await;
+        if !rendered.is_empty() {
+            page["rendered_viz"] = json!(rendered);
+        }
+    } else if viz_summary {
+        let fm = page["frontmatter"].clone();
+        let viz_opts = escurel_index::viz::VizSummaryOptions { width, theme };
+        let summaries = indexer
+            .summarize_page_viz(&body, &fm, caller, &viz_opts)
+            .await;
+        if !summaries.is_empty() {
+            page["visualizations"] = json!(summaries);
+        }
+    } else {
+        let descriptions = escurel_index::viz::describe_viz_blocks(&body);
+        if !descriptions.is_empty() {
+            page["visualizations"] = json!(descriptions);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ExportPageArgs {
+    page_id: String,
+    format: String,
+    #[serde(default)]
+    assets_dir: Option<String>,
+    #[serde(default)]
+    viz_theme: Option<String>,
+    #[serde(default)]
+    viz_width: Option<u32>,
+}
+
+/// Export an ACL-readable page (normal, local row, or remote row) as standalone HTML or Markdown + SVG assets.
+pub(super) async fn tool_export_page(
+    state: &crate::server::AppState,
+    indexer: &Indexer,
+    caller: AclCaller<'_>,
+    args: Value,
+) -> Result<Value, JsonRpcError> {
+    let a: ExportPageArgs = parse_args(args, "export_page")?;
+    let format = a.format.trim().to_ascii_lowercase();
+    if format != "html" && format != "markdown" {
+        return Err(JsonRpcError::invalid_params(format!(
+            "export_page format `{}`; expected `html` or `markdown`",
+            a.format
+        )));
+    }
+    let width = a
+        .viz_width
+        .unwrap_or(escurel_index::viz::DEFAULT_VIZ_WIDTH)
+        .clamp(240, 1600);
+    let theme = escurel_index::viz::VizTheme::from_wire(a.viz_theme.as_deref());
+
+    let expanded = tool_expand(
+        state,
+        indexer,
+        caller,
+        json!({
+            "page_id": a.page_id,
+            "full": true,
+            "render_viz": false,
+            "viz_summary": false,
+        }),
+    )
+    .await?;
+    if expanded["page"].is_null() {
+        return Err(JsonRpcError::domain(
+            "page_not_found",
+            "page_id",
+            missing_page_hint(&a.page_id),
+            None,
+        ));
+    }
+    let body = expanded["body"].as_str().unwrap_or("");
+    let fm = &expanded["frontmatter"];
+    let title = fm
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            expanded["page"]
+                .get("slug")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(&a.page_id)
+        .to_owned();
+
+    let rendered = if escurel_index::viz::has_viz_blocks(body) {
+        let viz_opts = escurel_index::viz::VizRenderOptions { width, theme };
+        indexer.render_page_viz(body, fm, &caller, &viz_opts).await
+    } else {
+        Vec::new()
+    };
+
+    let viz_errors: Vec<Value> = rendered
+        .iter()
+        .filter_map(|b| {
+            let err = b.error.as_deref()?;
+            let mut obj = json!({
+                "index": b.index,
+                "label": b.label,
+                "error": err,
+            });
+            if let Some(code) = b.error_code.as_deref() {
+                obj["error_code"] = json!(code);
+            }
+            Some(obj)
+        })
+        .collect();
+
+    if format == "html" {
+        let html = escurel_index::viz_export::export_page_html(&title, body, &rendered, theme)
+            .map_err(|e| JsonRpcError::invalid_params(format!("export_page html: {e}")))?;
+        let had_errors = !viz_errors.is_empty();
+        Ok(json!({
+            "page_id": a.page_id,
+            "title": title,
+            "format": "html",
+            "had_errors": had_errors,
+            "viz_errors": viz_errors,
+            "html": html,
+        }))
+    } else {
+        let assets_dir = a
+            .assets_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("assets");
+        let bundle =
+            escurel_index::viz_export::export_page_markdown(body, &rendered, assets_dir)
+                .map_err(|e| JsonRpcError::invalid_params(format!("export_page markdown: {e}")))?;
+        let had_errors = bundle.had_errors || !viz_errors.is_empty();
+        let assets: Vec<Value> = bundle
+            .assets
+            .into_iter()
+            .map(|(filename, bytes)| {
+                json!({
+                    "filename": filename,
+                    "svg_base64": B64.encode(bytes),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "page_id": a.page_id,
+            "title": title,
+            "format": "markdown",
+            "had_errors": had_errors,
+            "viz_errors": viz_errors,
+            "markdown": bundle.markdown,
+            "assets": assets,
+        }))
+    }
 }
 
 pub(super) async fn tool_expand(
@@ -817,21 +1006,16 @@ async fn tool_expand_stored(
                 )
                 .await;
             }
-            if a.render_viz && escurel_index::viz::has_viz_blocks(&e.body) {
-                let viz_opts = escurel_index::viz::VizRenderOptions {
-                    width: a
-                        .viz_width
-                        .unwrap_or(escurel_index::viz::DEFAULT_VIZ_WIDTH)
-                        .clamp(240, 1600),
-                    theme: escurel_index::viz::VizTheme::from_wire(a.viz_theme.as_deref()),
-                };
-                let rendered = indexer
-                    .render_page_viz(&e.body, &e.frontmatter, &caller, &viz_opts)
-                    .await;
-                if !rendered.is_empty() {
-                    page["rendered_viz"] = json!(rendered);
-                }
-            }
+            attach_page_viz(
+                &mut page,
+                indexer,
+                &caller,
+                a.render_viz,
+                a.viz_summary,
+                a.viz_theme.as_deref(),
+                a.viz_width,
+            )
+            .await;
             Ok(page)
         }
     }
@@ -1296,7 +1480,17 @@ async fn expand_remote_row(
 ) -> Result<Value, JsonRpcError> {
     let page_id = instance_page_id(&src.skill, id);
     let args_include_schema = args["include_schema"].as_bool().unwrap_or(false);
-    let stored = tool_expand_stored(state, indexer, caller, args).await?;
+    let render_viz = args["render_viz"].as_bool().unwrap_or(false);
+    let viz_summary = args["viz_summary"].as_bool().unwrap_or(false);
+    let viz_theme = args["viz_theme"].as_str().map(str::to_owned);
+    let viz_width = args["viz_width"].as_u64().map(|w| w as u32);
+    // Evaluate/render viz AFTER `compose_row_page()` merges live remote-row fields into frontmatter.
+    let mut inner_args = args;
+    if let Some(obj) = inner_args.as_object_mut() {
+        obj.insert("render_viz".to_owned(), Value::Bool(false));
+        obj.insert("viz_summary".to_owned(), Value::Bool(false));
+    }
+    let stored = tool_expand_stored(state, indexer, caller, inner_args).await?;
     let has_stored = !stored["page"].is_null();
     let fetched_at = escurel_index::now_rfc3339_micros();
     let linked = |exists: bool, orphan: bool| json!({ "enabled": src.cfg.linked, "exists": exists, "orphan": orphan });
@@ -1323,6 +1517,18 @@ async fn expand_remote_row(
                 "issue": { "code": "source_unavailable",
                     "message": "the source could not be reached right now; showing what is known" },
             });
+            if has_stored {
+                attach_page_viz(
+                    &mut out,
+                    indexer,
+                    &caller,
+                    render_viz,
+                    viz_summary,
+                    viz_theme.as_deref(),
+                    viz_width,
+                )
+                .await;
+            }
             return Ok(out);
         }
     };
@@ -1337,6 +1543,16 @@ async fn expand_remote_row(
             "issue": { "code": "source_missing",
                 "message": "the upstream has no object with this key any more; the linked notes are kept" },
         });
+        attach_page_viz(
+            &mut out,
+            indexer,
+            &caller,
+            render_viz,
+            viz_summary,
+            viz_theme.as_deref(),
+            viz_width,
+        )
+        .await;
         return Ok(out);
     };
     let fields = Value::Object(row.fields.clone());
@@ -1367,13 +1583,23 @@ async fn expand_remote_row(
         // human-gated `write_back` draft. Said in the data so it does not read as a contradiction.
         projection["writable_via"] = json!("write_back");
     }
-    let out = compose_row_page(
+    let mut out = compose_row_page(
         stored,
         has_stored && src.cfg.linked,
         (&page_id, id, &src.skill),
         &fields,
         projection,
     );
+    attach_page_viz(
+        &mut out,
+        indexer,
+        &caller,
+        render_viz,
+        viz_summary,
+        viz_theme.as_deref(),
+        viz_width,
+    )
+    .await;
     Ok(out)
 }
 
@@ -1432,13 +1658,15 @@ async fn expand_row(
     let page_id = instance_page_id(&src.skill, id);
     let include_schema = args["include_schema"].as_bool().unwrap_or(false);
     let render_viz = args["render_viz"].as_bool().unwrap_or(false);
+    let viz_summary = args["viz_summary"].as_bool().unwrap_or(false);
     let viz_theme = args["viz_theme"].as_str().map(str::to_owned);
     let viz_width = args["viz_width"].as_u64().map(|w| w as u32);
-    // Render viz after merging the live row fields into frontmatter so `getvariable(...)`
+    // Render/summarize viz after merging the live row fields into frontmatter so `getvariable(...)`
     // sees row keys like `supplier_id` / `name` on linked pages (e.g. `supplier/SUP-04.md`).
     let mut inner_args = args;
     if let Some(obj) = inner_args.as_object_mut() {
         obj.insert("render_viz".to_owned(), Value::Bool(false));
+        obj.insert("viz_summary".to_owned(), Value::Bool(false));
     }
     let stored = tool_expand_stored(state, indexer, caller, inner_args).await?;
     let has_stored = !stored["page"].is_null();
@@ -1513,22 +1741,16 @@ async fn expand_row(
         &fields,
         projection,
     );
-    if render_viz
-        && let Some(body) = out["body"].as_str()
-        && escurel_index::viz::has_viz_blocks(body)
-    {
-        let viz_opts = escurel_index::viz::VizRenderOptions {
-            width: viz_width
-                .unwrap_or(escurel_index::viz::DEFAULT_VIZ_WIDTH)
-                .clamp(240, 1600),
-            theme: escurel_index::viz::VizTheme::from_wire(viz_theme.as_deref()),
-        };
-        let fm = out["frontmatter"].clone();
-        let rendered = indexer.render_page_viz(body, &fm, &caller, &viz_opts).await;
-        if !rendered.is_empty() {
-            out["rendered_viz"] = json!(rendered);
-        }
-    }
+    attach_page_viz(
+        &mut out,
+        indexer,
+        &caller,
+        render_viz,
+        viz_summary,
+        viz_theme.as_deref(),
+        viz_width,
+    )
+    .await;
     Ok(out)
 }
 

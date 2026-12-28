@@ -811,6 +811,7 @@ pub async fn run(client: &Client, cmd: Command) -> Result<Value> {
         | Command::Mirror(_) => unreachable!("local lifecycle commands handled in main"),
         Command::Admin(_) => unreachable!("admin handled by admin::run"),
         Command::Workflow(_) => unreachable!("workflow handled by workflow::run"),
+        Command::Export(_) => unreachable!("export handled by export::cmd_export"),
         Command::Ui => unreachable!("ui handled by escurel_tui::run"),
     }
 }

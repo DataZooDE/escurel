@@ -254,6 +254,58 @@ impl Client {
         self.transport.call_typed("expand", args).await
     }
 
+    /// Fetch a page with visualization options (`render_viz`, `viz_summary`, `viz_theme`,
+    /// `viz_width`), returning the raw JSON response so optional `visualizations` /
+    /// `rendered_viz` fields are preserved verbatim without widening `ExpandRequest`.
+    pub async fn expand_with_viz(
+        &self,
+        page_id: &str,
+        render_viz: bool,
+        viz_summary: bool,
+        viz_theme: Option<&str>,
+        viz_width: Option<u32>,
+    ) -> Result<Value, Error> {
+        let mut args = json!({ "page_id": page_id });
+        if render_viz {
+            args["render_viz"] = json!(true);
+        }
+        if viz_summary {
+            args["viz_summary"] = json!(true);
+        }
+        if let Some(theme) = viz_theme {
+            args["viz_theme"] = json!(theme);
+        }
+        if let Some(width) = viz_width {
+            args["viz_width"] = json!(width.clamp(240, 1600));
+        }
+        self.transport.call("expand", args).await
+    }
+
+    /// Export an ACL-readable page as standalone zero-script HTML or Markdown + SVG assets.
+    pub async fn export_page(
+        &self,
+        page_id: &str,
+        format: &str,
+        assets_dir: Option<&str>,
+        viz_theme: Option<&str>,
+        viz_width: Option<u32>,
+    ) -> Result<Value, Error> {
+        let mut args = json!({
+            "page_id": page_id,
+            "format": format,
+        });
+        if let Some(dir) = assets_dir {
+            args["assets_dir"] = json!(dir);
+        }
+        if let Some(theme) = viz_theme {
+            args["viz_theme"] = json!(theme);
+        }
+        if let Some(width) = viz_width {
+            args["viz_width"] = json!(width.clamp(240, 1600));
+        }
+        self.transport.call("export_page", args).await
+    }
+
     /// Typed link-graph traversal.
     pub async fn neighbours(&self, req: NeighboursRequest) -> Result<NeighboursResponse, Error> {
         let mut args = json!({ "page_id": req.page_id });
