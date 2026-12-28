@@ -83,7 +83,9 @@ ulid = "1"
 base64 = "0.22"
 # Embedded SVG/chart/KPI/table renderer from SQL (default-features = false:
 # ggplot-rs + serde_json + roxmltree + sha2 only — no server/auth/wasmi/typst).
-anofox-visualization = { git = "https://github.com/DataZooDE/anofox-visualization", tag = "v2026.12.16", default-features = false }
+anofox-visualization = { git = "https://github.com/DataZooDE/anofox-visualization", tag = "v2026.12.26", default-features = false }
+# Strict XML allow-list validation for rendered SVGs (S8).
+roxmltree = "0.21"
 # In-process document extractor (PDF/DOCX/PPTX), behind the `kreuzberg`
 # feature. ELv2-licensed (see deny.toml). `bundled-pdfium` vendors pdfium.
 kreuzberg = { version = "4.9.9", default-features = false, features = [
