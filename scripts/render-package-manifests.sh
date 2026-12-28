@@ -155,6 +155,18 @@ if mac_intel_sha is not None:
     rb = replace_platform_sha(rb, "macos-amd64.tar.gz", mac_intel_sha)
 else:
     rb = omit_optional_arch_block(rb, "on_intel", "macos-amd64.tar.gz")
+    rb, n_mac_dep = re.subn(
+        r'(?m)^([ \t]*on_macos do\n)',
+        r'\1    depends_on arch: :arm64\n',
+        rb,
+        count=1,
+    )
+    if n_mac_dep != 1:
+        sys.exit("ERROR: failed to insert depends_on arch: :arm64 inside on_macos in escurel.rb template")
+    rb = rb.replace(
+        "macOS (arm64, Intel/amd64)",
+        "macOS (Apple Silicon / arm64; Intel Macs are not included in this release)",
+    )
 
 rb = replace_platform_sha(rb, "linux-amd64.tar.gz", lin_sha)
 if lin_arm_sha is not None:
@@ -211,6 +223,10 @@ else:
         r'\1\n  depends_on arch: :arm64\n',
         cask,
         count=1,
+    )
+    cask = cask.replace(
+        "macOS arm64 (Apple Silicon) and macOS amd64 (Intel)",
+        "macOS arm64 (Apple Silicon, M1 or later; Intel Macs are not included in this release)",
     )
     if n_arch != 1 or n_sha_block != 1 or n_url != 1 or n_dep != 1:
         sys.exit("ERROR: failed to render arm64-only Casks/escurel.rb template")

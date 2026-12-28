@@ -1,0 +1,11 @@
+-- Content-hash fork point for `branch_page_bases` (gateways without a CRDT backend).
+--
+-- `branch_page_bases.base_version` holds the CRDT op-count version (`v<n>`), which does not exist when a
+-- gateway runs without a CRDT backend (`live_crdt: false`). Storing the hex SHA-256 of the base page at the
+-- branch's first write (`""` when no page existed yet on the base — matching `drafts.base_sha256` and
+-- `drafts::base_moved`) lets `merge_branch` detect concurrent base edits, both-sides creates, base deletions,
+-- and mid-flight races on every gateway.
+--
+-- NULL on rows recorded before this column existed. Applied ONLY by `Migrator::ensure_branches`
+-- (presence-checked and CHECKPOINTed so WAL replay on reopen is always safe).
+ALTER TABLE branch_page_bases ADD COLUMN IF NOT EXISTS base_sha256 VARCHAR;

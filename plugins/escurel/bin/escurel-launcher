@@ -225,6 +225,9 @@ MATCH="$(awk -v target="$TARGET" -v ext="$ARCHIVE_EXT" -v pinned="$PINNED_VERSIO
 ' "$SUMS_FILE")"
 
 if [ -z "$MATCH" ]; then
+    if [ "$TARGET" = "macos-amd64" ]; then
+        die "Prebuilt macOS binaries in this release require Apple Silicon (M1 or later, macos-arm64). Intel Macs (macos-amd64) are not included; stay on an existing install, set ESCUREL_BIN, or build from source."
+    fi
     die "no matching ${TARGET}.${ARCHIVE_EXT} entry found in SHA256SUMS"
 fi
 

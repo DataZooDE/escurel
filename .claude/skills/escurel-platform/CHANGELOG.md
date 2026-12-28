@@ -4,6 +4,12 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## Unreleased — branch merge CAS without CRDT & `delete_page.base_sha256`
+
+- `delete_page` accepts optional `base_sha256` (content-hash CAS that works on every gateway, including those without a CRDT backend), refusing `{code: conflict}` if the page moved (`references/02`).
+- First branch `update_page` and `delete_page` honour a caller-supplied `base_sha256` against the base page instead of discarding it; omitting it records the base page's content hash at that first succeeding write.
+- `merge_branch` now checks and applies per-page `base_sha256` fork points on gateways without a CRDT backend (and for tombstones / members without a `v…` fork version on CRDT gateways): concurrent base edits, deletions, both-sides creates, moved tombstone targets, mid-flight races, and legacy members without recorded fork metadata all refuse with `conflict`; partial-merge retries report `already_applied: true` and complete durable publication (`references/02`).
+
 ## 0.51.0 — original files in the remote store
 
 - For document skills listed in `ESCUREL_MIRROR_ORIGINAL_KINDS`, an upload writes the file to the remote store's

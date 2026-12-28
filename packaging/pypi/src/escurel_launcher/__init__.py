@@ -247,6 +247,11 @@ def _resolve_asset_from_sums(
         if m:
             matches.append((m.group("version"), name, digest))
     if not matches:
+        if target == "macos-amd64":
+            raise LauncherError(
+                "Prebuilt macOS binaries in this release require Apple Silicon (M1 or later, macos-arm64). "
+                "Intel Macs (macos-amd64) are not included; stay on an existing install, set ESCUREL_BIN, or build from source."
+            )
         raise LauncherError(
             f"No release archive matching escurel-*-{target}.{ext} found in SHA256SUMS"
         )
