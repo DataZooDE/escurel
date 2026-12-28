@@ -127,7 +127,7 @@ export interface VizFenceMeta {
   alt?: string;
   width?: number;
   height?: number;
-  theme?: string;
+  theme?: 'light' | 'dark';
   sql: string;
 }
 
@@ -142,10 +142,13 @@ function unquoteVizDirective(raw: string): string {
   return t;
 }
 
-function parsePositiveInt(raw: string | undefined): number | undefined {
+function parseClampedInt(raw: string | undefined, min: number, max: number): number | undefined {
   if (!raw) return undefined;
-  const n = Number(raw.trim());
-  return Number.isFinite(n) && n > 0 ? Math.round(n) : undefined;
+  const t = raw.trim();
+  if (!/^\d+$/.test(t)) return undefined;
+  const n = Number(t);
+  if (!Number.isSafeInteger(n)) return undefined;
+  return Math.max(min, Math.min(max, n));
 }
 
 /** Parse leading `#| key: value` directives from an `anofox-visualization` fence body. */
@@ -172,12 +175,18 @@ export function parseVizFence(code: string): VizFenceMeta {
     body.push(line);
   }
   const include = opts.get('include')?.toLowerCase() !== 'false';
-  const label = opts.get('label');
-  const caption = opts.get('fig-cap') ?? opts.get('tbl-cap') ?? opts.get('caption');
-  const alt = opts.get('fig-alt') ?? opts.get('alt');
-  const width = parsePositiveInt(opts.get('width'));
-  const height = parsePositiveInt(opts.get('height'));
-  const theme = opts.get('theme')?.trim() || undefined;
+  const label = opts.get('label') || undefined;
+  const caption = opts.get('fig-cap') || opts.get('tbl-cap') || opts.get('caption') || undefined;
+  const alt = opts.get('fig-alt') || opts.get('alt') || undefined;
+  const width = parseClampedInt(opts.get('width'), 240, 1600);
+  const height = parseClampedInt(opts.get('height'), 120, 1200);
+  const rawTheme = opts.get('theme');
+  const theme: 'light' | 'dark' | undefined =
+    rawTheme !== undefined
+      ? rawTheme.trim().toLowerCase() === 'dark'
+        ? 'dark'
+        : 'light'
+      : undefined;
   return {
     include,
     ...(label ? { label } : {}),
@@ -199,23 +208,6 @@ export function bucketVizWidth(width: number, compactMobile = false): number {
   if (width <= 700) return 600;
   if (width <= 860) return 760;
   return 920;
-}
-
-/** Resolve the effective light/dark theme from explicit `data-theme` attributes or OS preference. */
-export function detectVizTheme(host?: Element | null): 'light' | 'dark' {
-  const explicit =
-    host?.getAttribute('data-theme') ??
-    host?.closest?.('[data-theme]')?.getAttribute('data-theme') ??
-    (typeof document !== 'undefined'
-      ? document.documentElement?.getAttribute('data-theme') ??
-        document.body?.getAttribute('data-theme')
-      : null);
-  if (explicit === 'dark') return 'dark';
-  if (explicit === 'light') return 'light';
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-  }
-  return 'light';
 }
 
 /** True when a Markdown body contains at least one visible `anofox-visualization` fence. */

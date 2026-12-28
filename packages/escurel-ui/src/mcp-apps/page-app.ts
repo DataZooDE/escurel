@@ -1,7 +1,8 @@
 import '../components/page-as-ui/page-as-ui';
 import type { EscurelPageAsUi } from '../components/page-as-ui/page-as-ui';
 import { buildPageModel } from '../shared/page';
-import { bucketVizWidth, detectVizTheme, hasVizBlocks } from '../shared/markdown';
+import { bucketVizWidth, hasVizBlocks } from '../shared/markdown';
+import { detectVizTheme } from '../theme/detect-viz-theme';
 import type { ExpandResponse, Skill } from '../shared/types';
 import { McpAppTransport } from '../transport/mcp-app';
 import type { ExpandVizOptions } from '../transport/types';

@@ -1,7 +1,8 @@
 import { LitElement, css, html, nothing, svg } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import { buildPageModel } from '../../shared/page';
-import { bucketVizWidth, detectVizTheme, hasVizBlocks } from '../../shared/markdown';
+import { bucketVizWidth, hasVizBlocks } from '../../shared/markdown';
+import { detectVizTheme } from '../../theme/detect-viz-theme';
 import { buildApprovalBrief, draftDecisionError } from '../../shared/draftSummary';
 import { buildSkillPageModel, isSystemSkillId } from '../../shared/skillPage';
 import { collectRecentRuns, type RecentRunEntry } from '../../shared/runModel';

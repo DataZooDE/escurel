@@ -1,6 +1,6 @@
 import '../components/knowledge-explorer/knowledge-explorer';
 import type { EscurelKnowledgeExplorer } from '../components/knowledge-explorer/knowledge-explorer';
-import { detectVizTheme } from '../shared/markdown';
+import { detectVizTheme } from '../theme/detect-viz-theme';
 import { McpAppTransport, type McpAppToolResult } from '../transport/mcp-app';
 
 const root = document.getElementById('app') ?? document.body;

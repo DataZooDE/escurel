@@ -23,18 +23,17 @@ describe('markdown parseVizFence parity', () => {
   });
 
   it('parses fig-alt, alt, width, height, theme, include, label, and caption directives', () => {
-    const full = parseVizFence(
-      [
-        '#| label: fig-sales',
-        '#| fig-cap: "Monthly sales"',
-        '#| fig-alt: "Bar chart of monthly sales"',
-        '#| width: 640',
-        '#| height: 280',
-        '#| theme: dark',
-        '#| include: true',
-        'SELECT * FROM sales;',
-      ].join('\n'),
-    );
+    const fullSrc = [
+      '#| label: fig-sales',
+      '#| fig-cap: "Monthly sales"',
+      '#| fig-alt: "Bar chart of monthly sales"',
+      '#| width: 640',
+      '#| height: 280',
+      '#| theme: dark',
+      '#| include: true',
+      'SELECT * FROM sales;',
+    ].join('\n');
+    const full = parseVizFence(fullSrc);
     expect(full).toEqual({
       include: true,
       label: 'fig-sales',
@@ -45,18 +44,18 @@ describe('markdown parseVizFence parity', () => {
       theme: 'dark',
       sql: 'SELECT * FROM sales;',
     });
+    expect(uiParseVizFence(fullSrc)).toEqual(full);
 
-    const fallback = parseVizFence(
-      [
-        '#| tbl-cap: "Summary table"',
-        '#| alt: "Table summary"',
-        '#| width: 100',
-        '#| height: 5000',
-        '#| theme: LIGHT',
-        '#| include: false',
-        'SELECT 1;',
-      ].join('\n'),
-    );
+    const fallbackSrc = [
+      '#| tbl-cap: "Summary table"',
+      '#| alt: "Table summary"',
+      '#| width: 100',
+      '#| height: 5000',
+      '#| theme: LIGHT',
+      '#| include: false',
+      'SELECT 1;',
+    ].join('\n');
+    const fallback = parseVizFence(fallbackSrc);
     expect(fallback).toEqual({
       include: false,
       caption: 'Summary table',
@@ -66,10 +65,16 @@ describe('markdown parseVizFence parity', () => {
       theme: 'light',
       sql: 'SELECT 1;',
     });
+    expect(uiParseVizFence(fallbackSrc)).toEqual(fallback);
 
-    const captionFallback = parseVizFence(
-      ['#| caption: "Plain cap"', '#| width: 9999', '#| height: 40', '#| theme: other', 'SELECT 2;'].join('\n'),
-    );
+    const captionFallbackSrc = [
+      '#| caption: "Plain cap"',
+      '#| width: 9999',
+      '#| height: 40',
+      '#| theme: other',
+      'SELECT 2;',
+    ].join('\n');
+    const captionFallback = parseVizFence(captionFallbackSrc);
     expect(captionFallback).toEqual({
       include: true,
       caption: 'Plain cap',
@@ -78,26 +83,27 @@ describe('markdown parseVizFence parity', () => {
       theme: 'light',
       sql: 'SELECT 2;',
     });
+    expect(uiParseVizFence(captionFallbackSrc)).toEqual(captionFallback);
   });
 
   it('ignores invalid numeric width/height values and empty caption/alt directives', () => {
-    const parsed = parseVizFence(
-      [
-        '#| fig-cap: ""',
-        '#| caption: "Fallback cap"',
-        '#| fig-alt: ""',
-        '#| alt: "Fallback alt"',
-        '#| width: abc',
-        '#| height: -10',
-        'SELECT 1;',
-      ].join('\n'),
-    );
+    const src = [
+      '#| fig-cap: ""',
+      '#| caption: "Fallback cap"',
+      '#| fig-alt: ""',
+      '#| alt: "Fallback alt"',
+      '#| width: abc',
+      '#| height: -10',
+      'SELECT 1;',
+    ].join('\n');
+    const parsed = parseVizFence(src);
     expect(parsed).toEqual({
       include: true,
       caption: 'Fallback cap',
       alt: 'Fallback alt',
       sql: 'SELECT 1;',
     });
+    expect(uiParseVizFence(src)).toEqual(parsed);
   });
 });
 
