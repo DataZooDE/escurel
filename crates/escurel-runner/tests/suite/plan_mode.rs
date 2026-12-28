@@ -199,6 +199,8 @@ async fn a_plan_mode_run_reports_its_plan_lands_nothing_and_an_approval_runs_it(
         started["provenance"]["runner"]["manual"]["approved_plan_run_id"], run1,
         "{started}"
     );
+    let finished2 = body_of(&run_event(&gw, &admin, &run2, "run-finished").await);
+    assert_eq!(finished2["status"], "processed", "{finished2}");
     let page = call(&gw, &admin, "expand", json!({ "page_id": PAGE })).await;
     let body = page["body"].as_str().unwrap();
     assert!(body.contains("folded event"), "landed: {page}");
