@@ -3136,3 +3136,142 @@ async fn with_crdt_mirrored_page_content_drift_without_hlc_advance_conflicts() {
     );
     p.shutdown().await;
 }
+
+/// Crew review R2 P1 (Codex #2): on a CRDT gateway, if a mirrored page's working-copy bytes drift
+/// BETWEEN pre-flight and apply without advancing HLC, `merge_branch` must reject that member at
+/// apply via `base_sha256` instead of overwriting the intervening edit.
+#[tokio::test]
+async fn with_crdt_mirrored_page_mid_flight_drift_between_preflight_and_apply_conflicts() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use duckdb::Connection;
+    use escurel_embed::{Embedder, ZeroEmbedder};
+    use escurel_index::{Indexer, Migrator};
+    use escurel_mirror::{Mirror, MirrorOptions, MirrorScope};
+    use escurel_storage::remote::fake::{FakeRemoteStore, HoldPoint};
+    use escurel_storage::{FsStore, Key, LaneStore, SequencedLaneStore};
+    use tempfile::TempDir;
+
+    const CUSTOMER_SKILL: &str = "---\nkind: skill\nid: customer\ndescription: A customer.\n\
+        visibility: public\n---\n# customer\n";
+    const ACME: &str = "markdown/instances/customer/acme.md";
+    const BETA: &str = "markdown/instances/customer/beta.md";
+    let customer = |id: &str, text: &str| {
+        format!("---\nkind: instance\nskill: customer\nid: {id}\n---\n# {id}\n{text}\n")
+    };
+
+    let store_dir = TempDir::new().unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let scope = MirrorScope::new(["customer"]);
+    let raw_fs = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+    let store: Arc<dyn LaneStore> = Arc::new(SequencedLaneStore::new(
+        Arc::clone(&raw_fs) as _,
+        scope.lane_guard(),
+    ));
+    let conn = Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
+    Migrator::up(&conn).unwrap();
+    let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+    let indexer = Arc::new(Indexer::new(store, embedder, conn, TENANT).unwrap());
+    indexer
+        .update_page("markdown/skills/customer.md", CUSTOMER_SKILL)
+        .await
+        .unwrap();
+
+    let remote = Arc::new(FakeRemoteStore::new());
+    let mirror = Arc::new(
+        Mirror::open(
+            &db_dir.path().join("tenant"),
+            TENANT,
+            scope,
+            Arc::clone(&remote) as _,
+            MirrorOptions {
+                retry_budget: Duration::from_millis(200),
+                retry_backoff: Duration::from_millis(20),
+                ..MirrorOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    let p = Arc::new(
+        EscurelProcess::spawn(Opts {
+            auth: AuthMode::TestIssuer,
+            fixtures: None,
+            config_overrides: ConfigOverrides {
+                indexer: Some(Arc::clone(&indexer)),
+                mirror: Some(Arc::clone(&mirror)),
+                live_crdt: true,
+                ..Default::default()
+            },
+        })
+        .await,
+    );
+    let token = p.mint_token(TENANT, Role::Agent);
+    for (page, id) in [(ACME, "acme"), (BETA, "beta")] {
+        let seeded = call(
+            &p,
+            &token,
+            "update_page",
+            json!({ "page_id": page, "content": customer(id, "base."), "base_sha256": "" }),
+        )
+        .await;
+        assert_eq!(seeded["ok"], json!(true), "{seeded}");
+    }
+
+    call(&p, &token, "create_branch", json!({ "name": "mir-race" })).await;
+    for (page, id) in [(ACME, "acme"), (BETA, "beta")] {
+        let bw = call(
+            &p,
+            &token,
+            "update_page",
+            json!({ "page_id": page, "content": customer(id, "BRANCH."), "branch": "mir-race" }),
+        )
+        .await;
+        assert_eq!(bw["ok"], json!(true), "{bw}");
+    }
+
+    // Hold `acme`'s remote write after pre-flight has passed for BOTH `acme` and `beta`.
+    let hold = remote.hold_next(HoldPoint::BeforeApply);
+    let reviewer = admin_reviewer(&p);
+    let p_merge = Arc::clone(&p);
+    let merge_task = tokio::spawn(async move {
+        call(
+            &p_merge,
+            &reviewer,
+            "merge_branch",
+            json!({ "name": "mir-race" }),
+        )
+        .await
+    });
+    hold.arrived().await;
+
+    // Simulate a mirror pull updating `beta`'s working-copy bytes WITHOUT advancing its CRDT HLC.
+    let drifted = customer("beta", "MID-FLIGHT MIRRORED BETA.");
+    raw_fs
+        .write(
+            &Key::new(TENANT, BETA).unwrap(),
+            bytes::Bytes::from(drifted.clone()),
+        )
+        .await
+        .unwrap();
+    hold.release();
+
+    let merged = merge_task.await.expect("merge task");
+    assert_eq!(
+        merged["ok"],
+        json!(false),
+        "mid-flight mirrored drift without HLC bump must be rejected at apply: {merged}"
+    );
+    assert_eq!(merged["partial"], json!(true), "{merged}");
+    assert!(
+        merged["issues"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["code"] == json!("conflict"))),
+        "{merged}"
+    );
+    assert_eq!(
+        indexer.read_page_markdown(BETA).await.unwrap().as_deref(),
+        Some(drifted.as_str()),
+        "mid-flight mirrored beta must survive"
+    );
+}

@@ -1641,6 +1641,12 @@ async fn update_page_checked(
     .await;
     match written {
         Ok(written) => {
+            // Persist the branch fork point as soon as the local overlay write succeeds, BEFORE
+            // `publish_page_sync`: if lake publication fails transiently, retrying the branch
+            // write must not leave an untracked overlay with no fork row.
+            if let Some(sampled) = sampled_branch_fork.as_ref() {
+                crate::mcp::tools_branches::persist_fork_point(indexer, sampled).await?;
+            }
             // #558: the write above is only durable in the local DuckDB,
             // which `SingleFileStore::Always` wipes on every writer
             // boot. Publish this page's rows into the lake NOW, still
@@ -1662,9 +1668,6 @@ async fn update_page_checked(
                              lake: {e}"
                         ))
                     })?;
-            }
-            if let Some(sampled) = sampled_branch_fork.as_ref() {
-                crate::mcp::tools_branches::persist_fork_point(indexer, sampled).await?;
             }
             // Advance the monotonic version: snapshot the new whole-page content
             // at the next hlc so `max_hlc` (and any later `base_version` read)
@@ -2153,14 +2156,15 @@ pub(super) async fn tool_delete_page(
                 }));
             };
             let stamped = crate::mcp::tools_branches::stamp_scenario(&base, &branch);
-            let wrote = tool_update_page_ungated(
-                state,
-                indexer,
-                caller,
-                write_acl,
-                json!({ "page_id": overlay, "content": stamped }),
-            )
-            .await?;
+            let mut mat_args = json!({ "page_id": overlay, "content": stamped });
+            // Carry the verified base hash into the nested materialisation write so any base
+            // change between releasing `update_page_gate` above and creating the overlay is
+            // refused with `conflict` instead of recording a newer baseline.
+            if let Some(sampled) = sampled_fork.as_ref() {
+                mat_args["base_sha256"] = json!(sampled.base_sha256);
+            }
+            let wrote =
+                tool_update_page_ungated(state, indexer, caller, write_acl, mat_args).await?;
             if wrote.get("ok").and_then(Value::as_bool) == Some(false) {
                 return Ok(wrote);
             }

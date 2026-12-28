@@ -453,3 +453,146 @@ async fn merge_branch_retry_after_publish_failure_completes_durable_publish_for_
 
     booted.handle.shutdown().await;
 }
+
+/// Crew review R2 (Codex #3 / Claude #1 & #3):
+/// 1. Retrying a failed tombstone lake publish AFTER a base rename (`acme-ren` -> `acme-ren-moved`)
+///    must republish absence at the RENAMED path (`acme-ren-moved`), not the old overlay path.
+/// 2. A failed lake publish on a branch's FIRST write must still have persisted its fork point so
+///    retrying the branch write and merging succeeds instead of permanently locking the branch.
+#[tokio::test]
+async fn merge_branch_retry_renamed_tombstone_and_first_write_publish_failure() {
+    let data_dir = TempDir::new().unwrap();
+    let dirs = fresh_lake_dirs();
+    let lake = lake_config(&dirs);
+    let cfg = writer_cfg_no_periodic_publish(&data_dir, &dirs);
+    let booted = cfg.build().await.expect("writer boots");
+    let base = format!("http://{}", booted.handle.local_addr);
+
+    let (skill_path, skill_body) = CUSTOMER_SKILL;
+    let r = call(
+        &base,
+        "update_page",
+        serde_json::json!({ "page_id": skill_path, "content": skill_body }),
+    )
+    .await;
+    assert_eq!(r["result"]["structuredContent"]["ok"], true, "{r}");
+
+    let (p_ren, p_ren_base) = instance("acme-ren");
+    let (p_ren_moved, _) = instance("acme-ren-moved");
+    let (p_fw, p_fw_base) = instance("acme-fw");
+    for (pid, body) in [(&p_ren, &p_ren_base), (&p_fw, &p_fw_base)] {
+        let r = call(
+            &base,
+            "update_page",
+            serde_json::json!({ "page_id": pid, "content": body }),
+        )
+        .await;
+        assert_eq!(r["result"]["structuredContent"]["ok"], true, "{r}");
+    }
+
+    let lake_data = dirs.lake_dir.path().join("data");
+    let lake_data_bak = dirs.lake_dir.path().join("data.bak");
+
+    // Part 1: Renamed tombstone publish failure + retry.
+    call(
+        &base,
+        "create_branch",
+        serde_json::json!({ "name": "ren-tomb-retry" }),
+    )
+    .await;
+    let r = call(
+        &base,
+        "delete_page",
+        serde_json::json!({ "page_id": p_ren, "branch": "ren-tomb-retry" }),
+    )
+    .await;
+    assert_eq!(r["result"]["structuredContent"]["ok"], true, "{r}");
+    let mv = call(
+        &base,
+        "move_page",
+        serde_json::json!({ "from": p_ren, "to": p_ren_moved }),
+    )
+    .await;
+    assert_eq!(mv["result"]["structuredContent"]["ok"], true, "{mv}");
+    assert!(lake_has_page(&lake, &p_ren_moved));
+
+    std::fs::rename(&lake_data, &lake_data_bak).expect("hide lake data");
+    std::fs::write(&lake_data, b"fault").expect("block lake data");
+    let first = call(
+        &base,
+        "merge_branch",
+        serde_json::json!({ "name": "ren-tomb-retry", "decided_by": "human-reviewer" }),
+    )
+    .await;
+    assert!(
+        first.get("error").is_some(),
+        "run 1 must fail publish: {first}"
+    );
+
+    std::fs::remove_file(&lake_data).expect("unblock lake data");
+    std::fs::rename(&lake_data_bak, &lake_data).expect("restore lake data");
+    assert!(
+        lake_has_page(&lake, &p_ren_moved),
+        "premise: lake still holds acme-ren-moved after failed delete publish"
+    );
+
+    let retry = call(
+        &base,
+        "merge_branch",
+        serde_json::json!({ "name": "ren-tomb-retry", "decided_by": "human-reviewer" }),
+    )
+    .await;
+    assert_eq!(retry["result"]["structuredContent"]["ok"], true, "{retry}");
+    assert!(
+        !lake_has_page(&lake, &p_ren_moved),
+        "retry must durably remove the RENAMED page acme-ren-moved from the lake"
+    );
+
+    // Part 2: First branch write fails lake publish -> retry -> branch remains mergeable.
+    call(
+        &base,
+        "create_branch",
+        serde_json::json!({ "name": "fw-pub-fail" }),
+    )
+    .await;
+    let fw_edit =
+        "---\nkind: instance\nskill: customer\nid: acme-fw\n---\n# acme-fw\n\nBRANCH FW.\n";
+    std::fs::rename(&lake_data, &lake_data_bak).expect("hide lake data for branch write");
+    std::fs::write(&lake_data, b"fault").expect("block lake data for branch write");
+    let first_w = call(
+        &base,
+        "update_page",
+        serde_json::json!({ "page_id": p_fw, "content": fw_edit, "branch": "fw-pub-fail" }),
+    )
+    .await;
+    assert!(
+        first_w.get("error").is_some(),
+        "first branch write must fail lake publish: {first_w}"
+    );
+    std::fs::remove_file(&lake_data).expect("unblock lake data");
+    std::fs::rename(&lake_data_bak, &lake_data).expect("restore lake data");
+
+    // Retry branch write, then merge: fork point must already have been saved before the failed publish.
+    let retry_w = call(
+        &base,
+        "update_page",
+        serde_json::json!({ "page_id": p_fw, "content": fw_edit, "branch": "fw-pub-fail" }),
+    )
+    .await;
+    assert_eq!(
+        retry_w["result"]["structuredContent"]["ok"], true,
+        "{retry_w}"
+    );
+    let merged_fw = call(
+        &base,
+        "merge_branch",
+        serde_json::json!({ "name": "fw-pub-fail", "decided_by": "human-reviewer" }),
+    )
+    .await;
+    assert_eq!(
+        merged_fw["result"]["structuredContent"]["ok"], true,
+        "branch must remain mergeable after a failed lake publish on its first write: {merged_fw}"
+    );
+
+    booted.handle.shutdown().await;
+}

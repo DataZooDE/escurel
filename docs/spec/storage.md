@@ -500,12 +500,14 @@ checks every member against its recorded `base_sha256` before anything lands
 and each applied write or delete sends that `base_sha256` under
 `update_page_gate`: concurrent base edits, deletions, both-sides creates, or
 mid-flight changes between pre-flight and apply are refused with `conflict`
-instead of blind-writing. Legacy branch members lacking recorded fork metadata
-fail closed with `conflict` (subsequent branch edits or re-deletes of an
-untracked member never fabricate a fresh fork point); base-page renames via
-`move_page` preserve the member's original fork hash; already-landed members
-and already-deleted tombstones on a partial-merge re-run complete durable lake
-publication rather than counting as moved.
+instead of blind-writing. On gateways without a CRDT backend (and for any
+member lacking a usable `v…` CRDT fork version), legacy branch members without
+a recorded `base_sha256` fail closed with `conflict` (subsequent branch edits
+or re-deletes of an untracked member never fabricate a fresh fork point;
+pre-upgrade CRDT rows carrying a `v…` fork version continue to merge normally);
+base-page renames via `move_page` preserve the member's original fork hash;
+already-landed members and already-deleted tombstones on a partial-merge
+re-run complete durable lake publication rather than counting as moved.
 
 **Relation targets are not reserved yet.** The design reserves the page and
 the pages its relations need. Only the written page is reserved today: while

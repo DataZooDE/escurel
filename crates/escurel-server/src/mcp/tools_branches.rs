@@ -501,7 +501,47 @@ pub(super) async fn tool_merge_branch(
             // not currently have (never existed, already deleted on base, or already landed by an
             // earlier partial merge) is a no-op rather than a conflict.
             let Some(base) = base_twin else {
-                plan.push((page.clone(), MergeAction::TombstoneNoOp { target }));
+                // If the base page was renamed via `move_page` before being deleted locally in a
+                // prior partial merge, `target` derived from the overlay filename still names the
+                // old path while `branch_page_bases` holds the renamed path. Resolve it from any
+                // recorded archived page matching `(page.skill, page.slug)` so `TombstoneNoOp`
+                // republishes absence at the renamed path.
+                let mut resolved_target = target;
+                if fork.is_none() {
+                    let recorded_ids = indexer
+                        .branch_page_base_ids(&branch.name)
+                        .await
+                        .map_err(|e| JsonRpcError::internal(format!("merge_branch: {e}")))?;
+                    for candidate in recorded_ids {
+                        if let Some(md) = indexer
+                            .read_page_markdown(&candidate)
+                            .await
+                            .map_err(|e| JsonRpcError::internal(format!("merge_branch: {e}")))?
+                            && let Ok(parsed) = escurel_md::parse(&md)
+                            && parsed
+                                .frontmatter
+                                .fields
+                                .get("skill")
+                                .and_then(escurel_md::YamlValue::as_str)
+                                == Some(page.skill.as_str())
+                            && parsed
+                                .frontmatter
+                                .fields
+                                .get("id")
+                                .and_then(escurel_md::YamlValue::as_str)
+                                == Some(page.slug.as_str())
+                        {
+                            resolved_target = candidate;
+                            break;
+                        }
+                    }
+                }
+                plan.push((
+                    page.clone(),
+                    MergeAction::TombstoneNoOp {
+                        target: resolved_target,
+                    },
+                ));
                 continue;
             };
 
@@ -762,7 +802,7 @@ pub(super) async fn tool_merge_branch(
             }
             let head_hlc = u64::try_from(backend.max_hlc(base).await.unwrap_or(0)).unwrap_or(0);
             let head = Version::from_op_count(head_hlc);
-            if head.as_str() != page_fork {
+            let apply_sha = if head.as_str() != page_fork {
                 if crate::mcp::tools_write::try_auto_merge(backend, base, &page_fork, &landed)
                     .await
                     .is_none()
@@ -781,29 +821,38 @@ pub(super) async fn tool_merge_branch(
                     }));
                     continue;
                 }
-            } else if let Some(expected_sha) = fork_sha
-                && escurel_index::drafts::base_moved(head_sha.as_deref(), Some(expected_sha))
-            {
-                // HLC stayed equal while the lane bytes changed (e.g. mirrored page drift).
-                issues.push(json!({
-                    "severity": "error",
-                    "code": "conflict",
-                    "location": base,
-                    "message": format!(
-                        "`{base}` changed on the base since branch `{}` forked; \
-                         nothing in the branch lands",
-                        branch.name
-                    ),
-                }));
-                continue;
-            }
+                None
+            } else {
+                if let Some(expected_sha) = fork_sha
+                    && escurel_index::drafts::base_moved(head_sha.as_deref(), Some(expected_sha))
+                {
+                    // HLC stayed equal while the lane bytes changed (e.g. mirrored page drift).
+                    issues.push(json!({
+                        "severity": "error",
+                        "code": "conflict",
+                        "location": base,
+                        "message": format!(
+                            "`{base}` changed on the base since branch `{}` forked; \
+                             nothing in the branch lands",
+                            branch.name
+                        ),
+                    }));
+                    continue;
+                }
+                // For a mirrored page on a CRDT gateway (`absorb_lane_drift` skips mirrored
+                // pages), also send `base_sha256` at apply so a mirror pull between pre-flight
+                // and apply that does not advance HLC is rejected cleanly under `update_page_gate`.
+                (crate::mirror_write::mirror_for(state, &target).is_some())
+                    .then(|| fork_sha.map(str::to_owned))
+                    .flatten()
+            };
             plan.push((
                 page.clone(),
                 MergeAction::Write {
                     target,
                     content: landed,
                     base_version: Some(page_fork),
-                    base_sha256: None,
+                    base_sha256: apply_sha,
                 },
             ));
         } else {
@@ -914,6 +963,7 @@ pub(super) async fn tool_merge_branch(
 
     // ── Apply. ──
     let mut results = Vec::new();
+    let mut published_targets = std::collections::HashSet::new();
     for (page, action) in plan {
         let (target, out) = match action {
             MergeAction::AlreadyLanded { target } => {
@@ -938,8 +988,9 @@ pub(super) async fn tool_merge_branch(
                 base_version,
                 base_sha256,
             } => {
-                // `base_version` (CRDT) or `base_sha256` (non-CRDT / create) travels with every
-                // write so the CAS gate rejects any mid-flight change between pre-flight and write.
+                // `base_version` (CRDT) or `base_sha256` (non-CRDT / create / mirrored CRDT)
+                // travels with every write so the CAS gate rejects any mid-flight change between
+                // pre-flight and write.
                 let mut args = json!({ "page_id": target, "content": content });
                 if let Some(v) = base_version {
                     args["base_version"] = json!(v);
@@ -980,6 +1031,9 @@ pub(super) async fn tool_merge_branch(
             }
         };
         let landed_ok = out.get("ok").and_then(Value::as_bool) != Some(false);
+        if landed_ok {
+            published_targets.insert(target.clone());
+        }
         let mut entry = json!({
             "page_id": page.page_id,
             "target": target,
@@ -1009,6 +1063,21 @@ pub(super) async fn tool_merge_branch(
                 "results": results,
                 "issues": out.get("issues").cloned().unwrap_or(json!([])),
             }));
+        }
+    }
+
+    // Ensure every target recorded in `branch_page_bases` is durably published before closing the
+    // branch (catches retries of renamed-then-purged tombstones or in-place hand-written scenario
+    // creates whose `scenario:` was stripped on an earlier partial run before publish failed).
+    if state.lake.is_some() {
+        let recorded_ids = indexer
+            .branch_page_base_ids(&branch.name)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("merge_branch publish: {e}")))?;
+        for base_id in recorded_ids {
+            if !published_targets.contains(&base_id) {
+                crate::mcp::tools_write::publish_durably(state, indexer, &base_id).await?;
+            }
         }
     }
 

@@ -267,6 +267,23 @@ impl Indexer {
         rows.next().transpose().map_err(Into::into)
     }
 
+    /// Every `base_page_id` recorded in `branch_page_bases` for `branch`, in id order.
+    ///
+    /// # Errors
+    /// When the query fails.
+    pub async fn branch_page_base_ids(&self, branch: &str) -> Result<Vec<String>, IndexerError> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT base_page_id FROM branch_page_bases WHERE branch = ? ORDER BY base_page_id",
+        )?;
+        let rows = stmt.query_map(duckdb::params![branch], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// Whether `branch` already holds a member matching `overlay_page_id` or `(skill, slug)` in
     /// `pages` (including tombstones). Used to distinguish genuinely new branch writes from
     /// re-writes or re-deletes of existing untracked legacy members.
