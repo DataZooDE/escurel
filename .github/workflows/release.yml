@@ -59,6 +59,47 @@ jobs:
           set -euo pipefail
           git fetch --no-tags origin main
           scripts/release-gate.sh "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
+      - name: Require Apple signing secrets when signed macOS targets are enabled
+        env:
+          APPLE_SIGNING_CERT_B64: ${{ secrets.APPLE_SIGNING_CERT_B64 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          python3 - <<'PY'
+          import os, sys, yaml
+
+          with open(".github/workflows/release.yml", encoding="utf-8") as f:
+              doc = yaml.safe_load(f)
+          jobs = doc.get("jobs") or {}
+
+          def is_mac(row):
+              return str(row.get("target_name", "")).startswith("macos-") or str(row.get("os", "")).startswith("macos-")
+
+          desktop_rows = (((jobs.get("desktop") or {}).get("strategy") or {}).get("matrix") or {}).get("include") or []
+          build_rows = (((jobs.get("build") or {}).get("strategy") or {}).get("matrix") or {}).get("include") or []
+
+          signed_desktop = [r.get("target_name") for r in desktop_rows if is_mac(r)]
+          signed_cli = [r.get("target_name") for r in build_rows if is_mac(r) and r.get("unsigned_cli") is not True]
+          unsigned_cli = [r.get("target_name") for r in build_rows if is_mac(r) and r.get("unsigned_cli") is True]
+
+          if signed_desktop or signed_cli:
+              required = ("APPLE_SIGNING_CERT_B64", "APPLE_ID", "APPLE_APP_PASSWORD", "APPLE_TEAM_ID")
+              missing = [k for k in required if not os.environ.get(k)]
+              if missing:
+                  sys.exit(
+                      "ERROR: Apple signing secrets missing for enabled signed macOS target(s) "
+                      f"(desktop={signed_desktop}, cli={signed_cli}): {', '.join(missing)}"
+                  )
+              print(f"Apple signing secrets present for desktop={signed_desktop}, cli={signed_cli}")
+          elif unsigned_cli:
+              print(
+                  f"::warning::No signed macOS targets enabled; macOS CLI targets {unsigned_cli} "
+                  "will be built UNSIGNED (explicit matrix.unsigned_cli=true). macOS Desktop DMG is omitted."
+              )
+          else:
+              print("No macOS targets enabled in this release; Apple signing secrets not required.")
+          PY
 
   build:
     name: build ${{ matrix.target_name }}
@@ -80,6 +121,10 @@ jobs:
           - os: macos-latest
             target_name: macos-arm64
             archive: tar.gz
+            # v2026.12.28 Variant A: explicitly opt into unsigned macOS CLI archive while
+            # Apple signing secrets are absent (mirrors v2026.12.08). Desktop DMG stays
+            # disabled and strictly requires signing.
+            unsigned_cli: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -364,6 +409,7 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         env:
+          UNSIGNED_CLI: ${{ matrix.unsigned_cli || false }}
           APPLE_SIGNING_CERT_B64: ${{ secrets.APPLE_SIGNING_CERT_B64 }}
           APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -375,6 +421,10 @@ jobs:
           STAGE="${{ steps.stage.outputs.stage }}"
           if [[ -z "${APPLE_SIGNING_CERT_B64:-}" ]]; then
             if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              if [[ "${UNSIGNED_CLI}" == "true" ]]; then
+                echo "::warning::Building UNSIGNED macOS CLI archive (${GITHUB_REF}) because matrix.unsigned_cli=true is explicitly set."
+                exit 0
+              fi
               echo "ERROR: APPLE_SIGNING_CERT_B64 secret is required for tagged releases (${GITHUB_REF})" >&2
               exit 1
             fi
@@ -777,10 +827,8 @@ jobs:
             target_name: linux-amd64
             archive: tar.gz
             bundles: appimage,deb
-          - os: macos-latest
-            target_name: macos-arm64
-            archive: tar.gz
-            bundles: app
+          # v2026.12.28 Variant A: macOS Desktop DMG is omitted while Apple signing
+          # secrets are absent; re-enabling macos-arm64 here always requires signing.
           - os: windows-latest
             target_name: windows-amd64
             archive: zip
@@ -1128,10 +1176,14 @@ jobs:
           bash scripts/render-package-manifests.sh \
             --version "$VERSION" \
             --checksums dist/SHA256SUMS \
-            --out-dir dist/manifests
+            --out-dir dist/manifests \
+            --allow-missing-macos-dmg \
+            --unsigned-macos-cli
           # GitHub Release assets share one flat namespace, so avoid colliding
           # with the formula basename `escurel.rb`.
-          cp dist/manifests/Casks/escurel.rb dist/manifests/escurel-cask.rb
+          if [[ -f dist/manifests/Casks/escurel.rb ]]; then
+            cp dist/manifests/Casks/escurel.rb dist/manifests/escurel-cask.rb
+          fi
 
       - name: Create Release
         env:
@@ -1157,10 +1209,12 @@ jobs:
             dist/*.dmg dist/*.AppImage dist/*.deb dist/*.msi dist/*.whl
             dist/SHA256SUMS
             dist/manifests/escurel.rb
-            dist/manifests/escurel-cask.rb
             dist/manifests/escurel.json
             dist/manifests/DataZoo.Escurel.yaml
           )
+          if [[ -f dist/manifests/escurel-cask.rb ]]; then
+            release_files+=(dist/manifests/escurel-cask.rb)
+          fi
           gh release create "$TAG" \
             "${release_files[@]}" \
             --title "$TAG" \
@@ -1245,8 +1299,11 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --dir manifests \
             -p escurel.rb \
-            -p escurel-cask.rb \
             -p escurel.json
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir manifests \
+            -p escurel-cask.rb || echo "No escurel-cask.rb attached to ${TAG}; skipping Casks update"
           ls -la manifests
       - name: Update DataZooDE/homebrew-tap and DataZooDE/scoop-bucket
         if: steps.tap_gate.outputs.enabled == 'true'
@@ -1263,11 +1320,16 @@ jobs:
 
           git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 \
             "https://github.com/DataZooDE/homebrew-tap.git" homebrew-tap
-          mkdir -p homebrew-tap/Formula homebrew-tap/Casks
+          mkdir -p homebrew-tap/Formula
           cp manifests/escurel.rb homebrew-tap/Formula/escurel.rb
-          cp manifests/escurel-cask.rb homebrew-tap/Casks/escurel.rb
+          tap_files=(Formula/escurel.rb)
+          if [[ -f manifests/escurel-cask.rb ]]; then
+            mkdir -p homebrew-tap/Casks
+            cp manifests/escurel-cask.rb homebrew-tap/Casks/escurel.rb
+            tap_files+=(Casks/escurel.rb)
+          fi
           if ! git -C homebrew-tap diff --quiet || [[ -n "$(git -C homebrew-tap status --porcelain)" ]]; then
-            git -C homebrew-tap add Formula/escurel.rb Casks/escurel.rb
+            git -C homebrew-tap add "${tap_files[@]}"
             git -C homebrew-tap commit -m "chore: release ${TAG}"
             git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" -C homebrew-tap push origin HEAD
           else

@@ -15,6 +15,8 @@ ROOT="$(cd "$HERE/.." && pwd)"
 VERSION=""
 CHECKSUMS=""
 OUT_DIR=""
+ALLOW_MISSING_MACOS_DMG="0"
+UNSIGNED_MACOS_CLI="0"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -30,8 +32,16 @@ while [ "$#" -gt 0 ]; do
       OUT_DIR="${2:-}"
       shift 2
       ;;
+    --allow-missing-macos-dmg)
+      ALLOW_MISSING_MACOS_DMG="1"
+      shift
+      ;;
+    --unsigned-macos-cli)
+      UNSIGNED_MACOS_CLI="1"
+      shift
+      ;;
     -h|--help)
-      echo "Usage: $0 --version <VERSION> --checksums <SHA256SUMS> --out-dir <DIR>"
+      echo "Usage: $0 --version <VERSION> --checksums <SHA256SUMS> --out-dir <DIR> [--allow-missing-macos-dmg] [--unsigned-macos-cli]"
       exit 0
       ;;
     *)
@@ -53,13 +63,15 @@ fi
 
 mkdir -p "$OUT_DIR" "$OUT_DIR/Casks"
 
-python3 - "$ROOT" "$VERSION" "$CHECKSUMS" "$OUT_DIR" <<'PY'
+python3 - "$ROOT" "$VERSION" "$CHECKSUMS" "$OUT_DIR" "$ALLOW_MISSING_MACOS_DMG" "$UNSIGNED_MACOS_CLI" <<'PY'
 import json
 import os
 import re
 import sys
 
-root, version, sums_path, out_dir = sys.argv[1:5]
+root, version, sums_path, out_dir, allow_missing_dmg_raw, unsigned_mac_cli_raw = sys.argv[1:7]
+allow_missing_dmg = allow_missing_dmg_raw == "1"
+unsigned_mac_cli = unsigned_mac_cli_raw == "1"
 zero_hash = "0" * 64
 sha_re = re.compile(r"^[0-9a-f]{64}$")
 
@@ -112,7 +124,7 @@ mac_intel_sha = optional_sha(mac_intel_asset)
 lin_sha = require_sha(lin_asset)
 lin_arm_sha = optional_sha(lin_arm_asset)
 win_sha = require_sha(win_asset)
-dmg_sha = require_sha(dmg_asset)
+dmg_sha = optional_sha(dmg_asset) if allow_missing_dmg else require_sha(dmg_asset)
 dmg_intel_sha = optional_sha(dmg_intel_asset)
 msi_sha = require_sha(msi_asset)
 
@@ -174,68 +186,91 @@ if lin_arm_sha is not None:
 else:
     rb = omit_optional_arch_block(rb, "on_arm", "linux-arm64.tar.gz")
 
+if dmg_sha is None:
+    rb = rb.replace(
+        "\n      On macOS, prefer the Desktop cask:\n        brew install --cask datazoode/tap/escurel\n",
+        "\n",
+    )
+if unsigned_mac_cli:
+    rb = rb.replace(
+        "macOS (Apple Silicon / arm64; Intel Macs are not included in this release).",
+        "macOS (Apple Silicon / arm64, UNSIGNED — no Apple Developer ID signature or notarization; Intel Macs are not included in this release).",
+    )
+    rb = rb.replace(
+        "macOS (arm64, Intel/amd64).",
+        "macOS (arm64, Intel/amd64, UNSIGNED — no Apple Developer ID signature or notarization).",
+    )
+
 assert_no_zero_placeholder("escurel.rb", rb)
 
 rb_out = os.path.join(out_dir, "escurel.rb")
 with open(rb_out, "w", encoding="utf-8") as f:
     f.write(rb)
 
-# 2. Render Homebrew cask
-cask_template_path = os.path.join(root, "deploy", "homebrew", "Casks", "escurel.rb")
-with open(cask_template_path, encoding="utf-8") as f:
-    cask = f.read()
+rendered_files = [rb_out]
 
-cask, n_cver = re.subn(r'(?m)^(\s*version\s+)"[^"]*"', rf'\1"{version}"', cask, count=1)
-if n_cver != 1:
-    sys.exit("ERROR: failed to update version in Casks/escurel.rb template")
+# 2. Render Homebrew cask (omitted only when --allow-missing-macos-dmg and DMG absent)
+if dmg_sha is not None:
+    cask_template_path = os.path.join(root, "deploy", "homebrew", "Casks", "escurel.rb")
+    with open(cask_template_path, encoding="utf-8") as f:
+        cask = f.read()
 
-if dmg_intel_sha is not None:
-    cask, n_arm = re.subn(
-        r'(?m)^(\s*sha256\s+arm:\s+)"[0-9a-fA-F]{64}"',
-        rf'\1"{dmg_sha}"',
-        cask,
-        count=1,
-    )
-    cask, n_intel = re.subn(
-        r'(?m)^(\s*intel:\s+)"[0-9a-fA-F]{64}"',
-        rf'\1"{dmg_intel_sha}"',
-        cask,
-        count=1,
-    )
-    if n_arm != 1 or n_intel != 1:
-        sys.exit("ERROR: failed to update arm/intel sha256 in Casks/escurel.rb template")
+    cask, n_cver = re.subn(r'(?m)^(\s*version\s+)"[^"]*"', rf'\1"{version}"', cask, count=1)
+    if n_cver != 1:
+        sys.exit("ERROR: failed to update version in Casks/escurel.rb template")
+
+    if dmg_intel_sha is not None:
+        cask, n_arm = re.subn(
+            r'(?m)^(\s*sha256\s+arm:\s+)"[0-9a-fA-F]{64}"',
+            rf'\1"{dmg_sha}"',
+            cask,
+            count=1,
+        )
+        cask, n_intel = re.subn(
+            r'(?m)^(\s*intel:\s+)"[0-9a-fA-F]{64}"',
+            rf'\1"{dmg_intel_sha}"',
+            cask,
+            count=1,
+        )
+        if n_arm != 1 or n_intel != 1:
+            sys.exit("ERROR: failed to update arm/intel sha256 in Casks/escurel.rb template")
+    else:
+        cask, n_arch = re.subn(r'(?m)^\s*arch arm: "arm64", intel: "amd64"\n\n', "", cask, count=1)
+        cask, n_sha_block = re.subn(
+            r'(?ms)^  sha256 arm:\s+"[0-9a-fA-F]{64}",\n\s+intel:\s+"[0-9a-fA-F]{64}"$',
+            f'  sha256 "{dmg_sha}"',
+            cask,
+            count=1,
+        )
+        cask, n_url = re.subn(
+            r'macos-#\{arch\}\.dmg',
+            'macos-arm64.dmg',
+            cask,
+            count=1,
+        )
+        cask, n_dep = re.subn(
+            r'(?m)^(  homepage "[^"]+"\n)',
+            r'\1\n  depends_on arch: :arm64\n',
+            cask,
+            count=1,
+        )
+        cask = cask.replace(
+            "macOS arm64 (Apple Silicon) and macOS amd64 (Intel)",
+            "macOS arm64 (Apple Silicon, M1 or later; Intel Macs are not included in this release)",
+        )
+        if n_arch != 1 or n_sha_block != 1 or n_url != 1 or n_dep != 1:
+            sys.exit("ERROR: failed to render arm64-only Casks/escurel.rb template")
+
+    assert_no_zero_placeholder("Casks/escurel.rb", cask)
+
+    cask_out = os.path.join(out_dir, "Casks", "escurel.rb")
+    with open(cask_out, "w", encoding="utf-8") as f:
+        f.write(cask)
+    rendered_files.append(cask_out)
 else:
-    cask, n_arch = re.subn(r'(?m)^\s*arch arm: "arm64", intel: "amd64"\n\n', "", cask, count=1)
-    cask, n_sha_block = re.subn(
-        r'(?ms)^  sha256 arm:\s+"[0-9a-fA-F]{64}",\n\s+intel:\s+"[0-9a-fA-F]{64}"$',
-        f'  sha256 "{dmg_sha}"',
-        cask,
-        count=1,
-    )
-    cask, n_url = re.subn(
-        r'macos-#\{arch\}\.dmg',
-        'macos-arm64.dmg',
-        cask,
-        count=1,
-    )
-    cask, n_dep = re.subn(
-        r'(?m)^(  homepage "[^"]+"\n)',
-        r'\1\n  depends_on arch: :arm64\n',
-        cask,
-        count=1,
-    )
-    cask = cask.replace(
-        "macOS arm64 (Apple Silicon) and macOS amd64 (Intel)",
-        "macOS arm64 (Apple Silicon, M1 or later; Intel Macs are not included in this release)",
-    )
-    if n_arch != 1 or n_sha_block != 1 or n_url != 1 or n_dep != 1:
-        sys.exit("ERROR: failed to render arm64-only Casks/escurel.rb template")
-
-assert_no_zero_placeholder("Casks/escurel.rb", cask)
-
-cask_out = os.path.join(out_dir, "Casks", "escurel.rb")
-with open(cask_out, "w", encoding="utf-8") as f:
-    f.write(cask)
+    casks_dir = os.path.join(out_dir, "Casks")
+    if os.path.isdir(casks_dir) and not os.listdir(casks_dir):
+        os.rmdir(casks_dir)
 
 # 3. Render Scoop manifest
 scoop_template_path = os.path.join(root, "deploy", "scoop", "escurel.json")
@@ -285,5 +320,6 @@ wg_out = os.path.join(out_dir, "DataZoo.Escurel.yaml")
 with open(wg_out, "w", encoding="utf-8") as f:
     f.write(wg)
 
-print(f"Rendered {rb_out}, {cask_out}, {scoop_out}, and {wg_out} for version {version}")
+rendered_files.extend([scoop_out, wg_out])
+print(f"Rendered {', '.join(rendered_files)} for version {version}")
 PY

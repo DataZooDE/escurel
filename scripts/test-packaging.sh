@@ -218,6 +218,16 @@ else:
         errors.append("macOS signing/notarization must fail on refs/tags/v* when secrets are missing")
     if "Accepted" not in combined_sign_run:
         errors.append("macOS notarization must assert Accepted status from notarytool --wait")
+    if "unsigned_cli" not in combined_sign_run and "UNSIGNED_CLI" not in combined_sign_run:
+        errors.append("build macOS signing step must handle explicit matrix.unsigned_cli opt-in")
+    if 'if [[ "${UNSIGNED_CLI}" == "true" ]]; then' not in combined_sign_run:
+        errors.append("build macOS signing step must only bypass missing cert when UNSIGNED_CLI is explicitly true")
+
+# Gate job must fail fast on missing Apple signing secrets when signed macOS targets are enabled
+gate_run = "\n".join(s.get("run") or "" for s in (jobs.get("gate") or {}).get("steps", []))
+for tok in ("APPLE_SIGNING_CERT_B64", "APPLE_ID", "APPLE_APP_PASSWORD", "APPLE_TEAM_ID", "unsigned_cli"):
+    if tok not in gate_run:
+        errors.append(f"gate job missing fail-fast Apple secrets check token {tok!r}")
 
 # macOS tar must disable AppleDouble metadata files
 archive_steps = [s for s in steps if s.get("id") in ("archive", "archive_pm")]
@@ -255,6 +265,8 @@ for expected_target, expected_os in (
         errors.append(f"build matrix missing target {expected_target!r}")
     elif row.get("os") != expected_os:
         errors.append(f"build matrix {expected_target!r} expected os={expected_os!r}, got {row.get('os')!r}")
+if build_targets.get("macos-arm64", {}).get("unsigned_cli") is not True:
+    errors.append("build matrix macos-arm64 (Variant A) must explicitly set unsigned_cli: true")
 if "macos-amd64" in build_targets or any(r.get("os") == "macos-15-intel" for r in build_matrix):
     errors.append("build matrix must not include macos-amd64 / macos-15-intel")
 
@@ -314,7 +326,6 @@ if "desktop" in jobs:
     desktop_targets = {row.get("target_name"): row for row in desktop_matrix}
     for expected_target, expected_os in (
         ("linux-amd64", "ubuntu-latest"),
-        ("macos-arm64", "macos-latest"),
         ("windows-amd64", "windows-latest"),
     ):
         row = desktop_targets.get(expected_target)
@@ -322,10 +333,12 @@ if "desktop" in jobs:
             errors.append(f"desktop matrix missing target {expected_target!r}")
         elif row.get("os") != expected_os:
             errors.append(f"desktop matrix {expected_target!r} expected os={expected_os!r}, got {row.get('os')!r}")
-    if "macos-amd64" in desktop_targets or any(r.get("os") == "macos-15-intel" for r in desktop_matrix):
-        errors.append("desktop matrix must not include macos-amd64 / macos-15-intel")
+    if "macos-amd64" in desktop_targets or "macos-arm64" in desktop_targets or any(str(r.get("os", "")).startswith("macos-") for r in desktop_matrix):
+        errors.append("desktop matrix (Variant A) must omit macOS Desktop DMG until Apple signing secrets are configured")
     desktop_steps = desktop_job.get("steps", [])
     desktop_run = "\n".join(s.get("run") or "" for s in desktop_steps)
+    if "APPLE_SIGNING_CERT_B64 secret is required for tagged releases" not in desktop_run or "UNSIGNED_CLI" in desktop_run:
+        errors.append("desktop macOS signing step must stay strictly required for tagged releases")
     has_dl_cli = any(
         (s.get("uses", "").startswith("actions/download-artifact") and
          "escurel-" in str((s.get("with") or {}).get("name") or ""))
@@ -926,6 +939,34 @@ EOF
     bad "render-package-manifests.sh must reject missing MSI checksum"
   else
     ok "render-package-manifests.sh rejects missing MSI checksum"
+  fi
+
+  # Variant A: --allow-missing-macos-dmg --unsigned-macos-cli omits Casks/escurel.rb and marks CLI unsigned.
+  VARA_OUT="$TMP_STAGE/variant_a_manifests"
+  if bash "$RENDER_SCRIPT" --version "$VER" --checksums "$TMP_STAGE/MISSING_DMG_SUMS" --out-dir "$VARA_OUT" --allow-missing-macos-dmg --unsigned-macos-cli; then
+    if [ -e "$VARA_OUT/Casks/escurel.rb" ] || [ -e "$VARA_OUT/Casks" ]; then
+      bad "Variant A manifest render must omit Casks/escurel.rb when DMG is absent"
+    elif python3 - "$VARA_OUT/escurel.rb" <<'PY'
+import sys
+rb = open(sys.argv[1], encoding="utf-8").read()
+assert "depends_on arch: :arm64" in rb, "missing depends_on arch: :arm64"
+assert "UNSIGNED" in rb, "missing UNSIGNED note in caveats"
+assert "brew install --cask" not in rb, "must not recommend Desktop cask when no cask rendered"
+assert "macos-amd64.tar.gz" not in rb, "must omit Intel Mac tarball"
+PY
+    then
+      if command -v ruby >/dev/null 2>&1 && ruby -c "$VARA_OUT/escurel.rb" >/dev/null 2>&1; then
+        ok "Variant A manifest render omits cask, marks macOS CLI unsigned, and passes ruby -c"
+      elif ! command -v ruby >/dev/null 2>&1; then
+        ok "Variant A manifest render omits cask and marks macOS CLI unsigned"
+      else
+        bad "ruby -c failed on Variant A escurel.rb"
+      fi
+    else
+      bad "Variant A escurel.rb assertions failed"
+    fi
+  else
+    bad "render-package-manifests.sh failed for Variant A flags"
   fi
 fi
 

@@ -33,7 +33,10 @@ Fixed:
 - **DuckDB 2.0 Postgres extension compatibility:** Split `attach_events_pg` index DDL into single-statement `postgres_execute` calls and switched `pg_clear_cache()` to `postgres_clear_cache()` across `events_pg` and `sql_view`.
 
 Changed:
-- **macOS releases target Apple Silicon (`macos-arm64`, M1 and later) only**: Intel Macs (`macos-amd64`) are no longer built in `release.yml`. Homebrew formula/cask declare `depends_on arch: :arm64`, and the PyPI, MCPB, and plugin launchers fail cleanly with an Apple Silicon message instead of downloading the wrong architecture. Existing Intel Mac installs stay on `v2026.12.08`.
+- **macOS releases target Apple Silicon (`macos-arm64`, M1 and later) only; `v2026.12.28` CLI archive is unsigned and omits the macOS Desktop `.dmg`**:
+  - `escurel-2026.12.28-macos-arm64.tar.gz` is published **unsigned** (no Apple Developer ID signature or notarization, same as `v2026.12.08`; Gatekeeper may require `xattr -dr com.apple.quarantine` after browser download) because Apple signing credentials are not yet configured.
+  - The macOS Desktop `.dmg` app is **omitted** in this release (it requires Apple signing and notarization); no Homebrew cask is attached for `v2026.12.28`.
+  - Intel Macs (`macos-amd64`) are no longer built in `release.yml`. Homebrew formula declares `depends_on arch: :arm64`, and the PyPI, MCPB, and plugin launchers fail cleanly with an Apple Silicon message instead of downloading the wrong architecture. Existing Intel Mac installs stay on `v2026.12.08`.
 
 ## v2026.12.08
 
