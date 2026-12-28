@@ -1,15 +1,37 @@
 import '../components/knowledge-explorer/knowledge-explorer';
 import type { EscurelKnowledgeExplorer } from '../components/knowledge-explorer/knowledge-explorer';
-import { detectVizTheme } from '../theme/detect-viz-theme';
 import { McpAppTransport, type McpAppToolResult } from '../transport/mcp-app';
+
+type ThemeProvenance = 'host' | 'user' | 'os';
 
 const root = document.getElementById('app') ?? document.body;
 const transport = new McpAppTransport();
 const el = document.createElement('escurel-knowledge-explorer') as EscurelKnowledgeExplorer;
 root.replaceChildren(el);
 
+const colorSchemeMedia =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : undefined;
+
+function detectInitialTheme(): { theme: 'light' | 'dark'; provenance: ThemeProvenance } {
+  const explicit =
+    root?.getAttribute('data-theme') ??
+    root?.closest?.('[data-theme]')?.getAttribute('data-theme') ??
+    (typeof document !== 'undefined'
+      ? document.documentElement?.getAttribute('data-theme') ??
+        document.body?.getAttribute('data-theme')
+      : null);
+  if (explicit === 'dark' || explicit === 'light') {
+    return { theme: explicit, provenance: 'user' };
+  }
+  return { theme: colorSchemeMedia?.matches ? 'dark' : 'light', provenance: 'os' };
+}
+
+const initialTheme = detectInitialTheme();
 let initialized = false;
-let hostTheme: 'light' | 'dark' | undefined;
+let themeProvenance: ThemeProvenance = initialTheme.provenance;
+let currentTheme: 'light' | 'dark' = initialTheme.theme;
 let pendingToolInput: Record<string, unknown> | undefined;
 let pendingToolResult: McpAppToolResult | undefined;
 /** The page the tool input already opened: its result names the same one. */
@@ -28,7 +50,8 @@ function applyTheme(theme: 'light' | 'dark'): void {
 
 function applyHostTheme(next: 'light' | 'dark' | undefined): void {
   if (!next) return;
-  hostTheme = next;
+  themeProvenance = 'host';
+  currentTheme = next;
   applyTheme(next);
 }
 
@@ -68,19 +91,19 @@ transport.onToolResult((result) => {
   else pendingToolResult = result;
 });
 
-if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-  const mql = window.matchMedia('(prefers-color-scheme: dark)');
-  mql.addEventListener?.('change', () => {
-    if (!hostTheme) applyTheme(detectVizTheme(root));
-  });
-}
+colorSchemeMedia?.addEventListener?.('change', (ev) => {
+  if (themeProvenance === 'os') {
+    currentTheme = (ev?.matches ?? colorSchemeMedia.matches) ? 'dark' : 'light';
+    applyTheme(currentTheme);
+  }
+});
 
 const ro = new ResizeObserver(() => {
   transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
 });
 ro.observe(root);
 
-applyTheme(detectVizTheme(root));
+applyTheme(currentTheme);
 
 void (async () => {
   const init = await transport
