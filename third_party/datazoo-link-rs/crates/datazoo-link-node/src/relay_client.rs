@@ -29,7 +29,10 @@ use crate::policy::{
     DispatchContext, FrameSender, LoopbackDispatcher, McpCallMeta, NodeTrustPolicy, OutboundItem,
     StreamCreditHandle,
 };
-use crate::proxy::{connect_tcp_with_proxy, ProxyConfig};
+use crate::proxy::{
+    decide_proxy_async, make_proxy_auths, make_proxy_resolver, open_proxy_tunnel, ProxyAuthFactory,
+    ProxyConfig, ProxyResolution, ProxyResolver,
+};
 use crate::replay_ledger::{make_enrollment_scope, ReplayLedger};
 use crate::signer::{map_keychain_error, DeviceSigner};
 use crate::tls::{build_tls_client_config, server_name_for_host};
@@ -113,6 +116,7 @@ pub enum RelayEvent {
     Disconnected { reason: String },
     TrustUpdated { bundle_version: u64 },
     ClockSkewDetected { message: String },
+    ProxyResolved(ProxyResolution),
     WakeTriggerProcessed,
 }
 
@@ -137,7 +141,8 @@ pub struct RelayLinkConfig {
     pub write_timeout_ms: u64,
     pub drain_grace_ms: u64,
     pub ca_bundle_path: Option<PathBuf>,
-    pub proxy: Option<ProxyConfig>,
+    pub proxy_resolver: Option<Arc<dyn ProxyResolver>>,
+    pub proxy_auths: Vec<ProxyAuthFactory>,
     pub initial_window_bytes: usize,
     pub max_active_streams: usize,
     pub max_total_buffered_bytes: usize,
@@ -162,7 +167,8 @@ impl std::fmt::Debug for RelayLinkConfig {
             .field("link_url", &self.link_url)
             .field("allow_insecure_transport", &self.allow_insecure_transport)
             .field("outpost_version", &self.outpost_version)
-            .field("proxy", &self.proxy)
+            .field("has_proxy_resolver", &self.proxy_resolver.is_some())
+            .field("proxy_auth_count", &self.proxy_auths.len())
             .field("expected_res", &self.expected_res)
             .finish()
     }
@@ -191,7 +197,8 @@ impl Default for RelayLinkConfig {
             write_timeout_ms: 10_000,
             drain_grace_ms: DEFAULT_DRAIN_GRACE_MS,
             ca_bundle_path: None,
-            proxy: None,
+            proxy_resolver: None,
+            proxy_auths: Vec::new(),
             initial_window_bytes: DEFAULT_INITIAL_WINDOW_BYTES,
             max_active_streams: DEFAULT_MAX_ACTIVE_STREAMS,
             max_total_buffered_bytes: DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
@@ -319,6 +326,7 @@ pub struct RelayLinkClient {
     wake_notify: Arc<Notify>,
     reconnect_count: Arc<AtomicU64>,
     state: Arc<Mutex<(RelayLinkState, String, u64)>>,
+    last_resolution: Arc<Mutex<Option<ProxyResolution>>>,
 }
 
 impl std::fmt::Debug for RelayLinkClient {
@@ -366,6 +374,7 @@ impl RelayLinkClient {
                 String::new(),
                 0,
             ))),
+            last_resolution: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -396,6 +405,11 @@ impl RelayLinkClient {
 
     pub fn reconnect_count(&self) -> u64 {
         self.reconnect_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the most recent proxy resolution computed on connect/reconnect.
+    pub fn last_resolution(&self) -> Option<ProxyResolution> {
+        self.last_resolution.lock().ok().and_then(|g| g.clone())
     }
 
     fn emit(&self, ev: RelayEvent) {
@@ -526,10 +540,39 @@ impl RelayLinkClient {
         }
         let port = u.port_u16()?;
         let timeout = Duration::from_millis(self.cfg.connect_timeout_ms.max(500));
+        let default_cfg = ProxyConfig::default();
+        let resolver = self
+            .cfg
+            .proxy_resolver
+            .clone()
+            .unwrap_or_else(|| make_proxy_resolver(&default_cfg));
+        let default_auths = if self.cfg.proxy_resolver.is_none() && self.cfg.proxy_auths.is_empty() {
+            make_proxy_auths(&default_cfg)
+        } else {
+            Vec::new()
+        };
+        let auths: Vec<ProxyAuthFactory> = if !self.cfg.proxy_auths.is_empty() {
+            self.cfg.proxy_auths.clone()
+        } else {
+            default_auths
+        };
+        if let Ok(mut g) = self.last_resolution.lock() {
+            *g = None;
+        }
+        let decision = tokio::select! {
+            biased;
+            _ = wait_for_stop(self.stop_rx.clone()) => return Ok((false, 0)),
+            res = decide_proxy_async(link_url.to_owned(), Some(resolver), auths, timeout) => res?,
+        };
+        let resolution = decision.to_resolution();
+        if let Ok(mut g) = self.last_resolution.lock() {
+            *g = Some(resolution.clone());
+        }
+        self.emit(RelayEvent::ProxyResolved(resolution));
         let tcp = tokio::select! {
             biased;
             _ = wait_for_stop(self.stop_rx.clone()) => return Ok((false, 0)),
-            res = connect_tcp_with_proxy(u.host_unbracketed(), port, self.cfg.proxy.as_ref(), timeout) => res?,
+            res = open_proxy_tunnel(u.host_unbracketed(), port, &decision, timeout) => res?,
         };
 
         let mut ws_req = link_url

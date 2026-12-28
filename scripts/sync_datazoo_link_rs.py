@@ -3,8 +3,9 @@
 datazoo-link into third_party/datazoo-link-rs.
 
 Vendored files:
-  Cargo.toml (verified to list only datazoo-link-core and datazoo-link-node)
+  Cargo.toml (verified to list only datazoo-link-core, datazoo-link-os-proxy, and datazoo-link-node)
   crates/datazoo-link-core/Cargo.toml + src/**
+  crates/datazoo-link-os-proxy/Cargo.toml + src/**
   crates/datazoo-link-node/Cargo.toml + src/**
   MANIFEST.sha256 (sorted lowercase SHA-256 of every vendored file)
 
@@ -26,6 +27,7 @@ from typing import Dict, List, Set, Tuple
 
 CLIENT_CRATES: Tuple[str, ...] = (
     "datazoo-link-core",
+    "datazoo-link-os-proxy",
     "datazoo-link-node",
 )
 EXPECTED_WORKSPACE_MEMBERS: Tuple[str, ...] = tuple(
@@ -189,7 +191,7 @@ def collect_dest_files(dest_root: Path, include_ignored: bool = False) -> Dict[s
     return dict(sorted(files.items()))
 
 
-def parse_manifest(manifest_path: Path) -> Dict[str, str]:
+def parse_manifest(manifest_path: Path, require_all_crates: bool = True) -> Dict[str, str]:
     if manifest_path.is_symlink():
         raise RuntimeError(f"Refusing symlinked manifest: {manifest_path}")
     if not manifest_path.is_file():
@@ -205,12 +207,13 @@ def parse_manifest(manifest_path: Path) -> Dict[str, str]:
         if rel in entries:
             raise RuntimeError(f"Duplicate manifest entry in {manifest_path}: {rel}")
         entries[rel] = parts[0]
-    for crate_name in CLIENT_CRATES:
-        prefix = f"crates/{crate_name}/src/"
-        if not any(p.startswith(prefix) for p in entries):
-            raise RuntimeError(
-                f"Destination manifest missing {prefix}* entries: {manifest_path}"
-            )
+    if require_all_crates:
+        for crate_name in CLIENT_CRATES:
+            prefix = f"crates/{crate_name}/src/"
+            if not any(p.startswith(prefix) for p in entries):
+                raise RuntimeError(
+                    f"Destination manifest missing {prefix}* entries: {manifest_path}"
+                )
     if "Cargo.toml" not in entries:
         raise RuntimeError(f"Destination manifest missing root Cargo.toml: {manifest_path}")
     return entries
@@ -342,7 +345,7 @@ def sync_files(
 
     previously_manifested: Set[str] = set()
     if manifest_path.exists():
-        previously_manifested = set(parse_manifest(manifest_path))
+        previously_manifested = set(parse_manifest(manifest_path, require_all_crates=False))
     elif dest_root.exists():
         non_stale_entries: List[str] = []
         for root, dirs, filenames in os.walk(dest_root, followlinks=False, onerror=_raise_walk_error):
