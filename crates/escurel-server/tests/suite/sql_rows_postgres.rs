@@ -274,7 +274,14 @@ impl Gw {
     }
 
     async fn admin(&self, name: &str, args: Value) -> Value {
-        call_as(&self.p, &self.p.mint_token(TENANT, Role::Admin), name, args).await
+        // A decision (promote, merge) is a reviewer's: nobody accepts their own proposal.
+        let token = if matches!(name, "promote_draft" | "promote_changeset" | "merge_branch") {
+            self.p
+                .mint_token_with_sub(TENANT, Role::Admin, "test-reviewer")
+        } else {
+            self.p.mint_token(TENANT, Role::Admin)
+        };
+        call_as(&self.p, &token, name, args).await
     }
 
     async fn etag(&self, n: usize) -> String {
