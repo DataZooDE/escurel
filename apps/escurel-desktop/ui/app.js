@@ -4924,8 +4924,66 @@
     return raw;
   }
 
+  const phoneOfflineBackoff =
+    typeof window !== "undefined" && window.EscurelPhoneOffline
+      ? window.EscurelPhoneOffline.createOfflineBackoff()
+      : null;
+
+  function isPhoneOfflineErr(err) {
+    return Boolean(
+      typeof window !== "undefined" &&
+        window.EscurelPhoneOffline &&
+        window.EscurelPhoneOffline.isComputerOfflineError(err)
+    );
+  }
+
+  function renderPhoneOfflineBanners() {
+    if (!phoneOfflineBackoff || !window.EscurelPhoneOffline) return;
+    const st = phoneOfflineBackoff.state();
+    const active = Boolean(state.platformMobile && st.offlineSinceMs !== null);
+    const msg = window.EscurelPhoneOffline.formatOfflineBanner(st.offlineSinceMs);
+    for (const [wrapId, titleId, detailId] of [
+      ["mobile-offline-banner", "mobile-offline-title", "mobile-offline-detail"],
+      ["mobile-skills-offline-banner", "mobile-skills-offline-title", "mobile-skills-offline-detail"],
+    ]) {
+      const wrap = $(wrapId);
+      if (!wrap) continue;
+      wrap.classList.toggle("hidden", !active);
+      const t = $(titleId);
+      const d = $(detailId);
+      if (t) t.textContent = msg.title;
+      if (d) d.textContent = msg.detail;
+    }
+    const inboxMount = $("inbox-mount");
+    if (state.platformMobile && inboxMount) {
+      inboxMount.classList.toggle("hidden", active);
+    }
+    const skillsList = $("mobile-skills-list");
+    if (state.platformMobile && skillsList) {
+      skillsList.classList.toggle("hidden", active);
+    }
+  }
+
+  function markPhoneOffline(err) {
+    if (!phoneOfflineBackoff || !isPhoneOfflineErr(err)) return false;
+    phoneOfflineBackoff.recordOffline();
+    renderPhoneOfflineBanners();
+    return true;
+  }
+
+  function clearPhoneOffline() {
+    if (!phoneOfflineBackoff) return;
+    if (phoneOfflineBackoff.state().offlineSinceMs !== null) {
+      phoneOfflineBackoff.reset();
+      renderPhoneOfflineBanners();
+    }
+  }
+
   async function probeLiveCounts(snap, { force = false } = {}) {
     if (!snap || !hasIpc() || !isTargetReachable(snap)) return;
+    if (state.platformMobile && !force && phoneOfflineBackoff && !phoneOfflineBackoff.canAttempt()) {
+      return;
+    }
     const ws = getEffectiveWorkspaceName(snap);
     const key = `${getTargetKey(snap)}::${ws}`;
     if (state.liveCountsProbing) {
@@ -4936,18 +4994,33 @@
     state.liveCountsProbing = true;
     state.liveCountsPending = false;
     try {
+      let sawOfflineErr = null;
+      let sawSuccess = false;
       const call = (name, args = {}) =>
         tauriInvoke("mcp_call_cmd", {
           workspace: ws,
           method: "tools/call",
           params: { name, arguments: args },
-        }).then(unwrapMcpResponse).catch(() => null);
+        })
+          .then((r) => {
+            sawSuccess = true;
+            return unwrapMcpResponse(r);
+          })
+          .catch((err) => {
+            if (state.platformMobile && isPhoneOfflineErr(err)) sawOfflineErr = err;
+            return null;
+          });
       const [skillsRes, draftsRes, inboxRes, docsRes] = await Promise.all([
         call("list_skills"),
         call("list_drafts"),
         call("list_inbox", { limit: 50 }),
         call("list_instances", { skill_id: "document", limit: 10 }),
       ]);
+      if (sawOfflineErr && !sawSuccess) {
+        markPhoneOffline(sawOfflineErr);
+        return;
+      }
+      if (sawSuccess) clearPhoneOffline();
       if (!state.snapshot || getEffectiveWorkspaceName(state.snapshot) !== ws) return;
       const allSkills = Array.isArray(skillsRes?.skills) ? skillsRes.skills : Array.isArray(skillsRes) ? skillsRes : [];
       const userSkills = allSkills.filter((s) => s?.id && !String(s.id).startsWith("escurel:") && s.role !== "report");
@@ -5373,7 +5446,13 @@
     }
 
     stoppedEl.classList.add("hidden");
-    mountEl.classList.remove("hidden");
+    const mobileOfflineNow = Boolean(
+      viewId === "inbox" &&
+        state.platformMobile &&
+        phoneOfflineBackoff &&
+        phoneOfflineBackoff.state().offlineSinceMs !== null
+    );
+    mountEl.classList.toggle("hidden", mobileOfflineNow);
 
     const tagName =
       viewId === "inbox"
@@ -7788,9 +7867,10 @@
       isRemoteTargetActive(snap) &&
       state.capabilitiesTargetKey === getTargetKey(snap) &&
       (state.activeView === "inbox" || state.activeView === "runs" || state.activeView === "chat") &&
-      !isWorkbenchViewVisible(state.activeView, snap)
+      !isWorkbenchViewVisible(state.activeView, snap) &&
+      !(state.platformMobile && state.activeView === "inbox")
     ) {
-      state.activeView = "overview";
+      state.activeView = state.platformMobile ? "inbox" : "overview";
       renderSidebar(snap);
       renderTopbar(snap);
     }
@@ -7906,10 +7986,12 @@
       renderRuntimeView(state.snapshot);
     });
     $("settings-open-runtime-btn")?.addEventListener("click", () => openRuntimeDetails());
-    // Settings → Cloud Gateway (single pairing-link flow; auto-refreshes via backend events)
+    // Settings → Cloud Gateway (single pairing-link flow; auto-connects while desktop runs)
     const gwState = {
       paired: false,
-      linkRunning: false,
+      reachableFromPhone: true,
+      reachabilityKind: "not_paired",
+      reachabilityLabel: "Not connected",
       origin: "",
       sasPending: false,
       sasWaitingApproval: false,
@@ -7949,25 +8031,41 @@
       const statusEl = $("gw-status-text");
       const metaEl = $("gw-status-meta");
       const pairRow = $("gw-pair-row");
+      const reachableRow = $("gw-reachable-row");
+      const reachableToggle = $("gw-reachable-toggle");
+      const reachableDesc = $("gw-reachable-desc");
+      const sharedKbsRow = $("gw-shared-kbs-row");
+      const sharedKbsList = $("gw-shared-kbs-list");
       const sasBox = $("gw-sas-box");
       const openBtn = $("gw-open-console-btn");
-      const startBtn = $("gw-link-start-btn");
-      const stopBtn = $("gw-link-stop-btn");
       const unpairBtn = $("gw-unpair-btn");
       const unpairStrip = $("gw-unpair-confirm");
 
       const paired = Boolean(st && st.paired);
-      const linkRunning = Boolean(st && st.link_running);
+      const reachable = st && typeof st.reachable_from_phone === "boolean" ? st.reachable_from_phone : true;
+      const rState = st && st.reachability_state && typeof st.reachability_state === "object"
+        ? st.reachability_state
+        : null;
+      const rKind = rState?.kind || (paired ? (st.link_running ? "connected" : (reachable ? "connecting" : "off")) : "not_paired");
+      const rLabel = (st && st.reachability_label)
+        || (rKind === "connected" ? "Connected" : rKind === "connecting" ? "Connecting…" : rKind === "off" ? "Off" : rKind === "error" ? `Error: ${st?.reachability_error || "disconnected"}` : "Not connected");
+
       gwState.paired = paired;
-      gwState.linkRunning = linkRunning;
+      gwState.reachableFromPhone = reachable;
+      gwState.reachabilityKind = rKind;
+      gwState.reachabilityLabel = rLabel;
       gwState.origin = paired && st.gateway_origin ? String(st.gateway_origin) : "";
 
       if (badge) {
-        badge.classList.remove("is-connected", "is-stopped", "is-disconnected");
-        badge.classList.add(paired ? (linkRunning ? "is-connected" : "is-stopped") : "is-disconnected");
+        badge.classList.remove("is-connected", "is-stopped", "is-disconnected", "is-connecting", "is-error");
+        if (!paired) badge.classList.add("is-disconnected");
+        else if (rKind === "connected") badge.classList.add("is-connected");
+        else if (rKind === "connecting") badge.classList.add("is-connecting");
+        else if (rKind === "error") badge.classList.add("is-error");
+        else badge.classList.add("is-stopped");
       }
       if (badgeLabel) {
-        badgeLabel.textContent = paired ? (linkRunning ? "Connected" : "Relay stopped") : "Not connected";
+        badgeLabel.textContent = rLabel;
       }
 
       if (paired) {
@@ -7976,12 +8074,20 @@
           originEl.classList.remove("hidden");
         }
         const wsList = Array.isArray(st.workspaces) && st.workspaces.length > 0
-          ? st.workspaces.join(", ")
-          : "personal";
+          ? st.workspaces
+          : ["personal"];
         if (statusEl) {
-          statusEl.textContent = linkRunning
-            ? `Relay is active for workspace: ${wsList}.`
-            : `Paired for workspace: ${wsList}. Start the relay to reconnect remotely.`;
+          if (rKind === "connected") {
+            statusEl.textContent = "Your phone and connected AI clients can reach this computer right now.";
+          } else if (rKind === "connecting") {
+            statusEl.textContent = "Connecting automatically in the background…";
+          } else if (rKind === "error") {
+            statusEl.textContent = st?.reachability_error
+              ? `Connection interrupted (${st.reachability_error}). Retrying automatically.`
+              : "Connection interrupted. Retrying automatically.";
+          } else {
+            statusEl.textContent = "Turn on \"Reachable from my phone\" to connect this computer automatically.";
+          }
         }
         if (metaEl) {
           const parts = [];
@@ -7990,26 +8096,38 @@
           metaEl.textContent = parts.join(" · ");
           metaEl.classList.toggle("hidden", parts.length === 0);
         }
+        if (reachableRow) reachableRow.classList.remove("hidden");
+        if (reachableToggle) reachableToggle.setAttribute("aria-checked", reachable ? "true" : "false");
+        if (reachableDesc) {
+          reachableDesc.textContent = reachable
+            ? "Keep this computer connected automatically while Escurel Desktop is running."
+            : "Off — your phone will see \"Your computer is not connected right now\".";
+        }
+        if (sharedKbsRow && sharedKbsList) {
+          sharedKbsList.replaceChildren();
+          for (const wsName of wsList) {
+            sharedKbsList.appendChild(el("span", { class: "gw-kb-chip", text: String(wsName) }));
+          }
+          sharedKbsRow.classList.remove("hidden");
+        }
         // When paired, show ONLY the paired status card — never the initial pairing UI.
         pairRow?.classList.add("hidden");
         if (!gwState.sasPending) sasBox?.classList.add("hidden");
         openBtn?.classList.remove("hidden");
-        startBtn?.classList.toggle("hidden", linkRunning);
-        stopBtn?.classList.toggle("hidden", !linkRunning);
         unpairBtn?.classList.remove("hidden");
         unpairStrip?.classList.toggle("hidden", !gwState.unpairConfirmOpen);
       } else {
         gwState.unpairConfirmOpen = false;
         originEl?.classList.add("hidden");
         metaEl?.classList.add("hidden");
+        reachableRow?.classList.add("hidden");
+        sharedKbsRow?.classList.add("hidden");
         if (statusEl) {
           statusEl.textContent = "Connect this desktop to access your knowledge base from your phone and AI clients without a VPN or open ports.";
         }
         pairRow?.classList.toggle("hidden", gwState.sasPending);
         sasBox?.classList.toggle("hidden", !gwState.sasPending);
         openBtn?.classList.remove("hidden");
-        startBtn?.classList.add("hidden");
-        stopBtn?.classList.add("hidden");
         unpairBtn?.classList.add("hidden");
         unpairStrip?.classList.add("hidden");
       }
@@ -8322,43 +8440,19 @@
       setGwFeedback("", "");
       void refreshCloudGatewayStatus();
     });
-    $("gw-link-start-btn")?.addEventListener("click", async () => {
-      const btn = $("gw-link-start-btn");
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = "Starting…";
-      }
-      setGwFeedback("running", "Starting cloud relay…");
+    $("gw-reachable-toggle")?.addEventListener("click", async () => {
+      const btn = $("gw-reachable-toggle");
+      const next = !gwState.reachableFromPhone;
+      if (btn) btn.disabled = true;
+      setGwFeedback("running", next ? "Connecting…" : "Disconnecting…");
       try {
-        await tauriInvoke("gateway_link_start_cmd");
-        setGwFeedback("ok", "Cloud relay started.");
-        void refreshCloudGatewayStatus();
+        const st = await tauriInvoke("gateway_set_reachable_cmd", { enabled: next });
+        setGwFeedback("", "");
+        applyCloudGatewayUi(st);
       } catch (err) {
         setGwError(err);
       } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = "Start Relay";
-        }
-      }
-    });
-    $("gw-link-stop-btn")?.addEventListener("click", async () => {
-      const btn = $("gw-link-stop-btn");
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = "Stopping…";
-      }
-      try {
-        await tauriInvoke("gateway_link_stop_cmd");
-        setGwFeedback("ok", "Cloud relay stopped.");
-        void refreshCloudGatewayStatus();
-      } catch (err) {
-        setGwError(err);
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = "Stop Relay";
-        }
+        if (btn) btn.disabled = false;
       }
     });
     $("gw-unpair-btn")?.addEventListener("click", () => {
@@ -8401,9 +8495,9 @@
         const input = $("gw-pair-uri-input");
         if (input) input.value = "";
         if (payload.link_error) {
-          setGwFeedback("warning", `Paired, but relay could not start: ${payload.link_error}`);
+          setGwFeedback("warning", `Paired, but couldn't connect automatically: ${payload.link_error}`);
         } else {
-          setGwFeedback("ok", "Paired and connected to cloud gateway.");
+          setGwFeedback("ok", "Paired — connecting automatically.");
         }
       } else if (payload.event === "failed") {
         gwState.sasPending = false;
@@ -10077,6 +10171,9 @@
 
   async function loadMobileSkills(snap, { force = false } = {}) {
     if (!snap || !hasIpc() || !isTargetReachable(snap)) return;
+    if (state.platformMobile && !force && phoneOfflineBackoff && !phoneOfflineBackoff.canAttempt()) {
+      return;
+    }
     const ws = getEffectiveWorkspaceName(snap);
     const key = `${getTargetKey(snap)}::${ws}`;
     if (!force && state.mobileSkillsLoadedKey === key) return;
@@ -10086,6 +10183,7 @@
         method: "tools/call",
         params: { name: "list_skills", arguments: {} },
       }).then(unwrapMcpResponse);
+      clearPhoneOffline();
       const all = Array.isArray(res?.skills) ? res.skills : Array.isArray(res) ? res : [];
       state.mobileSkills = all.filter(
         (s) =>
@@ -10097,7 +10195,11 @@
       );
       state.mobileSkillsLoadedKey = key;
       if (state.activeView === "skills") renderMobileSkillsView(state.snapshot);
-    } catch {
+    } catch (err) {
+      if (state.platformMobile && markPhoneOffline(err)) {
+        if (state.activeView === "skills") renderMobileSkillsView(state.snapshot);
+        return;
+      }
       // Keep previous list if offline.
     }
   }
@@ -10105,8 +10207,15 @@
   function renderMobileSkillsView(snap) {
     const list = $("mobile-skills-list");
     if (!list) return;
+    renderPhoneOfflineBanners();
     list.replaceChildren();
     if (!state.mobileSkills.length) {
+      const offlineNow = Boolean(
+        state.platformMobile && phoneOfflineBackoff && phoneOfflineBackoff.state().offlineSinceMs !== null
+      );
+      if (offlineNow) {
+        return;
+      }
       const empty = el("div", { class: "explore-empty-card" }, [
         el("div", { class: "explore-empty-title", text: isTargetReachable(snap) ? "No skills yet" : "Not connected yet" }),
         el("p", {
@@ -11682,7 +11791,22 @@
       const uri = $("mobile-pair-uri-paste")?.value || "";
       void handleIncomingPairOrGatewayLink(uri);
     });
-    $("mobile-skills-refresh-btn")?.addEventListener("click", () => void loadMobileSkills(state.snapshot, { force: true }));
+    const retryOffline = () => {
+      if (phoneOfflineBackoff) phoneOfflineBackoff.reset();
+      renderPhoneOfflineBanners();
+      if (state.snapshot) {
+        void probeLiveCounts(state.snapshot, { force: true });
+        void loadMobileSkills(state.snapshot, { force: true });
+        if (state.activeView === "inbox") {
+          const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+          if (inboxEl && typeof inboxEl.refresh === "function") void inboxEl.refresh();
+          else renderWorkbenchView("inbox", state.snapshot);
+        }
+      }
+    };
+    $("mobile-offline-retry-btn")?.addEventListener("click", retryOffline);
+    $("mobile-skills-offline-retry-btn")?.addEventListener("click", retryOffline);
+    $("mobile-skills-refresh-btn")?.addEventListener("click", retryOffline);
     $("mobile-target-select")?.addEventListener("change", async (e) => {
       const val = String(e.target?.value || "");
       const sep = val.indexOf("::");
@@ -11729,6 +11853,7 @@
     document.documentElement.dataset.platform = mobile ? "android" : "desktop";
     if (mobile) {
       state.activeView = "inbox";
+      setView("inbox");
     }
   }
 

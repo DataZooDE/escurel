@@ -2745,6 +2745,18 @@ code {
   color: var(--warning-ink);
 }
 
+.gw-status-badge.is-connecting {
+  background: var(--neutral-soft);
+  border-color: var(--line-strong);
+  color: var(--ink-muted);
+}
+
+.gw-status-badge.is-error {
+  background: var(--danger-soft, var(--warning-soft));
+  border-color: var(--danger-border, var(--warning-border));
+  color: var(--danger, var(--warning-ink));
+}
+
 .gw-status-dot {
   width: 7px;
   height: 7px;
@@ -2759,6 +2771,65 @@ code {
 
 .gw-status-badge.is-stopped .gw-status-dot {
   background: var(--warning-dot);
+}
+
+.gw-status-badge.is-connecting .gw-status-dot {
+  background: var(--info-dot, #3b82f6);
+}
+
+.gw-status-badge.is-error .gw-status-dot {
+  background: var(--danger, var(--warning-dot));
+}
+
+.gw-kb-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.gw-kb-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--line-strong);
+  background: var(--neutral-soft);
+  color: var(--ink);
+}
+
+.mobile-offline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 8px 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--ink);
+}
+
+.mobile-offline-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mobile-offline-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.mobile-offline-detail {
+  font-size: 13px;
+  color: var(--ink-muted);
+  line-height: 1.4;
 }
 
 .gw-status-origin {
@@ -6218,6 +6289,7 @@ html[data-platform="android"] .path-bar-actions {
 }
 
 /* Defensive guard: hide desktop-only Overview controls on phones even if Overview is opened. */
+html[data-platform="android"] #view-overview,
 html[data-platform="android"] #overview-copy-path-btn,
 html[data-platform="android"] #overview-reveal-btn,
 html[data-platform="android"] #overview-sync-strip,

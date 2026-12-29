@@ -751,13 +751,26 @@ pub async fn ensure_fresh_access_token(
     ensure_fresh_access_token_with_mirror(client, session_path, None).await
 }
 
-/// Extract the verified account `sub` from `GET /api/me`, falling back to JWT `sub` claim.
-/// Fails closed if neither yields a non-empty subject string.
+/// Extract the authenticated account `sub` from the JWT payload first (avoiding
+/// unnecessary `401 /api/me` requests on gateways where `/api/me` requires an SSO cookie),
+/// falling back to `GET /api/me` for opaque tokens. Fails closed if neither yields a subject.
 pub async fn fetch_account_sub(
     client: &reqwest::Client,
     gateway_url: &str,
     access_token: &str,
 ) -> Result<String, String> {
+    let parts: Vec<&str> = access_token.trim().split('.').collect();
+    if parts.len() == 3
+        && let Ok(raw) = URL_SAFE_NO_PAD.decode(parts[1])
+        && let Ok(claims) = serde_json::from_slice::<Value>(&raw)
+        && let Some(sub) = claims
+            .get("sub")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Ok(sub.to_owned());
+    }
     let clean_gw = validate_gateway_url(gateway_url)?;
     let url = format!("{clean_gw}/api/me");
     let bearer = HeaderValue::from_str(&format!("Bearer {}", access_token.trim()))
@@ -769,18 +782,6 @@ pub async fn fetch_account_sub(
             .get("sub")
             .or_else(|| val.get("user").and_then(|u| u.get("sub")))
             .or_else(|| val.get("email"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return Ok(sub.to_owned());
-    }
-    let parts: Vec<&str> = access_token.trim().split('.').collect();
-    if parts.len() == 3
-        && let Ok(raw) = URL_SAFE_NO_PAD.decode(parts[1])
-        && let Ok(claims) = serde_json::from_slice::<Value>(&raw)
-        && let Some(sub) = claims
-            .get("sub")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())

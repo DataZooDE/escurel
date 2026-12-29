@@ -729,6 +729,13 @@
                 </div>
               </div>
             </div>
+            <div id="mobile-offline-banner" class="mobile-offline-banner hidden" role="status" aria-live="polite">
+              <div class="mobile-offline-banner-body">
+                <div id="mobile-offline-title" class="mobile-offline-title">Your computer is not connected right now</div>
+                <div id="mobile-offline-detail" class="mobile-offline-detail">Open Escurel Desktop on your computer to reconnect. Notes you capture meanwhile are kept safely.</div>
+              </div>
+              <button id="mobile-offline-retry-btn" type="button" class="btn btn-sm mobile-touch-btn">Try again</button>
+            </div>
             <div id="inbox-mount" class="workbench-mount hidden"></div>
           </section>
 
@@ -739,6 +746,13 @@
               <button id="mobile-skills-refresh-btn" type="button" class="btn btn-sm mobile-touch-btn">
                 Refresh
               </button>
+            </div>
+            <div id="mobile-skills-offline-banner" class="mobile-offline-banner hidden" role="status" aria-live="polite">
+              <div class="mobile-offline-banner-body">
+                <div id="mobile-skills-offline-title" class="mobile-offline-title">Your computer is not connected right now</div>
+                <div id="mobile-skills-offline-detail" class="mobile-offline-detail">Open Escurel Desktop on your computer to reconnect. Notes you capture meanwhile are kept safely.</div>
+              </div>
+              <button id="mobile-skills-offline-retry-btn" type="button" class="btn btn-sm mobile-touch-btn">Try again</button>
             </div>
             <div id="mobile-skills-list" class="mobile-skills-list"></div>
           </section>
@@ -1207,11 +1221,34 @@
                   </div>
                   <div class="gw-actions">
                     <button id="gw-open-console-btn" type="button" class="btn btn-sm">Open Console</button>
-                    <button id="gw-link-start-btn" type="button" class="btn btn-sm btn-primary hidden">Start Relay</button>
-                    <button id="gw-link-stop-btn" type="button" class="btn btn-sm hidden">Stop Relay</button>
                     <button id="gw-unpair-btn" type="button" class="btn btn-sm btn-danger hidden">Unpair</button>
                     <button id="gw-refresh-btn" type="button" class="btn btn-sm btn-ghost" title="Refresh status" aria-label="Refresh Cloud Gateway status">Refresh</button>
                   </div>
+                </div>
+
+                <div id="gw-reachable-row" class="pref-row hidden">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Reachable from my phone</div>
+                    <div id="gw-reachable-desc" class="pref-row-desc">Keep this computer connected automatically while Escurel Desktop is running.</div>
+                  </div>
+                  <button
+                    type="button"
+                    id="gw-reachable-toggle"
+                    class="switch"
+                    role="switch"
+                    aria-checked="true"
+                    aria-label="Reachable from my phone"
+                  >
+                    <span class="switch-thumb"></span>
+                  </button>
+                </div>
+
+                <div id="gw-shared-kbs-row" class="pref-row hidden">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Shared knowledge bases</div>
+                    <div id="gw-shared-kbs-hint" class="pref-row-desc">Available on your phone and connected AI clients. To change this list, unpair and pair again.</div>
+                  </div>
+                  <div id="gw-shared-kbs-list" class="gw-kb-chips"></div>
                 </div>
 
                 <div id="gw-unpair-confirm" class="gw-confirm-strip hidden" role="alertdialog" aria-label="Confirm unpair">
@@ -2615,6 +2652,7 @@
 
     <script type="module" src="vendor/escurel-explorer.js"></script>
     <script src="pair-link.js"></script>
+    <script src="phone-offline.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

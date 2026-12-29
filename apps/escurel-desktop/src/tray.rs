@@ -16,6 +16,40 @@ use crate::notifications::{NotificationManager, is_main_window_focused};
 
 pub const TRAY_ID: &str = "escurel-main-tray";
 
+/// Managed cached phone-reachability label rendered in the tray menu (`Phone: …`).
+pub struct TrayPhoneStatus(pub std::sync::Mutex<String>);
+
+impl Default for TrayPhoneStatus {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new("Not connected".to_owned()))
+    }
+}
+
+pub fn format_phone_menu_label(label: &str) -> String {
+    let clean = label.trim();
+    if clean.is_empty() {
+        "Phone: Not connected".to_owned()
+    } else {
+        format!("Phone: {clean}")
+    }
+}
+
+/// Update the cached tray phone status label and refresh the menu immediately.
+pub fn set_phone_status_label<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    if let Some(state) = app.try_state::<TrayPhoneStatus>()
+        && let Ok(mut guard) = state.0.lock()
+    {
+        if *guard == label {
+            return;
+        }
+        *guard = label.to_owned();
+    }
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        refresh_tray_from_cli(&app_clone).await;
+    });
+}
+
 const ICON_RUNNING: &[u8] = include_bytes!("../icons/tray-running.png");
 const ICON_WARNING: &[u8] = include_bytes!("../icons/tray-warning.png");
 const ICON_STOPPED: &[u8] = include_bytes!("../icons/tray-stopped.png");
@@ -176,6 +210,15 @@ fn build_menu<R: Runtime>(
         .enabled(false)
         .build(app)?;
     builder = builder.item(&status_item);
+
+    let phone_label = app
+        .try_state::<TrayPhoneStatus>()
+        .and_then(|s| s.0.lock().ok().map(|g| g.clone()))
+        .unwrap_or_else(|| "Not connected".to_owned());
+    let phone_item = MenuItemBuilder::with_id("phone_status", format_phone_menu_label(&phone_label))
+        .enabled(false)
+        .build(app)?;
+    builder = builder.item(&phone_item);
 
     if let Some(st) = status
         && st.sync_conflict_count > 0
@@ -509,5 +552,15 @@ mod tests {
 
         // Template PNG starts with valid PNG magic signature.
         assert!(ICON_TEMPLATE.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn phone_menu_label_formats_plain_states_without_relay() {
+        for lbl in ["Connected", "Connecting…", "Off", "Error: timed out"] {
+            let formatted = format_phone_menu_label(lbl);
+            assert_eq!(formatted, format!("Phone: {lbl}"));
+            assert!(!formatted.to_lowercase().contains("relay"));
+        }
+        assert_eq!(format_phone_menu_label(""), "Phone: Not connected");
     }
 }
