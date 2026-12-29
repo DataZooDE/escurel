@@ -54,6 +54,14 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="escurel" android:host="pair" />
             </intent-filter>
+
+            <!-- Deep link: escurel://oauth-done (auto-return to Escurel after browser OAuth) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="escurel" android:host="oauth-done" />
+            </intent-filter>
         </activity>
 
         <provider

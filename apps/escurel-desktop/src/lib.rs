@@ -815,6 +815,7 @@ async fn gateway_oauth_start_cmd(
     let app_for_task = app.clone();
     let ca_for_task = ca_override.clone();
     let dd_for_task = data_dir.clone();
+    let client_for_task = client.clone();
     tauri::async_runtime::spawn(async move {
         let result = async {
             let code = gateway_client::await_loopback_oauth_callback(
@@ -823,14 +824,14 @@ async fn gateway_oauth_start_cmd(
                 Duration::from_secs(180),
             )
             .await?;
-            let c = gateway_client::build_gateway_http_client(
-                dd_for_task.as_deref(),
-                ca_for_task.as_deref(),
-            )?;
-            let tokens = gateway_client::exchange_auth_code(&c, &session, &code).await?;
-            let account_sub =
-                gateway_client::fetch_account_sub(&c, &session.gateway_url, &tokens.access_token)
-                    .await?;
+            let tokens =
+                gateway_client::exchange_auth_code(&client_for_task, &session, &code).await?;
+            let account_sub = gateway_client::fetch_account_sub(
+                &client_for_task,
+                &session.gateway_url,
+                &tokens.access_token,
+            )
+            .await?;
             let dd = dd_for_task
                 .ok_or_else(|| "missing app data directory for OAuth token storage".to_owned())?;
             let profile_name = gateway_client::gateway_profile_name_for_account(

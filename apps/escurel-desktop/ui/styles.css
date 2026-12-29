@@ -1,6 +1,30 @@
-/* Escurel Desktop — Nidorel Light
- * Modeled on 1Password 8, Tailscale, and OrbStack.
+/* Escurel Desktop — DataZoo / Nidorel Design System
+ * 3-tier typographic hierarchy: Arvo display, Lato body, monospace identifiers.
  */
+
+@font-face {
+  font-family: "Lato";
+  src: url("fonts/Lato-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Lato";
+  src: url("fonts/Lato-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Arvo";
+  src: url("fonts/Arvo-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
 
 :root {
   --sidebar-bg: #F0F4F8;
@@ -36,7 +60,8 @@
   --radius-sm: 7px;
   --radius-md: 10px;
   --radius-lg: 12px;
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --font-display: "Arvo", Georgia, "Times New Roman", serif;
+  --font-sans: "Lato", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   color-scheme: light;
 }
@@ -164,6 +189,13 @@ body {
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 .hidden {
@@ -1522,7 +1554,7 @@ code {
  * View 1: Overview
  * ========================================================= */
 .hero-card {
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
   overflow: hidden;
@@ -1718,7 +1750,7 @@ code {
 }
 
 .panel-card {
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   padding: 13px 16px;
@@ -1804,7 +1836,7 @@ code {
   width: 28px;
   height: 28px;
   border-radius: 7px;
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   border: 1px solid var(--line);
   color: var(--primary);
   display: grid;
@@ -1890,7 +1922,7 @@ code {
   width: 46px;
   height: 46px;
   border-radius: 12px;
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   border: 1px solid var(--line-strong);
   color: var(--primary);
   display: grid;
@@ -2088,7 +2120,7 @@ code {
   padding: 16px 18px;
   border-radius: var(--radius-lg);
   border: 1px solid var(--line-strong);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   box-shadow: var(--shadow-xs);
 }
 
@@ -2231,7 +2263,7 @@ code {
   padding: 16px 18px;
   border-radius: var(--radius-lg);
   border: 1.5px solid var(--line-strong);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   cursor: pointer;
   font-family: inherit;
   transition: border-color 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
@@ -2321,7 +2353,7 @@ code {
 
 .env-proposal.is-overridden {
   border-color: var(--line-strong);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
 }
 
 .env-proposal-body {
@@ -2358,7 +2390,7 @@ code {
 }
 
 .seg-btn.active {
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   color: var(--primary);
   box-shadow: 0 1px 2px rgba(9, 29, 46, 0.08);
 }
@@ -2432,7 +2464,7 @@ code {
   gap: 8px;
   padding: 7px 12px;
   border-bottom: 1px solid var(--line);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
 }
 
 .check-row:last-child {
@@ -3094,7 +3126,7 @@ code {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   padding: 12px 16px 14px;
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   border-top: 1px solid var(--line);
 }
 
@@ -3122,7 +3154,7 @@ code {
   gap: 12px;
   padding: 11px 16px;
   border-top: 1px solid var(--line);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
 }
 
 .gw-row-main {
@@ -3163,7 +3195,7 @@ code {
 .gw-form {
   padding: 14px 16px;
   border-top: 1px solid var(--line);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
 }
 
 .gw-form-grid {
@@ -3221,7 +3253,7 @@ code {
   width: 100%;
   max-width: 680px;
   margin: auto 0;
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   border: 1px solid var(--line-strong);
   border-radius: 14px;
   padding: 24px 28px 22px;
@@ -3422,7 +3454,7 @@ code {
 }
 
 .ob-prompts-panel .prompt-row {
-  background: #FFFFFF;
+  background: var(--canvas-bg);
 }
 
 .onboarding-actions {
@@ -3458,7 +3490,7 @@ code {
 .modal-sheet {
   width: 100%;
   max-width: 480px;
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   border: 1px solid var(--line-strong);
   border-radius: 14px;
   box-shadow: var(--shadow-sheet);
@@ -3475,8 +3507,10 @@ code {
 
 .modal-title {
   margin: 0;
-  font-size: 15px;
-  font-weight: 660;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
   color: var(--ink);
 }
 
@@ -3653,7 +3687,7 @@ code {
 }
 
 .runner-harness-table tbody tr.is-warn {
-  background: #FFFBEB;
+  background: var(--warning-soft);
 }
 
 .runner-harness-table .runner-col-allow,
@@ -4045,7 +4079,7 @@ code {
 }
 
 .runtime-proc-card {
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
   padding: 14px 16px;
@@ -4821,7 +4855,7 @@ code {
   padding: 10px 14px;
   border-top: 1px solid #FDE68A;
   border-bottom: 1px solid #FDE68A;
-  background: #FFFBEB;
+  background: var(--warning-soft);
   color: #92400E;
   font-size: 12.5px;
   line-height: 1.45;
@@ -4862,7 +4896,7 @@ code {
   gap: 12px;
   padding: 10px 18px;
   border-top: 1px solid var(--line);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
 }
 
 .sync-strip-info {
@@ -4985,7 +5019,7 @@ code {
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   overflow: hidden;
-  background: #FFFFFF;
+  background: var(--canvas-bg);
 }
 
 .sync-sublist-head {
@@ -5294,7 +5328,7 @@ code {
   font-weight: 700;
   letter-spacing: 0.1em;
   color: var(--primary);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   border: 1px solid var(--primary-border);
   border-radius: var(--radius-sm);
   padding: 3px 10px;
@@ -5334,7 +5368,7 @@ code {
 .sync-review-list {
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-md);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   overflow: hidden;
 }
 
@@ -5413,7 +5447,7 @@ code {
 }
 
 .sync-step-item.is-active {
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   color: var(--ink);
   font-weight: 600;
 }
@@ -5522,7 +5556,7 @@ code {
   min-width: 180px;
   font-family: var(--font-mono);
   font-size: 11.5px;
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   border: 1px solid var(--warning-border);
   padding: 5px 8px;
   border-radius: var(--radius-xs);
@@ -5911,7 +5945,7 @@ code {
   padding: 0 5px;
   border-radius: 999px;
   background: var(--primary);
-  color: #FFFFFF;
+  color: var(--primary-ink);
   font-size: 10.5px;
   font-weight: 600;
   display: inline-flex;
@@ -5927,7 +5961,7 @@ code {
   border: none;
   border-radius: 999px;
   background: var(--primary);
-  color: #FFFFFF;
+  color: var(--primary-ink);
   font-size: 13px;
   font-weight: 600;
   display: inline-flex;
@@ -5945,26 +5979,264 @@ code {
 .mobile-brand-mark {
   width: 26px;
   height: 26px;
-  border-radius: 7px;
-  background: var(--primary);
-  color: #FFFFFF;
-  font-size: 13px;
-  font-weight: 700;
   display: inline-grid;
   place-items: center;
   flex-shrink: 0;
 }
 
+.mobile-brand-mark svg {
+  width: 26px;
+  height: 26px;
+  display: block;
+}
+
+.mobile-gw-section {
+  border-top: 1px solid var(--line-strong);
+  padding-top: 14px;
+  margin-top: 8px;
+}
+
+.mobile-gw-heading {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+
+.mobile-connect-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mobile-connect-step {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mobile-choice-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--inset-bg);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  min-height: 72px;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.mobile-choice-card:active {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+}
+
+.mobile-choice-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.mobile-choice-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mobile-choice-title {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
+.mobile-choice-desc {
+  font-size: 13px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+}
+
+.mobile-choice-arrow {
+  font-size: 22px;
+  line-height: 1;
+  color: var(--ink-subtle);
+  flex-shrink: 0;
+}
+
+.mobile-full-btn {
+  width: 100%;
+  min-height: 48px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.mobile-inline-hint {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--primary-border);
+  background: var(--primary-soft);
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.4;
+}
+
+.mobile-address-disclosure,
+.mobile-paste-disclosure {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
+.mobile-paste-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.mobile-field-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mobile-confirm-question {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.mobile-confirm-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.mobile-gw-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.mobile-gw-row {
+  display: flex;
+  gap: 8px;
+}
+
+.mobile-gw-row .input {
+  flex: 1;
+}
+
+.mobile-gw-keys-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.mobile-gw-key-out {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+
 .mobile-target-select {
-  min-height: 44px;
+  min-height: 40px;
   max-width: 55vw;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
   background: var(--inset-bg);
   color: var(--ink);
-  font-size: 13.5px;
+  font-family: inherit;
+  font-size: 14px;
   font-weight: 600;
   padding: 4px 10px;
+}
+
+html[data-platform="android"] {
+  --font-display: "Arvo", Georgia, "Times New Roman", serif;
+  --font-sans: "Lato", "Roboto", system-ui, sans-serif;
+}
+
+html[data-platform="android"] h1,
+html[data-platform="android"] .brand-name,
+html[data-platform="android"] .modal-title,
+html[data-platform="android"] .topbar-title,
+html[data-platform="android"] .onboarding-title,
+html[data-platform="android"] .mobile-skills-title {
+  font-family: var(--font-display);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+html[data-platform="android"] body {
+  background: var(--sidebar-bg);
+  font-size: 15px;
+  line-height: 1.48;
+}
+
+html[data-platform="android"] .detail-pane,
+html[data-platform="android"] .view-body {
+  background: var(--sidebar-bg);
+}
+
+html[data-platform="android"] .mobile-skill-card,
+html[data-platform="android"] .panel-card,
+html[data-platform="android"] .hero-card,
+html[data-platform="android"] .gw-row {
+  background: var(--canvas-bg);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-xs);
+}
+
+html[data-platform="android"] .modal-sheet {
+  background: var(--canvas-bg);
+  border-color: var(--line-strong);
+}
+
+html[data-platform="android"] .modal-body {
+  background: var(--canvas-bg);
+}
+
+html[data-platform="android"] .path-bar-actions {
+  flex-wrap: wrap;
+}
+
+/* Defensive guard: hide desktop-only Overview controls on phones even if Overview is opened. */
+html[data-platform="android"] #overview-copy-path-btn,
+html[data-platform="android"] #overview-reveal-btn,
+html[data-platform="android"] #overview-sync-strip,
+html[data-platform="android"] .runner-strip {
+  display: none !important;
+}
+
+html[data-platform="android"] .mobile-nav-tab {
+  font-size: 12px;
+}
+
+html[data-platform="android"] .mobile-capture-pill {
+  font-size: 14px;
+}
+
+html[data-platform="android"] .btn,
+html[data-platform="android"] .input,
+html[data-platform="android"] .select {
+  font-size: 14.5px;
 }
 
 html[data-platform="android"] .app-shell,

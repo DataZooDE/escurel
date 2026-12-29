@@ -11199,12 +11199,19 @@
     }
   }
 
-  function openMobilePairSheet() {
+  function openMobilePairSheet(step = "choose") {
     state.mobilePairSheetOpen = true;
+    state.mobilePairStep = step;
     state.mobilePairSheetError = "";
+    state.mobileGwError = "";
+    state.mobileGwHint = "";
     state.pendingPairUri = null;
     const input = $("mobile-pair-uri-paste");
     if (input) input.value = "";
+    const gwInput = $("mobile-gw-url-input");
+    if (gwInput && !gwInput.value.trim()) {
+      gwInput.value = "https://gateway.escurel.io";
+    }
     renderMobilePairSheet(state.snapshot);
   }
 
@@ -11212,7 +11219,10 @@
     state.mobilePairPreviewSeq = (state.mobilePairPreviewSeq || 0) + 1;
     state.mobilePairPreviewInFlight = false;
     state.mobilePairSheetOpen = false;
+    state.mobilePairStep = "choose";
     state.mobilePairSheetError = "";
+    state.mobileGwError = "";
+    state.mobileGwHint = "";
     state.pendingPairUri = null;
     if (hasIpc()) {
       void tauriInvoke("cancel_pending_pair_cmd").catch(() => {});
@@ -11226,7 +11236,7 @@
     state.mobilePairPreviewInFlight = false;
     state.pendingPairUri = null;
     state.mobilePairSheetError = "";
-    state.mobilePairSheetOpen = false;
+    state.mobilePairStep = "choose";
     if (hasIpc()) {
       void tauriInvoke("cancel_pending_pair_cmd").catch(() => {});
     }
@@ -11236,19 +11246,50 @@
   function renderMobilePairSheet(snap) {
     const modal = $("modal-mobile-pair");
     if (!modal) return;
-    const confirmPanel = $("mobile-pair-confirm-panel");
-    const pending = state.pendingPairUri;
-    if (confirmPanel) {
-      confirmPanel.classList.toggle("hidden", !state.mobilePairSheetOpen || !pending);
-    }
     modal.classList.toggle("hidden", !state.mobilePairSheetOpen);
     if (!state.mobilePairSheetOpen) return;
-    const errEl = $("mobile-pair-sheet-error");
-    if (errEl) {
-      errEl.textContent = state.mobilePairSheetError || "";
-      errEl.classList.toggle("hidden", !state.mobilePairSheetError);
+
+    const pending = state.pendingPairUri;
+    const step = pending ? "confirm" : (state.mobilePairStep || "choose");
+
+    const titleEl = $("mobile-pair-sheet-title");
+    if (titleEl) {
+      titleEl.textContent =
+        step === "signin"
+          ? "Sign in"
+          : step === "scan"
+            ? "Scan code"
+            : step === "confirm"
+              ? "Connect to desktop"
+              : "How do you want to connect?";
     }
-    if (confirmPanel && pending) {
+    const backBtn = $("mobile-pair-back-btn");
+    if (backBtn) {
+      backBtn.classList.toggle("hidden", step === "choose");
+    }
+
+    $("mobile-pair-step-choose")?.classList.toggle("hidden", step !== "choose");
+    $("mobile-pair-step-signin")?.classList.toggle("hidden", step !== "signin");
+    $("mobile-pair-step-scan")?.classList.toggle("hidden", step !== "scan");
+    $("mobile-pair-confirm-panel")?.classList.toggle("hidden", step !== "confirm");
+
+    const scanErrEl = $("mobile-pair-sheet-error");
+    if (scanErrEl) {
+      scanErrEl.textContent = state.mobilePairSheetError || "";
+      scanErrEl.classList.toggle("hidden", !state.mobilePairSheetError);
+    }
+    const gwHintEl = $("mobile-gw-hint");
+    if (gwHintEl) {
+      gwHintEl.textContent = state.mobileGwHint || "";
+      gwHintEl.classList.toggle("hidden", !state.mobileGwHint);
+    }
+    const gwErrEl = $("mobile-gw-error");
+    if (gwErrEl) {
+      gwErrEl.textContent = state.mobileGwError || "";
+      gwErrEl.classList.toggle("hidden", !state.mobileGwError);
+    }
+
+    if (step === "confirm" && pending) {
       const preview = pending.preview || {};
       const q = $("mobile-pair-confirm-question");
       if (q) {
@@ -11269,6 +11310,7 @@
       const cancelBtn = $("mobile-pair-confirm-cancel-btn");
       if (cancelBtn) cancelBtn.disabled = Boolean(state.mobilePairConfirmBusy);
     }
+
     const list = $("mobile-pair-sheet-list");
     if (!list) return;
     list.replaceChildren();
@@ -11349,22 +11391,83 @@
     }
   }
 
+  async function handleIncomingPairOrGatewayLink(rawInput) {
+    const classifier = window.EscurelPairLink?.classifyPairInput;
+    const classified = classifier
+      ? classifier(rawInput)
+      : { kind: rawInput && String(rawInput).trim() ? "desktop_qr" : "empty", uri: String(rawInput || "").trim(), error: "Paste a pairing link first." };
+
+    if (classified.kind === "empty" || classified.kind === "invalid") {
+      state.mobilePairStep = "scan";
+      state.mobilePairSheetOpen = true;
+      state.mobilePairSheetError = classified.error;
+      renderMobilePairSheet(state.snapshot);
+      return;
+    }
+
+    if (classified.kind === "gateway_desktop_link") {
+      // Never use or log the pairing code inside escurel-pair://v2 on the phone.
+      const gwInput = $("mobile-gw-url-input");
+      if (gwInput && classified.origin) {
+        gwInput.value = classified.origin;
+      } else if (gwInput && !gwInput.value.trim()) {
+        gwInput.value = "https://gateway.escurel.io";
+      }
+      state.mobilePairSheetOpen = true;
+      state.mobilePairSheetError = "";
+      state.mobileGwError = "";
+      state.mobileGwHint = classified.message;
+      state.mobilePairStep = "signin";
+      renderMobilePairSheet(state.snapshot);
+      return;
+    }
+
+    await handleIncomingPairUri(classified.uri);
+  }
+
   async function scanPairingQr() {
     try {
+      let content = "";
       if (typeof window.__ESCUREL_SCAN_QR__ === "function") {
         const scanned = await window.__ESCUREL_SCAN_QR__();
-        if (scanned) await handleIncomingPairUri(String(scanned));
-        return;
-      }
-      const scanner = window.__TAURI__?.barcodeScanner;
-      if (scanner && typeof scanner.scan === "function") {
+        content = scanned ? String(scanned).trim() : "";
+      } else {
+        const scanner = window.__TAURI__?.barcodeScanner;
+        if (!scanner || typeof scanner.scan !== "function") {
+          state.mobilePairSheetError = "Camera scanner is unavailable here — paste the link below.";
+          renderMobilePairSheet(state.snapshot);
+          return;
+        }
+        if (typeof scanner.checkPermissions === "function" && typeof scanner.requestPermissions === "function") {
+          const perm = await scanner.checkPermissions();
+          if (perm !== "granted") {
+            const req = await scanner.requestPermissions();
+            if (req !== "granted") {
+              state.mobilePairSheetError = "Camera permission is required to scan a QR code.";
+              renderMobilePairSheet(state.snapshot);
+              return;
+            }
+          }
+        }
         const result = await scanner.scan({ formats: ["QR_CODE"] });
-        const content = result?.content || result?.value || "";
-        if (content) await handleIncomingPairUri(String(content));
+        if (typeof result === "string") {
+          content = result.trim();
+        } else {
+          content = String(result?.content || result?.value || result?.rawValue || "").trim();
+        }
+      }
+      if (!content) {
+        state.mobilePairSheetError = "No QR code detected — try again or paste the link below.";
+        renderMobilePairSheet(state.snapshot);
         return;
       }
-      state.mobilePairSheetError = "Camera scanner is unavailable here — paste the pairing link below.";
-      renderMobilePairSheet(state.snapshot);
+      // Show scanned link only when it is a phone pairing link (never retain desktop secrets).
+      const pasteInput = $("mobile-pair-uri-paste");
+      if (pasteInput && content.toLowerCase().startsWith("escurel://pair")) {
+        pasteInput.value = content;
+        pasteInput.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      await handleIncomingPairOrGatewayLink(content);
     } catch (err) {
       state.mobilePairSheetError = errorText(err);
       renderMobilePairSheet(state.snapshot);
@@ -11524,16 +11627,37 @@
       });
     }
     $("mobile-capture-pill")?.addEventListener("click", () => openQuickCaptureModal());
-    $("mobile-pair-open-btn")?.addEventListener("click", openMobilePairSheet);
-    $("mobile-gw-oauth-btn")?.addEventListener("click", async () => {
-      const gatewayUrl = ($("mobile-gw-url-input")?.value || "").trim();
-      const workspace = ($("mobile-gw-ws-input")?.value || "personal").trim() || "personal";
-      if (!gatewayUrl) {
-        state.mobilePairSheetError = "Enter your Cloud Gateway URL (e.g. https://gateway.escurel.io).";
-        renderMobilePairSheet(state.snapshot);
+    $("mobile-pair-open-btn")?.addEventListener("click", () => openMobilePairSheet("choose"));
+    $("mobile-pair-back-btn")?.addEventListener("click", () => {
+      if (state.pendingPairUri) {
+        cancelPendingPair();
         return;
       }
+      state.mobilePairStep = "choose";
       state.mobilePairSheetError = "";
+      state.mobileGwError = "";
+      state.mobileGwHint = "";
+      renderMobilePairSheet(state.snapshot);
+    });
+    $("mobile-choose-signin-btn")?.addEventListener("click", () => {
+      state.mobilePairStep = "signin";
+      state.mobileGwError = "";
+      state.mobileGwHint = "";
+      const gwInput = $("mobile-gw-url-input");
+      if (gwInput && !gwInput.value.trim()) gwInput.value = "https://gateway.escurel.io";
+      renderMobilePairSheet(state.snapshot);
+    });
+    $("mobile-choose-scan-btn")?.addEventListener("click", () => {
+      state.mobilePairStep = "scan";
+      state.mobilePairSheetError = "";
+      renderMobilePairSheet(state.snapshot);
+    });
+    $("mobile-gw-oauth-btn")?.addEventListener("click", async () => {
+      const gatewayUrl = ($("mobile-gw-url-input")?.value || "").trim() || "https://gateway.escurel.io";
+      const workspace = ($("mobile-gw-ws-input")?.value || "personal").trim() || "personal";
+      const gwInput = $("mobile-gw-url-input");
+      if (gwInput && !gwInput.value.trim()) gwInput.value = gatewayUrl;
+      state.mobileGwError = "";
       renderMobilePairSheet(state.snapshot);
       try {
         const started = await tauriInvoke("gateway_oauth_start_cmd", { gatewayUrl, workspace });
@@ -11541,52 +11665,17 @@
           await tauriInvoke("open_external_url_cmd", { url: started.authorize_url });
         }
       } catch (err) {
-        state.mobilePairSheetError = String(err);
-        renderMobilePairSheet(state.snapshot);
-      }
-    });
-    $("mobile-gw-show-sender-key-btn")?.addEventListener("click", async () => {
-      try {
-        const info = await tauriInvoke("gateway_export_sender_key_cmd");
-        const out = $("mobile-gw-sender-key-out");
-        const shQuote = (v) => `'${String(v ?? "").replace(/'/g, "'\\''")}'`;
-        if (!info?.account_sub) {
-          if (out) out.textContent = "Sign in to Cloud Gateway first, then click again to generate the add-sender command.";
-        } else if (out) {
-          out.textContent = `escurel gateway add-sender --device-id ${shQuote(info.device_id)} --pubkey-sec1-b64 ${shQuote(info.pubkey_sec1_b64)} --owner-sub ${shQuote(info.account_sub)}`;
-        }
-      } catch (err) {
-        state.mobilePairSheetError = String(err);
-        renderMobilePairSheet(state.snapshot);
-      }
-    });
-    $("mobile-gw-import-drop-key-btn")?.addEventListener("click", async () => {
-      const descriptorJson = ($("mobile-gw-drop-key-input")?.value || "").trim();
-      const target = String(state.snapshot?.active_target || "");
-      const profileName = target.startsWith("remote:") ? target.slice(7) : "";
-      if (!profileName || !descriptorJson) {
-        state.mobilePairSheetError = "Sign in to a Cloud Gateway first and paste the JSON from `escurel gateway export-drop-key`.";
-        renderMobilePairSheet(state.snapshot);
-        return;
-      }
-      try {
-        await tauriInvoke("gateway_import_drop_key_cmd", { profileName, descriptorJson });
-        state.mobilePairSheetError = "";
-        const out = $("mobile-gw-sender-key-out");
-        if (out) out.textContent = "Desktop offline-drop key imported and pinned.";
-      } catch (err) {
-        state.mobilePairSheetError = String(err);
+        state.mobileGwError = errorText(err);
         renderMobilePairSheet(state.snapshot);
       }
     });
     $("mobile-pair-sheet-close-btn")?.addEventListener("click", closeMobilePairSheet);
-    $("mobile-pair-sheet-cancel-btn")?.addEventListener("click", closeMobilePairSheet);
     $("mobile-pair-confirm-cancel-btn")?.addEventListener("click", cancelPendingPair);
     $("mobile-pair-confirm-connect-btn")?.addEventListener("click", () => void confirmPendingPair());
     $("mobile-scan-qr-btn")?.addEventListener("click", () => void scanPairingQr());
     $("mobile-pair-uri-submit-btn")?.addEventListener("click", () => {
       const uri = $("mobile-pair-uri-paste")?.value || "";
-      void handleIncomingPairUri(uri);
+      void handleIncomingPairOrGatewayLink(uri);
     });
     $("mobile-skills-refresh-btn")?.addEventListener("click", () => void loadMobileSkills(state.snapshot, { force: true }));
     $("mobile-target-select")?.addEventListener("change", async (e) => {

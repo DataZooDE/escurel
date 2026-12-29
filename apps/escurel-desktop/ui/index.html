@@ -363,7 +363,16 @@
         <!-- Mobile Compact Top Bar (shown on Android / <=767px) -->
         <header id="mobile-topbar" class="mobile-topbar">
           <div class="mobile-topbar-brand">
-            <span class="mobile-brand-mark" aria-hidden="true">E</span>
+            <span class="mobile-brand-mark" aria-hidden="true">
+              <svg width="26" height="26" viewBox="0 0 32 32" fill="none">
+                <rect x="2" y="2" width="13" height="13" rx="3" fill="#003a42" />
+                <rect x="17" y="2" width="13" height="13" rx="3" fill="#0a5c63" />
+                <rect x="2" y="17" width="13" height="13" rx="3" fill="#1b8a86" />
+                <rect x="17" y="17" width="13" height="13" rx="3" fill="#003a42" />
+                <path d="M12.5 8.5h7M8.5 12.5v7M23.5 12.5v7M12.5 23.5h7" stroke="#bfe9ee" stroke-width="1.6" stroke-linecap="round" />
+                <circle cx="23.5" cy="23.5" r="3" fill="#8fe3d8" />
+              </svg>
+            </span>
             <select id="mobile-target-select" class="mobile-target-select" aria-label="Knowledge Base and Target"></select>
           </div>
           <div class="mobile-topbar-actions">
@@ -2466,7 +2475,7 @@
       </div>
     </div>
 
-    <!-- Mobile Pair & Target Settings Sheet -->
+    <!-- Mobile Pair & Connect Sheet (single path per screen) -->
     <div
       id="modal-mobile-pair"
       class="modal-backdrop hidden"
@@ -2474,76 +2483,138 @@
       aria-modal="true"
       aria-labelledby="mobile-pair-sheet-title"
     >
-      <div class="modal-sheet">
+      <div class="modal-sheet mobile-connect-sheet">
         <div class="modal-header">
-          <h2 id="mobile-pair-sheet-title" class="modal-title">Pair with Desktop</h2>
+          <div class="mobile-connect-head-left">
+            <button id="mobile-pair-back-btn" type="button" class="icon-btn hidden" aria-label="Back">←</button>
+            <h2 id="mobile-pair-sheet-title" class="modal-title">How do you want to connect?</h2>
+          </div>
           <button id="mobile-pair-sheet-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
         </div>
+
         <div class="modal-body qc-body">
-          <p class="sync-panel-note">
-            Scan the QR code in Escurel Desktop → Settings → Mobile Companion, or paste the pairing link.
-          </p>
-          <button id="mobile-scan-qr-btn" type="button" class="btn btn-primary mobile-touch-btn">
-            Scan QR Code
-          </button>
-          <div class="field">
-            <label for="mobile-pair-uri-paste">Pairing link (<code>escurel://pair?...</code>)</label>
-            <input
-              id="mobile-pair-uri-paste"
-              type="text"
-              class="input input-mono"
-              placeholder="escurel://pair?url=https%3A%2F%2F..."
-              autocomplete="off"
-              spellcheck="false"
-            />
+          <!-- Step 1: Choose one path -->
+          <div id="mobile-pair-step-choose" class="mobile-connect-step">
+            <button id="mobile-choose-signin-btn" type="button" class="mobile-choice-card">
+              <span class="mobile-choice-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+                </svg>
+              </span>
+              <span class="mobile-choice-text">
+                <span class="mobile-choice-title">Sign in</span>
+                <span class="mobile-choice-desc">Works anywhere, through gateway.escurel.io</span>
+              </span>
+              <span class="mobile-choice-arrow" aria-hidden="true">›</span>
+            </button>
+
+            <button id="mobile-choose-scan-btn" type="button" class="mobile-choice-card">
+              <span class="mobile-choice-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="7" height="7" rx="1" />
+                  <rect x="14" y="3" width="7" height="7" rx="1" />
+                  <rect x="3" y="14" width="7" height="7" rx="1" />
+                  <path d="M14 14h3v3h-3zM20 14v3M14 20h3M20 20h.01" />
+                </svg>
+              </span>
+              <span class="mobile-choice-text">
+                <span class="mobile-choice-title">Scan code from my computer</span>
+                <span class="mobile-choice-desc">Direct connection to Escurel Desktop</span>
+              </span>
+              <span class="mobile-choice-arrow" aria-hidden="true">›</span>
+            </button>
+
+            <div id="mobile-pair-sheet-list" class="gw-list"></div>
           </div>
-          <div id="mobile-pair-sheet-error" class="field-error hidden" role="alert"></div>
-          <div id="mobile-pair-confirm-panel" class="card hidden" role="region" aria-labelledby="mobile-pair-confirm-question">
-            <p id="mobile-pair-confirm-question" class="sync-panel-note"></p>
+
+          <!-- Step 2: Sign in (one button; address tucked under Change address) -->
+          <div id="mobile-pair-step-signin" class="mobile-connect-step hidden">
+            <p class="sync-panel-note">
+              Sign in with Google or Microsoft. Notes reach your computer even when it sleeps.
+            </p>
+            <div id="mobile-gw-hint" class="mobile-inline-hint hidden" role="status"></div>
+            <div id="mobile-gw-error" class="field-error hidden" role="alert"></div>
+            <button id="mobile-gw-oauth-btn" type="button" class="btn btn-primary mobile-touch-btn mobile-full-btn">
+              Sign in
+            </button>
+            <details id="mobile-gw-address-details" class="disclosure disclosure-compact mobile-address-disclosure">
+              <summary>Change address</summary>
+              <div class="mobile-gw-fields">
+                <div class="field">
+                  <label for="mobile-gw-url-input">Gateway address</label>
+                  <input
+                    id="mobile-gw-url-input"
+                    type="url"
+                    class="input"
+                    value="https://gateway.escurel.io"
+                    placeholder="https://gateway.escurel.io"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="field">
+                  <label for="mobile-gw-ws-input">Knowledge base</label>
+                  <input
+                    id="mobile-gw-ws-input"
+                    type="text"
+                    class="input"
+                    value="personal"
+                    placeholder="personal"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <!-- Step 3: Scan code from computer (camera first; paste link second) -->
+          <div id="mobile-pair-step-scan" class="mobile-connect-step hidden">
+            <p class="sync-panel-note">
+              Open Escurel Desktop → Settings → Mobile Companion, then scan the QR code shown there.
+            </p>
+            <button id="mobile-scan-qr-btn" type="button" class="btn btn-primary mobile-touch-btn mobile-full-btn">
+              Scan QR Code
+            </button>
+            <div id="mobile-pair-sheet-error" class="field-error hidden" role="alert"></div>
+            <details id="mobile-pair-paste-details" class="disclosure disclosure-compact mobile-paste-disclosure">
+              <summary>Paste link instead</summary>
+              <div class="mobile-paste-body">
+                <label for="mobile-pair-uri-paste" class="mobile-field-label">Pairing link</label>
+                <input
+                  id="mobile-pair-uri-paste"
+                  type="text"
+                  class="input input-mono"
+                  placeholder="Paste link from Escurel Desktop"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button id="mobile-pair-uri-submit-btn" type="button" class="btn mobile-touch-btn mobile-full-btn">
+                  Continue
+                </button>
+              </div>
+            </details>
+          </div>
+
+          <!-- Step 4: Confirm direct desktop connection -->
+          <div id="mobile-pair-confirm-panel" class="mobile-connect-step hidden" role="region" aria-labelledby="mobile-pair-confirm-question">
+            <p id="mobile-pair-confirm-question" class="mobile-confirm-question"></p>
             <p id="mobile-pair-confirm-host" class="gw-row-meta"></p>
-            <details id="mobile-pair-confirm-details">
+            <details id="mobile-pair-confirm-details" class="disclosure disclosure-compact">
               <summary>Details</summary>
               <div id="mobile-pair-confirm-meta" class="gw-row-meta"></div>
             </details>
-            <div class="modal-footer modal-footer-split">
-              <button id="mobile-pair-confirm-cancel-btn" type="button" class="btn">Cancel</button>
-              <button id="mobile-pair-confirm-connect-btn" type="button" class="btn btn-primary">Connect</button>
+            <div class="mobile-confirm-actions">
+              <button id="mobile-pair-confirm-connect-btn" type="button" class="btn btn-primary mobile-touch-btn mobile-full-btn">Connect</button>
+              <button id="mobile-pair-confirm-cancel-btn" type="button" class="btn mobile-touch-btn mobile-full-btn">Cancel</button>
             </div>
           </div>
-          <div id="mobile-pair-sheet-list" class="gw-list"></div>
-          <div style="border-top:1px solid var(--border-subtle,#d0d7de);padding-top:12px;margin-top:8px;">
-            <div style="font-size:13px;font-weight:600;margin-bottom:4px;">Or connect via Cloud Gateway (OAuth 2.1)</div>
-            <p class="sync-panel-note" style="margin-bottom:8px;">
-              Sign in with your gateway URL and workspace (supports automatic encrypted offline drop when your desktop sleeps).
-            </p>
-            <div style="display:flex;flex-direction:column;gap:8px;">
-              <input id="mobile-gw-url-input" type="url" class="input" placeholder="https://gateway.escurel.io" autocomplete="off" spellcheck="false" />
-              <div style="display:flex;gap:8px;">
-                <input id="mobile-gw-ws-input" type="text" class="input" placeholder="personal" value="personal" style="flex:1;" />
-                <button id="mobile-gw-oauth-btn" type="button" class="btn btn-primary mobile-touch-btn">Sign in</button>
-              </div>
-              <details id="mobile-gw-keys-details" style="margin-top:4px;">
-                <summary style="font-size:12px;opacity:0.8;cursor:pointer;">Offline Drop Keys (export-drop-key / add-sender)</summary>
-                <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
-                  <button id="mobile-gw-show-sender-key-btn" type="button" class="btn btn-sm">Show My Device Sender Key</button>
-                  <div id="mobile-gw-sender-key-out" class="gw-row-meta" style="font-family:monospace;font-size:11px;word-break:break-all;"></div>
-                  <input id="mobile-gw-drop-key-input" type="text" class="input input-mono" placeholder='{"node_id":"...","enc_kid":"..."}' autocomplete="off" spellcheck="false" />
-                  <button id="mobile-gw-import-drop-key-btn" type="button" class="btn btn-sm">Import Desktop Drop Key</button>
-                </div>
-              </details>
-            </div>
-          </div>
-        </div>
-        <div class="modal-footer modal-footer-split">
-          <button id="mobile-pair-sheet-cancel-btn" type="button" class="btn">Close</button>
-          <button id="mobile-pair-uri-submit-btn" type="button" class="btn btn-primary">
-            Connect Device
-          </button>
         </div>
       </div>
     </div>
 
     <script type="module" src="vendor/escurel-explorer.js"></script>
+    <script src="pair-link.js"></script>
     <script src="app.js"></script>
   </body>
 </html>
