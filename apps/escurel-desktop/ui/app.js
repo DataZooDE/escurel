@@ -302,6 +302,7 @@
     inboxMountToken: 0,
     platformMobile: false,
     platformVersion: "",
+    platformBuild: "",
     outboxItems: [],
     qcOpen: false,
     qcFile: null,
@@ -3924,6 +3925,7 @@
   function handleStartRunnerEvent() {
     closeOpenWorkbenchDialogs();
     if (isMobileShell()) {
+      syncMobileTopbarState();
       showAssistantNotRunningNotice();
       return;
     }
@@ -10381,8 +10383,15 @@
     const verEl = $("mobile-settings-version");
     if (verRow && verEl) {
       const ver = typeof state.platformVersion === "string" ? state.platformVersion.trim() : "";
-      verEl.textContent = ver ? `v${ver.replace(/^v/, "")}` : "";
-      verRow.classList.toggle("hidden", !ver);
+      const build = typeof state.platformBuild === "string" ? state.platformBuild.trim() : "";
+      if (ver && build) {
+        verEl.textContent = `${ver.replace(/^v/, "")} · build ${build}`;
+      } else if (ver) {
+        verEl.textContent = `v${ver.replace(/^v/, "")}`;
+      } else {
+        verEl.textContent = "";
+      }
+      verRow.classList.toggle("hidden", !verEl.textContent);
     }
     initThemePreference();
     setBackgroundInert(true);
@@ -10402,6 +10411,27 @@
     mobileSettingsOpener = null;
   }
 
+  function syncMobileTopbarState() {
+    if (!isMobileShell()) return;
+    const inboxEl = state.activeView === "inbox"
+      ? $("inbox-mount")?.querySelector("escurel-inbox-panel")
+      : null;
+    const detailOpen = Boolean(
+      inboxEl &&
+        (inboxEl.isMobileDetailOpen ||
+          inboxEl.shadowRoot?.querySelector(".triage-split.mobile-detail-open"))
+    );
+    const approvalOpen = Boolean(
+      detailOpen &&
+        inboxEl &&
+        (inboxEl.isMobileApprovalOpen ||
+          inboxEl.shadowRoot?.querySelector("escurel-draft-review"))
+    );
+    $("mobile-topbar-back-btn")?.classList.toggle("hidden", !detailOpen);
+    $("mobile-target-select")?.classList.toggle("hidden", detailOpen);
+    $("mobile-capture-pill")?.classList.toggle("hidden", approvalOpen);
+  }
+
   function renderMobileShell(snap) {
     const topTitle = $("mobile-topbar-title");
     if (topTitle) {
@@ -10419,6 +10449,7 @@
       tab.classList.toggle("active", active);
       tab.setAttribute("aria-current", active ? "page" : "false");
     }
+    syncMobileTopbarState();
 
     const select = $("mobile-target-select");
     if (!select) return;
@@ -12150,30 +12181,27 @@
         qcBody.style.height = `${Math.max(132, qcBody.scrollHeight)}px`;
       });
     }
-    const setMobileTopbarDetailMode = (detailOpen) => {
-      if (!state.platformMobile) return;
-      $("mobile-topbar-back-btn")?.classList.toggle("hidden", !detailOpen);
-      $("mobile-target-select")?.classList.toggle("hidden", Boolean(detailOpen));
-    };
     $("mobile-topbar-back-btn")?.addEventListener("click", () => {
       const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
       if (inboxEl && typeof inboxEl.closeMobileDetail === "function" && inboxEl.closeMobileDetail()) {
-        setMobileTopbarDetailMode(false);
+        syncMobileTopbarState();
         popMobileHistoryIfPushed();
+      } else {
+        syncMobileTopbarState();
       }
     });
     // Android back gesture closes open sheets or pops Inbox detail before leaving app
     window.addEventListener("escurel-mobile-detail-open", () => {
-      setMobileTopbarDetailMode(true);
+      syncMobileTopbarState();
       pushMobileHistory({ escurelInboxDetail: true });
     });
     window.addEventListener("escurel-mobile-detail-close", () => {
-      setMobileTopbarDetailMode(false);
+      syncMobileTopbarState();
       popMobileHistoryIfPushed();
     });
-    window.addEventListener("escurel-mobile-approval-open", (e) => {
-      if (!state.platformMobile) return;
-      $("mobile-capture-pill")?.classList.toggle("hidden", Boolean(e.detail?.open));
+    window.addEventListener("escurel-mobile-approval-open", () => {
+      if (!isMobileShell()) return;
+      syncMobileTopbarState();
     });
     window.addEventListener("popstate", () => {
       if (mobileHistoryDepth > 0) mobileHistoryDepth -= 1;
@@ -12191,10 +12219,9 @@
       }
       const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
       if (inboxEl && typeof inboxEl.closeMobileDetail === "function") {
-        if (inboxEl.closeMobileDetail()) {
-          setMobileTopbarDetailMode(false);
-        }
+        inboxEl.closeMobileDetail();
       }
+      syncMobileTopbarState();
     });
     // Pull-to-refresh on mobile views
     let ptrStartY = null;
@@ -12337,6 +12364,7 @@
     let mobile = false;
     let osName = "desktop";
     let version = "";
+    let build = "";
     if (hasIpc()) {
       try {
         const info = await tauriInvoke("platform_info_cmd");
@@ -12344,12 +12372,14 @@
         if (info?.os === "ios" || info?.os === "android") osName = info.os;
         else if (mobile) osName = "android";
         if (typeof info?.version === "string") version = info.version.trim();
+        if (info?.build !== undefined && info?.build !== null) build = String(info.build).trim();
       } catch {
         mobile = false;
       }
     }
     state.platformMobile = mobile;
     state.platformVersion = version;
+    state.platformBuild = build;
     document.documentElement.dataset.platform = osName;
     document.documentElement.dataset.mobile = mobile ? "true" : "false";
     if (mobile) {

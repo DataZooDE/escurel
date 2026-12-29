@@ -14,6 +14,13 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val mobileVersionProperties = Properties().apply {
+    val propFile = file("../../../mobile-version.properties")
+    if (propFile.exists()) {
+        propFile.inputStream().use { load(it) }
+    }
+}
+
 android {
     compileSdk = 37
     namespace = "io.escurel.desktop"
@@ -22,8 +29,12 @@ android {
         applicationId = "io.escurel.desktop"
         minSdk = 24
         targetSdk = 37
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionCode = (
+            mobileVersionProperties.getProperty("versionCode")
+                ?: tauriProperties.getProperty("tauri.android.versionCode", "1")
+            ).toInt()
+        versionName = mobileVersionProperties.getProperty("versionName")
+            ?: tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
     buildTypes {
         getByName("debug") {

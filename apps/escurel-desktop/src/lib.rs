@@ -1977,12 +1977,21 @@ fn require_desktop_command(command: &str) -> Result<(), String> {
     ensure_desktop_command_allowed(command, IS_MOBILE_PLATFORM)
 }
 
+fn platform_version_string() -> &'static str {
+    option_env!("ESCUREL_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+fn platform_build_string() -> &'static str {
+    option_env!("ESCUREL_BUILD_NUMBER").unwrap_or("")
+}
+
 #[tauri::command]
 fn platform_info_cmd() -> Value {
     serde_json::json!({
         "os": platform_os_name(),
         "mobile": cfg!(mobile),
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": platform_version_string(),
+        "build": platform_build_string(),
     })
 }
 
@@ -5582,5 +5591,12 @@ mod tests {
                 "desktop-only command {cmd} must stay allowed on desktop"
             );
         }
+    }
+
+    #[test]
+    fn platform_info_includes_real_version_and_build_number() {
+        let info = super::platform_info_cmd();
+        assert_eq!(info["version"].as_str(), Some("2026.12.29"));
+        assert_eq!(info["build"].as_str(), Some("9"));
     }
 }

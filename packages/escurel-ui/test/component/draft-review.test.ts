@@ -71,7 +71,7 @@ describe('<escurel-draft-review>', () => {
     expect(text).to.include('Update Decision');
     expect(text).to.include('Q3 CUSUM alarm fired');
     expect(text).to.include('Approve & Apply');
-    expect(text).to.include('Discard');
+    expect(text).to.include('Reject');
 
     const diffSummary = root.querySelector('details.diff-disclosure > summary')?.textContent ?? '';
     expect(diffSummary).to.include('2 fields');

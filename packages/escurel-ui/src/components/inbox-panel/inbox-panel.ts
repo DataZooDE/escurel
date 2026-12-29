@@ -158,10 +158,24 @@ export class EscurelInboxPanel extends LitElement {
 
   private lastMobileRowKey?: string;
 
+  get isMobileDetailOpen(): boolean {
+    return Boolean(this.compactMobile && this.mobileDetailOpen);
+  }
+
+  get isMobileApprovalOpen(): boolean {
+    return Boolean(this.compactMobile && this.mobileDetailOpen && this.selectedDraftId);
+  }
+
   /** Called by host shell on Android system back gesture; returns true if handled. */
   closeMobileDetail(): boolean {
     if (!this.compactMobile || !this.mobileDetailOpen) return false;
     this.mobileDetailOpen = false;
+    this.dispatchEvent(
+      new CustomEvent('escurel-mobile-detail-close', {
+        bubbles: true,
+        composed: true,
+      }),
+    );
     this.dispatchEvent(
       new CustomEvent('escurel-mobile-approval-open', {
         detail: { open: false },
@@ -182,7 +196,6 @@ export class EscurelInboxPanel extends LitElement {
   }
 
   private emitMobileBack(): void {
-    this.dispatchEvent(new CustomEvent('escurel-mobile-detail-close', { bubbles: true, composed: true }));
     this.closeMobileDetail();
   }
 

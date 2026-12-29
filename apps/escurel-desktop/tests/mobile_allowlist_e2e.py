@@ -265,7 +265,7 @@ def make_mock(scenario: str) -> str:
               throw new Error(`Unavailable on mobile: ${{cmd}}`);
             }}
             if (cmd === "platform_info_cmd") {{
-              return {{ os: "android", mobile: true, version: "1.0.0" }};
+              return {{ os: "android", mobile: true, version: "2026.12.29", build: "9" }};
             }}
             if (cmd === "get_snapshot") return snap;
             if (cmd === "list_remote_gateways_cmd") return snap.remote_gateways;
@@ -361,6 +361,62 @@ def collect_visible_text_and_buttons(page):
     )
 
 
+def assert_topbar_body_consistent(page, context_label: str):
+    """Ensure mobile topbar (back arrow, KB chooser, + New pill) always matches body state."""
+    st = page.evaluate(
+        """() => {
+          const isVis = (el) => {
+            if (!el) return false;
+            if (el.classList.contains("hidden") || el.hasAttribute("hidden")) return false;
+            const cs = window.getComputedStyle(el);
+            if (cs.display === "none" || cs.visibility === "hidden") return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const backVis = isVis(document.getElementById("mobile-topbar-back-btn"));
+          const targetVis = isVis(document.getElementById("mobile-target-select"));
+          const newPillVis = isVis(document.getElementById("mobile-capture-pill"));
+          const inboxSection = document.getElementById("view-inbox");
+          const onInbox = isVis(inboxSection);
+          const inboxEl = onInbox ? document.querySelector("#inbox-mount escurel-inbox-panel") : null;
+          const detailOpen = Boolean(
+            inboxEl &&
+              (inboxEl.isMobileDetailOpen ||
+                inboxEl.shadowRoot?.querySelector(".triage-split.mobile-detail-open"))
+          );
+          const approvalOpen = Boolean(
+            detailOpen &&
+              inboxEl &&
+              (inboxEl.isMobileApprovalOpen ||
+                inboxEl.shadowRoot?.querySelector("escurel-draft-review"))
+          );
+          const filterPillsVis = Boolean(
+            inboxEl && isVis(inboxEl.shadowRoot?.querySelector(".inbox-filter-pills"))
+          );
+          return {
+            onInbox,
+            hasInboxEl: Boolean(inboxEl),
+            detailOpen,
+            approvalOpen,
+            backVis,
+            targetVis,
+            newPillVis,
+            filterPillsVis,
+          };
+        }"""
+    )
+    if st["detailOpen"]:
+        assert st["backVis"], f"[{context_label}] Detail view open but back arrow hidden: {st}"
+        assert not st["targetVis"], f"[{context_label}] Detail view open but KB chooser still visible: {st}"
+        assert not st["filterPillsVis"], f"[{context_label}] Detail view open but list filter pills visible: {st}"
+        if st["approvalOpen"]:
+            assert not st["newPillVis"], f"[{context_label}] Approval detail open but + New pill still visible: {st}"
+    else:
+        assert not st["backVis"], f"[{context_label}] List view shown but stale back arrow visible: {st}"
+        assert st["targetVis"], f"[{context_label}] List view shown but KB chooser missing: {st}"
+        assert st["newPillVis"], f"[{context_label}] List view shown but + New pill missing: {st}"
+
+
 def assert_no_desktop_leak(page, context_label: str):
     snap = collect_visible_text_and_buttons(page)
     assert not snap["startRunnerBtns"], f"[{context_label}] Found visible start-runner button(s): {snap['startRunnerBtns']}"
@@ -371,6 +427,7 @@ def assert_no_desktop_leak(page, context_label: str):
         assert not exists, f"[{context_label}] Desktop view #{vid} must be removed from phone DOM!"
     desktop_calls = page.evaluate("() => window.__desktopCmdCalls || []")
     assert not desktop_calls, f"[{context_label}] Desktop-only Tauri command invoked on mobile: {desktop_calls}"
+    assert_topbar_body_consistent(page, context_label)
 
 
 def click_visible_safe_buttons(page, label: str):
@@ -612,20 +669,10 @@ def test_scenario(browser, port: int, scenario: str, shots_dir: pathlib.Path | N
                 page.wait_for_timeout(300)
                 page.screenshot(path=str(shots_dir / f"draft-preview-markdown-{theme}.png"))
 
-                # Return to clean Inbox list for assistant-not-running toast shot
-                page.evaluate(
-                    """async () => {
-                      const inbox = document.querySelector("#inbox-mount escurel-inbox-panel");
-                      if (inbox) {
-                        inbox.mobileDetailOpen = false;
-                        await inbox.updateComplete;
-                        inbox.dispatchEvent(new CustomEvent("escurel-mobile-detail-change", { detail: { open: false }, bubbles: true, composed: true }));
-                      }
-                      const back = document.querySelector("#mobile-topbar-back-btn");
-                      if (back && !back.classList.contains("hidden")) back.click();
-                    }"""
-                )
+                # Return to clean Inbox list via real back button for assistant-not-running toast shot
+                page.locator("#mobile-topbar-back-btn").click()
                 page.wait_for_timeout(250)
+                assert_topbar_body_consistent(page, f"{scenario}:after-back-{theme}")
                 page.evaluate(
                     """() => {
                       const target = document.querySelector("#inbox-mount escurel-inbox-panel") || document.body;
@@ -633,11 +680,14 @@ def test_scenario(browser, port: int, scenario: str, shots_dir: pathlib.Path | N
                     }"""
                 )
                 page.wait_for_timeout(300)
+                assert_topbar_body_consistent(page, f"{scenario}:assistant-not-running-{theme}")
                 page.screenshot(path=str(shots_dir / f"assistant-not-running-{theme}.png"))
 
-                # Short phone settings sheet
+                # Short phone settings sheet — verify real version & build number
                 page.evaluate("() => window.__emitTauri('escurel://navigate', { view: 'settings' })")
                 page.wait_for_timeout(250)
+                ver_text = page.locator("#mobile-settings-version").inner_text()
+                assert ver_text == "2026.12.29 · build 9", f"[{scenario}] Expected '2026.12.29 · build 9', got {ver_text!r}"
                 page.evaluate(
                     f"""() => {{
                       const btn = document.querySelector('#mobile-theme-group .mobile-theme-btn[data-theme-choice="{theme}"]');
