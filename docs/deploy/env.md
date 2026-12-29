@@ -17,8 +17,8 @@ escurel-server.
 | `ESCUREL_LOG_FORMAT` | auto | `auto` (`json` in `ESCUREL_MODE=server`, `pretty` in `ESCUREL_MODE=local`), `pretty`, or `json` |
 | `ESCUREL_LOCAL_TOKEN_FILE` | <data_dir>/token | path to the `0600` local shared bearer token file used by server and CLI when `ESCUREL_MODE=local` and `ESCUREL_AUTH_OIDC_ISSUER` is unset (refused in `ESCUREL_MODE=server`) |
 | `ESCUREL_ALLOW_LEGACY_NON_POP_PAIRING` | false | set to `1`/`true` to temporarily allow legacy non-PoP companion pairing exchanges during migration (disabled by default; fail-closed) |
-| `VERSION` | 0.0.0-dev | body of `GET /version` (alias of `ESCUREL_VERSION`) |
-| `ESCUREL_VERSION` | 0.0.0-dev | body of `GET /version` |
+| `VERSION` | build version (CARGO_PKG_VERSION) | body of `GET /version` (alias of `ESCUREL_VERSION`) |
+| `ESCUREL_VERSION` | build version (CARGO_PKG_VERSION) | body of `GET /version` |
 | `ENV` | dev | log field `env` (alias of `ESCUREL_ENV`) |
 | `ESCUREL_ENV` | dev | log field `env` |
 | `ESCUREL_SERVER_DATA_DIR` | /data | host-volume root for DuckDB + FsStore + tenants |

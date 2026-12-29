@@ -1618,7 +1618,7 @@ impl EscurelConfig {
             .get("VERSION")
             .or_else(|| env.get("ESCUREL_VERSION"))
             .or(toml_cfg.server.version)
-            .unwrap_or_else(|| "0.0.0-dev".to_owned());
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
         let server_env = env
             .get("ENV")
             .or_else(|| env.get("ESCUREL_ENV"))

@@ -2774,6 +2774,8 @@
     }
   }
 
+  let refreshCloudGatewayStatusFn = null;
+
   function setView(viewId) {
     if (state.platformMobile && viewId === "overview") {
       viewId = "inbox";
@@ -2804,7 +2806,9 @@
       void loadMobileStatus({ quiet: true });
       void loadOsSendToStatus();
       void loadNotificationPrefs();
-      void refreshCloudGatewayStatus();
+      if (typeof refreshCloudGatewayStatusFn === "function") {
+        void refreshCloudGatewayStatusFn();
+      }
     }
     if (viewId === "skills") {
       void loadMobileSkills(state.snapshot, { force: false });
@@ -8027,6 +8031,7 @@
         if (refreshBtn) refreshBtn.disabled = false;
       }
     }
+    refreshCloudGatewayStatusFn = refreshCloudGatewayStatus;
     $("gw-refresh-btn")?.addEventListener("click", () => {
       setGwFeedback("", "");
       void refreshCloudGatewayStatus();
