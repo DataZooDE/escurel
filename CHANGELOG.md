@@ -9,7 +9,7 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 ## Unreleased
 
-## v2026.12.28
+## v2026.12.29
 
 Added:
 - **`datazoo-link` unification, relay pairing & HPKE offline drop** (`#915`, `#916`): Unified `datazoo-link` protocol across server, desktop, and mobile; cloud gateway relay pairing (`gateway.escurel.io`); zero-knowledge HPKE `offline.drop` mailbox for offline desktops; Android companion UX fixes.
@@ -31,11 +31,12 @@ Fixed:
 - **Windows atomic write** (`#918`): Gated Unix directory `fsync` on Windows before rename and re-synced `datazoo-link-rs`.
 - **Mobile workspace switching** (`#919`): Preserved active target across duplicate workspace names and triggered sync after switch.
 - **DuckDB 2.0 Postgres extension compatibility:** Split `attach_events_pg` index DDL into single-statement `postgres_execute` calls and switched `pg_clear_cache()` to `postgres_clear_cache()` across `events_pg` and `sql_view`.
+- **Windows MSI installer version for CalVer releases:** Derived an MSI-compliant `bundle.windows.wix.version` (e.g. `26.12.2900` for `2026.12.29`, encoding any `.N` re-cut in the third field so upgrades remain monotonic above `1.0.0` within Windows Installer's `255.255.65535` limits) via `scripts/release-msi-version.sh`, while keeping the displayed app version as full CalVer (`2026.12.29`).
 
 Changed:
-- **macOS releases target Apple Silicon (`macos-arm64`, M1 and later) only; `v2026.12.28` CLI archive is unsigned and omits the macOS Desktop `.dmg`**:
-  - `escurel-2026.12.28-macos-arm64.tar.gz` is published **unsigned** (no Apple Developer ID signature or notarization, same as `v2026.12.08`; Gatekeeper may require `xattr -dr com.apple.quarantine` after browser download) because Apple signing credentials are not yet configured.
-  - The macOS Desktop `.dmg` app is **omitted** in this release (it requires Apple signing and notarization); no Homebrew cask is attached for `v2026.12.28`.
+- **macOS releases target Apple Silicon (`macos-arm64`, M1 and later) only; `v2026.12.29` CLI archive is unsigned and omits the macOS Desktop `.dmg`**:
+  - `escurel-2026.12.29-macos-arm64.tar.gz` is published **unsigned** (no Apple Developer ID signature or notarization, same as `v2026.12.08`; Gatekeeper may require `xattr -dr com.apple.quarantine` after browser download) because Apple signing credentials are not yet configured.
+  - The macOS Desktop `.dmg` app is **omitted** in this release (it requires Apple signing and notarization); no Homebrew cask is attached for `v2026.12.29`.
   - Intel Macs (`macos-amd64`) are no longer built in `release.yml`. Homebrew formula declares `depends_on arch: :arm64`, and the PyPI, MCPB, and plugin launchers fail cleanly with an Apple Silicon message instead of downloading the wrong architecture. Existing Intel Mac installs stay on `v2026.12.08`.
 
 ## v2026.12.08
