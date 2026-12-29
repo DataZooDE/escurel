@@ -20,6 +20,7 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 
 const DEFAULT_RELEASE_BASE_URL = "https://github.com/DataZooDE/escurel/releases";
 const DEFAULT_ARGS = ["mcp", "--profile", "personal", "--autostart", "--auto-init"];
@@ -95,6 +96,117 @@ function isExecutableFile(filePath) {
   }
 }
 
+function isLoopbackHost(hostname) {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host === "localhost." || host === "::1") return true;
+  if (/^127\./.test(host)) return true;
+  if (host.startsWith("::ffff:127.")) return true;
+  return false;
+}
+
+function matchesNoProxy(hostname, port, noProxyRaw) {
+  if (!noProxyRaw) return false;
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  for (const rawEntry of noProxyRaw.split(",")) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === "*") return true;
+    let patternHost = entry;
+    let patternPort = "";
+    const colonIdx = entry.lastIndexOf(":");
+    if (colonIdx > 0 && !entry.endsWith("]") && !entry.slice(0, colonIdx).includes(":")) {
+      patternHost = entry.slice(0, colonIdx);
+      patternPort = entry.slice(colonIdx + 1);
+    }
+    if (patternPort && String(port) !== patternPort) continue;
+    patternHost = patternHost.replace(/^\[|\]$/g, "");
+    if (patternHost.startsWith("*.")) {
+      const suffix = patternHost.slice(1);
+      if (host.endsWith(suffix) && host.length > suffix.length) return true;
+    } else if (patternHost.startsWith(".")) {
+      if (host === patternHost.slice(1) || host.endsWith(patternHost)) return true;
+    } else if (host === patternHost || host.endsWith(`.${patternHost}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function loadAdditiveCaCerts() {
+  const extraFiles = [
+    process.env.ESCUREL_CA_BUNDLE,
+    process.env.NODE_EXTRA_CA_CERTS,
+  ]
+    .map((s) => (s || "").trim())
+    .filter(Boolean);
+  if (extraFiles.length === 0) return null;
+  const certs = [...tls.rootCertificates];
+  for (const file of extraFiles) {
+    const pem = fs.readFileSync(file, "utf8");
+    if (!pem.includes("BEGIN CERTIFICATE")) {
+      throw new Error(`CA bundle '${file}' contains no PEM certificates`);
+    }
+    certs.push(pem);
+  }
+  return certs;
+}
+
+function resolveProxyUrl(parsedTarget) {
+  const hostname = parsedTarget.hostname;
+  const port = parsedTarget.port || (parsedTarget.protocol === "https:" ? "443" : "80");
+  if (isLoopbackHost(hostname)) return null;
+  const noProxy = process.env.NO_PROXY || process.env.no_proxy || "";
+  if (matchesNoProxy(hostname, port, noProxy)) return null;
+  const raw =
+    parsedTarget.protocol === "https:"
+      ? process.env.HTTPS_PROXY || process.env.https_proxy || ""
+      : process.env.HTTP_PROXY || process.env.http_proxy || "";
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let proxyUrl;
+  try {
+    proxyUrl = new URL(trimmed.includes("://") ? trimmed : `http://${trimmed}`);
+  } catch {
+    throw new Error("invalid proxy URL in environment");
+  }
+  if (proxyUrl.protocol !== "http:") {
+    throw new Error(`unsupported proxy protocol '${proxyUrl.protocol}' (only http:// CONNECT proxies supported)`);
+  }
+  return proxyUrl;
+}
+
+function openConnectTunnel(proxyUrl, targetHost, targetPort) {
+  return new Promise((resolve, reject) => {
+    const headers = { Host: `${targetHost}:${targetPort}` };
+    if (proxyUrl.username || proxyUrl.password) {
+      const user = decodeURIComponent(proxyUrl.username || "");
+      const pass = decodeURIComponent(proxyUrl.password || "");
+      const token = Buffer.from(`${user}:${pass}`, "utf8").toString("base64");
+      headers["Proxy-Authorization"] = `Basic ${token}`;
+    }
+    const connectReq = http.request({
+      hostname: proxyUrl.hostname,
+      port: Number(proxyUrl.port) || 80,
+      method: "CONNECT",
+      path: `${targetHost}:${targetPort}`,
+      headers,
+    });
+    connectReq.setTimeout(30000, () => {
+      connectReq.destroy(new Error(`proxy CONNECT timeout to ${proxyUrl.hostname}`));
+    });
+    connectReq.on("connect", (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error(`proxy CONNECT rejected with HTTP ${res.statusCode}`));
+        return;
+      }
+      resolve(socket);
+    });
+    connectReq.on("error", reject);
+    connectReq.end();
+  });
+}
+
 function fetchToFile(urlString, destPath, redirectsLeft = MAX_REDIRECTS) {
   return new Promise((resolve, reject) => {
     let parsed;
@@ -110,7 +222,17 @@ function fetchToFile(urlString, destPath, redirectsLeft = MAX_REDIRECTS) {
       return;
     }
 
-    const req = client.get(parsed, (res) => {
+    let caCerts = null;
+    let proxyUrl = null;
+    try {
+      caCerts = parsed.protocol === "https:" ? loadAdditiveCaCerts() : null;
+      proxyUrl = resolveProxyUrl(parsed);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const handleResponse = (res) => {
       const status = res.statusCode || 0;
       if (status >= 300 && status < 400 && res.headers.location) {
         res.resume();
@@ -138,11 +260,71 @@ function fetchToFile(urlString, destPath, redirectsLeft = MAX_REDIRECTS) {
       out.on("error", reject);
       out.on("finish", () => resolve(hash.digest("hex")));
       res.pipe(out);
-    });
-    req.setTimeout(120000, () => {
-      req.destroy(new Error(`timeout fetching ${urlString}`));
-    });
-    req.on("error", reject);
+    };
+
+    const startRequest = (opts, mod = client) => {
+      const req = mod.get(opts, handleResponse);
+      req.setTimeout(120000, () => {
+        req.destroy(new Error(`timeout fetching ${urlString}`));
+      });
+      req.on("error", reject);
+    };
+
+    const targetHost = parsed.hostname;
+    const targetPort = Number(parsed.port) || (parsed.protocol === "https:" ? 443 : 80);
+
+    if (proxyUrl && parsed.protocol === "https:") {
+      openConnectTunnel(proxyUrl, targetHost, targetPort).then((socket) => {
+        const tlsSocket = tls.connect({
+          socket,
+          servername: targetHost.replace(/^\[|\]$/g, ""),
+          ...(caCerts ? { ca: caCerts } : {}),
+        });
+        let started = false;
+        tlsSocket.once("error", (err) => {
+          if (!started) reject(err);
+        });
+        tlsSocket.once("secureConnect", () => {
+          started = true;
+          const tunnelAgent = new https.Agent({ keepAlive: false });
+          tunnelAgent.createConnection = () => tlsSocket;
+          const reqOpts = {
+            hostname: targetHost,
+            port: targetPort,
+            path: `${parsed.pathname}${parsed.search}`,
+            headers: { Host: parsed.host, Connection: "close" },
+            agent: tunnelAgent,
+          };
+          startRequest(reqOpts, https);
+        });
+      }, reject);
+      return;
+    }
+
+    if (proxyUrl && parsed.protocol === "http:") {
+      const headers = { Host: parsed.host };
+      if (proxyUrl.username || proxyUrl.password) {
+        const user = decodeURIComponent(proxyUrl.username || "");
+        const pass = decodeURIComponent(proxyUrl.password || "");
+        headers["Proxy-Authorization"] = `Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}`;
+      }
+      startRequest({
+        hostname: proxyUrl.hostname,
+        port: Number(proxyUrl.port) || 80,
+        path: parsed.toString(),
+        headers,
+      });
+      return;
+    }
+
+    const directOpts = {
+      hostname: targetHost,
+      port: targetPort,
+      path: `${parsed.pathname}${parsed.search}`,
+      headers: { Host: parsed.host },
+      ...(caCerts ? { ca: caCerts } : {}),
+    };
+    startRequest(directOpts);
   });
 }
 

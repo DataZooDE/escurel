@@ -1,0 +1,34 @@
+[package]
+name = "datazoo-link-os-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated OS proxy discovery and Windows SSPI shim for datazoo-link-node."
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = "warn"
+
+[dependencies]
+base64 = "0.22"
+datazoo-link-core = { path = "../datazoo-link-core" }
+serde = { version = "1.0", features = ["derive"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8"
+system-configuration-sys = "0.6"

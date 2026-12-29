@@ -43,12 +43,13 @@ impl Default for BackoffConfig {
     }
 }
 
-/// Resolved WebSocket endpoint and optional bearer token (redacted in `Debug`).
+/// Resolved WebSocket endpoint, optional bearer token (redacted in `Debug`), and config path.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WsConnectionConfig {
     pub url: String,
     pub bearer_token: Option<String>,
     pub workspace: Option<String>,
+    pub config_path: Option<std::path::PathBuf>,
 }
 
 impl fmt::Debug for WsConnectionConfig {
@@ -60,6 +61,7 @@ impl fmt::Debug for WsConnectionConfig {
                 &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("workspace", &self.workspace)
+            .field("config_path", &self.config_path)
             .finish()
     }
 }
@@ -223,6 +225,7 @@ pub fn resolve_ws_connection(
                 url,
                 bearer_token: Some(token),
                 workspace: clean_ws,
+                config_path: Some(data_dir.join("config.toml")).filter(|p| p.exists()),
             })
         }
         GatewayTarget::Remote(profile) => {
@@ -270,6 +273,7 @@ pub fn resolve_ws_connection(
                 url,
                 bearer_token,
                 workspace: effective_ws,
+                config_path: Some(data_dir.join("config.toml")).filter(|p| p.exists()),
             })
         }
     }
@@ -509,6 +513,12 @@ async fn run_single_connection<S: PushSink>(
         return false;
     };
 
+    let Ok(proxy_cfg) =
+        escurel_net::load_effective_proxy_config(cfg.config_path.as_deref(), None, None)
+    else {
+        return false;
+    };
+
     let connect_res = tokio::select! {
         biased;
         changed = shutdown.changed() => {
@@ -517,10 +527,10 @@ async fn run_single_connection<S: PushSink>(
             }
             return false;
         }
-        res = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request)) => res,
+        res = escurel_net::connect_ws_with_proxy(request, &proxy_cfg, CONNECT_TIMEOUT) => res,
     };
 
-    let Ok(Ok((ws_stream, _resp))) = connect_res else {
+    let Ok((ws_stream, _resp)) = connect_res else {
         return false;
     };
 
@@ -737,6 +747,7 @@ mod tests {
             url: "ws://127.0.0.1:8080/ws".to_owned(),
             bearer_token: Some("super-secret-token-value".to_owned()),
             workspace: Some("personal".to_owned()),
+            config_path: None,
         };
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("super-secret-token-value"));
@@ -999,6 +1010,7 @@ mod tests {
                     url: ws_url.clone(),
                     bearer_token: Some("tok-secret-123".to_owned()),
                     workspace: Some("personal".to_owned()),
+                    config_path: None,
                 })
             },
             loop_sink,

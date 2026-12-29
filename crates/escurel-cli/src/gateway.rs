@@ -35,8 +35,9 @@ use datazoo_link_core::{
 };
 use datazoo_link_node::{
     CloudEnrollment, DEFAULT_MAX_REPLAY_ENTRIES, EnrollmentStore, FileEnrollmentStore,
-    FileReplayLedger, HyperlessHttpClient, PairingClaimRequest, PairingClient, PairingClientConfig,
-    ProxyConfig, RelayEvent, RelayLinkClient, RelayLinkConfig, TrustDecision,
+    FileReplayLedger, HttpClient as _, HttpRequest, HyperlessHttpClient, PairingClaimRequest,
+    PairingClient, PairingClientConfig, ProxyConfig, ProxyRoute, RelayEvent, RelayLinkClient,
+    RelayLinkConfig, TrustDecision, make_proxy_auths, make_proxy_resolver, proxy_source_id,
 };
 use escurel_link_adapter::{
     AdapterError, ApprovalMode, AuditRecord, AuditSink, ChunkedIngestService, DrainOutcome,
@@ -71,7 +72,6 @@ const DROPS_SUBDIR: &str = "drops";
 const REVOCATIONS_FILE: &str = "revocations.json";
 const DROP_LEDGER_FILE: &str = "drop_ledger.json";
 const MAX_LOCAL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_GATEWAY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Raw byte cap leaving headroom for base64 + JSON envelope under local server's 16 MiB body cap.
 const MAX_LOCAL_INGEST_RAW_BYTES: usize = 11 * 1024 * 1024;
 const DROP_LIST_PAGE_LIMIT: usize = 50;
@@ -351,46 +351,51 @@ fn resolve_workspaces(
     Ok(out.into_iter().collect())
 }
 
-fn parse_proxy(raw: Option<&str>) -> Result<Option<ProxyConfig>> {
-    let Some(s) = raw
+/// Resolve the effective outbound [`ProxyConfig`] for gateway commands.
+///
+/// Precedence: CLI `--proxy` > `gateway/config.json` `proxy_url` > `[network.proxy]` in
+/// `config.toml` > `ProxyMode::Automatic` (`HTTPS_PROXY`/`NO_PROXY` -> OS system proxy -> direct).
+/// Omitting `--proxy` never disables proxy resolution!
+fn resolve_gateway_proxy_config(
+    cli_proxy: Option<&str>,
+    gw_cfg_proxy: Option<&str>,
+    ca_bundle: Option<&Path>,
+    local_cfg: Option<&local::LocalConfig>,
+) -> Result<ProxyConfig> {
+    let default_section = escurel_local::NetworkProxySection::default();
+    let section = local_cfg
+        .and_then(|c| c.network.proxy.as_ref())
+        .unwrap_or(&default_section);
+    let override_proxy = cli_proxy
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "direct")
-    else {
-        return Ok(None);
-    };
-    ProxyConfig::parse(s)
-        .map(Some)
-        .map_err(|e| anyhow::anyhow!("invalid proxy URL: {e}"))
+        .filter(|s| !s.is_empty())
+        .or_else(|| gw_cfg_proxy.map(str::trim).filter(|s| !s.is_empty()));
+    escurel_net::build_proxy_config(section, override_proxy, ca_bundle)
+        .map_err(|e| anyhow::anyhow!("invalid proxy configuration: {e}"))
 }
 
-fn build_gateway_reqwest_client(
-    ca_bundle: Option<&Path>,
-    proxy_url: Option<&str>,
-    timeout: Duration,
-) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(timeout);
-    if let Some(p) = proxy_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "direct")
-    {
-        builder = builder.proxy(reqwest::Proxy::all(p).context("configure HTTP proxy")?);
+/// Validate a `--proxy` string before persisting to `gateway/config.json` (never stores userinfo).
+fn sanitize_persistable_proxy(raw: Option<String>) -> Result<Option<String>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
-    if let Some(ca_path) = ca_bundle {
-        let pem = std::fs::read(ca_path)
-            .with_context(|| format!("read CA bundle {}", ca_path.display()))?;
-        let certs = reqwest::Certificate::from_pem_bundle(&pem)
-            .with_context(|| format!("parse CA bundle {}", ca_path.display()))?;
-        if certs.is_empty() {
-            bail!("CA bundle {} contained no certificates", ca_path.display());
-        }
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "direct" | "none" | "automatic" | "auto") {
+        return Ok(Some(if lower == "none" {
+            "direct".to_owned()
+        } else if lower == "auto" {
+            "automatic".to_owned()
+        } else {
+            lower
+        }));
     }
-    builder.build().context("build gateway HTTP client")
+    escurel_net::validate_persistable_proxy_url(trimmed)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Loopback-only HTTP client for local `escurel-server` calls: always sets `.no_proxy()`
@@ -1386,12 +1391,13 @@ impl SenderKeyDirectory for ConfiguredSenderDirectory {
 }
 
 struct GatewayDropClient {
-    client: reqwest::Client,
+    client: Arc<HyperlessHttpClient>,
     gateway_origin: String,
     tenant_id: String,
     node_id: String,
     enrollment_gen: u64,
     privkey_pem: String,
+    ca_bundle_path: Option<PathBuf>,
 }
 
 impl GatewayDropClient {
@@ -1401,7 +1407,7 @@ impl GatewayDropClient {
         path: &str,
         query: &str,
         body: &[u8],
-    ) -> escurel_link_adapter::Result<HeaderMap> {
+    ) -> escurel_link_adapter::Result<BTreeMap<String, String>> {
         let ts = now_unix_s();
         let nonce = format!("{}-{}", ts, hex::encode(rand::random::<[u8; 8]>()));
         let body_sha = sha256_hex(body);
@@ -1419,37 +1425,13 @@ impl GatewayDropClient {
         let sk = datazoo_link_core::ec_private_from_pem(&self.privkey_pem)
             .map_err(|e| AdapterError::CryptoError(format!("load node key: {e}")))?;
         let sig = es256_sign(&sk, msg.as_bytes());
-        let mut h = HeaderMap::new();
-        h.insert(
-            "x-escurel-tenant",
-            HeaderValue::from_str(&self.tenant_id)
-                .map_err(|_| AdapterError::InvalidRequest("invalid tenant_id header".to_owned()))?,
-        );
-        h.insert(
-            "x-escurel-node",
-            HeaderValue::from_str(&self.node_id)
-                .map_err(|_| AdapterError::InvalidRequest("invalid node_id header".to_owned()))?,
-        );
-        h.insert(
-            "x-escurel-gen",
-            HeaderValue::from_str(&self.enrollment_gen.to_string())
-                .map_err(|_| AdapterError::InvalidRequest("invalid gen header".to_owned()))?,
-        );
-        h.insert(
-            "x-escurel-ts",
-            HeaderValue::from_str(&ts.to_string())
-                .map_err(|_| AdapterError::InvalidRequest("invalid ts header".to_owned()))?,
-        );
-        h.insert(
-            "x-escurel-nonce",
-            HeaderValue::from_str(&nonce)
-                .map_err(|_| AdapterError::InvalidRequest("invalid nonce header".to_owned()))?,
-        );
-        h.insert(
-            "x-escurel-sig",
-            HeaderValue::from_str(&b64url_encode(&sig))
-                .map_err(|_| AdapterError::InvalidRequest("invalid sig header".to_owned()))?,
-        );
+        let mut h = BTreeMap::new();
+        h.insert("x-escurel-tenant".to_owned(), self.tenant_id.clone());
+        h.insert("x-escurel-node".to_owned(), self.node_id.clone());
+        h.insert("x-escurel-gen".to_owned(), self.enrollment_gen.to_string());
+        h.insert("x-escurel-ts".to_owned(), ts.to_string());
+        h.insert("x-escurel-nonce".to_owned(), nonce);
+        h.insert("x-escurel-sig".to_owned(), b64url_encode(&sig));
         Ok(h)
     }
 
@@ -1460,24 +1442,28 @@ impl GatewayDropClient {
         } else {
             format!("{}{path}?{query}", self.gateway_origin)
         };
+        let req = HttpRequest {
+            method: "GET".to_owned(),
+            url,
+            headers,
+            body: Vec::new(),
+            timeout_ms: 60_000,
+            ca_bundle_path: self.ca_bundle_path.clone(),
+        };
         let resp = self
             .client
-            .get(&url)
-            .headers(headers)
-            .send()
+            .send(&req)
             .await
             .map_err(|e| AdapterError::StorageError(e.to_string()))?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let txt = read_bounded_bytes(resp, 4096).await.unwrap_or_default();
+        if !(200..300).contains(&resp.status) {
+            let limit = resp.body.len().min(4096);
             return Err(AdapterError::StorageError(format!(
-                "GET {path} returned {st}: {}",
-                String::from_utf8_lossy(&txt)
+                "GET {path} returned {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body[..limit])
             )));
         }
-        read_bounded_bytes(resp, MAX_GATEWAY_RESPONSE_BYTES)
-            .await
-            .map_err(|e| AdapterError::StorageError(e.to_string()))
+        Ok(resp.body)
     }
 
     async fn post_json(
@@ -1488,22 +1474,27 @@ impl GatewayDropClient {
         let raw =
             serde_json::to_vec(body).map_err(|e| AdapterError::StorageError(e.to_string()))?;
         let mut headers = self.sign_headers("POST", path, "", &raw)?;
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
         let url = format!("{}{path}", self.gateway_origin);
+        let req = HttpRequest {
+            method: "POST".to_owned(),
+            url,
+            headers,
+            body: raw,
+            timeout_ms: 60_000,
+            ca_bundle_path: self.ca_bundle_path.clone(),
+        };
         let resp = self
             .client
-            .post(&url)
-            .headers(headers)
-            .body(raw)
-            .send()
+            .send(&req)
             .await
             .map_err(|e| AdapterError::StorageError(e.to_string()))?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let txt = read_bounded_bytes(resp, 4096).await.unwrap_or_default();
+        if !(200..300).contains(&resp.status) {
+            let limit = resp.body.len().min(4096);
             return Err(AdapterError::StorageError(format!(
-                "POST {path} returned {st}: {}",
-                String::from_utf8_lossy(&txt)
+                "POST {path} returned {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body[..limit])
             )));
         }
         Ok(())
@@ -1890,9 +1881,11 @@ async fn cmd_pair(
         }
     }
 
-    let proxy = parse_proxy(args.proxy.as_deref())?;
+    let persistable_proxy = sanitize_persistable_proxy(args.proxy.clone())?;
+    let proxy_cfg =
+        resolve_gateway_proxy_config(args.proxy.as_deref(), None, args.ca_bundle.as_deref(), cfg)?;
     let http = Arc::new(HyperlessHttpClient::new(
-        proxy,
+        &proxy_cfg,
         args.allow_insecure_loopback,
     ));
     let store = Arc::new(FileEnrollmentStore::new(
@@ -2028,7 +2021,7 @@ async fn cmd_pair(
         allowed_workspaces: workspaces.clone(),
         approval_mode: args.approval_mode,
         ca_bundle_path: args.ca_bundle.map(|p| p.display().to_string()),
-        proxy_url: args.proxy,
+        proxy_url: persistable_proxy,
         hpke_enc_kid: Some(desc.enc_kid.clone()),
         hpke_public_key_b64url: Some(desc.public_key_b64url.clone()),
         hpke_alg: Some(desc.alg.clone()),
@@ -2096,8 +2089,14 @@ async fn cmd_link(
     let ca_bundle = args
         .ca_bundle
         .or_else(|| gw_cfg.ca_bundle_path.as_deref().map(PathBuf::from));
-    let proxy_raw = args.proxy.as_deref().or(gw_cfg.proxy_url.as_deref());
-    let proxy = parse_proxy(proxy_raw)?;
+    let proxy_cfg = resolve_gateway_proxy_config(
+        args.proxy.as_deref(),
+        gw_cfg.proxy_url.as_deref(),
+        ca_bundle.as_deref(),
+        cfg,
+    )?;
+    let proxy_resolver = make_proxy_resolver(&proxy_cfg);
+    let proxy_auths = make_proxy_auths(&proxy_cfg);
     let workspaces = if args.allow_workspaces.is_empty() && cli_workspace.is_none() {
         gw_cfg.allowed_workspaces.clone()
     } else {
@@ -2125,8 +2124,12 @@ async fn cmd_link(
         path: paths.sender_devices(),
     });
 
-    let gw_reqwest =
-        build_gateway_reqwest_client(ca_bundle.as_deref(), proxy_raw, Duration::from_secs(60))?;
+    let gw_http = Arc::new(HyperlessHttpClient::with_resolver(
+        proxy_resolver.clone(),
+        proxy_auths.clone(),
+        proxy_cfg.ca_bundle_path.clone(),
+        effective_insecure,
+    ));
     let local_client = build_loopback_reqwest_client(Duration::from_secs(60))?;
     let acl = Arc::new(LocalAclChecker {
         allowed: allowed_ws.clone(),
@@ -2146,12 +2149,13 @@ async fn cmd_link(
         enrollment.tenant_id.clone(),
     )?);
     let gw_drop_client = Arc::new(GatewayDropClient {
-        client: gw_reqwest,
+        client: gw_http,
         gateway_origin: enrollment.gateway_origin.clone(),
         tenant_id: enrollment.tenant_id.clone(),
         node_id: enrollment.outpost_id.clone(),
         enrollment_gen: enrollment.enrollment_gen,
         privkey_pem: enrollment.outpost_privkey_pem.clone(),
+        ca_bundle_path: proxy_cfg.ca_bundle_path.clone(),
     });
     let drainer = Arc::new(OfflineDropDrainer::new(
         enrollment.tenant_id.clone(),
@@ -2251,8 +2255,9 @@ async fn cmd_link(
             .iter()
             .map(|s| (*s).to_owned())
             .collect(),
-        ca_bundle_path: ca_bundle,
-        proxy,
+        ca_bundle_path: proxy_cfg.ca_bundle_path.clone(),
+        proxy_resolver: Some(proxy_resolver),
+        proxy_auths,
         on_event: Some(Arc::new(move |ev| match ev {
             RelayEvent::Ready {
                 session_id,
@@ -2319,6 +2324,23 @@ async fn cmd_link(
                     io::stderr(),
                     "{}",
                     serde_json::json!({ "event": "trust_updated", "bundle_version": bundle_version })
+                );
+            }
+            RelayEvent::ProxyResolved(res) => {
+                let endpoint = res.routes.iter().find_map(|r| match r {
+                    ProxyRoute::Via(ep) => Some(ep.display_addr()),
+                    ProxyRoute::Direct => None,
+                });
+                let _ = writeln!(
+                    io::stderr(),
+                    "{}",
+                    serde_json::json!({
+                        "event": "proxy_resolved",
+                        "source": proxy_source_id(res.source),
+                        "source_label": res.source_label,
+                        "endpoint": endpoint,
+                        "warning": res.warning,
+                    })
                 );
             }
             RelayEvent::StateChanged(_) => {}
@@ -2834,6 +2856,29 @@ mod tests {
             restarted
                 .verify_event_subject("team-ops", "evt-carol-1", "alice@acme.test")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn omitting_proxy_uses_automatic_mode_and_userinfo_is_rejected() {
+        let cfg = resolve_gateway_proxy_config(None, None, None, None).expect("default proxy cfg");
+        assert_eq!(cfg.mode, datazoo_link_node::ProxyMode::Automatic);
+        assert!(cfg.manual_url.is_none());
+
+        let direct =
+            resolve_gateway_proxy_config(Some("none"), None, None, None).expect("direct mode");
+        assert_eq!(direct.mode, datazoo_link_node::ProxyMode::Direct);
+
+        let err = sanitize_persistable_proxy(Some("http://alice:hunter2@proxy:8080".to_owned()))
+            .expect_err("must refuse persisting userinfo");
+        assert!(!err.to_string().contains("hunter2"));
+        assert_eq!(
+            sanitize_persistable_proxy(Some("none".to_owned())).unwrap(),
+            Some("direct".to_owned())
+        );
+        assert_eq!(
+            sanitize_persistable_proxy(Some("http://proxy.corp:8080".to_owned())).unwrap(),
+            Some("http://proxy.corp:8080".to_owned())
         );
     }
 }

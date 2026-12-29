@@ -1585,6 +1585,86 @@ async function runTests() {
     console.log("PASS 13: Quick Capture & Send-to preserve activeTarget, sync snapshot immediately (incl. enqueue failure), and switch backend target cleanly");
   }
 
+  // Test 14: Settings → Network card (Automatic / Manual / None, Keychain badge, CA picker, Test Connection, zero skip-verify).
+  {
+    const savedInputs = [];
+    const testedInputs = [];
+    const netBoot = await bootApp(async (cmd, args) => {
+      if (cmd === "platform_info_cmd") return { mobile: false };
+      if (cmd === "get_proxy_settings_cmd") {
+        return {
+          mode: "manual",
+          host: "proxy.corp.local",
+          port: "8080",
+          no_proxy: "*.local",
+          has_auth: true,
+          username: "corp-alice",
+          has_saved_password: true,
+          ca_bundle_path: "/etc/ssl/corp.pem",
+          ca_bundle_name: "corp.pem",
+          keychain_label: "Keychain",
+          android_system_proxy: null,
+        };
+      }
+      if (cmd === "save_proxy_settings_cmd") {
+        savedInputs.push(args.input);
+        return {
+          ...args.input,
+          has_saved_password: true,
+          ca_bundle_name: "corp.pem",
+          keychain_label: "Keychain",
+        };
+      }
+      if (cmd === "test_proxy_connection_cmd") {
+        testedInputs.push(args.input);
+        return {
+          ok: false,
+          status: "wpad_blocked",
+          headline: "Auto-detected proxy requires sign-in",
+          detail: "Switch to Manual and enter your company proxy address.",
+          source_label: "Windows auto-detected proxy (WPAD)",
+          endpoint: "wpad.corp.local:8080",
+          latency_ms: 12,
+        };
+      }
+      if (cmd === "get_snapshot") {
+        return makeSnapshot({
+          platformOs: "linux",
+          binaryPath: "/usr/bin/escurel",
+          status: { running: false, workspaces: [] },
+        });
+      }
+      if (cmd === "outbox_list_cmd") return [];
+      return null;
+    });
+    const html = fs.readFileSync(path.join(repoRoot, "apps/escurel-desktop/ui/index.html"), "utf8");
+    assert.ok(html.includes('id="settings-network-group"'), "Network settings card missing");
+    assert.ok(!/skip.*verif|danger_accept|disable.*tls/i.test(html), "must never expose a skip-verify toggle");
+
+    assert.equal(netBoot.byId.get("net-proxy-host")?.value, "proxy.corp.local");
+    assert.equal(netBoot.byId.get("net-proxy-port")?.value, "8080");
+    assert.equal(netBoot.byId.get("net-proxy-password")?.value, "", "password must never be populated into DOM");
+    assert.ok(
+      netBoot.byId.get("net-proxy-keychain-badge")?.textContent.includes("Keychain"),
+      "keychain badge must be displayed when has_saved_password is true"
+    );
+    assert.equal(netBoot.byId.get("net-ca-pill")?.textContent, "corp.pem");
+
+    await netBoot.byId.get("net-proxy-test-btn").click();
+    await flushMicrotasks();
+    assert.equal(testedInputs.length, 1);
+    assert.equal(
+      netBoot.byId.get("net-proxy-test-headline")?.textContent,
+      "Auto-detected proxy requires sign-in"
+    );
+
+    await netBoot.byId.get("net-proxy-save-btn").click();
+    await flushMicrotasks();
+    assert.equal(savedInputs.length, 1);
+    assert.equal(savedInputs[0].password, null);
+    console.log("PASS 14: Settings → Network renders mode/keychain/CA picker, runs Test Connection, and never leaks password or skip-verify toggle");
+  }
+
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");
 }
 

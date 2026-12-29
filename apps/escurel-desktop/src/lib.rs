@@ -7,6 +7,7 @@ pub mod gateway_client;
 pub mod http_client;
 pub mod outbox;
 pub mod profiles;
+pub mod proxy_settings;
 pub mod read_cache;
 pub mod ws_push;
 
@@ -3106,6 +3107,62 @@ async fn pick_files_cmd(
         .collect())
 }
 
+#[tauri::command]
+fn get_proxy_settings_cmd() -> Result<proxy_settings::ProxySettingsView, String> {
+    proxy_settings::get_proxy_settings()
+}
+
+#[tauri::command]
+fn save_proxy_settings_cmd(
+    input: proxy_settings::ProxySettingsInput,
+) -> Result<proxy_settings::ProxySettingsView, String> {
+    proxy_settings::save_proxy_settings(input)
+}
+
+#[tauri::command]
+fn clear_proxy_password_cmd() -> Result<proxy_settings::ProxySettingsView, String> {
+    proxy_settings::clear_proxy_password()
+}
+
+#[tauri::command]
+async fn test_proxy_connection_cmd(
+    input: Option<proxy_settings::ProxySettingsInput>,
+) -> proxy_settings::ProxyTestResult {
+    proxy_settings::test_proxy_connection(input, None).await
+}
+
+#[tauri::command]
+fn set_android_system_proxy_cmd(
+    host: Option<String>,
+    port: u16,
+    exclusions: Vec<String>,
+    is_pac: bool,
+) {
+    proxy_settings::update_android_system_proxy(host, port, exclusions, is_pac);
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn pick_ca_bundle_file_cmd(app: AppHandle) -> Result<Option<String>, String> {
+    let dialog = app
+        .dialog()
+        .file()
+        .set_title("Choose Additional Root Certificate")
+        .add_filter("PEM Certificates", &["pem", "crt", "cer"]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    dialog.pick_file(move |choice| {
+        let _ = tx.send(choice);
+    });
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| format!("certificate file dialog task failed: {e}"))?;
+    let state = app.state::<UserPickedPaths>();
+    for choice in picked.iter() {
+        state.remember(PathBuf::from(file_path_to_string(choice.clone())));
+    }
+    Ok(picked.map(file_path_to_string))
+}
+
 #[cfg(not(mobile))]
 #[tauri::command]
 async fn pick_key_file_cmd(app: AppHandle) -> Result<Option<String>, String> {
@@ -4421,6 +4478,12 @@ pub fn run() {
             pick_folder_cmd,
             pick_files_cmd,
             pick_key_file_cmd,
+            pick_ca_bundle_file_cmd,
+            get_proxy_settings_cmd,
+            save_proxy_settings_cmd,
+            clear_proxy_password_cmd,
+            test_proxy_connection_cmd,
+            set_android_system_proxy_cmd,
             pick_backup_archive_cmd,
             run_restore_cmd,
             run_uninstall_dry_run_cmd,
@@ -4468,6 +4531,11 @@ pub fn run() {
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,
+            get_proxy_settings_cmd,
+            save_proxy_settings_cmd,
+            clear_proxy_password_cmd,
+            test_proxy_connection_cmd,
+            set_android_system_proxy_cmd,
             pair_from_uri_cmd,
             take_pending_send_to_cmd,
             inspect_local_paths_cmd,
@@ -4533,6 +4601,11 @@ pub fn run() {
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,
+            get_proxy_settings_cmd,
+            save_proxy_settings_cmd,
+            clear_proxy_password_cmd,
+            test_proxy_connection_cmd,
+            set_android_system_proxy_cmd,
             pair_from_uri_cmd,
         ]);
 

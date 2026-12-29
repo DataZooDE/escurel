@@ -22,10 +22,12 @@ pub use companion_token::{
 pub use config::{
     AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DEFAULT_PEER_SYNC_KINDS, DEFAULT_PEER_SYNC_SECS,
     ENV_GDRIVE_CLIENT_ID, ENV_GDRIVE_CLIENT_SECRET, ENV_ONEDRIVE_CLIENT_ID, EmbeddingSection,
-    LocalConfig, RunnerSection, ServerSection, SyncSection, ValidatedWorkspaceSync,
-    WorkspaceSection, WorkspaceSyncKind, default_device_name, default_oauth_client_id,
-    default_oauth_client_id_with_env, default_oauth_client_secret,
-    default_oauth_client_secret_with_env, validate_sync_section, validate_sync_section_with_env,
+    LocalConfig, NetworkProxyMode, NetworkProxySection, NetworkSection, RunnerSection,
+    ServerSection, SyncSection, ValidatedWorkspaceSync, WorkspaceSection, WorkspaceSyncKind,
+    default_device_name, default_oauth_client_id, default_oauth_client_id_with_env,
+    default_oauth_client_secret, default_oauth_client_secret_with_env,
+    validate_network_proxy_section, validate_proxy_url_no_userinfo, validate_sync_section,
+    validate_sync_section_with_env,
 };
 pub use device_auth::{
     DeviceAuthError, DeviceKeyStore, DeviceSigningKeypair, FileDeviceKeyStore,

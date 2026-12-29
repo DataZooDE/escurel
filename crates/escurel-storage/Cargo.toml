@@ -33,13 +33,13 @@ duckvfs = ["dep:duckdb"]
 # A `RemoteStore` for a document library reached through Microsoft Graph
 # (`remote::graph`): conditional writes by upload session, versions with
 # their editors, certificate sign-in. Small HTTP client over `reqwest`.
-graph-store = ["dep:reqwest", "dep:jsonwebtoken", "dep:pem", "dep:sha1", "dep:base64", "dep:uuid"]
+graph-store = ["dep:reqwest", "dep:escurel-net", "dep:jsonwebtoken", "dep:pem", "dep:sha1", "dep:base64", "dep:uuid"]
 # An in-process mock of the Graph endpoints the client uses
 # (`remote::graph::mock`), for the tests of this crate and of the mirror.
 graph-store-mock = ["graph-store", "dep:axum", "dep:rsa", "dep:rand", "tokio/net"]
 # RemoteStore on a shared drive through the Google Drive API (`remote::drive`),
 # signed in as a service account. A small HTTP client on reqwest.
-drive-store = ["dep:reqwest", "dep:jsonwebtoken"]
+drive-store = ["dep:reqwest", "dep:escurel-net", "dep:jsonwebtoken"]
 # A local test server speaking the subset of that API the client uses
 # (`remote::drive::mock`), for this crate's and the mirror's tests. Never in a
 # deployed build.
@@ -74,7 +74,8 @@ duckdb = { version = "1", default-features = false, features = ["download-lib"],
 testcontainers-modules = { version = "0.15", features = ["http_wait"], optional = true }
 
 # Remote store clients (features `graph-store`, `drive-store`).
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+escurel-net = { path = "../escurel-net", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"], optional = true }
 jsonwebtoken = { version = "9", optional = true }
 pem = { version = "3", optional = true }
 sha1 = { version = "0.10", optional = true }

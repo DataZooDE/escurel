@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/datazoo-link-core",
+    "crates/datazoo-link-os-proxy",
     "crates/datazoo-link-node",
 ]
 

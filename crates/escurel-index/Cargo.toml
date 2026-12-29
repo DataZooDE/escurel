@@ -35,7 +35,7 @@ live-ducklake = ["escurel-storage/test-s3-server"]
 contextualize-llm = ["dep:reqwest"]
 
 [dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"], optional = true }
 anyhow = "1"
 # Lock-free hot-swap cell backing `snapshot::IndexerHandle` — request
 # paths `load` the current `Arc<Indexer>` while a snapshot adoption

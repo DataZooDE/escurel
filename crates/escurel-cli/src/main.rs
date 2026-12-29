@@ -39,6 +39,7 @@ mod local;
 mod mcp_stdio;
 mod mobile;
 mod output;
+mod proxy_cmd;
 mod skill_io;
 mod sync;
 mod workflow;
@@ -95,6 +96,9 @@ enum CliCommand {
     /// Pair and link this desktop node to an `escurel-gateway` (`pair | link | status | unpair`).
     #[command(subcommand)]
     Gateway(gateway::GatewayCmd),
+    /// Inspect, configure, clear, and test outbound proxy & custom CA settings.
+    #[command(subcommand)]
+    Proxy(proxy_cmd::ProxyCmd),
     /// Core CLI commands.
     #[command(flatten)]
     Core(Command),
@@ -289,6 +293,11 @@ async fn run(cli: Cli) -> Result<()> {
                 json_explicit,
             )
             .await?;
+            return Ok(());
+        }
+        CliCommand::Proxy(cmd) => {
+            let value = proxy_cmd::cmd_proxy(cmd, config_path).await?;
+            output::emit(&value, fmt)?;
             return Ok(());
         }
         CliCommand::Core(cmd) => cmd,

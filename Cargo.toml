@@ -11,6 +11,7 @@ members = [
     "crates/escurel-quota",
     "crates/escurel-types",
     "crates/escurel-local",
+    "crates/escurel-net",
     "crates/escurel-admin",
     "crates/escurel-server",
     "crates/escurel-cli",

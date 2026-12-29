@@ -25,18 +25,19 @@ anyhow = "1"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 escurel-client = { path = "../escurel-client" }
+escurel-net = { path = "../escurel-net" }
 escurel-obs = { path = "../escurel-obs" }
 escurel-runner-core = { path = "../escurel-runner-core" }
 escurel-runner-harness = { path = "../escurel-runner-harness" }
 escurel-types = { path = "../escurel-types", features = ["redact"] }
 # `buffered` inbox admission (#828): claims in flight together, answers in inbox order.
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "blocking", "json"] }
 # Page frontmatter keeps the order it was written in, however this crate is built.
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 tracing = "0.1"
 ulid = "1"
 
@@ -51,7 +52,7 @@ base64 = "0.22"
 rand = "0.8"
 rsa = { version = "0.9", features = ["pem"] }
 hmac = "0.12"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "blocking", "json"] }
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util", "sync"] }

@@ -307,19 +307,25 @@ fn ensure_auto_initialized(cli_config: Option<&Path>) -> Result<()> {
     }
 }
 
-/// HTTP client for `base_url`: never through a proxy on loopback, with the usual
-/// `HTTP(S)_PROXY` support for a remote server.
-fn http_client_for(base_url: &str) -> Result<reqwest::Client> {
+/// HTTP client for `base_url`: never through a proxy on loopback, honors `[network.proxy]`
+/// (`manual`, `direct`, `automatic`, `no_proxy`, additive `ca_bundle_path`) for remote servers.
+fn http_client_for(base_url: &str, config_path: Option<&Path>) -> Result<reqwest::Client> {
     let timeout = Duration::from_secs(120);
     let loopback =
         reqwest::Url::parse(base_url).is_ok_and(|u| escurel_local::is_loopback_host(u.host_str()));
     if loopback {
         return Ok(local::loopback_http_client(timeout)?);
     }
-    Ok(reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(timeout)
-        .build()?)
+    let proxy_cfg = escurel_net::load_effective_proxy_config(config_path, None, None)
+        .map_err(|e| anyhow::anyhow!("invalid proxy configuration: {e}"))?;
+    escurel_net::build_reqwest_client_for_opts(
+        base_url,
+        &proxy_cfg,
+        Some(timeout),
+        Duration::from_secs(5),
+        reqwest::redirect::Policy::default(),
+    )
+    .map_err(|e| anyhow::anyhow!("build HTTP client: {e}"))
 }
 
 /// Where requests currently go.
@@ -328,6 +334,7 @@ struct Endpoint {
     http: reqwest::Client,
     mcp_url: String,
     token: Option<String>,
+    config_path: Option<PathBuf>,
 }
 
 /// The command-line inputs a target is resolved from.
@@ -364,13 +371,25 @@ struct BridgeState {
 }
 
 /// HTTP client for Streamable-HTTP `GET <mcp_url>` SSE: short connect timeout,
-/// NO overall request timeout, and loopback proxy bypass.
-fn sse_http_client_for(url: &str) -> Result<reqwest::Client, reqwest::Error> {
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(5));
+/// NO overall request timeout, loopback proxy bypass, and `[network.proxy]` for remote targets.
+fn sse_http_client_for(url: &str, config_path: Option<&Path>) -> Result<reqwest::Client> {
     if reqwest::Url::parse(url).is_ok_and(|u| escurel_local::is_loopback_host(u.host_str())) {
-        builder = builder.no_proxy();
+        return reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .map_err(Into::into);
     }
-    builder.build()
+    let proxy_cfg = escurel_net::load_effective_proxy_config(config_path, None, None)
+        .map_err(|e| anyhow::anyhow!("invalid proxy configuration: {e}"))?;
+    escurel_net::build_reqwest_client_for_opts(
+        url,
+        &proxy_cfg,
+        None,
+        Duration::from_secs(5),
+        reqwest::redirect::Policy::default(),
+    )
+    .map_err(|e| anyhow::anyhow!("build SSE HTTP client: {e}"))
 }
 
 fn max_file_bytes() -> u64 {
@@ -633,7 +652,7 @@ async fn run_sse_loop(bridge: Arc<Bridge>, tx: mpsc::Sender<Value>) {
         }
         let (endpoint, seen) = bridge.endpoint().await;
         let session_id = bridge.session_id.lock().await.clone();
-        let client = match sse_http_client_for(&endpoint.mcp_url) {
+        let client = match sse_http_client_for(&endpoint.mcp_url, endpoint.config_path.as_deref()) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("escurel mcp SSE client error: {e}");
@@ -739,7 +758,7 @@ async fn ensure_server_ready(
 ) -> Result<(Endpoint, bool)> {
     let mut info = local::resolve_local_info(cli_server, cli_token, cli_workspace, cli_config)?;
 
-    let http = &http_client_for(&info.base_url)?;
+    let http = &http_client_for(&info.base_url, cli_config)?;
     if !info.targeting_local {
         if !probe_healthz(http, &info.base_url).await {
             bail!("escurel-server is not reachable at {}", info.base_url);
@@ -749,6 +768,7 @@ async fn ensure_server_ready(
             http: http.clone(),
             mcp_url: url,
             token: info.token,
+            config_path: cli_config.map(Path::to_path_buf),
         };
         return Ok((endpoint, false));
     }
@@ -830,6 +850,7 @@ async fn ensure_server_ready(
         http: http.clone(),
         mcp_url: url,
         token: info.token,
+        config_path: cli_config.map(Path::to_path_buf),
     };
     Ok((endpoint, true))
 }
@@ -1284,6 +1305,7 @@ mod tests {
             http: reqwest::Client::new(),
             mcp_url: url.to_owned(),
             token: token.map(str::to_owned),
+            config_path: None,
         }
     }
 
