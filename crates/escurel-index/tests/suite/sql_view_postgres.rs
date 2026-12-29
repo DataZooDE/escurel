@@ -78,6 +78,13 @@ async fn sql_view_over_live_postgres_round_trips_and_fails_closed_on_drift() {
         .register_credential("crm_pg", "postgres", &dsn, Some("admin"))
         .await
         .unwrap();
+    indexer
+        .update_page(
+            "markdown/skills/deals.md",
+            "---\nkind: skill\nid: deals\ndescription: Deals SQL view.\nbackend:\n  kind: sql_view\n  source:\n    connector: postgres\n    attach: crm_pg\n    relation: public.deals\n---\n# deals\n",
+        )
+        .await
+        .unwrap();
 
     // 4. Materialise a read-only view over the live table.
     let m = SqlViewBackend::new(Arc::clone(&indexer))

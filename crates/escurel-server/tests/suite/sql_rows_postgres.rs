@@ -300,7 +300,13 @@ impl Gw {
     }
 
     async fn promote(&self, id: &str) -> Value {
-        self.admin("promote_draft", json!({ "draft_id": id })).await
+        call_as(
+            &self.p,
+            &self.p.mint_token_with_sub(TENANT, Role::Admin, "reviewer"),
+            "promote_draft",
+            json!({ "draft_id": id }),
+        )
+        .await
     }
 }
 

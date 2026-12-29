@@ -24,12 +24,19 @@ Fixed:
     - On gateways without a CRDT backend (and for any branch member lacking a usable `v…` CRDT fork version), legacy open branch members without a recorded `base_sha256` now fail closed with `conflict` — even if edited or re-deleted after upgrading — instead of silently overwriting or deleting base pages (pre-upgrade CRDT rows that already carry a `v…` fork version continue to merge normally); inspect their diff against the base timeline, re-apply intended changes on a new branch (or directly), and abandon the pre-upgrade branch.
     - If branches were already merged before upgrading on an affected deployment, audit recently merged pages for missing concurrent edits or unintended deletions and restore from backups, snapshots, or git (pages retracted by `delete_page` / branch tombstones retain an `archived: true` markdown file in the lane until `purge_page` is run).
 - **Tightened access and binding checks across page, draft, and view operations.**
+  - *What changes for you:*
+    - **Four-eyes review on authenticated gateways:** On multi-user/OIDC gateways, the same person who drafted a change (including a SQL rows write-back draft) can no longer approve it with `promote_draft` (`self_review` — another reviewer must accept it). Solo/local mode (`escurel-server --local`, single owner) is unaffected and lets you approve your own drafts directly.
+    - **Registered skill page for `sql_view` instances:** Pre-upgrade `sql_view` overlay instances remain readable via `expand` and `list_instances`, but their SQL view binding reports `backend_unavailable` (`"backend_ref.view does not uniquely belong to this whole-view sql_view instance"`) until a matching skill page declares `backend: { kind: sql_view }` (without `instances: rows`).
 - **Mobile unpaired copy & test stability** (`#917`): Replaced local daemon copy on unpaired mobile views; added `flock` race retry in test.
 - **Windows atomic write** (`#918`): Gated Unix directory `fsync` on Windows before rename and re-synced `datazoo-link-rs`.
 - **Mobile workspace switching** (`#919`): Preserved active target across duplicate workspace names and triggered sync after switch.
+- **DuckDB 2.0 Postgres extension compatibility:** Split `attach_events_pg` index DDL into single-statement `postgres_execute` calls and switched `pg_clear_cache()` to `postgres_clear_cache()` across `events_pg` and `sql_view`.
 
 Changed:
-- **macOS releases target Apple Silicon (`macos-arm64`, M1 and later) only**: Intel Macs (`macos-amd64`) are no longer built in `release.yml`. Homebrew formula/cask declare `depends_on arch: :arm64`, and the PyPI, MCPB, and plugin launchers fail cleanly with an Apple Silicon message instead of downloading the wrong architecture. Existing Intel Mac installs stay on `v2026.12.08`.
+- **macOS releases target Apple Silicon (`macos-arm64`, M1 and later) only; `v2026.12.28` CLI archive is unsigned and omits the macOS Desktop `.dmg`**:
+  - `escurel-2026.12.28-macos-arm64.tar.gz` is published **unsigned** (no Apple Developer ID signature or notarization, same as `v2026.12.08`; Gatekeeper may require `xattr -dr com.apple.quarantine` after browser download) because Apple signing credentials are not yet configured.
+  - The macOS Desktop `.dmg` app is **omitted** in this release (it requires Apple signing and notarization); no Homebrew cask is attached for `v2026.12.28`.
+  - Intel Macs (`macos-amd64`) are no longer built in `release.yml`. Homebrew formula declares `depends_on arch: :arm64`, and the PyPI, MCPB, and plugin launchers fail cleanly with an Apple Silicon message instead of downloading the wrong architecture. Existing Intel Mac installs stay on `v2026.12.08`.
 
 ## v2026.12.08
 
