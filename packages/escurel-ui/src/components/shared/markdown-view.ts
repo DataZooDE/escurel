@@ -123,6 +123,8 @@ function plainText(nodes: Inline[]): string {
           return n.label ?? n.target;
         case 'chart':
           return n.alt;
+        case 'br':
+          return '\n';
         default:
           return plainText(n.c);
       }
@@ -143,6 +145,8 @@ function inline(nodes: Inline[]): TemplateResult[] {
         return html`<del>${inline(n.c)}</del>`;
       case 'code':
         return html`<code>${n.v}</code>`;
+      case 'br':
+        return html`<br />`;
       case 'link':
         // A webview hands a click on an http(s) link to the system browser. The tooltip says where it
         // REALLY goes, and a label that reads as a different address is marked.
@@ -223,7 +227,10 @@ function block(b: Block): TemplateResult {
         ${b.items.map((item, idx) => listItem(item, b.checked?.[idx], b.sub?.[idx]))}
       </ul>`;
     case 'ol':
-      return html`<ol class=${b.checked ? 'has-tasks' : ''}>
+      return html`<ol
+        class=${b.checked ? 'has-tasks' : ''}
+        start=${b.start !== undefined && b.start !== 1 ? b.start : nothing}
+      >
         ${b.items.map((item, idx) => listItem(item, b.checked?.[idx], b.sub?.[idx]))}
       </ol>`;
     case 'code': {
