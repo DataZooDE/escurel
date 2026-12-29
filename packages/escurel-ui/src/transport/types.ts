@@ -192,6 +192,7 @@ export function buildManualTriggerEvent(req: {
   runnerLabel?: string;
   title?: string;
   body?: string;
+  eventId?: string;
   extraProvenance?: Record<string, unknown>;
 }): CaptureEventRequest {
   const skill = req.skill.trim();
@@ -228,7 +229,9 @@ export function buildManualTriggerEvent(req: {
     ...(req.extraProvenance ?? {}),
   };
 
+  const eventId = req.eventId?.trim();
   return {
+    ...(eventId ? { event_id: eventId } : {}),
     label_skill: skill,
     ...(target ? { instance_page_id: target } : {}),
     source: 'workbench',

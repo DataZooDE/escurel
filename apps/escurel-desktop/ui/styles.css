@@ -6575,25 +6575,274 @@ html[data-platform="android"] .mobile-topbar,
 html[data-platform="ios"] .mobile-topbar {
   min-height: 60px;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   padding: 6px 12px;
   padding-top: max(8px, env(safe-area-inset-top));
+}
+
+html[data-mobile="true"] .mobile-topbar-brand,
+html[data-platform="android"] .mobile-topbar-brand,
+html[data-platform="ios"] .mobile-topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+html[data-mobile="true"] .mobile-topbar-title,
+html[data-platform="android"] .mobile-topbar-title,
+html[data-platform="ios"] .mobile-topbar-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 html[data-mobile="true"] #mobile-target-select,
 html[data-platform="android"] #mobile-target-select,
 html[data-platform="ios"] #mobile-target-select {
-  flex: 1 1 120px;
-  min-width: 110px;
-  font-size: clamp(14px, 0.9375rem, 18px);
+  flex: 0 1 auto;
+  min-width: 72px;
+  max-width: 170px;
+  min-height: 48px;
+  padding: 4px 26px 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--neutral-soft);
+  color: var(--ink);
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
 }
 
-html[data-mobile="true"] #mobile-pair-open-btn,
-html[data-platform="android"] #mobile-pair-open-btn,
-html[data-platform="ios"] #mobile-pair-open-btn {
-  flex: 0 0 auto;
-  white-space: nowrap;
-  font-size: clamp(13px, 0.875rem, 17px);
+html[data-mobile="true"] .mobile-settings-btn,
+html[data-platform="android"] .mobile-settings-btn,
+html[data-platform="ios"] .mobile-settings-btn {
+  flex: 0 0 48px;
+  width: 48px;
+  height: 48px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+}
+
+html[data-mobile="true"] .mobile-ptr-indicator,
+html[data-platform="android"] .mobile-ptr-indicator,
+html[data-platform="ios"] .mobile-ptr-indicator {
+  text-align: center;
+  padding: 8px 12px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+/* Quick Capture: Note field is the LARGEST field (4+ lines, auto-growing) */
+html[data-mobile="true"] .qc-textarea,
+html[data-platform="android"] .qc-textarea,
+html[data-platform="ios"] .qc-textarea {
+  min-height: 132px;
+  max-height: 40dvh;
+  padding: 12px 14px;
+  line-height: 1.5;
+  overflow-y: auto;
+  resize: none;
+}
+
+/* Real Mobile Settings sheet */
+.mobile-settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.mobile-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mobile-settings-label {
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.mobile-settings-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--canvas-bg);
+}
+
+.mobile-settings-row-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.mobile-settings-row-title {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.mobile-settings-row-desc {
+  font-size: 0.875rem;
+  color: var(--ink-muted);
+  line-height: 1.4;
+  margin-top: 2px;
+}
+
+.mobile-theme-group {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mobile-theme-btn[aria-checked="true"] {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-ink);
+  font-weight: 700;
+}
+
+.btn-danger-outline {
+  background: transparent;
+  color: var(--danger, #b91c1c);
+  border: 1px solid var(--danger, #b91c1c);
+  font-weight: 600;
+}
+
+.mobile-signout-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--danger-border, var(--danger, #b91c1c));
+  background: var(--danger-soft, var(--warning-soft));
+}
+
+.mobile-signout-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+/* Explicit theme override (System / Light / Dark) */
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas-bg: #0f172a;
+  --surface-bg: #0b1220;
+  --neutral-soft: #1e293b;
+  --ink: #e2e8f0;
+  --ink-muted: #94a3b8;
+  --ink-subtle: #94a3b8;
+  --line: #293548;
+  --line-strong: #334155;
+  --primary: #2dd4bf;
+  --primary-hover: #14b8a6;
+  --primary-ink: #042f2e;
+  --primary-soft: rgba(45, 212, 191, 0.14);
+  --primary-border: rgba(45, 212, 191, 0.4);
+  --warning-soft: #2e2412;
+  --warning-border: #6b4f1b;
+  --warning-ink: #fbbf24;
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --danger-border: rgba(248, 113, 113, 0.4);
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --canvas-bg: #f0f4f8;
+  --surface-bg: #ffffff;
+  --neutral-soft: #f1f5f9;
+  --ink: #0f172a;
+  --ink-muted: #475569;
+  --ink-subtle: #64748b;
+  --line: #e2e8f0;
+  --line-strong: #cbd5e1;
+  --primary: #0b5d56;
+  --primary-hover: #094a44;
+  --primary-ink: #ffffff;
+  --primary-soft: rgba(11, 93, 86, 0.1);
+  --primary-border: rgba(11, 93, 86, 0.35);
+  --warning-soft: #fffbeb;
+  --warning-border: #fcd34d;
+  --warning-ink: #92400e;
+  --danger: #b91c1c;
+  --danger-soft: #fef2f2;
+  --danger-border: #fca5a5;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--ink-muted);
+  opacity: 1;
+}
+
+/* Fill view-body seamlessly down to fixed 80dp bottom nav (no blank strip) */
+html[data-mobile="true"] #view-inbox,
+html[data-platform="android"] #view-inbox,
+html[data-platform="ios"] #view-inbox,
+html[data-mobile="true"] #view-explore,
+html[data-platform="android"] #view-explore,
+html[data-platform="ios"] #view-explore {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  background: var(--surface-bg);
+}
+
+html[data-mobile="true"] #view-body,
+html[data-platform="android"] #view-body,
+html[data-platform="ios"] #view-body {
+  padding-bottom: 0;
+  background: var(--surface-bg);
+}
+
+html[data-mobile="true"] #view-inbox.hidden,
+html[data-platform="android"] #view-inbox.hidden,
+html[data-platform="ios"] #view-inbox.hidden {
+  display: none !important;
+}
+
+html[data-mobile="true"] #inbox-mount,
+html[data-platform="android"] #inbox-mount,
+html[data-platform="ios"] #inbox-mount {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+html[data-mobile="true"] #inbox-mount > escurel-inbox-panel,
+html[data-platform="android"] #inbox-mount > escurel-inbox-panel,
+html[data-platform="ios"] #inbox-mount > escurel-inbox-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+}
+
+.mobile-skill-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 html[data-mobile="true"] .mobile-topbar-brand,
@@ -6730,7 +6979,7 @@ html[data-platform="ios"] .mobile-nav-tab {
   min-width: 48px;
   padding: 6px 4px;
   gap: 4px;
-  font-size: clamp(12px, 0.75rem, 15px);
+  font-size: 0.75rem;
   line-height: 1.15;
   overflow: hidden;
   text-overflow: ellipsis;

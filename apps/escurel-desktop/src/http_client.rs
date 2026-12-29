@@ -993,11 +993,26 @@ impl EscurelHttpClient {
                 rpc_err.status = Some(st.as_u16());
                 return Err(rpc_err);
             }
-            let snippet = truncate_snippet(&body_text);
-            let msg = if snippet.is_empty() {
-                format!("MCP HTTP {code}")
+            let msg = if let Ok(v) = serde_json::from_str::<Value>(&body_text)
+                && let Some(friendly) = v
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let err_code = v.get("error").and_then(Value::as_str).unwrap_or("");
+                if err_code.eq_ignore_ascii_case("NODE_OFFLINE") {
+                    format!("NODE_OFFLINE: {friendly}")
+                } else {
+                    format!("MCP HTTP {code}: {friendly}")
+                }
             } else {
-                format!("MCP HTTP {code}: {snippet}")
+                let snippet = truncate_snippet(&body_text);
+                if snippet.is_empty() {
+                    format!("MCP HTTP {code}")
+                } else {
+                    format!("MCP HTTP {code}: {snippet}")
+                }
             };
             return Err(HttpMcpError::with_status(msg, None, Some(code), token));
         }
@@ -1019,11 +1034,26 @@ impl EscurelHttpClient {
                 rpc_err.status = Some(status.as_u16());
                 return Err(rpc_err);
             }
-            let snippet = truncate_snippet(&body_text);
-            let msg = if snippet.is_empty() {
-                format!("MCP HTTP {}", status.as_u16())
+            let msg = if let Ok(v) = serde_json::from_str::<Value>(&body_text)
+                && let Some(friendly) = v
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let err_code = v.get("error").and_then(Value::as_str).unwrap_or("");
+                if err_code.eq_ignore_ascii_case("NODE_OFFLINE") {
+                    format!("NODE_OFFLINE: {friendly}")
+                } else {
+                    format!("MCP HTTP {}: {friendly}", status.as_u16())
+                }
             } else {
-                format!("MCP HTTP {}: {snippet}", status.as_u16())
+                let snippet = truncate_snippet(&body_text);
+                if snippet.is_empty() {
+                    format!("MCP HTTP {}", status.as_u16())
+                } else {
+                    format!("MCP HTTP {}: {snippet}", status.as_u16())
+                }
             };
             return Err(HttpMcpError::with_status(
                 msg,

@@ -3555,7 +3555,7 @@
   }
 
   async function probeOnlineRuntimesForLocal(snap) {
-    if (!snap || !hasIpc() || isRemoteTargetActive(snap) || !isTargetReachable(snap)) {
+    if (!snap || !hasIpc() || !isTargetReachable(snap)) {
       if (state.liveOnlineRunnerCount !== 0 || state.liveRuntimes.length !== 0) {
         state.liveOnlineRunnerCount = 0;
         state.liveRuntimes = [];
@@ -4248,7 +4248,7 @@
         };
         if (snap.error && !state.toast) {
           const msg = state.platformMobile && /loopback|daemon/i.test(String(snap.error))
-            ? "Not connected yet — tap Pair & Settings to connect to your desktop or Cloud Gateway."
+            ? "Not connected yet — tap the gear to connect to your computer or Cloud Gateway."
             : `Could not refresh status: ${snap.error}`;
           setToast("warning", msg);
           state.statusPollErrorToast = true;
@@ -5366,7 +5366,7 @@
         }
         if (startBtn) {
           startBtn.disabled = state.busy;
-          startBtn.textContent = "Pair & Settings";
+          startBtn.textContent = "Connect";
         }
       } else {
         if (stoppedTitle) {
@@ -5461,7 +5461,7 @@
       stoppedEl.classList.remove("hidden");
       if (startBtn) {
         startBtn.disabled = state.busy;
-        startBtn.textContent = state.platformMobile ? "Pair & Settings" : "Start Daemon";
+        startBtn.textContent = state.platformMobile ? "Connect" : "Start Daemon";
       }
       const titleEl = $(`${viewId}-unavailable-title`);
       if (titleEl) {
@@ -9565,6 +9565,8 @@
         }
         if (state.qcOpen) {
           closeQuickCaptureModal();
+        } else if (!$("modal-mobile-settings")?.classList.contains("hidden")) {
+          closeMobileSettingsSheet();
         } else if (state.mobilePairSheetOpen) {
           closeMobilePairSheet();
         } else if (state.syncModalOpen) {
@@ -10166,19 +10168,130 @@
   function renderMobileNavBadges() {
     const badge = $("mobile-inbox-badge");
     if (!badge) return;
-    const n = state.liveCounts?.inbox ?? 0;
+    const loaded = state.liveCounts && typeof state.liveCounts.inbox === "number";
+    const n = loaded ? state.liveCounts.inbox : 0;
     badge.textContent = String(n);
-    badge.classList.toggle("hidden", n <= 0);
+    badge.classList.toggle("hidden", !loaded || n <= 0);
     const inboxTab = document.querySelector('#mobile-bottom-nav .mobile-nav-tab[data-mobile-view="inbox"]');
     if (inboxTab) {
       inboxTab.setAttribute(
         "aria-label",
-        n > 0 ? `Inbox, ${n} ${n === 1 ? "item" : "items"}` : "Inbox"
+        loaded && n > 0 ? `Inbox, ${n} ${n === 1 ? "item" : "items"}` : "Inbox"
       );
     }
   }
 
+  function applyThemePreference(choice) {
+    const mode = choice === "light" || choice === "dark" ? choice : "system";
+    try {
+      localStorage.setItem("escurel_theme", mode);
+    } catch {
+      // Optional storage
+    }
+    if (mode === "system") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.dataset.theme = mode;
+    }
+    document.querySelectorAll("#mobile-theme-group .mobile-theme-btn").forEach((btn) => {
+      const selected = btn.dataset.themeChoice === mode;
+      btn.setAttribute("aria-checked", selected ? "true" : "false");
+      btn.setAttribute("tabindex", selected ? "0" : "-1");
+    });
+  }
+
+  let mobileSettingsOpener = null;
+  let mobileHistoryDepth = 0;
+  function pushMobileHistory(marker) {
+    try {
+      window.history?.pushState?.(marker, "");
+      mobileHistoryDepth += 1;
+    } catch {
+      // ignore
+    }
+  }
+  function popMobileHistoryIfPushed() {
+    if (mobileHistoryDepth > 0) {
+      mobileHistoryDepth -= 1;
+      try {
+        window.history?.back?.();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  function setBackgroundInert(inert) {
+    const shell = document.querySelector(".app-shell");
+    if (!shell) return;
+    if (inert) {
+      shell.setAttribute("inert", "");
+    } else {
+      shell.removeAttribute("inert");
+    }
+  }
+
+  function initThemePreference() {
+    let saved = "system";
+    try {
+      saved = localStorage.getItem("escurel_theme") || "system";
+    } catch {
+      saved = "system";
+    }
+    applyThemePreference(saved);
+  }
+
+  function openMobileSettingsSheet() {
+    const modal = $("modal-mobile-settings");
+    if (!modal) return;
+    mobileSettingsOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const snap = state.snapshot;
+    const connName = $("mobile-settings-conn-name");
+    const connDesc = $("mobile-settings-conn-desc");
+    const connBtn = $("mobile-pair-open-btn");
+    const acctSection = $("mobile-settings-account-section");
+    const confirmBox = $("mobile-signout-confirm");
+    const activeGw = (snap?.remote_gateways || []).find((g) => `remote:${g.name}` === getActiveTargetId(snap));
+    if (connName) {
+      connName.textContent = activeGw
+        ? `${activeGw.name} (${activeGw.workspace || "personal"})`
+        : "Not connected";
+    }
+    if (connDesc) {
+      connDesc.textContent = activeGw
+        ? "Connected"
+        : "Connect to your computer or sign in to sync your notes.";
+    }
+    if (connBtn) connBtn.textContent = activeGw ? "Manage" : "Connect";
+    if (acctSection) acctSection.classList.toggle("hidden", !activeGw);
+    if (confirmBox) confirmBox.classList.add("hidden");
+    initThemePreference();
+    setBackgroundInert(true);
+    modal.classList.remove("hidden");
+    $("mobile-settings-close-btn")?.focus();
+    pushMobileHistory({ escurelSheet: "settings" });
+  }
+
+  function closeMobileSettingsSheet(fromPopState = false) {
+    const modal = $("modal-mobile-settings");
+    if (!modal || modal.classList.contains("hidden")) return;
+    modal.classList.add("hidden");
+    $("mobile-signout-confirm")?.classList.add("hidden");
+    setBackgroundInert(false);
+    if (!fromPopState) popMobileHistoryIfPushed();
+    mobileSettingsOpener?.focus?.();
+    mobileSettingsOpener = null;
+  }
+
   function renderMobileShell(snap) {
+    const topTitle = $("mobile-topbar-title");
+    if (topTitle) {
+      topTitle.textContent =
+        state.activeView === "explore"
+          ? "Notes"
+          : state.activeView === "skills"
+            ? "Skills"
+            : "Inbox";
+    }
     const tabs = document.querySelectorAll("#mobile-bottom-nav .mobile-nav-tab");
     for (const tab of tabs) {
       const view = tab.dataset.mobileView;
@@ -10282,18 +10395,27 @@
             : "Pair with your desktop or sign in to a Cloud Gateway to browse skills.",
         }),
         ...(!isTargetReachable(snap)
-          ? [el("button", { type: "button", class: "btn btn-primary mobile-touch-btn", text: "Pair & Settings", onClick: () => openMobilePairSheet() })]
+          ? [el("button", { type: "button", class: "btn btn-primary mobile-touch-btn", text: "Connect", onClick: () => openMobilePairSheet() })]
           : []),
       ]);
       list.appendChild(empty);
       return;
     }
     for (const skill of state.mobileSkills) {
-      const triggerBtn = el("button", {
+      const addBtn = el("button", {
         type: "button",
         class: "btn btn-sm mobile-touch-btn",
-        text: "Capture",
-        onclick: () => openQuickCaptureModal({ skill: skill.id }),
+        text: "Add",
+        onclick: () => {
+          openQuickCaptureModal({ skill: skill.id });
+          pushMobileHistory({ escurelSheet: "capture" });
+        },
+      });
+      const runBtn = el("button", {
+        type: "button",
+        class: "btn btn-sm mobile-touch-btn",
+        text: "Start",
+        onclick: () => openMobileSkillRun(skill),
       });
       list.appendChild(
         el("div", { class: "mobile-skill-card" }, [
@@ -10301,9 +10423,47 @@
             el("div", { class: "mobile-skill-card-name", text: skill.title || skill.name || skill.id }),
             el("div", { class: "mobile-skill-card-desc", text: skill.description || skill.id }),
           ]),
-          triggerBtn,
+          el("div", { class: "mobile-skill-card-actions" }, [addBtn, runBtn]),
         ])
       );
+    }
+  }
+
+  async function openMobileSkillRun(skill) {
+    const snap = state.snapshot;
+    if (!snap || !hasIpc() || !isTargetReachable(snap)) {
+      openMobileSettingsSheet();
+      return;
+    }
+    const ws = getEffectiveWorkspaceName(snap);
+    try {
+      const res = await tauriInvoke("mcp_call_cmd", {
+        workspace: ws,
+        method: "tools/call",
+        params: { name: "list_runtimes", arguments: {} },
+      }).then(unwrapMcpResponse);
+      const runtimes = Array.isArray(res?.runtimes) ? res.runtimes : Array.isArray(res) ? res : [];
+      const online = runtimes.some((r) => isRuntimeOnline(r));
+      if (!online) {
+        setToast("warning", "Your computer's runner is off. Start it on your computer to run tasks.");
+        return;
+      }
+      setView("inbox");
+      setTimeout(() => {
+        const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+        if (inboxEl) {
+          inboxEl.triggerSkill = skill.id || "";
+          if ("triggerOpen" in inboxEl) {
+            inboxEl.triggerOpen = true;
+          }
+        }
+      }, 150);
+    } catch (err) {
+      if (isPhoneOfflineErr(err)) {
+        markPhoneOffline(err);
+      } else {
+        setToast("warning", "Could not start this task right now. Try again.");
+      }
     }
   }
 
@@ -10616,8 +10776,11 @@
     return "FILE";
   }
 
+  let qcOpener = null;
   function openQuickCaptureModal(prefill = {}) {
+    qcOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     state.qcOpen = true;
+    setBackgroundInert(true);
     state.qcReceipt = null;
     state.qcSubmitting = false;
     const incomingStaged = Array.isArray(prefill.stagedFiles)
@@ -10690,7 +10853,10 @@
     state.qcStagedFiles = [];
     state.qcReceipt = null;
     state.qcSubmitting = false;
+    setBackgroundInert(false);
     renderQuickCaptureModal(state.snapshot);
+    qcOpener?.focus?.();
+    qcOpener = null;
   }
 
   function renderQuickCaptureModal(_snap) {
@@ -10711,7 +10877,7 @@
       footerHint.textContent = isSendTo
         ? "Files stay on your device until you send them"
         : state.platformMobile
-          ? "Saved offline first"
+          ? "Saves offline first"
           : "Saved durably before sending";
     }
 
@@ -10874,7 +11040,7 @@
       clearBtn?.classList.add("hidden");
     }
     if (submitBtn) {
-      setButtonLoading(submitBtn, state.qcSubmitting, "Saving…", "Capture");
+      setButtonLoading(submitBtn, state.qcSubmitting, "Saving…", state.platformMobile ? "Save" : "Capture");
       submitBtn.disabled = state.qcSubmitting;
     }
   }
@@ -11799,8 +11965,126 @@
         if (view) setView(view);
       });
     }
-    $("mobile-capture-pill")?.addEventListener("click", () => openQuickCaptureModal());
-    $("mobile-pair-open-btn")?.addEventListener("click", () => openMobilePairSheet("choose"));
+    $("mobile-capture-pill")?.addEventListener("click", () => {
+      openQuickCaptureModal();
+      pushMobileHistory({ escurelSheet: "capture" });
+    });
+    $("mobile-settings-open-btn")?.addEventListener("click", openMobileSettingsSheet);
+    $("mobile-settings-close-btn")?.addEventListener("click", () => closeMobileSettingsSheet(false));
+    $("mobile-pair-open-btn")?.addEventListener("click", () => {
+      closeMobileSettingsSheet(true);
+      openMobilePairSheet("choose");
+      pushMobileHistory({ escurelSheet: "pair" });
+    });
+    const themeBtns = Array.from(document.querySelectorAll("#mobile-theme-group .mobile-theme-btn"));
+    themeBtns.forEach((btn, idx) => {
+      btn.addEventListener("click", () => applyThemePreference(btn.dataset.themeChoice));
+      btn.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+        e.preventDefault();
+        const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : themeBtns.length - 1)) % themeBtns.length;
+        const nextBtn = themeBtns[nextIdx];
+        if (nextBtn) {
+          applyThemePreference(nextBtn.dataset.themeChoice);
+          nextBtn.focus();
+        }
+      });
+    });
+    $("mobile-signout-btn")?.addEventListener("click", () => {
+      $("mobile-signout-confirm")?.classList.remove("hidden");
+    });
+    $("mobile-signout-cancel-btn")?.addEventListener("click", () => {
+      $("mobile-signout-confirm")?.classList.add("hidden");
+    });
+    $("mobile-signout-yes-btn")?.addEventListener("click", async () => {
+      const snap = state.snapshot;
+      const activeId = getActiveTargetId(snap);
+      if (activeId.startsWith("remote:")) {
+        const name = activeId.slice("remote:".length);
+        try {
+          await tauriInvoke("clear_remote_gateway_cmd", { name });
+        } catch (err) {
+          setToast("warning", `Could not sign out: ${errorText(err)}`);
+          return;
+        }
+      }
+      closeMobileSettingsSheet();
+      setToast("success", "Signed out.");
+      await refresh();
+    });
+    // Auto-grow Quick Capture note field (min 132px, grows as user types)
+    const qcBody = $("qc-body");
+    if (qcBody) {
+      qcBody.addEventListener("input", () => {
+        qcBody.style.height = "auto";
+        qcBody.style.height = `${Math.max(132, qcBody.scrollHeight)}px`;
+      });
+    }
+    // Android back gesture closes open sheets or pops Inbox detail before leaving app
+    window.addEventListener("escurel-mobile-detail-open", () => {
+      pushMobileHistory({ escurelInboxDetail: true });
+    });
+    window.addEventListener("escurel-mobile-detail-close", () => {
+      popMobileHistoryIfPushed();
+    });
+    window.addEventListener("escurel-mobile-approval-open", (e) => {
+      if (!state.platformMobile) return;
+      $("mobile-capture-pill")?.classList.toggle("hidden", Boolean(e.detail?.open));
+    });
+    window.addEventListener("popstate", () => {
+      if (mobileHistoryDepth > 0) mobileHistoryDepth -= 1;
+      if (state.qcOpen) {
+        closeQuickCaptureModal();
+        return;
+      }
+      if (!$("modal-mobile-pair")?.classList.contains("hidden")) {
+        closeMobilePairSheet();
+        return;
+      }
+      if (!$("modal-mobile-settings")?.classList.contains("hidden")) {
+        closeMobileSettingsSheet(true);
+        return;
+      }
+      const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+      if (inboxEl && typeof inboxEl.closeMobileDetail === "function") {
+        inboxEl.closeMobileDetail();
+      }
+    });
+    // Pull-to-refresh on mobile views
+    let ptrStartY = null;
+    const viewBody = $("view-body");
+    if (viewBody) {
+      viewBody.addEventListener(
+        "touchstart",
+        (e) => {
+          if (!state.platformMobile) return;
+          if (viewBody.scrollTop <= 0 && e.touches?.length === 1) {
+            ptrStartY = e.touches[0].clientY;
+          } else {
+            ptrStartY = null;
+          }
+        },
+        { passive: true }
+      );
+      viewBody.addEventListener(
+        "touchend",
+        (e) => {
+          if (!state.platformMobile || ptrStartY === null) return;
+          const endY = e.changedTouches?.[0]?.clientY ?? ptrStartY;
+          const dy = endY - ptrStartY;
+          ptrStartY = null;
+          if (dy > 72 && viewBody.scrollTop <= 0) {
+            const ptr = $("mobile-ptr-indicator");
+            ptr?.classList.remove("hidden");
+            void Promise.resolve(retryOffline()).finally(() => {
+              setTimeout(() => ptr?.classList.add("hidden"), 450);
+            });
+          }
+        },
+        { passive: true }
+      );
+    }
+    initThemePreference();
     $("mobile-pair-back-btn")?.addEventListener("click", () => {
       if (state.pendingPairUri) {
         cancelPendingPair();

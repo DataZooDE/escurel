@@ -36,7 +36,7 @@ describe('dual-theme tokens', () => {
     expect(NIDOREL_LIGHT_CSS).toContain('--vscode-sideBar-background: #F8FAFC');
     expect(NIDOREL_LIGHT_CSS).toContain('--vscode-foreground: #0F172A');
     expect(NIDOREL_LIGHT_CSS).toContain('--vscode-descriptionForeground: #475569');
-    expect(NIDOREL_LIGHT_CSS).toContain('--vscode-button-background: #0B4F4A');
+    expect(NIDOREL_LIGHT_CSS).toContain('--vscode-button-background: #0B5D56');
     expect(NIDOREL_LIGHT_CSS).toContain('--vscode-widget-border: #E2E8F0');
   });
 

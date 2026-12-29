@@ -138,10 +138,10 @@ function slugOf(pageId: string): string {
 }
 
 function summarizeFieldChange(f: ApprovalKeyField): string {
-  if (f.kind === 'changed') return `${f.key} (${f.fromText || '—'} → ${f.toText || '—'})`;
-  if (f.kind === 'added') return `${f.key}`;
-  if (f.kind === 'removed') return `removes ${f.key}`;
-  return f.key;
+  if (f.kind === 'changed') return `${f.label} (${f.fromText || '—'} → ${f.toText || '—'})`;
+  if (f.kind === 'added') return `${f.label}`;
+  if (f.kind === 'removed') return `removes ${f.label}`;
+  return f.label;
 }
 
 /**

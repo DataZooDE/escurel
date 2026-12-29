@@ -229,7 +229,7 @@ export function hasVizBlocks(src: string): boolean {
 }
 
 export function parseMarkdown(src: string): Block[] {
-  return parseBlocks(src.replace(/\r\n?/g, '\n').split('\n'), 0);
+  return parseBlocks(String(src ?? '').replace(/\r\n?/g, '\n').split('\n'), 0);
 }
 
 // ── blocks ───────────────────────────────────────────────────────────────

@@ -18,7 +18,7 @@ export const theme = css`
     );
     --escurel-muted: var(--vscode-descriptionForeground, #475569);
     color: var(--vscode-foreground, #0F172A);
-    font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif);
+    font-family: var(--vscode-font-family, "Lato", "Roboto", system-ui, -apple-system, sans-serif);
     font-size: var(--vscode-font-size, 13px);
     background: var(--vscode-editor-background, #FFFFFF);
     display: block;
@@ -47,6 +47,11 @@ export const theme = css`
   }
   button.primary:hover {
     background: var(--vscode-button-hoverBackground, #093E3A);
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--escurel-muted);
+    opacity: 1;
   }
   .chip {
     display: inline-block;

@@ -643,15 +643,23 @@ export class EscurelKnowledgeExplorer extends LitElement {
         align-items: flex-start;
         gap: 2px;
         margin-bottom: 4px;
+        max-width: 100%;
+        width: 100%;
+        box-sizing: border-box;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        text-align: left;
         border: 1px solid var(--escurel-border);
         background: var(--vscode-editor-background, #FFFFFF);
       }
       .hit-title {
         font-weight: 600;
+        overflow-wrap: anywhere;
       }
       .hit-snippet {
         font-size: 0.85em;
         color: var(--escurel-muted);
+        overflow-wrap: anywhere;
       }
       .count-badge {
         flex-shrink: 0;
@@ -942,9 +950,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
         flex-direction: column;
         gap: 8px;
       }
-      .shell.compact-mobile .pane-catalogue .section-heading,
       .shell.compact-mobile .pane-catalogue .home-btn {
-        font-size: 1rem;
+        font-family: var(--font-display, Georgia, serif);
+        font-size: 1.25rem;
       }
       .shell.compact-mobile .search-input,
       .shell.compact-mobile .search-hit {
@@ -1849,6 +1857,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
         <button
           class=${`skill-row ${isActive ? 'active' : ''}`}
           title=${skillLabel}
+          aria-expanded=${expanded ? 'true' : 'false'}
           @click=${() => {
             this.toggleSkillExpanded(skill.id);
             this.openSkill(skill.id);
@@ -1948,23 +1957,25 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.showDraftsInSidebar && this.canListDrafts && this.drafts.length > 0;
     return html`
       <aside class="pane-catalogue" aria-label="Knowledge catalogue">
-        <div class="brand-row">
-          <button
-            class="home-btn"
-            @click=${() => {
-              this.navigate({ kind: 'home' });
-            }}
-          >
-            Escurel Explorer
-          </button>
-          <span class="chip">${userSkills.length}</span>
-        </div>
+        ${this.compactMobile
+          ? nothing
+          : html`<div class="brand-row">
+              <button
+                class="home-btn"
+                @click=${() => {
+                  this.navigate({ kind: 'home' });
+                }}
+              >
+                Escurel Explorer
+              </button>
+              <span class="chip">${userSkills.length}</span>
+            </div>`}
 
         <input
           class="search-input"
           type="search"
-          placeholder="Search knowledge…"
-          aria-label="Search knowledge"
+          placeholder=${this.compactMobile ? 'Search notes…' : 'Search knowledge…'}
+          aria-label=${this.compactMobile ? 'Search notes' : 'Search knowledge'}
           .value=${this.searchQuery}
           @input=${this.onSearchInput}
         />
@@ -1978,17 +1989,35 @@ export class EscurelKnowledgeExplorer extends LitElement {
                 </div>
                 ${this.searchHits.length
                   ? this.searchHits.map(
-                      (hit) => html`
+                      (hit) => {
+                        const fm = hit.frontmatter_excerpt as Record<string, unknown> | undefined;
+                        const fmTitle =
+                          typeof fm?.title === 'string' && fm.title.trim()
+                            ? fm.title.trim()
+                            : typeof fm?.name === 'string' && fm.name.trim()
+                              ? fm.name.trim()
+                              : '';
+                        const rawSlug = (hit.slug ?? hit.page_id ?? '').replace(/\\/g, '/').split('/').pop() ?? '';
+                        const cleanSlug = rawSlug
+                          .replace(/\.md$/i, '')
+                          .replace(/[_-]+/g, ' ')
+                          .replace(/\s+/g, ' ')
+                          .trim();
+                        const niceTitle =
+                          fmTitle ||
+                          (cleanSlug ? cleanSlug.charAt(0).toUpperCase() + cleanSlug.slice(1) : hit.page_id);
+                        return html`
                         <button
                           class="search-hit"
                           @click=${() => void this.openPage(hit.page_id)}
                         >
-                          <span class="hit-title">${hit.slug ?? hit.page_id}</span>
+                          <span class="hit-title">${niceTitle}</span>
                           <span class="hit-snippet">${hit.snippet}</span>
                         </button>
-                      `,
+                      `;
+                      },
                     )
-                  : html`<p class="muted">No matching pages.</p>`}
+                  : html`<p class="muted">${this.compactMobile ? 'No matching notes.' : 'No matching pages.'}</p>`}
               </section>
             `
           : nothing}
