@@ -1,12 +1,21 @@
-import { describe, expect, it, vi } from 'vitest';
-import { TauriTransport, clearTauriToolsCache } from '../../src/transport/tauri';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  TauriTransport,
+  clearTauriReadCache,
+  clearTauriToolsCache,
+} from '../../src/transport/tauri';
 
 function mcpText(obj: unknown) {
   return { content: [{ type: 'text', text: JSON.stringify(obj) }] };
 }
 
-describe('TauriTransport shared in-flight read deduplication', () => {
-  it('collapses concurrent identical read calls across screens into one IPC call', async () => {
+afterEach(() => {
+  vi.useRealTimers();
+  clearTauriToolsCache();
+});
+
+describe('TauriTransport shared in-flight and short-TTL read deduplication', () => {
+  it('collapses concurrent and short-TTL sequential reads across instances into one IPC call', async () => {
     let calls = 0;
     const invoke = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => {
       calls += 1;
@@ -23,10 +32,129 @@ describe('TauriTransport shared in-flight read deduplication', () => {
     expect(calls).toBe(1);
     expect(a).toEqual(b);
 
-    // Explicit refresh after completion fetches fresh server truth (no stale TTL cache)
+    // Sequential read within the short TTL reuses the cached response across instances.
     const c = await t2.listSkills();
-    expect(calls).toBe(2);
+    expect(calls).toBe(1);
     expect(c).toEqual(a);
+
+    // Explicit cache clear forces a fresh server fetch.
+    clearTauriReadCache('|ws-dedup-1|', ['list_skills']);
+    const d = await t2.listSkills();
+    expect(calls).toBe(2);
+    expect(d).toEqual(a);
+
+    // Different target/workspace fetches independently.
+    const tRemote = new TauriTransport({ workspace: 'ws-dedup-1', targetId: 'remote:mac', invoke });
+    await tRemote.listSkills();
+    expect(calls).toBe(3);
+  });
+
+  it('canonicalizes argument key order so identical list_inbox queries share one cache entry', async () => {
+    let calls = 0;
+    const invoke = vi.fn(async () => {
+      calls += 1;
+      return mcpText({ events: [{ event_id: 'e1' }], has_more: false });
+    });
+
+    const t = new TauriTransport({ workspace: 'ws-canon', invoke });
+    await t.listInbox({ include_diagnostics: true, limit: 50 });
+    await t.listInbox({ limit: 50, include_diagnostics: true });
+    expect(calls).toBe(1);
+  });
+
+  it('invalidates affected read caches on mutations and prevents stale in-flight repopulation', async () => {
+    let inboxCalls = 0;
+    let draftCalls = 0;
+    let resolveStaleInbox!: (v: unknown) => void;
+    const invoke = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => {
+      const tool = (args?.params as { name?: string })?.name;
+      if (tool === 'list_inbox') {
+        inboxCalls += 1;
+        if (inboxCalls === 1) {
+          return new Promise((r) => {
+            resolveStaleInbox = r;
+          });
+        }
+        return mcpText({ events: [{ event_id: `ev-${inboxCalls}` }], has_more: false });
+      }
+      if (tool === 'list_drafts') {
+        draftCalls += 1;
+        return mcpText({ drafts: [{ draft_id: `d-${draftCalls}` }] });
+      }
+      return mcpText({ ok: true });
+    });
+
+    const t = new TauriTransport({ workspace: 'ws-mut', targetId: 'local', invoke });
+    await t.listDrafts();
+    expect(draftCalls).toBe(1);
+
+    // Start an inbox read, let a capture mutation finish while the read is still in flight.
+    const staleInboxPromise = t.listInbox({ include_diagnostics: true, limit: 50 });
+    await t.captureEvent({ source: 'manual', body: 'hi', label_skill: 'note' });
+    resolveStaleInbox(mcpText({ events: [{ event_id: 'stale' }], has_more: false }));
+    await staleInboxPromise;
+
+    // Stale read must NOT poison the cache after the mutation invalidated it.
+    const freshInbox = await t.listInbox({ include_diagnostics: true, limit: 50 });
+    expect(inboxCalls).toBe(2);
+    expect(freshInbox.events[0]?.event_id).toBe('ev-2');
+
+    // promote_draft invalidates list_drafts and list_inbox.
+    await t.promoteDraft('d-1');
+    const freshDrafts = await t.listDrafts();
+    expect(draftCalls).toBe(2);
+    expect(freshDrafts[0]?.draft_id).toBe('d-2');
+
+    await t.listInbox({ include_diagnostics: true, limit: 50 });
+    expect(inboxCalls).toBe(3);
+
+    // Unrelated list_skills cache stays intact across capture_event.
+    const skillInvoke = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => {
+      const tool = (args?.params as { name?: string })?.name;
+      if (tool === 'list_skills') return mcpText({ skills: [{ id: 'note', title: 'Note' }] });
+      return mcpText({ ok: true });
+    });
+    const ts = new TauriTransport({ workspace: 'ws-keep-skills', targetId: 'local', invoke: skillInvoke });
+    await ts.listSkills();
+    await ts.captureEvent({ source: 'manual', body: 'hi', label_skill: 'note' });
+    await ts.listSkills();
+    expect(skillInvoke.mock.calls.filter((c) => (c[1]?.params as { name?: string })?.name === 'list_skills')).toHaveLength(1);
+  });
+
+  it('expires cached reads after their TTL', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const invoke = vi.fn(async () => {
+      calls += 1;
+      return mcpText({ drafts: [] });
+    });
+
+    const t = new TauriTransport({ workspace: 'ws-ttl', invoke });
+    await t.listDrafts();
+    expect(calls).toBe(1);
+
+    vi.advanceTimersByTime(10_000);
+    await t.listDrafts();
+    expect(calls).toBe(1);
+
+    vi.advanceTimersByTime(6_000);
+    await t.listDrafts();
+    expect(calls).toBe(2);
+  });
+
+  it('does not cache rejected read responses', async () => {
+    let calls = 0;
+    const invoke = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error('boom');
+      return mcpText({ skills: [{ id: 'note', title: 'Note' }] });
+    });
+
+    const t = new TauriTransport({ workspace: 'ws-err', invoke });
+    await expect(t.listSkills()).rejects.toThrow();
+    const res = await t.listSkills();
+    expect(res).toEqual([{ id: 'note', title: 'Note' }]);
+    expect(calls).toBe(2);
   });
 
   it('deduplicates concurrent listToolDescriptors calls', async () => {

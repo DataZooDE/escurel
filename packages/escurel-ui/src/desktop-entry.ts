@@ -34,7 +34,7 @@ import type { EscurelRunsPanel } from './components/runs-panel/runs-panel';
 import type { EscurelChatPanel } from './components/chat-panel/chat-panel';
 import type { EscurelInboxPanel } from './components/inbox-panel/inbox-panel';
 
-export { clearTauriToolsCache } from './transport/tauri';
+export { clearTauriReadCache, clearTauriToolsCache } from './transport/tauri';
 
 export function createTauriTransport(workspace: string, targetId?: string): TauriTransport {
   return new TauriTransport({ workspace, ...(targetId ? { targetId } : {}) });

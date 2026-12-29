@@ -94,11 +94,63 @@ const DEDUP_READ_TOOLS = new Set([
   'list_instances',
   'list_inbox',
 ]);
+const READ_CACHE_TTL_MS: Record<string, number> = {
+  list_skills: 30_000,
+  list_drafts: 15_000,
+  list_inbox: 15_000,
+  list_runtimes: 15_000,
+  list_instances: 10_000,
+};
+const MUTATION_INVALIDATES: Record<string, string[]> = {
+  update_page: ['list_instances'],
+  delete_page: ['list_instances'],
+  promote_draft: ['list_drafts', 'list_inbox', 'list_instances'],
+  discard_draft: ['list_drafts', 'list_inbox'],
+  capture_event: ['list_inbox'],
+  assign_event: ['list_inbox', 'list_instances'],
+  dismiss_event: ['list_inbox'],
+};
+interface ReadCacheEntry {
+  toolName: string;
+  value: unknown;
+  expiresAt: number;
+}
 const sharedInFlight = new Map<string, Promise<unknown>>();
 const sharedToolsCache = new Map<string, ToolDescriptor[]>();
+const sharedReadCache = new Map<string, ReadCacheEntry>();
+let readCacheGeneration = 0;
 
-/** Clear cached `tools/list` descriptors (e.g. after switching/unpairing or in tests). */
+function canonicalArgsKey(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalArgsKey).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalArgsKey(v)}`).join(',')}}`;
+}
+
+/** Clear cached read-tool responses (e.g. after push events, manual refresh, or mutations). */
+export function clearTauriReadCache(keyPrefix?: string, toolNames?: string[]): void {
+  readCacheGeneration += 1;
+  const toolSet = toolNames && toolNames.length > 0 ? new Set(toolNames) : null;
+  if (!keyPrefix && !toolSet) {
+    sharedReadCache.clear();
+    return;
+  }
+  for (const [key, entry] of sharedReadCache.entries()) {
+    if (keyPrefix && !key.startsWith(keyPrefix)) continue;
+    if (toolSet && !toolSet.has(entry.toolName)) continue;
+    sharedReadCache.delete(key);
+  }
+}
+
+/** Clear cached `tools/list` descriptors and read caches (e.g. after switching/unpairing or in tests). */
 export function clearTauriToolsCache(keyPrefix?: string): void {
+  clearTauriReadCache(keyPrefix);
   if (!keyPrefix) {
     sharedToolsCache.clear();
     return;
@@ -111,8 +163,9 @@ export function clearTauriToolsCache(keyPrefix?: string): void {
 /**
  * Transport adapter for Tauri Desktop.
  * Routes every call through Rust's `mcp_call_cmd` command so ZERO bearer tokens ever enter WebView JS.
- * Deduplicates concurrent identical read-only calls across Inbox/Notes/Skills so simultaneous bursts
- * never fetch the same payload twice, while explicit refreshes always get fresh server state.
+ * Deduplicates concurrent and short-TTL identical read-only calls across Inbox/Notes/Skills so
+ * startup and tab switches never fetch the same payload twice, while mutations, push events,
+ * manual refresh, and sign-out invalidate cached entries cleanly.
  */
 export class TauriTransport implements EscurelTransport {
   private readonly workspace: string;
@@ -128,8 +181,12 @@ export class TauriTransport implements EscurelTransport {
     this.invoke = options.invoke ?? defaultTauriInvoke();
   }
 
+  private scopePrefix(): string {
+    return `${this.targetId ?? ''}|${this.workspace}|`;
+  }
+
   private cacheKey(method: string, name: string, args: Record<string, unknown>): string {
-    return `${this.targetId ?? ''}|${this.workspace}|${method}|${name}|${JSON.stringify(args)}`;
+    return `${this.scopePrefix()}${method}|${name}|${canonicalArgsKey(args)}`;
   }
 
   /** Rust rejects with `{message, code}`; a view needs the code, never `[object Object]`. */
@@ -149,20 +206,44 @@ export class TauriTransport implements EscurelTransport {
         method: 'tools/call',
         params: { name, arguments: args },
       });
-      return unwrapMcpToolResult<T>(raw);
+      const result = unwrapMcpToolResult<T>(raw);
+      const invalidates = MUTATION_INVALIDATES[name];
+      if (invalidates) {
+        clearTauriReadCache(this.scopePrefix(), invalidates);
+      }
+      return result;
     }
 
     const key = this.cacheKey('tools/call', name, args);
+    const cached = sharedReadCache.get(key);
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        return cached.value as T;
+      }
+      sharedReadCache.delete(key);
+    }
     const existing = sharedInFlight.get(key);
     if (existing) {
       return (await existing) as T;
     }
+    const startGen = readCacheGeneration;
+    const ttlMs = READ_CACHE_TTL_MS[name] ?? 0;
     const pending = this.rpc({
       workspace: this.workspace,
       method: 'tools/call',
       params: { name, arguments: args },
     })
-      .then((raw) => unwrapMcpToolResult<T>(raw))
+      .then((raw) => {
+        const result = unwrapMcpToolResult<T>(raw);
+        if (ttlMs > 0 && readCacheGeneration === startGen) {
+          sharedReadCache.set(key, {
+            toolName: name,
+            value: result,
+            expiresAt: Date.now() + ttlMs,
+          });
+        }
+        return result;
+      })
       .finally(() => {
         sharedInFlight.delete(key);
       });
@@ -217,7 +298,8 @@ export class TauriTransport implements EscurelTransport {
 
   async listSkills(): Promise<Skill[]> {
     const res = await this.callTool<Skill[] | { skills?: Skill[] }>('list_skills');
-    return Array.isArray(res) ? res : (res?.skills ?? []);
+    const list = Array.isArray(res) ? res : (res?.skills ?? []);
+    return [...list];
   }
 
   listInstances(
@@ -282,7 +364,8 @@ export class TauriTransport implements EscurelTransport {
 
   async listDrafts(): Promise<Draft[]> {
     const res = await this.callTool<Draft[] | { drafts?: Draft[] }>('list_drafts');
-    return Array.isArray(res) ? res : (res?.drafts ?? []);
+    const list = Array.isArray(res) ? res : (res?.drafts ?? []);
+    return [...list];
   }
 
   async getDraft(draftId: string): Promise<Draft> {
