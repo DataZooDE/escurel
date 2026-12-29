@@ -929,7 +929,9 @@ jobs:
               printf '' > "$DEST/libduckdb.so"
               LIB_NAME="libduckdb.so"
             fi
-            cp -R packs "$DEST/packs"
+            mkdir -p "$DEST/packs"
+            cp -R examples/personal-kb "$DEST/packs/personal-kb"
+            cp -R examples/project-memory "$DEST/packs/project-memory"
           elif [[ "$RUNNER_OS" == "Windows" ]]; then
             test ! -e "$SRC/duckdb.dll" || { echo "ERROR: unexpected duckdb.dll in $SRC"; exit 1; }
             cp "$SRC/escurel.exe" "$DEST/escurel-${TRIPLE}.exe"
