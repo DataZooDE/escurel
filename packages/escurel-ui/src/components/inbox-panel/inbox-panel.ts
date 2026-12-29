@@ -544,9 +544,9 @@ export class EscurelInboxPanel extends LitElement {
       }
 
       .filter-chip[aria-pressed='true'] {
-        background: color-mix(in srgb, #0b6b63 12%, transparent);
-        border-color: color-mix(in srgb, #0b6b63 35%, transparent);
-        color: #084c46;
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 14%, transparent);
+        border-color: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 42%, transparent);
+        color: var(--vscode-textLink-foreground, #084c46);
         font-weight: 600;
       }
 
@@ -580,8 +580,12 @@ export class EscurelInboxPanel extends LitElement {
       }
 
       .inbox-row[aria-current='true'] {
-        background: color-mix(in srgb, #0b6b63 11%, #ffffff);
-        border-color: color-mix(in srgb, #0b6b63 26%, transparent);
+        background: color-mix(
+          in srgb,
+          var(--vscode-textLink-foreground, #0b6b63) 14%,
+          var(--vscode-editor-background, #ffffff)
+        );
+        border-color: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 38%, transparent);
       }
 
       .row-top {
@@ -638,7 +642,7 @@ export class EscurelInboxPanel extends LitElement {
       }
 
       .row-state.teal {
-        color: #0b6b63;
+        color: var(--vscode-textLink-foreground, #0b6b63);
       }
       .row-state.warn {
         color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #b45309));
@@ -1325,13 +1329,13 @@ export class EscurelInboxPanel extends LitElement {
         font-weight: 600;
         padding: 4px 11px;
         border-radius: 999px;
-        border-color: color-mix(in srgb, #0b6b63 38%, transparent);
-        color: #084c46;
-        background: color-mix(in srgb, #0b6b63 9%, transparent);
+        border-color: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 40%, transparent);
+        color: var(--vscode-textLink-foreground, #084c46);
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 12%, transparent);
       }
 
       .stack-launch-btn:hover {
-        background: color-mix(in srgb, #0b6b63 16%, transparent);
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 20%, transparent);
       }
 
       .outbox-banner {
@@ -1369,8 +1373,8 @@ export class EscurelInboxPanel extends LitElement {
         font-size: 0.72em;
         font-weight: 700;
         font-variant-numeric: tabular-nums;
-        background: color-mix(in srgb, #0b6b63 14%, transparent);
-        color: #084c46;
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 16%, transparent);
+        color: var(--vscode-textLink-foreground, #084c46);
         flex: none;
       }
 
@@ -1431,9 +1435,9 @@ export class EscurelInboxPanel extends LitElement {
         border-radius: 999px;
         font-size: 0.7em;
         font-weight: 700;
-        border: 1px solid color-mix(in srgb, #0b6b63 32%, transparent);
-        background: #e6f4f1;
-        color: #084c46;
+        border: 1px solid color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 36%, transparent);
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 14%, transparent);
+        color: var(--vscode-textLink-foreground, #084c46);
         flex: none;
       }
 
@@ -1532,6 +1536,162 @@ export class EscurelInboxPanel extends LitElement {
         flex-direction: column;
         align-items: center;
         gap: 10px;
+      }
+
+      /* ── Material Design 3 mobile rules (48×48dp targets, 8dp gaps, rem scaling) ── */
+      :host([compact-mobile]) {
+        font-size: 1rem;
+      }
+      :host([compact-mobile]) .tabs {
+        gap: 8px;
+        padding: 8px 12px;
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .tabs-actions {
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .tabs button,
+      :host([compact-mobile]) .tabs-actions button,
+      :host([compact-mobile]) button {
+        min-height: 48px;
+        min-width: 48px;
+        padding: 10px 14px;
+        font-size: 0.875rem;
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .inbox-top-bar {
+        padding: 8px 12px;
+        gap: 8px;
+      }
+      :host([compact-mobile]) .inbox-filter-pills,
+      :host([compact-mobile]) .queue-filters,
+      :host([compact-mobile]) .pill-row,
+      :host([compact-mobile]) .segmented,
+      :host([compact-mobile]) .assist-tabs,
+      :host([compact-mobile]) .detail-header-actions,
+      :host([compact-mobile]) .banner-actions {
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .filter-chip,
+      :host([compact-mobile]) .stack-launch-btn {
+        min-height: 48px;
+        min-width: 48px;
+        padding: 10px 14px;
+        font-size: 0.875rem;
+        border-radius: 999px;
+      }
+      :host([compact-mobile]) .queue-list {
+        gap: 8px;
+        padding: 8px 12px;
+      }
+      :host([compact-mobile]) .inbox-row {
+        min-height: 64px;
+        padding: 12px 14px;
+        gap: 8px;
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .row-title {
+        font-size: 1rem;
+        line-height: 1.4;
+        white-space: normal;
+      }
+      :host([compact-mobile]) .row-meta,
+      :host([compact-mobile]) .detail-meta,
+      :host([compact-mobile]) .helper-note {
+        font-size: 0.875rem;
+        line-height: 1.4;
+      }
+      :host([compact-mobile]) .row-state,
+      :host([compact-mobile]) .row-date,
+      :host([compact-mobile]) .status-pill,
+      :host([compact-mobile]) .group-count-badge,
+      :host([compact-mobile]) .draft-row-tag,
+      :host([compact-mobile]) .chip,
+      :host([compact-mobile]) .badge {
+        font-size: 0.75rem;
+        line-height: 1.3;
+        min-height: 22px;
+      }
+      :host([compact-mobile]) .detail-title-row {
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      :host([compact-mobile]) .detail-title-row > * {
+        min-width: 0;
+        overflow-wrap: break-word;
+      }
+      :host([compact-mobile]) .segmented {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        border: none;
+        background: transparent;
+        padding: 0;
+      }
+      :host([compact-mobile]) .segmented .seg-btn {
+        border: 1px solid var(--escurel-border);
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .queue-list {
+        overflow: visible;
+        max-height: none;
+        flex: none;
+      }
+      :host([compact-mobile]) .inbox-row {
+        overflow: visible;
+        flex: none;
+      }
+      :host([compact-mobile]) .row-bottom {
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .spotlight-input,
+      :host([compact-mobile]) input[type='text'],
+      :host([compact-mobile]) input[type='search'],
+      :host([compact-mobile]) textarea,
+      :host([compact-mobile]) select {
+        min-height: 48px;
+        font-size: 1rem;
+        padding: 10px 12px;
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .detail-title {
+        font-size: 1.25rem;
+        line-height: 1.35;
+      }
+      :host([compact-mobile]) .detail-pane {
+        padding: 16px 14px 28px;
+      }
+      :host([compact-mobile]) .triage-split {
+        display: flex !important;
+        flex-direction: column !important;
+        gap: 12px;
+        overflow-y: auto;
+        min-height: 0;
+      }
+      :host([compact-mobile]) .queue-pane {
+        border-right: 0;
+        border-bottom: 1px solid var(--escurel-border);
+        overflow: visible !important;
+        flex: 0 0 auto !important;
+        max-height: none !important;
+      }
+      :host([compact-mobile]) .detail-pane {
+        flex: 0 0 auto !important;
+        overflow: visible !important;
+      }
+      :host([compact-mobile]) button.btn-delete {
+        color: var(--vscode-errorForeground, #b91c1c);
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 45%, transparent);
+      }
+      :host([compact-mobile]) .banner.error {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 0.875rem;
       }
     `,
   ];
@@ -3299,6 +3459,7 @@ export class EscurelInboxPanel extends LitElement {
               <input
                 type="text"
                 class="spotlight-input"
+                aria-label="Search records semantically or by keyword"
                 data-spotlight-search=${ev.event_id}
                 placeholder="Search records semantically or by keyword…"
                 .value=${this.spotlightQuery}
@@ -4175,6 +4336,13 @@ export class EscurelInboxPanel extends LitElement {
     const filteredGroups = showCaptures ? this.filteredGroups : [];
 
     if (!visibleDraftList.length && !filteredGroups.length && !allGroups.length && !drafts.length) {
+      if (this.errorMessage) {
+        return html`
+          ${topBar}
+          ${this.renderOutboxBanner()}
+          ${this.renderUndoBar()}
+        `;
+      }
       return html`
         ${topBar}
         ${this.renderOutboxBanner()}
@@ -4368,7 +4536,7 @@ export class EscurelInboxPanel extends LitElement {
           </button>`}
       <button
         type="button"
-        class="primary"
+        class=${this.compactMobile ? 'secondary' : 'primary'}
         data-action="toggle-capture"
         @click=${() => {
           this.triggerOpen = true;
@@ -4448,7 +4616,10 @@ export class EscurelInboxPanel extends LitElement {
         ${this.errorMessage || this.statusMessage
           ? html`<div class="banner-wrap">
               ${this.errorMessage
-                ? html`<div class="banner error" role="alert">${this.errorMessage}</div>`
+                ? html`<div class="banner error" role="alert">
+                    <span>${this.errorMessage}</span>
+                    <button type="button" @click=${() => void this.refresh()}>Try again</button>
+                  </div>`
                 : nothing}
               ${this.statusMessage
                 ? html`<div class="banner ok" role="status">

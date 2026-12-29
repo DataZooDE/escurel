@@ -309,8 +309,10 @@ ${ta(hg)}
     flex-basis: 100%;
   }
   .confirm button.danger {
-    background: var(--vscode-button-background);
-    color: var(--vscode-button-foreground);
+    background: var(--vscode-errorForeground, #b91c1c);
+    color: var(--vscode-editor-background, #ffffff);
+    border-color: var(--vscode-errorForeground, #b91c1c);
+    font-weight: 600;
   }
 `;function ai(r,e,t,i){let n=!!i?.busy;return p`<div class="confirm" role="alertdialog" aria-label=${r.message}>
     <strong>${r.message}</strong>
@@ -4656,6 +4658,78 @@ ${e.detail}`:e.label}
         font-size: 0.74em;
         color: var(--escurel-muted);
         flex-shrink: 0;
+      }
+
+      /* ── Material Design 3 mobile rules (48×48dp targets, 8dp gaps, rem scaling) ── */
+      :host([compact-mobile]) {
+        font-size: 1rem;
+      }
+      .shell.compact-mobile button,
+      .shell.compact-mobile summary,
+      .shell.compact-mobile .home-btn,
+      .shell.compact-mobile .mobile-back-btn,
+      .shell.compact-mobile .connection-link {
+        min-height: 48px;
+        min-width: 48px;
+        font-size: 0.875rem;
+      }
+      .shell.compact-mobile .search input,
+      .shell.compact-mobile input[type='search'],
+      .shell.compact-mobile input[type='text'] {
+        min-height: 48px;
+        font-size: 1rem;
+        padding: 10px 12px;
+        border-radius: 12px;
+      }
+      .shell.compact-mobile .pane-catalogue {
+        font-size: 1rem;
+      }
+      .shell.compact-mobile .brand-row,
+      .shell.compact-mobile .doc-toolbar,
+      .shell.compact-mobile .toolbar-actions {
+        gap: 8px;
+      }
+      .shell.compact-mobile .pane-catalogue ul {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .shell.compact-mobile .pane-catalogue .section-heading,
+      .shell.compact-mobile .pane-catalogue .home-btn {
+        font-size: 1rem;
+      }
+      .shell.compact-mobile .search-input,
+      .shell.compact-mobile .search-hit {
+        min-height: 48px;
+        font-size: 1rem;
+      }
+      .shell.compact-mobile .pane-catalogue .chip,
+      .shell.compact-mobile .pane-catalogue .section-heading span {
+        font-size: 0.75rem;
+      }
+      .shell.compact-mobile .cat-label,
+      .shell.compact-mobile .section-head,
+      .shell.compact-mobile .group-head,
+      .shell.compact-mobile .chip,
+      .shell.compact-mobile .count,
+      .shell.compact-mobile .connection-dir {
+        font-size: 0.75rem;
+      }
+      .shell.compact-mobile .row,
+      .shell.compact-mobile .group-toggle,
+      .shell.compact-mobile .skill-row,
+      .shell.compact-mobile .instance-row,
+      .shell.compact-mobile .tree-item {
+        min-height: 48px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        font-size: 1rem;
+      }
+      /* Hide desktop-only raw Markdown & ID-copy actions on phones */
+      .shell.compact-mobile .doc-segmented,
+      .shell.compact-mobile button.toggle-raw,
+      .shell.compact-mobile button[data-action='copy-page-id'] {
+        display: none;
       }
     `]}connectedCallback(){super.connectedCallback(),window.addEventListener("keydown",this.onWindowKeydown),this.updateViewportWidth(this.clientWidth),typeof ResizeObserver<"u"&&(this.resizeObserver=new ResizeObserver(t=>{let i=t[0]?.contentRect?.width??this.clientWidth;this.updateViewportWidth(i),this.scheduleVizRefreshIfChanged(i)}),this.resizeObserver.observe(this)),typeof MutationObserver<"u"&&(this.themeObserver=new MutationObserver(()=>{this.scheduleVizRefreshIfChanged()}),this.themeObserver.observe(this,{attributes:!0,attributeFilter:["data-theme"]}),typeof document<"u"&&document.documentElement&&this.themeObserver.observe(document.documentElement,{attributes:!0,attributeFilter:["data-theme"]})),typeof window<"u"&&typeof window.matchMedia=="function"&&(this.colorSchemeMedia=window.matchMedia("(prefers-color-scheme: dark)"),this.colorSchemeMedia.addEventListener?.("change",this.onColorSchemeChange))}disconnectedCallback(){window.removeEventListener("keydown",this.onWindowKeydown),this.resizeObserver?.disconnect(),this.resizeObserver=void 0,this.themeObserver?.disconnect(),this.themeObserver=void 0,this.colorSchemeMedia?.removeEventListener?.("change",this.onColorSchemeChange),this.colorSchemeMedia=void 0,this.vizReloadTimer!==void 0&&(window.clearTimeout(this.vizReloadTimer),this.vizReloadTimer=void 0),super.disconnectedCallback()}currentVizOptions(t){let i=t??this.clientWidth,n=im(this),s=Ug(i,this.compactMobile);return{renderViz:!0,vizTheme:n,vizWidth:s}}vizKey(t){return`${t.vizTheme??""}|${t.vizWidth??""}`}scheduleVizRefreshIfChanged(t){if(this.activeView.kind!=="page"||!this.activePage||!$s(this.activePage.body))return;let i=this.currentVizOptions(t),n=this.vizKey(i),s=this.inFlightVizKey??(this.lastVizTheme!==void 0||this.lastVizWidth!==void 0?`${this.lastVizTheme??""}|${this.lastVizWidth??""}`:void 0);n!==s&&(this.vizReloadTimer!==void 0&&window.clearTimeout(this.vizReloadTimer),this.vizReloadTimer=window.setTimeout(()=>{this.vizReloadTimer=void 0,this.reloadActivePageViz()},250))}async reloadActivePageViz(){let t=this.transport,i=this.activeView;if(!t||i.kind!=="page"||!this.activePage||!$s(this.activePage.body)||this.hasUnsavedRaw||this.saving||this.deciding)return;let n=this.currentVizOptions(),s=this.vizKey(n),o=this.inFlightVizKey??(this.lastVizTheme!==void 0||this.lastVizWidth!==void 0?`${this.lastVizTheme??""}|${this.lastVizWidth??""}`:void 0);if(s===o)return;this.inFlightVizKey=s;let a=this.loadGeneration,l=++this.vizRequestGeneration,d=await t.expand(i.pageId,!0,!0,n).catch(()=>{});l===this.vizRequestGeneration&&(this.inFlightVizKey=void 0),!(!d||a!==this.loadGeneration||l!==this.vizRequestGeneration||this.hasUnsavedRaw||this.saving)&&(this.lastVizTheme=n.vizTheme,this.lastVizWidth=n.vizWidth,this.showPage(d,i.pageId))}readRailPref(){try{let t=window.localStorage?.getItem(Mm);if(t==="true")return!0;if(t==="false")return!1}catch{}}writeRailPref(t){try{window.localStorage?.setItem(Mm,String(t))}catch{}}updateViewportWidth(t){if(t<=0)return;let i=t>=BS;i!==this.isWideViewport&&(this.isWideViewport=i,this.syncRailForView(this.activeView))}syncRailForView(t){this.isWideViewport&&!this.compactMobile?t.kind==="page"||t.kind==="skill"?this.contextOpen=this.readRailPref()??!0:this.contextOpen=!1:this.contextOpen=!1}toggleContextRail(){let t=!this.contextOpen;this.contextOpen=t,this.isWideViewport&&!this.compactMobile&&(this.activeView.kind==="page"||this.activeView.kind==="skill")&&this.writeRailPref(t)}closeContextRail(){this.contextOpen=!1,this.isWideViewport&&!this.compactMobile&&(this.activeView.kind==="page"||this.activeView.kind==="skill")&&this.writeRailPref(!1)}backToCatalogue(){this.mobileDetailOpen=!1,this.contextOpen=!1,this.closeOverflowMenus()}renderMobileBackButton(){return p`<button
       type="button"
@@ -10368,9 +10442,9 @@ ${i.target_page_id}`}
       }
 
       .filter-chip[aria-pressed='true'] {
-        background: color-mix(in srgb, #0b6b63 12%, transparent);
-        border-color: color-mix(in srgb, #0b6b63 35%, transparent);
-        color: #084c46;
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 14%, transparent);
+        border-color: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 42%, transparent);
+        color: var(--vscode-textLink-foreground, #084c46);
         font-weight: 600;
       }
 
@@ -10404,8 +10478,12 @@ ${i.target_page_id}`}
       }
 
       .inbox-row[aria-current='true'] {
-        background: color-mix(in srgb, #0b6b63 11%, #ffffff);
-        border-color: color-mix(in srgb, #0b6b63 26%, transparent);
+        background: color-mix(
+          in srgb,
+          var(--vscode-textLink-foreground, #0b6b63) 14%,
+          var(--vscode-editor-background, #ffffff)
+        );
+        border-color: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 38%, transparent);
       }
 
       .row-top {
@@ -10462,7 +10540,7 @@ ${i.target_page_id}`}
       }
 
       .row-state.teal {
-        color: #0b6b63;
+        color: var(--vscode-textLink-foreground, #0b6b63);
       }
       .row-state.warn {
         color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #b45309));
@@ -11149,13 +11227,13 @@ ${i.target_page_id}`}
         font-weight: 600;
         padding: 4px 11px;
         border-radius: 999px;
-        border-color: color-mix(in srgb, #0b6b63 38%, transparent);
-        color: #084c46;
-        background: color-mix(in srgb, #0b6b63 9%, transparent);
+        border-color: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 40%, transparent);
+        color: var(--vscode-textLink-foreground, #084c46);
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 12%, transparent);
       }
 
       .stack-launch-btn:hover {
-        background: color-mix(in srgb, #0b6b63 16%, transparent);
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 20%, transparent);
       }
 
       .outbox-banner {
@@ -11193,8 +11271,8 @@ ${i.target_page_id}`}
         font-size: 0.72em;
         font-weight: 700;
         font-variant-numeric: tabular-nums;
-        background: color-mix(in srgb, #0b6b63 14%, transparent);
-        color: #084c46;
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 16%, transparent);
+        color: var(--vscode-textLink-foreground, #084c46);
         flex: none;
       }
 
@@ -11255,9 +11333,9 @@ ${i.target_page_id}`}
         border-radius: 999px;
         font-size: 0.7em;
         font-weight: 700;
-        border: 1px solid color-mix(in srgb, #0b6b63 32%, transparent);
-        background: #e6f4f1;
-        color: #084c46;
+        border: 1px solid color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 36%, transparent);
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 14%, transparent);
+        color: var(--vscode-textLink-foreground, #084c46);
         flex: none;
       }
 
@@ -11356,6 +11434,162 @@ ${i.target_page_id}`}
         flex-direction: column;
         align-items: center;
         gap: 10px;
+      }
+
+      /* ── Material Design 3 mobile rules (48×48dp targets, 8dp gaps, rem scaling) ── */
+      :host([compact-mobile]) {
+        font-size: 1rem;
+      }
+      :host([compact-mobile]) .tabs {
+        gap: 8px;
+        padding: 8px 12px;
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .tabs-actions {
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .tabs button,
+      :host([compact-mobile]) .tabs-actions button,
+      :host([compact-mobile]) button {
+        min-height: 48px;
+        min-width: 48px;
+        padding: 10px 14px;
+        font-size: 0.875rem;
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .inbox-top-bar {
+        padding: 8px 12px;
+        gap: 8px;
+      }
+      :host([compact-mobile]) .inbox-filter-pills,
+      :host([compact-mobile]) .queue-filters,
+      :host([compact-mobile]) .pill-row,
+      :host([compact-mobile]) .segmented,
+      :host([compact-mobile]) .assist-tabs,
+      :host([compact-mobile]) .detail-header-actions,
+      :host([compact-mobile]) .banner-actions {
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .filter-chip,
+      :host([compact-mobile]) .stack-launch-btn {
+        min-height: 48px;
+        min-width: 48px;
+        padding: 10px 14px;
+        font-size: 0.875rem;
+        border-radius: 999px;
+      }
+      :host([compact-mobile]) .queue-list {
+        gap: 8px;
+        padding: 8px 12px;
+      }
+      :host([compact-mobile]) .inbox-row {
+        min-height: 64px;
+        padding: 12px 14px;
+        gap: 8px;
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .row-title {
+        font-size: 1rem;
+        line-height: 1.4;
+        white-space: normal;
+      }
+      :host([compact-mobile]) .row-meta,
+      :host([compact-mobile]) .detail-meta,
+      :host([compact-mobile]) .helper-note {
+        font-size: 0.875rem;
+        line-height: 1.4;
+      }
+      :host([compact-mobile]) .row-state,
+      :host([compact-mobile]) .row-date,
+      :host([compact-mobile]) .status-pill,
+      :host([compact-mobile]) .group-count-badge,
+      :host([compact-mobile]) .draft-row-tag,
+      :host([compact-mobile]) .chip,
+      :host([compact-mobile]) .badge {
+        font-size: 0.75rem;
+        line-height: 1.3;
+        min-height: 22px;
+      }
+      :host([compact-mobile]) .detail-title-row {
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      :host([compact-mobile]) .detail-title-row > * {
+        min-width: 0;
+        overflow-wrap: break-word;
+      }
+      :host([compact-mobile]) .segmented {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        border: none;
+        background: transparent;
+        padding: 0;
+      }
+      :host([compact-mobile]) .segmented .seg-btn {
+        border: 1px solid var(--escurel-border);
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .queue-list {
+        overflow: visible;
+        max-height: none;
+        flex: none;
+      }
+      :host([compact-mobile]) .inbox-row {
+        overflow: visible;
+        flex: none;
+      }
+      :host([compact-mobile]) .row-bottom {
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .spotlight-input,
+      :host([compact-mobile]) input[type='text'],
+      :host([compact-mobile]) input[type='search'],
+      :host([compact-mobile]) textarea,
+      :host([compact-mobile]) select {
+        min-height: 48px;
+        font-size: 1rem;
+        padding: 10px 12px;
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .detail-title {
+        font-size: 1.25rem;
+        line-height: 1.35;
+      }
+      :host([compact-mobile]) .detail-pane {
+        padding: 16px 14px 28px;
+      }
+      :host([compact-mobile]) .triage-split {
+        display: flex !important;
+        flex-direction: column !important;
+        gap: 12px;
+        overflow-y: auto;
+        min-height: 0;
+      }
+      :host([compact-mobile]) .queue-pane {
+        border-right: 0;
+        border-bottom: 1px solid var(--escurel-border);
+        overflow: visible !important;
+        flex: 0 0 auto !important;
+        max-height: none !important;
+      }
+      :host([compact-mobile]) .detail-pane {
+        flex: 0 0 auto !important;
+        overflow: visible !important;
+      }
+      :host([compact-mobile]) button.btn-delete {
+        color: var(--vscode-errorForeground, #b91c1c);
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 45%, transparent);
+      }
+      :host([compact-mobile]) .banner.error {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 0.875rem;
       }
     `]}connectedCallback(){super.connectedCallback(),this.isConnectedLive=!0,window.addEventListener("keydown",this.onWindowKeydown)}disconnectedCallback(){this.isConnectedLive=!1,window.removeEventListener("keydown",this.onWindowKeydown),this.decisionQueue.flushNow(),this.spotlightTimer&&(clearTimeout(this.spotlightTimer),this.spotlightTimer=void 0),this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0),this.copiedTimer&&(clearTimeout(this.copiedTimer),this.copiedTimer=void 0),super.disconnectedCallback()}willUpdate(t){if(t.has("holdMs")&&this.decisionQueue.size===0&&(this.decisionQueue=this.createDecisionQueue()),t.has("initialDraftId")&&this.initialDraftId){let i=this.initialDraftId.trim();i&&(this.tab="inbox",this.stackMode=!1,this.inboxFilter==="captures"&&(this.inboxFilter="all"),this.selectedDraftId=i,this.selectedEventId=void 0)}}updated(t){if(t.has("pushActive")&&(this.pushActive?this.stopHarnessPolling():this.hasActiveHarnessTriage()&&this.startHarnessPolling()),t.has("transport")&&this.transport&&this.transport!==this.lastTransport&&(this.lastTransport=this.transport,queueMicrotask(()=>void this.refresh())),t.has("initialEventId")&&this.initialEventId&&this.selectEventById(this.initialEventId),t.has("initialDraftId")&&this.initialDraftId){let i=this.initialDraftId.trim();i&&this.ensureDraftDiff(i)}}notifyPushEvent(t){if(!this.transport)return;let i=t?.label_skill??"";if(i==="escurel:run"||i==="escurel:triage-helper"){this.hasActiveHarnessTriage()&&this.pollHarnessStates(),this.tab==="log"&&this.loadEventLog(!1);return}if(this.loading){this.pendingPushRefresh=!0;return}this.refresh()}selectEventById(t){let i=t.trim();i&&(this.tab="inbox",this.stackMode=!1,this.initialEventId=i,this.inboxFilter=this.inboxFilter==="approvals"?"all":this.inboxFilter,this.queueFilter="all",this.selectedDraftId=void 0,this.visibleInboxEvents.some(n=>n.event_id===i)?this.selectEvent(i):this.selectedEventId=i)}selectDraftById(t){let i=t.trim();i&&(this.tab="inbox",this.stackMode=!1,this.initialDraftId=i,this.inboxFilter==="captures"&&(this.inboxFilter="all"),this.selectedDraftId=i,this.selectedEventId=void 0,this.ensureDraftDiff(i))}reportError(t){this.errorMessage=t}showNotice(t,i){this.statusMessage=t,this.statusOpenPageId=i}get visibleInboxEvents(){return this.inbox.events.filter(t=>!Tc(t))}get visibleDrafts(){let t=new Set(this.heldDecisions.map(i=>i.id));return this.drafts.filter(i=>!t.has(i.draft_id))}get groupedCaptures(){return Da(this.visibleInboxEvents)}get filteredGroups(){let t=this.groupedCaptures;return this.queueFilter==="unassigned"?t.filter(i=>i.events.some(n=>!n.instance_page_id)):this.queueFilter==="assigned"?t.filter(i=>i.events.every(n=>!!n.instance_page_id)):t}get filteredQueueEvents(){return this.filteredGroups.map(t=>t.events[0])}get selectedDraft(){let t=this.visibleDrafts;if(t.length){if(this.selectedDraftId){let i=t.find(n=>n.draft_id===this.selectedDraftId);if(i)return i}if(this.inboxFilter==="approvals"||this.inboxFilter==="all"&&!this.selectedEventId&&this.filteredGroups.length===0)return t[0]}}get selectedGroup(){let t=this.filteredGroups;if(t.length){if(this.selectedEventId){let i=t.find(n=>n.eventIds.includes(this.selectedEventId));if(i)return i}return t[0]}}get selectedEvent(){return this.selectedGroup?.events[0]}get currentStackDraft(){let t=new Map(this.visibleDrafts.map(i=>[i.draft_id,i]));for(let i of this.stackQueueIds){let n=t.get(i);if(n)return n}}get userSkills(){return this.skills.filter(t=>!Ds(t.id))}get writableSkills(){return this.skills.filter(UP)}async refresh(){if(this.transport){this.loading=!0,this.errorMessage="",this.candidatesByEvent={},this.ingestDocByEvent={};try{let[t,i,n]=await Promise.all([this.transport.listRuntimes?this.transport.listRuntimes().catch(()=>({runtimes:[]})):Promise.resolve({runtimes:[]}),this.transport.listSkills?this.transport.listSkills().catch(()=>[]):Promise.resolve([]),this.transport.listTools?this.transport.listTools().catch(()=>[]):Promise.resolve([]),this.loadInbox(!1),this.tab==="log"?this.loadEventLog(!1):Promise.resolve()]);if(this.runtimes=t.runtimes??[],this.skills=i??[],this.canDismiss=n.includes("dismiss_event"),this.canListDrafts=!!this.transport.listDrafts&&(n.length===0||n.includes("list_drafts")),this.canListDrafts?await this.loadDrafts():this.drafts=[],this.syncSelection(),this.syncHarnessStatesFromInbox(),this.selectedDraft)this.ensureDraftDiff(this.selectedDraft.draft_id);else{let s=this.selectedEvent;s&&(this.syncCreateFormForEvent(s),s.instance_page_id?this.ensureTitleForPage(s.instance_page_id):this.ensureCandidates(s))}this.prefetchCandidates(),this.emitCountsChanged()}catch(t){this.errorMessage=t instanceof Error?t.message:String(t)}finally{this.loading=!1,this.pendingPushRefresh&&(this.pendingPushRefresh=!1,queueMicrotask(()=>void this.refresh()))}}}async loadDrafts(){if(this.transport?.listDrafts)try{let i=(await this.transport.listDrafts()??[]).filter(n=>!n.status||n.status==="open");this.drafts=i}catch{}}async ensureDraftDiff(t){if(!(!this.transport?.diffDraft||!t)&&!(this.draftDiffsById[t]||this.draftDiffErrorsById[t]))try{let i=await this.transport.diffDraft(t);this.draftDiffsById={...this.draftDiffsById,[t]:i}}catch(i){this.draftDiffErrorsById={...this.draftDiffErrorsById,[t]:ze(i)}}}selectDraft(t){this.selectedDraftId=t,this.selectedEventId=void 0,this.confirmDismissId=void 0,this.ensureDraftDiff(t)}setInboxFilter(t){this.inboxFilter=t,this.confirmDismissId=void 0;let i=this.visibleDrafts,n=this.filteredGroups;if(t==="approvals"){if(this.selectedEventId=void 0,this.selectedDraftId&&i.some(o=>o.draft_id===this.selectedDraftId))return;i[0]?this.selectDraft(i[0].draft_id):this.selectedDraftId=void 0;return}if(t==="captures"){if(this.selectedDraftId=void 0,this.selectedEventId&&n.some(a=>a.eventIds.includes(this.selectedEventId)))return;let o=n[0]?.events[0];o?this.selectEvent(o.event_id):this.selectedEventId=void 0;return}if(this.selectedDraftId&&i.some(o=>o.draft_id===this.selectedDraftId))return;if(this.selectedEventId&&n.some(o=>o.eventIds.includes(this.selectedEventId))){this.selectedDraftId=void 0;return}let s=n[0]?.events[0];s?this.selectEvent(s.event_id):i[0]?this.selectDraft(i[0].draft_id):(this.selectedDraftId=void 0,this.selectedEventId=void 0)}setQueueFilter(t){this.queueFilter=t,this.confirmDismissId=void 0;let i=this.filteredGroups;if(!(this.selectedEventId&&i.some(n=>n.eventIds.includes(this.selectedEventId)))&&!this.selectedDraftId){let n=i[0]?.events[0];n?this.selectEvent(n.event_id):this.selectedEventId=void 0}}async decideDraftDirect(t,i,n){if(!this.transport||this.decidingDraftId)return;let s=xi(t).headline;this.decidingDraftId=t.draft_id,this.decidingDraftAction=i,this.errorMessage="";try{let o=i==="approve"?await this.transport.promoteDraft(t.draft_id,n?{content:n}:void 0):await this.transport.discardDraft(t.draft_id);if(o?.ok===!1)throw new Error(Qs(o,`The draft could not be ${i==="approve"?"approved":"discarded"}.`));this.drafts=this.drafts.filter(a=>a.draft_id!==t.draft_id),this.statusMessage=`${i==="approve"?"Approved":"Discarded"}: ${s}`,this.statusOpenPageId=void 0,this.syncSelection(),this.emitCountsChanged()}catch(o){this.errorMessage=ze(o)}finally{this.decidingDraftId=void 0,this.decidingDraftAction=void 0}}startReviewStack(){let t=this.visibleDrafts.map(i=>i.draft_id);t.length&&(this.stackQueueIds=t,this.stackSkippedIds=[],this.stackTotal=t.length,this.stackMode=!0,this.tab="inbox",this.ensureDraftDiff(t[0]))}decideDraftInStack(t,i,n){if(!this.transport){this.errorMessage="No transport connected; cannot decide draft.";return}if(this.decisionQueue.has(t.draft_id))return;let s=xi(t).headline;this.stackQueueIds=this.stackQueueIds.filter(a=>a!==t.draft_id),this.stackSkippedIds=this.stackSkippedIds.filter(a=>a!==t.draft_id),this.lastHeldId=t.draft_id,this.decisionQueue.enqueue(t.draft_id,{draft:t,action:i,...n?{editedContent:n}:{},title:s},async()=>{if(!this.transport)throw new Error("No transport connected; cannot commit draft decision.");let a=i==="approve"?await this.transport.promoteDraft(t.draft_id,n?{content:n}:void 0):await this.transport.discardDraft(t.draft_id);if(a?.ok===!1)throw new Error(Qs(a,`The draft could not be ${i==="approve"?"approved":"discarded"}.`))});let o=this.currentStackDraft;o&&this.ensureDraftDiff(o.draft_id)}skipCurrentStackDraft(){let t=this.currentStackDraft;if(!t)return;let i=this.stackQueueIds.filter(s=>s!==t.draft_id);this.stackQueueIds=i,this.stackSkippedIds.includes(t.draft_id)||(this.stackSkippedIds=[...this.stackSkippedIds,t.draft_id]);let n=this.currentStackDraft;n&&this.ensureDraftDiff(n.draft_id)}undoLastDecision(){let t=this.lastHeldId??this.heldDecisions[this.heldDecisions.length-1]?.id;!t||!this.decisionQueue.undo(t)||(this.stackMode?this.stackQueueIds=[t,...this.stackQueueIds.filter(n=>n!==t)]:this.selectedDraftId=t,this.ensureDraftDiff(t))}syncSelection(){let t=this.visibleDrafts;if(this.initialDraftId&&t.some(s=>s.draft_id===this.initialDraftId)){this.selectedDraftId=this.initialDraftId,this.selectedEventId=void 0,this.inboxFilter==="captures"&&(this.inboxFilter="all");return}if(this.selectedDraftId&&t.some(s=>s.draft_id===this.selectedDraftId))return;this.selectedDraftId=void 0;let i=this.visibleInboxEvents;if(this.initialEventId&&i.some(s=>s.event_id===this.initialEventId)){this.selectedEventId=this.initialEventId;return}if(this.selectedEventId&&i.some(s=>s.event_id===this.selectedEventId))return;let n=i.find(s=>!s.instance_page_id);this.selectedEventId=n?.event_id??i[0]?.event_id,!this.selectedEventId&&t.length>0&&this.inboxFilter!=="captures"&&(this.selectedDraftId=t[0].draft_id)}syncHarnessStatesFromInbox(){let t=!1,i={...this.harnessTriageByEvent};for(let n of this.inbox.events){let s=Tc(n);if(s){if(!i[s]){let o=n.provenance?.manual;i[s]={helperEventId:n.event_id,...n.run_id?{runId:n.run_id}:{},mode:o?.mode==="run"?"run":"plan",...o?.harness?{harness:o.harness}:{},status:n.status==="processed"?"completed":"queued",steps:[],suggestedCandidates:[]}}(i[s].status==="queued"||i[s].status==="running")&&(t=!0,this.harnessPollStartedAt.has(s)||this.harnessPollStartedAt.set(s,Date.now()))}}this.harnessTriageByEvent=i,t&&(this.startHarnessPolling(),this.pollHarnessStates())}async loadRows(t,i,n){let s=await n(i?t.cursor:void 0),o=new Map((i?t.events:[]).map(l=>[l.event_id,l])),a=l=>(l.events??[]).forEach(d=>o.set(d.event_id,d));for(a(s);!i&&o.size<t.events.length&&s.has_more&&s.next_cursor;)s=await n(s.next_cursor),a(s);return{events:[...o.values()],...s.next_cursor?{cursor:s.next_cursor}:{},hasMore:!!(s.has_more&&s.next_cursor)}}emitCountsChanged(){let t=Da(this.visibleInboxEvents.filter(n=>!n.instance_page_id)).length,i=this.visibleDrafts.length;this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{inbox:t+i,drafts:i,captures:t},bubbles:!0,composed:!0}))}async loadInbox(t){if(!this.transport?.listInbox)return;let i=t?this.diagnostics:void 0;this.inbox=await this.loadRows(this.inbox,t,async n=>{let s=await this.transport.listInbox({include_diagnostics:!0,limit:50,...n?{cursor:n}:{}});return s.diagnostics&&(i={...s.diagnostics,events:{...i?.events,...s.diagnostics.events}}),s}),this.diagnostics=i,this.emitCountsChanged()}async loadEventLog(t){if(!this.transport?.listEvents)return;let i=this.logLabelFilter.trim()||"escurel:run",n=i===this.logLabel?this.log:{events:[],hasMore:!1},s=await this.loadRows(n,t,o=>this.transport.listEvents({label_skill:i,newest_first:!0,include_system:!0,limit:50,...o?{cursor:o}:{}}));this.logLabel=i,this.log=s}async ensureTitleForPage(t){if(!(!t||this.resolvedTitlesByPage[t]||!this.transport?.expand))try{let i=await this.transport.expand(t),n=qi(t,i.frontmatter,i.page?.slug);this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[t]:{title:n,skill:i.page?.skill??t.split("/")[2]??""}}}catch{}}async findCandidatesForEvent(t){let i=this.transport;if(!i)return[];let n=[],s=Qc(`${t.title??""}
 ${t.body??""}`).slice(0,4);if(s.length&&i.resolve){let h=await Promise.all(s.map(async f=>{try{let g=await i.resolve(`[[${f}]]`);return!g.exists||!g.page?.page_id?null:{pageId:g.page.page_id,title:qi(g.page.page_id,void 0,g.page.slug),skill:g.page.skill}}catch{return null}}));for(let f of h)f&&n.push(f)}let o,a=Ab(t);if(a){let h,f=t.label_skill||"document";if(i.expand)try{let g=await i.expand(a);h=qi(a,g.frontmatter,g.page?.slug),f=g.page?.skill??f}catch{}h&&(o={pageId:a,title:h,skill:f},this.ingestDocByEvent={...this.ingestDocByEvent,[t.event_id]:o},this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[a]:{title:h,skill:f}})}let l=[],d=_b(t);if(d&&i.search)try{l=(await i.search(d,{k:8,page_kind:"instance"}))?.hits??[]}catch{l=[]}let c=Eb(t,l,{wikilinkPages:n,...o?{ingestDoc:o}:{}}),u={};for(let h of c)this.resolvedTitlesByPage[h.pageId]||(u[h.pageId]={title:h.title,skill:h.skill});return Object.keys(u).length&&(this.resolvedTitlesByPage={...this.resolvedTitlesByPage,...u}),c}async ensureCandidates(t){if(!this.transport||t.instance_page_id||this.candidatesByEvent[t.event_id]!==void 0||this.candidatesLoadingByEvent[t.event_id])return;let i=(this.candidateReqSeq.get(t.event_id)??0)+1;this.candidateReqSeq.set(t.event_id,i),this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[t.event_id]:!0};try{let n=await this.findCandidatesForEvent(t);if(this.candidateReqSeq.get(t.event_id)!==i)return;this.candidatesByEvent={...this.candidatesByEvent,[t.event_id]:n}}finally{this.candidateReqSeq.get(t.event_id)===i&&(this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[t.event_id]:!1})}}async prefetchCandidates(){let t=this.visibleInboxEvents.filter(s=>!s.instance_page_id&&this.candidatesByEvent[s.event_id]===void 0).slice(0,WP),i=0,n=async()=>{for(;this.isConnectedLive&&i<t.length;){let s=t[i++];await this.ensureCandidates(s)}};await Promise.all(Array.from({length:Math.min(NP,t.length)},()=>n()))}selectEvent(t){if(this.selectedEventId===t&&!this.selectedDraftId)return;this.selectedDraftId=void 0,this.selectedEventId=t,this.confirmDismissId=void 0,this.spotlightQuery="",this.spotlightSkill="",this.spotlightResults=[],this.spotlightTouched=!1,this.copiedForEvent=void 0;let i=this.visibleInboxEvents.find(n=>n.event_id===t);i&&(this.syncCreateFormForEvent(i),i.instance_page_id?this.ensureTitleForPage(i.instance_page_id):this.ensureCandidates(i))}onQueueKey(t){if(t.key!=="ArrowDown"&&t.key!=="ArrowUp")return;let i=this.filteredQueueEvents;if(!i.length)return;let n=Math.max(0,i.findIndex(a=>a.event_id===this.selectedEvent?.event_id)),s=t.key==="ArrowDown"?Math.min(i.length-1,n+1):Math.max(0,n-1),o=i[s];o&&(t.preventDefault(),this.selectEvent(o.event_id),this.updateComplete.then(()=>{this.renderRoot.querySelector(`.inbox-row[data-event-id="${CSS.escape(o.event_id)}"]`)?.focus()}))}syncCreateFormForEvent(t){if(this.createInitEventId===t.event_id)return;this.createInitEventId=t.event_id;let i=this.writableSkills,n=i.find(o=>o.id===t.label_skill)??i.find(o=>o.id==="note")??i[0];this.createSkillId=n?.id??"",this.createTitle=t.title?.trim()??"",this.createNotes=xn(t,400);let s={};for(let o of n?.fields??[])o.required&&o.kind==="enum"&&o.values?.length&&(s[o.name]=o.values[0]);this.createFields=s}onCreateSkillChange(t){this.createSkillId=t;let i=this.writableSkills.find(s=>s.id===t),n={};for(let s of i?.fields??[])s.required&&s.kind==="enum"&&s.values?.length&&(n[s.name]=this.createFields[s.name]||s.values[0]);this.createFields=n}scheduleSpotlightSearch(){if(this.spotlightTimer&&clearTimeout(this.spotlightTimer),this.spotlightTouched=!0,!this.spotlightQuery.trim()&&!this.spotlightSkill){this.spotlightResults=[],this.spotlightLoading=!1;return}this.spotlightTimer=setTimeout(()=>{this.runSpotlightSearch()},200)}async runSpotlightSearch(){if(!this.transport)return;let t=++this.spotlightReqSeq,i=this.spotlightQuery.trim(),n=this.spotlightSkill;this.spotlightLoading=!0;try{let s=[];if(i&&this.transport.search?s=((await this.transport.search(i,{k:10,page_kind:"instance",...n?{skill:n}:{}}))?.hits??[]).filter(a=>a.page_kind!=="skill"&&!Ds(a.skill)).reduce((a,l)=>(a.some(d=>d.pageId===l.page_id)||a.push({pageId:l.page_id,title:qi(l.page_id,l.frontmatter_excerpt,l.slug),skill:l.skill,snippet:(l.snippet??"").replace(/\s+/g," ").trim()}),a),[]):n&&this.transport.listInstances&&(s=((await this.transport.listInstances(n))?.instances??[]).slice(0,20).map(a=>({pageId:a.page_id,title:qi(a.page_id,a.frontmatter),skill:a.skill||n,snippet:typeof a.frontmatter?.summary=="string"?a.frontmatter.summary.trim():""}))),t!==this.spotlightReqSeq)return;this.spotlightResults=s}catch{if(t!==this.spotlightReqSeq)return;this.spotlightResults=[]}finally{t===this.spotlightReqSeq&&(this.spotlightLoading=!1)}}async guard(t){this.errorMessage="";try{await t()}catch(i){this.errorMessage=ze(i)}}async switchTab(t){this.tab=t,t==="log"&&await this.guard(()=>this.loadEventLog(!1))}onTabKey(t){let i=this.tab==="inbox"?"log":"inbox",n={ArrowRight:i,ArrowLeft:i,Home:"inbox",End:"log"}[t.key];n&&(t.preventDefault(),this.switchTab(n),this.updateComplete.then(()=>this.renderRoot.querySelector(`#tab-${n}`)?.focus()))}async assignTarget(t,i,n){let s=i.trim();if(!s){this.errorMessage="Choose a record before assigning.";return}if(!this.transport?.assignEvent){this.errorMessage="This transport does not support assign_event.";return}let o=this.groupedCaptures.find(l=>l.eventIds.includes(t)),a=o?o.eventIds:[t];this.assigningId=t,this.errorMessage="";try{let l=await Promise.allSettled(a.map(g=>this.transport.assignEvent(g,s))),d=l.filter(g=>g.status==="fulfilled").length,c=l.filter(g=>g.status==="rejected").map(g=>ze(g.reason));if(d===0){this.errorMessage=c[0]||"Could not assign event.";return}for(let g of a){let m=this.harnessTriageByEvent[g];m?.helperEventId&&this.transport.assignEvent(m.helperEventId,s).catch(()=>{})}this.lastCaptured=void 0;let u=n||this.resolveTargetLabel(s);c.length>0?(this.errorMessage=`Assigned ${d} of ${a.length}; ${c.length} failed: ${c[0]}`,this.statusMessage=""):this.statusMessage=a.length>1?`Assigned ${d} events to ${u}.`:`Assigned to ${u}.`,this.statusOpenPageId=s;let h={...this.assignDrafts};for(let g of a)h[g]="";this.assignDrafts=h,await this.loadInbox(!1);let f=this.visibleInboxEvents.find(g=>!g.instance_page_id&&!a.includes(g.event_id));this.selectedEventId=f?.event_id??this.visibleInboxEvents[0]?.event_id,f&&(this.syncCreateFormForEvent(f),this.ensureCandidates(f))}catch(l){this.errorMessage=l instanceof Error?l.message:String(l)}finally{this.assigningId=void 0}}async dismissInboxEvent(t){if(!this.transport?.dismissEvent){this.errorMessage="This transport does not support dismiss_event.";return}let i=this.groupedCaptures.find(s=>s.eventIds.includes(t.event_id)),n=i?i.eventIds:[t.event_id];this.dismissingId=t.event_id,this.errorMessage="";try{let s=await Promise.allSettled(n.map(d=>this.transport.dismissEvent(d))),o=s.filter(d=>d.status==="fulfilled").length,a=s.filter(d=>d.status==="rejected").map(d=>ze(d.reason));if(this.confirmDismissId=void 0,o===0){this.errorMessage=a[0]||"Could not dismiss event.";return}for(let d of n){let c=this.harnessTriageByEvent[d];c?.helperEventId&&this.transport.dismissEvent(c.helperEventId).catch(()=>{})}a.length>0?(this.errorMessage=`Dismissed ${o} of ${n.length}; ${a.length} failed: ${a[0]}`,this.statusMessage=""):this.statusMessage=n.length>1?`Dismissed ${o} events from "${t.title||t.event_id}".`:`Dismissed "${t.title||t.event_id}".`,this.statusOpenPageId=void 0,this.lastCaptured=void 0,await this.loadInbox(!1);let l=this.visibleInboxEvents.find(d=>!d.instance_page_id&&!n.includes(d.event_id));this.selectedEventId=l?.event_id??this.visibleInboxEvents[0]?.event_id,l&&(this.syncCreateFormForEvent(l),this.ensureCandidates(l))}catch(s){this.errorMessage=s instanceof Error?s.message:String(s),this.confirmDismissId=void 0}finally{this.dismissingId=void 0}}async createAndAssign(t){if(!this.transport?.updatePage||!this.transport?.assignEvent){this.errorMessage="This transport does not support creating and assigning records.";return}let i=this.writableSkills.find(s=>s.id===this.createSkillId);if(!i){this.errorMessage="Choose a writable skill first.";return}let n=this.createTitle.trim();if(!n){this.errorMessage="Enter a title for the new record.";return}this.creating=!0,this.errorMessage="";try{let s=this.ingestDocByEvent[t.event_id]?.pageId,o=Db(i,{title:n,summary:this.createNotes,fieldValues:this.createFields,event:t,...s?{linkedDocPageId:s}:{}});await this.transport.updatePage(o.pageId,o.content,""),this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[o.pageId]:{title:n,skill:i.id}},this.candidatesByEvent={},await this.assignTarget(t.event_id,o.pageId,n)}catch(s){this.errorMessage=s instanceof Error?s.message:String(s)}finally{this.creating=!1}}async askHarnessToTriage(t){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let i=this.skills.find(n=>n.id===t.label_skill&&!Ds(n.id))?.id||this.userSkills[0]?.id||t.label_skill;if(!i){this.errorMessage="No skill available to run a triage harness.";return}this.harnessStartingFor=t.event_id,this.errorMessage="";try{let n=this.skills.find(c=>c.id===i),s=Ye(n,this.triageTargetSelection,this.runtimes);if(s.ctaMode==="disabled"){this.errorMessage=s.detail||s.summary;return}let o=this.ingestDocByEvent[t.event_id]?.pageId,a=Mb(t,{skillId:i,mode:this.harnessMode,...this.triageTargetSelection.harness?{harness:this.triageTargetSelection.harness}:{},...this.triageTargetSelection.model?{model:this.triageTargetSelection.model}:{},...this.triageTargetSelection.thinking?{thinking:this.triageTargetSelection.thinking}:{},...this.triageTargetSelection.runnerId?{runnerId:this.triageTargetSelection.runnerId}:{},...s.pinnedRunnerLabel?{runnerLabel:s.pinnedRunnerLabel}:{},...o?{linkedDocPageId:o}:{}}),l=await this.transport.captureEvent(a),d={helperEventId:l.event_id,...l.run_id?{runId:l.run_id}:{},mode:this.harnessMode,...this.triageTargetSelection.harness?{harness:this.triageTargetSelection.harness}:{},status:"queued",steps:[],suggestedCandidates:[]};this.harnessTriageByEvent={...this.harnessTriageByEvent,[t.event_id]:d},this.harnessPollStartedAt.set(t.event_id,Date.now()),this.startHarnessPolling(),this.pollHarnessStates(),this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"inbox-triage",eventId:l.event_id,runId:l.run_id}}))}catch(n){this.errorMessage=n instanceof Error?n.message:String(n)}finally{this.harnessStartingFor=void 0}}stopHarnessPolling(){this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0)}hasActiveHarnessTriage(){return Object.values(this.harnessTriageByEvent).some(t=>t.status==="queued"||t.status==="running")}startHarnessPolling(){if(this.pushActive){this.stopHarnessPolling();return}this.harnessPollTimer||!this.isConnectedLive||(this.harnessPollTimer=setInterval(()=>{if(this.pushActive){this.stopHarnessPolling();return}this.pollHarnessStates()},VP))}async pollHarnessStates(){if(!this.transport?.listEvents||!this.isConnectedLive)return;let t=Object.entries(this.harnessTriageByEvent).filter(([,a])=>a.status==="queued"||a.status==="running");if(!t.length){this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0);return}let i=Date.now(),n={...this.harnessTriageByEvent},s=!1;for(let[a,l]of t){let d=this.harnessPollStartedAt.get(a)??i;if(!(i-d>Xb))try{let c=await this.transport.listEvents({root_event_id:l.helperEventId,include_system:!0,limit:50}),u=Ib(l.helperEventId,c.events??[],{mode:l.mode,...l.harness?{harness:l.harness}:{},...l.runId?{runId:l.runId}:{}});for(let h of u.suggestedCandidates)if(!h.pageId&&h.wikilink&&this.transport.resolve)try{let f=await this.transport.resolve(`[[${h.wikilink}]]`);f.exists&&f.page?.page_id&&(h.pageId=f.page.page_id,this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[f.page.page_id]:{title:qi(f.page.page_id,void 0,f.page.slug),skill:f.page.skill}})}catch{}n[a]=u,s=!0}catch{}}s&&(this.harnessTriageByEvent=n),!Object.values(n).some(a=>(a.status==="queued"||a.status==="running")&&i-(this.harnessPollStartedAt.get(a.helperEventId)??i)<=Xb)&&this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0)}async copyTriagePrompt(t){let i=this.ingestDocByEvent[t.event_id]?.pageId,n=Lb(t,i);try{await navigator.clipboard.writeText(n)}catch{}this.copiedForEvent=t.event_id,this.copiedTimer&&clearTimeout(this.copiedTimer),this.copiedTimer=setTimeout(()=>{this.copiedForEvent===t.event_id&&(this.copiedForEvent=void 0)},2500)}emitOpenPage(t){if(this.inlinePreview&&this.transport?.expand){this.openInlinePreview(t);return}this.dispatchEvent(new CustomEvent("escurel-open-page",{detail:{pageId:t},bubbles:!0,composed:!0}))}async openInlinePreview(t){if(this.transport?.expand){this.previewOpen=!0,this.previewLoading=!0,this.previewError="",this.previewPage={pageId:t,title:this.resolveTargetLabel(t),skill:t.split("/")[2]||"record",body:""};try{let i=await this.transport.expand(t),n=i.frontmatter??{},s=qi(t,n,i.page?.slug),o=i.page?.skill??(t.split("/")[2]||"record"),a=typeof n.summary=="string"&&n.summary.trim()?n.summary.trim():void 0,l=(i.body??"").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/,"").trim();this.previewPage={pageId:t,title:s,skill:o,...a?{summary:a}:{},body:l}}catch(i){this.previewError=i instanceof Error?i.message:String(i)}finally{this.previewLoading=!1}}}renderInlinePreview(){if(!this.previewOpen)return v;let t=this.previewPage,i=this.selectedEvent,n=!!(i&&!i.instance_page_id&&t?.pageId&&!this.previewLoading&&!this.previewError);return p`
@@ -11525,6 +11759,7 @@ ${t.body??""}`).slice(0,4);if(s.length&&i.resolve){let h=await Promise.all(s.map
               <input
                 type="text"
                 class="spotlight-input"
+                aria-label="Search records semantically or by keyword"
                 data-spotlight-search=${t.event_id}
                 placeholder="Search records semantically or by keyword…"
                 .value=${this.spotlightQuery}
@@ -12099,7 +12334,11 @@ ${t.body??""}`).slice(0,4);if(s.length&&i.resolve){let h=await Promise.all(s.map
                   Review stack (${t.length})
                 </button>`:v}
           </div>
-        `:v,c=this.inboxFilter!=="captures",u=this.inboxFilter!=="approvals",h=c?t:[],f=u?this.filteredGroups:[];if(!h.length&&!f.length&&!i.length&&!t.length)return p`
+        `:v,c=this.inboxFilter!=="captures",u=this.inboxFilter!=="approvals",h=c?t:[],f=u?this.filteredGroups:[];if(!h.length&&!f.length&&!i.length&&!t.length)return this.errorMessage?p`
+          ${d}
+          ${this.renderOutboxBanner()}
+          ${this.renderUndoBar()}
+        `:p`
         ${d}
         ${this.renderOutboxBanner()}
         ${this.renderUndoBar()}
@@ -12229,7 +12468,7 @@ ${t.body??""}`).slice(0,4);if(s.length&&i.resolve){let h=await Promise.all(s.map
           </button>`}
       <button
         type="button"
-        class="primary"
+        class=${this.compactMobile?"secondary":"primary"}
         data-action="toggle-capture"
         @click=${()=>{this.triggerOpen=!0}}
       >
@@ -12275,7 +12514,10 @@ ${t.body??""}`).slice(0,4);if(s.length&&i.resolve){let h=await Promise.all(s.map
 
       <main class=${this.tab==="log"?"body log-view":"body"}>
         ${this.errorMessage||this.statusMessage?p`<div class="banner-wrap">
-              ${this.errorMessage?p`<div class="banner error" role="alert">${this.errorMessage}</div>`:v}
+              ${this.errorMessage?p`<div class="banner error" role="alert">
+                    <span>${this.errorMessage}</span>
+                    <button type="button" @click=${()=>void this.refresh()}>Try again</button>
+                  </div>`:v}
               ${this.statusMessage?p`<div class="banner ok" role="status">
                     <span>${this.statusMessage}</span>
                     <span class="banner-actions">

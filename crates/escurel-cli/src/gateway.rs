@@ -2051,7 +2051,7 @@ async fn cmd_pair(
         println!("  Tenant:     {}", enrollment.tenant_id);
         println!("  Workspaces: {}", workspaces.join(", "));
         println!("  HPKE kid:   {}", desc.enc_kid);
-        println!("Run `escurel gateway link` to connect the outbound relay.");
+        println!("Run `escurel gateway link` to connect this computer for phone access.");
     }
     Ok(())
 }

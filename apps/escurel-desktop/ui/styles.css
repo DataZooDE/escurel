@@ -2802,6 +2802,7 @@ code {
 
 .mobile-offline-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -2817,7 +2818,13 @@ code {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1 1 180px;
   min-width: 0;
+}
+
+.mobile-offline-banner .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .mobile-offline-title {
@@ -6383,8 +6390,11 @@ html[data-platform="android"] .modal-sheet {
   padding-bottom: max(12px, env(safe-area-inset-bottom));
 }
 
-html[data-platform="android"] .modal-footer .btn {
-  min-height: 44px;
+html[data-platform="android"] .modal-footer .btn,
+html[data-mobile="true"] .modal-footer .btn,
+html[data-platform="ios"] .modal-footer .btn {
+  min-height: 48px;
+  min-width: 48px;
 }
 
 html[data-platform="android"] .mobile-bottom-nav {
@@ -6468,4 +6478,379 @@ html[data-platform="android"] .mobile-bottom-nav {
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+/* =========================================================
+ * Material Design 3 (M3 Expressive) Mobile Overrides
+ * Targets Android & iOS cleanly without affecting Desktop.
+ * ========================================================= */
+html[data-mobile="true"],
+html[data-platform="android"],
+html[data-platform="ios"] {
+  --md3-nav-height: 80px;
+  font-size: 16px;
+}
+
+html[data-mobile="true"] body,
+html[data-platform="android"] body,
+html[data-platform="ios"] body {
+  font-family: var(--font-sans);
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+/* Headings in DataZoo Arvo */
+html[data-mobile="true"] h1,
+html[data-mobile="true"] h2,
+html[data-mobile="true"] .modal-title,
+html[data-mobile="true"] .mobile-skills-title,
+html[data-mobile="true"] .explore-empty-title,
+html[data-mobile="true"] .mobile-offline-title,
+html[data-platform="android"] h1,
+html[data-platform="android"] h2,
+html[data-platform="android"] .modal-title,
+html[data-platform="android"] .mobile-skills-title,
+html[data-platform="android"] .explore-empty-title,
+html[data-platform="android"] .mobile-offline-title,
+html[data-platform="ios"] h1,
+html[data-platform="ios"] h2,
+html[data-platform="ios"] .modal-title,
+html[data-platform="ios"] .mobile-skills-title,
+html[data-platform="ios"] .explore-empty-title,
+html[data-platform="ios"] .mobile-offline-title {
+  font-family: var(--font-display);
+}
+
+/* 48x48dp minimum touch targets & 8dp spacing */
+html[data-mobile="true"] .btn,
+html[data-mobile="true"] .mobile-touch-btn,
+html[data-mobile="true"] .icon-btn,
+html[data-mobile="true"] .modal-close,
+html[data-mobile="true"] .modal-close-btn,
+html[data-mobile="true"] #mobile-pair-sheet-close-btn,
+html[data-mobile="true"] #mobile-pair-back-btn,
+html[data-mobile="true"] #qc-close-btn,
+html[data-mobile="true"] #mobile-target-select,
+html[data-mobile="true"] .input,
+html[data-mobile="true"] .select,
+html[data-mobile="true"] .qc-textarea,
+html[data-mobile="true"] .qc-attach-btn,
+html[data-mobile="true"] .mobile-pair-option,
+html[data-platform="android"] .btn,
+html[data-platform="android"] .mobile-touch-btn,
+html[data-platform="android"] .icon-btn,
+html[data-platform="android"] .modal-close,
+html[data-platform="android"] .modal-close-btn,
+html[data-platform="android"] #mobile-pair-sheet-close-btn,
+html[data-platform="android"] #mobile-pair-back-btn,
+html[data-platform="android"] #qc-close-btn,
+html[data-platform="android"] #mobile-target-select,
+html[data-platform="android"] .input,
+html[data-platform="android"] .select,
+html[data-platform="android"] .qc-textarea,
+html[data-platform="android"] .qc-attach-btn,
+html[data-platform="android"] .mobile-pair-option,
+html[data-platform="ios"] .btn,
+html[data-platform="ios"] .mobile-touch-btn,
+html[data-platform="ios"] .icon-btn,
+html[data-platform="ios"] .modal-close,
+html[data-platform="ios"] .modal-close-btn,
+html[data-platform="ios"] #mobile-pair-sheet-close-btn,
+html[data-platform="ios"] #mobile-pair-back-btn,
+html[data-platform="ios"] #qc-close-btn,
+html[data-platform="ios"] #mobile-target-select,
+html[data-platform="ios"] .input,
+html[data-platform="ios"] .select,
+html[data-platform="ios"] .qc-textarea,
+html[data-platform="ios"] .qc-attach-btn,
+html[data-platform="ios"] .mobile-pair-option {
+  min-height: 48px;
+  min-width: 48px;
+  font-size: 1rem;
+}
+
+/* Remove cramped margins & ensure 8dp spacing between adjacent buttons */
+html[data-mobile="true"] .mobile-topbar,
+html[data-platform="android"] .mobile-topbar,
+html[data-platform="ios"] .mobile-topbar {
+  min-height: 60px;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  padding-top: max(8px, env(safe-area-inset-top));
+}
+
+html[data-mobile="true"] #mobile-target-select,
+html[data-platform="android"] #mobile-target-select,
+html[data-platform="ios"] #mobile-target-select {
+  flex: 1 1 120px;
+  min-width: 110px;
+  font-size: clamp(14px, 0.9375rem, 18px);
+}
+
+html[data-mobile="true"] #mobile-pair-open-btn,
+html[data-platform="android"] #mobile-pair-open-btn,
+html[data-platform="ios"] #mobile-pair-open-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: clamp(13px, 0.875rem, 17px);
+}
+
+html[data-mobile="true"] .mobile-topbar-brand,
+html[data-platform="android"] .mobile-topbar-brand,
+html[data-platform="ios"] .mobile-topbar-brand {
+  gap: 8px;
+}
+
+/* Typography in rem so 200% OS font scaling works genuinely */
+html[data-mobile="true"] .mobile-skills-title,
+html[data-platform="android"] .mobile-skills-title,
+html[data-platform="ios"] .mobile-skills-title {
+  font-size: 1.25rem;
+}
+
+html[data-mobile="true"] .mobile-skill-card,
+html[data-platform="android"] .mobile-skill-card,
+html[data-platform="ios"] .mobile-skill-card {
+  min-height: 72px;
+  padding: 14px 16px;
+  gap: 12px;
+  border-radius: 16px;
+}
+
+html[data-mobile="true"] .mobile-skill-card-name,
+html[data-platform="android"] .mobile-skill-card-name,
+html[data-platform="ios"] .mobile-skill-card-name {
+  font-size: 1rem;
+  line-height: 1.35;
+}
+
+html[data-mobile="true"] .mobile-skill-card-desc,
+html[data-mobile="true"] .mobile-offline-detail,
+html[data-mobile="true"] .explore-empty-desc,
+html[data-mobile="true"] .qc-footer-hint,
+html[data-mobile="true"] #qc-footer-hint,
+html[data-mobile="true"] .gw-row-meta,
+html[data-mobile="true"] .mobile-pair-row-desc,
+html[data-platform="android"] .mobile-skill-card-desc,
+html[data-platform="android"] .mobile-offline-detail,
+html[data-platform="android"] .explore-empty-desc,
+html[data-platform="android"] .qc-footer-hint,
+html[data-platform="android"] #qc-footer-hint,
+html[data-platform="android"] .gw-row-meta,
+html[data-platform="android"] .mobile-pair-row-desc,
+html[data-platform="ios"] .mobile-skill-card-desc,
+html[data-platform="ios"] .mobile-offline-detail,
+html[data-platform="ios"] .explore-empty-desc,
+html[data-platform="ios"] .qc-footer-hint,
+html[data-platform="ios"] #qc-footer-hint,
+html[data-platform="ios"] .gw-row-meta,
+html[data-platform="ios"] .mobile-pair-row-desc {
+  font-size: 0.875rem;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+/* Fix Capture footer & Connect secondary text contrast in Dark Mode */
+html[data-mobile="true"] #qc-footer-hint,
+html[data-platform="android"] #qc-footer-hint,
+html[data-platform="ios"] #qc-footer-hint {
+  color: var(--ink);
+  opacity: 0.82;
+}
+
+html[data-mobile="true"] .mobile-offline-title,
+html[data-platform="android"] .mobile-offline-title,
+html[data-platform="ios"] .mobile-offline-title {
+  font-size: 1rem;
+}
+
+html[data-mobile="true"] .qc-modal-body,
+html[data-mobile="true"] .modal-body,
+html[data-mobile="true"] .modal-header,
+html[data-mobile="true"] .qc-field-label,
+html[data-mobile="true"] .field-label,
+html[data-mobile="true"] .qc-attach-row,
+html[data-mobile="true"] .modal-footer,
+html[data-platform="android"] .qc-modal-body,
+html[data-platform="android"] .modal-body,
+html[data-platform="android"] .modal-header,
+html[data-platform="android"] .qc-field-label,
+html[data-platform="android"] .field-label,
+html[data-platform="android"] .qc-attach-row,
+html[data-platform="android"] .modal-footer,
+html[data-platform="ios"] .qc-modal-body,
+html[data-platform="ios"] .modal-body,
+html[data-platform="ios"] .modal-header,
+html[data-platform="ios"] .qc-field-label,
+html[data-platform="ios"] .field-label,
+html[data-platform="ios"] .qc-attach-row,
+html[data-platform="ios"] .modal-footer {
+  gap: 10px;
+}
+
+html[data-mobile="true"] .mobile-choice-arrow,
+html[data-platform="android"] .mobile-choice-arrow,
+html[data-platform="ios"] .mobile-choice-arrow {
+  color: var(--ink-muted);
+  font-size: 24px;
+  line-height: 1;
+}
+
+html[data-mobile="true"] .qc-field-label,
+html[data-mobile="true"] .field-label,
+html[data-platform="android"] .qc-field-label,
+html[data-platform="android"] .field-label,
+html[data-platform="ios"] .qc-field-label,
+html[data-platform="ios"] .field-label {
+  font-size: 0.875rem;
+}
+
+html[data-mobile="true"] .qc-textarea,
+html[data-platform="android"] .qc-textarea,
+html[data-platform="ios"] .qc-textarea {
+  resize: none;
+}
+
+/* M3 Navigation Bar (80dp height, >=48dp tabs, 8dp gaps, pill active indicator, >=12sp labels) */
+html[data-mobile="true"] .mobile-bottom-nav,
+html[data-platform="android"] .mobile-bottom-nav,
+html[data-platform="ios"] .mobile-bottom-nav {
+  min-height: var(--md3-nav-height);
+  gap: 8px;
+  padding: 8px 12px calc(10px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+  background: var(--canvas-bg);
+}
+
+html[data-mobile="true"] .mobile-nav-tab,
+html[data-platform="android"] .mobile-nav-tab,
+html[data-platform="ios"] .mobile-nav-tab {
+  min-height: 56px;
+  min-width: 48px;
+  padding: 6px 4px;
+  gap: 4px;
+  font-size: clamp(12px, 0.75rem, 15px);
+  line-height: 1.15;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+  border-radius: 16px;
+}
+
+html[data-mobile="true"] .mobile-nav-tab svg,
+html[data-platform="android"] .mobile-nav-tab svg,
+html[data-platform="ios"] .mobile-nav-tab svg {
+  padding: 4px 16px;
+  box-sizing: content-box;
+  border-radius: 999px;
+  transition: background-color 140ms ease;
+}
+
+html[data-mobile="true"] .mobile-nav-tab.active svg,
+html[data-platform="android"] .mobile-nav-tab.active svg,
+html[data-platform="ios"] .mobile-nav-tab.active svg {
+  background: var(--primary-soft);
+}
+
+html[data-mobile="true"] .mobile-nav-tab.active,
+html[data-platform="android"] .mobile-nav-tab.active,
+html[data-platform="ios"] .mobile-nav-tab.active {
+  color: var(--primary);
+  font-weight: 700;
+}
+
+html[data-mobile="true"] .mobile-tab-badge,
+html[data-platform="android"] .mobile-tab-badge,
+html[data-platform="ios"] .mobile-tab-badge {
+  top: 2px;
+  right: calc(50% - 26px);
+  min-width: 20px;
+  height: 20px;
+  font-size: 0.75rem;
+  line-height: 1;
+}
+
+html[data-mobile="true"] .mobile-capture-pill,
+html[data-platform="android"] .mobile-capture-pill,
+html[data-platform="ios"] .mobile-capture-pill {
+  min-height: 52px;
+  min-width: 48px;
+  padding: 0 18px;
+  font-size: 0.9375rem;
+  border-radius: 16px;
+}
+
+html[data-mobile="true"] .modal-footer-split,
+html[data-platform="android"] .modal-footer-split,
+html[data-platform="ios"] .modal-footer-split {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+/* Reserve space for the fixed 80dp bottom nav bar without leaving a blank slab */
+html[data-mobile="true"] .view-body,
+html[data-platform="android"] .view-body,
+html[data-platform="ios"] .view-body {
+  padding-bottom: 0;
+  margin-bottom: calc(var(--md3-nav-height) + env(safe-area-inset-bottom));
+}
+
+html[data-mobile="true"] .detail-pane,
+html[data-platform="android"] .detail-pane,
+html[data-platform="ios"] .detail-pane {
+  padding-bottom: 24px;
+}
+
+/* Keyboard-safe dynamic viewport height for sheets (Android + iOS) */
+html[data-mobile="true"] .modal-sheet,
+html[data-platform="android"] .modal-sheet,
+html[data-platform="ios"] .modal-sheet {
+  max-height: 92dvh;
+  border-radius: 24px 24px 0 0;
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
+}
+
+html[data-mobile="true"] .qc-file-label,
+html[data-platform="android"] .qc-file-label,
+html[data-platform="ios"] .qc-file-label,
+html[data-mobile="true"] .qc-file-drop,
+html[data-platform="android"] .qc-file-drop,
+html[data-platform="ios"] .qc-file-drop {
+  min-height: 48px;
+  min-width: 48px;
+  font-size: 0.875rem;
+}
+
+html[data-mobile="true"] .sync-footer-note,
+html[data-platform="android"] .sync-footer-note,
+html[data-platform="ios"] .sync-footer-note {
+  font-size: 0.875rem;
+  color: var(--ink-muted);
+}
+
+html[data-mobile="true"] .qc-dropzone,
+html[data-platform="android"] .qc-dropzone,
+html[data-platform="ios"] .qc-dropzone {
+  min-height: 48px;
+  font-size: 0.875rem;
+}
+
+/* Destructive actions stay red, separated, never teal */
+html[data-mobile="true"] .btn-danger,
+html[data-platform="android"] .btn-danger,
+html[data-platform="ios"] .btn-danger {
+  background: var(--danger, #b91c1c);
+  color: #ffffff;
+  border-color: var(--danger, #b91c1c);
+}
+
+/* Better tap feedback across mobile controls */
+html[data-mobile="true"] button:active,
+html[data-mobile="true"] .mobile-skill-card:active,
+html[data-platform="android"] button:active,
+html[data-platform="android"] .mobile-skill-card:active,
+html[data-platform="ios"] button:active,
+html[data-platform="ios"] .mobile-skill-card:active {
+  transform: scale(0.985);
 }

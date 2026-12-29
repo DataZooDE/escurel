@@ -178,7 +178,44 @@
     if (!fn) {
       return Promise.reject(new Error(`Tauri IPC unavailable for "${cmd}"`));
     }
-    return fn(cmd, args);
+    if (
+      cmd === "mcp_call_cmd" &&
+      typeof state !== "undefined" &&
+      state?.platformMobile &&
+      typeof phoneOfflineBackoff !== "undefined" &&
+      phoneOfflineBackoff &&
+      !phoneOfflineBypassOnce
+    ) {
+      if (phoneOfflineBackoff.state().offlineSinceMs !== null && !phoneOfflineBackoff.canAttempt()) {
+        return Promise.reject(new Error("HTTP 503: NODE_OFFLINE"));
+      }
+    }
+    const p = fn(cmd, args);
+    if (
+      cmd === "mcp_call_cmd" &&
+      typeof state !== "undefined" &&
+      state?.platformMobile &&
+      typeof phoneOfflineBackoff !== "undefined" &&
+      phoneOfflineBackoff
+    ) {
+      return p.then(
+        (res) => {
+          if (phoneOfflineBackoff.state().offlineSinceMs !== null) {
+            phoneOfflineBackoff.reset();
+            if (typeof renderPhoneOfflineBanners === "function") renderPhoneOfflineBanners();
+          }
+          return res;
+        },
+        (err) => {
+          if (typeof isPhoneOfflineErr === "function" && isPhoneOfflineErr(err)) {
+            phoneOfflineBackoff.recordOffline();
+            if (typeof renderPhoneOfflineBanners === "function") renderPhoneOfflineBanners();
+          }
+          throw err;
+        }
+      );
+    }
+    return p;
   }
 
   function tauriListen(event, cb) {
@@ -4924,6 +4961,7 @@
     return raw;
   }
 
+  let phoneOfflineBypassOnce = false;
   const phoneOfflineBackoff =
     typeof window !== "undefined" && window.EscurelPhoneOffline
       ? window.EscurelPhoneOffline.createOfflineBackoff()
@@ -5010,6 +5048,18 @@
             if (state.platformMobile && isPhoneOfflineErr(err)) sawOfflineErr = err;
             return null;
           });
+      const isKnownOffline = Boolean(
+        state.platformMobile && phoneOfflineBackoff && phoneOfflineBackoff.state().offlineSinceMs !== null
+      );
+      if (isKnownOffline) {
+        // Send ONE lightweight probe instead of fanning out 4 parallel calls while offline.
+        const probeRes = await call("list_skills");
+        if (!probeRes) {
+          if (sawOfflineErr) markPhoneOffline(sawOfflineErr);
+          return;
+        }
+        clearPhoneOffline();
+      }
       const [skillsRes, draftsRes, inboxRes, docsRes] = await Promise.all([
         call("list_skills"),
         call("list_drafts"),
@@ -5430,7 +5480,7 @@
                 : viewId === "chat"
                   ? "open Chat"
                   : "open Inspector";
-          descEl.textContent = `Connect via direct pairing (escurel://pair) or sign in to a Cloud Gateway to ${viewLabel}.`;
+          descEl.textContent = `Connect to your computer or sign in to a Cloud Gateway to ${viewLabel}.`;
         } else {
           descEl.textContent =
             viewId === "inbox"
@@ -10119,6 +10169,13 @@
     const n = state.liveCounts?.inbox ?? 0;
     badge.textContent = String(n);
     badge.classList.toggle("hidden", n <= 0);
+    const inboxTab = document.querySelector('#mobile-bottom-nav .mobile-nav-tab[data-mobile-view="inbox"]');
+    if (inboxTab) {
+      inboxTab.setAttribute(
+        "aria-label",
+        n > 0 ? `Inbox, ${n} ${n === 1 ? "item" : "items"}` : "Inbox"
+      );
+    }
   }
 
   function renderMobileShell(snap) {
@@ -10234,7 +10291,7 @@
     for (const skill of state.mobileSkills) {
       const triggerBtn = el("button", {
         type: "button",
-        class: "btn btn-sm btn-primary mobile-touch-btn",
+        class: "btn btn-sm mobile-touch-btn",
         text: "Capture",
         onclick: () => openQuickCaptureModal({ skill: skill.id }),
       });
@@ -10652,8 +10709,10 @@
     const footerHint = $("qc-footer-hint");
     if (footerHint) {
       footerHint.textContent = isSendTo
-        ? "Files stay local until you send them"
-        : "Saved durably before sending";
+        ? "Files stay on your device until you send them"
+        : state.platformMobile
+          ? "Saved offline first"
+          : "Saved durably before sending";
     }
 
     const formBody = $("qc-form-body");
@@ -11793,15 +11852,20 @@
     });
     const retryOffline = () => {
       if (phoneOfflineBackoff) phoneOfflineBackoff.reset();
+      phoneOfflineBypassOnce = true;
       renderPhoneOfflineBanners();
       if (state.snapshot) {
+        void loadMobileSkills(state.snapshot, { force: true }).finally(() => {
+          phoneOfflineBypassOnce = false;
+        });
         void probeLiveCounts(state.snapshot, { force: true });
-        void loadMobileSkills(state.snapshot, { force: true });
         if (state.activeView === "inbox") {
           const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
           if (inboxEl && typeof inboxEl.refresh === "function") void inboxEl.refresh();
           else renderWorkbenchView("inbox", state.snapshot);
         }
+      } else {
+        phoneOfflineBypassOnce = false;
       }
     };
     $("mobile-offline-retry-btn")?.addEventListener("click", retryOffline);
@@ -11841,16 +11905,20 @@
 
   async function detectPlatformInfo() {
     let mobile = false;
+    let osName = "desktop";
     if (hasIpc()) {
       try {
         const info = await tauriInvoke("platform_info_cmd");
         mobile = Boolean(info?.mobile);
+        if (info?.os === "ios" || info?.os === "android") osName = info.os;
+        else if (mobile) osName = "android";
       } catch {
         mobile = false;
       }
     }
     state.platformMobile = mobile;
-    document.documentElement.dataset.platform = mobile ? "android" : "desktop";
+    document.documentElement.dataset.platform = osName;
+    document.documentElement.dataset.mobile = mobile ? "true" : "false";
     if (mobile) {
       state.activeView = "inbox";
       setView("inbox");

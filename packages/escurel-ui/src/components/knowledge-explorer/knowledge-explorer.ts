@@ -907,6 +907,78 @@ export class EscurelKnowledgeExplorer extends LitElement {
         color: var(--escurel-muted);
         flex-shrink: 0;
       }
+
+      /* ── Material Design 3 mobile rules (48×48dp targets, 8dp gaps, rem scaling) ── */
+      :host([compact-mobile]) {
+        font-size: 1rem;
+      }
+      .shell.compact-mobile button,
+      .shell.compact-mobile summary,
+      .shell.compact-mobile .home-btn,
+      .shell.compact-mobile .mobile-back-btn,
+      .shell.compact-mobile .connection-link {
+        min-height: 48px;
+        min-width: 48px;
+        font-size: 0.875rem;
+      }
+      .shell.compact-mobile .search input,
+      .shell.compact-mobile input[type='search'],
+      .shell.compact-mobile input[type='text'] {
+        min-height: 48px;
+        font-size: 1rem;
+        padding: 10px 12px;
+        border-radius: 12px;
+      }
+      .shell.compact-mobile .pane-catalogue {
+        font-size: 1rem;
+      }
+      .shell.compact-mobile .brand-row,
+      .shell.compact-mobile .doc-toolbar,
+      .shell.compact-mobile .toolbar-actions {
+        gap: 8px;
+      }
+      .shell.compact-mobile .pane-catalogue ul {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .shell.compact-mobile .pane-catalogue .section-heading,
+      .shell.compact-mobile .pane-catalogue .home-btn {
+        font-size: 1rem;
+      }
+      .shell.compact-mobile .search-input,
+      .shell.compact-mobile .search-hit {
+        min-height: 48px;
+        font-size: 1rem;
+      }
+      .shell.compact-mobile .pane-catalogue .chip,
+      .shell.compact-mobile .pane-catalogue .section-heading span {
+        font-size: 0.75rem;
+      }
+      .shell.compact-mobile .cat-label,
+      .shell.compact-mobile .section-head,
+      .shell.compact-mobile .group-head,
+      .shell.compact-mobile .chip,
+      .shell.compact-mobile .count,
+      .shell.compact-mobile .connection-dir {
+        font-size: 0.75rem;
+      }
+      .shell.compact-mobile .row,
+      .shell.compact-mobile .group-toggle,
+      .shell.compact-mobile .skill-row,
+      .shell.compact-mobile .instance-row,
+      .shell.compact-mobile .tree-item {
+        min-height: 48px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        font-size: 1rem;
+      }
+      /* Hide desktop-only raw Markdown & ID-copy actions on phones */
+      .shell.compact-mobile .doc-segmented,
+      .shell.compact-mobile button.toggle-raw,
+      .shell.compact-mobile button[data-action='copy-page-id'] {
+        display: none;
+      }
     `,
   ];
 
