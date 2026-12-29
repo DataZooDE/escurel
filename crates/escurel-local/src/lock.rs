@@ -201,10 +201,6 @@ impl Drop for LocalInstanceLock {
 /// Probe `<data_dir>/server.lock` without modifying it.
 pub fn inspect_lock(data_dir: &Path) -> Result<LockState, LockError> {
     let lock_path = server_lock_path(data_dir);
-    if !lock_path.exists() {
-        return Ok(LockState::NotRunning);
-    }
-
     let guard_path = lock_guard_path(&lock_path);
     match open_guard_file(&guard_path, false) {
         Ok(guard_file) => match guard_file.try_lock_shared() {
@@ -221,6 +217,9 @@ pub fn inspect_lock(data_dir: &Path) -> Result<LockState, LockError> {
             }),
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if !lock_path.exists() {
+                return Ok(LockState::NotRunning);
+            }
             inspect_legacy_lock_without_guard(&lock_path)
         }
         Err(source) => Err(LockError::Io {
@@ -239,10 +238,35 @@ fn inspect_held_metadata(
     lock_path: &Path,
 ) -> Result<LockState, LockError> {
     for attempt in 0..=HELD_EOF_RETRY_ATTEMPTS {
-        let raw = match read_metadata_file(lock_path) {
-            Ok(raw) => raw,
+        let retry = match read_metadata_file(lock_path) {
+            Ok(raw) => {
+                if is_stopped_sentinel(&raw) {
+                    // Holder has already written the clean-stopped sentinel and is in
+                    // the middle of unlocking its exclusive OS lock.
+                    return Ok(LockState::NotRunning);
+                }
+                match serde_json::from_str::<ServerLockInfo>(&raw) {
+                    Ok(info) => return Ok(LockState::Running(info)),
+                    Err(source)
+                        if (raw.trim().is_empty() || source.is_eof())
+                            && attempt < HELD_EOF_RETRY_ATTEMPTS =>
+                    {
+                        true
+                    }
+                    Err(source) => {
+                        return Err(LockError::Parse {
+                            path: lock_path.to_path_buf(),
+                            source,
+                        });
+                    }
+                }
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(LockState::NotRunning);
+                if attempt < HELD_EOF_RETRY_ATTEMPTS {
+                    true
+                } else {
+                    return Ok(LockState::NotRunning);
+                }
             }
             Err(source) => {
                 return Err(LockError::Io {
@@ -251,41 +275,25 @@ fn inspect_held_metadata(
                 });
             }
         };
-        if is_stopped_sentinel(&raw) {
-            // Holder has already written the clean-stopped sentinel and is in
-            // the middle of unlocking its exclusive OS lock.
-            return Ok(LockState::NotRunning);
-        }
-        match serde_json::from_str::<ServerLockInfo>(&raw) {
-            Ok(info) => return Ok(LockState::Running(info)),
-            Err(source)
-                if (raw.trim().is_empty() || source.is_eof())
-                    && attempt < HELD_EOF_RETRY_ATTEMPTS =>
-            {
-                // Transient empty/partial read while a holder initializes or
-                // overwrites `server.lock` (e.g. Windows or a pre-upgrade Unix
-                // daemon). Sleep briefly and re-check the guard lock in case
-                // the holder finished dropping meanwhile.
-                std::thread::sleep(HELD_EOF_RETRY_DELAY);
-                match guard_file.try_lock_shared() {
-                    Ok(()) => {
-                        let _ = guard_file.unlock();
-                        return inspect_unlocked_metadata(lock_path);
-                    }
-                    Err(TryLockError::WouldBlock) => {}
-                    Err(TryLockError::Error(err)) => {
-                        return Err(LockError::Io {
-                            path: guard_path.to_path_buf(),
-                            source: err,
-                        });
-                    }
+        if retry {
+            // Transient missing/empty/partial read while a holder initializes or
+            // overwrites `server.lock` (e.g. between acquiring `.guard` and the
+            // atomic rename of `server.lock`, or on Windows/pre-upgrade Unix).
+            // Sleep briefly and re-check the guard lock in case the holder
+            // finished dropping meanwhile.
+            std::thread::sleep(HELD_EOF_RETRY_DELAY);
+            match guard_file.try_lock_shared() {
+                Ok(()) => {
+                    let _ = guard_file.unlock();
+                    return inspect_unlocked_metadata(lock_path);
                 }
-            }
-            Err(source) => {
-                return Err(LockError::Parse {
-                    path: lock_path.to_path_buf(),
-                    source,
-                });
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(err)) => {
+                    return Err(LockError::Io {
+                        path: guard_path.to_path_buf(),
+                        source: err,
+                    });
+                }
             }
         }
     }
@@ -709,6 +717,41 @@ mod tests {
 
         ready.wait();
         assert_eq!(inspect_lock(dir.path()).unwrap(), LockState::NotRunning);
+        writer.join().unwrap();
+        let _ = guard_file.unlock();
+    }
+
+    #[test]
+    fn inspect_lock_waits_for_metadata_while_guard_is_held_before_lock_file_exists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock_path = server_lock_path(dir.path());
+        let guard_path = lock_guard_path(&lock_path);
+
+        let guard_file = open_guard_file(&guard_path, true).unwrap();
+        guard_file.try_lock().unwrap();
+        assert!(!lock_path.exists());
+
+        let expected = ServerLockInfo {
+            pid: std::process::id(),
+            url: "http://127.0.0.1:0".into(),
+            workspaces: vec!["personal".into()],
+            started_at: utc_rfc3339_now(),
+        };
+        let writer_info = expected.clone();
+        let writer_path = lock_path.clone();
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready_writer = std::sync::Arc::clone(&ready);
+        let writer = std::thread::spawn(move || {
+            ready_writer.wait();
+            std::thread::sleep(Duration::from_millis(40));
+            write_lock_info(&writer_path, &writer_info).unwrap();
+        });
+
+        ready.wait();
+        assert_eq!(
+            inspect_lock(dir.path()).unwrap(),
+            LockState::Running(expected)
+        );
         writer.join().unwrap();
         let _ = guard_file.unlock();
     }
