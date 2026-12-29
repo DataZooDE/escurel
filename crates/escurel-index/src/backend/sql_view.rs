@@ -404,7 +404,7 @@ async fn prepare_source(
             // managed view sharing this alias.)
             match db {
                 SqlConnector::Postgres => {
-                    conn.execute_batch("CALL pg_clear_cache();")?;
+                    conn.execute_batch("CALL postgres_clear_cache();")?;
                 }
                 SqlConnector::Mysql => {
                     conn.execute_batch("CALL mysql_clear_cache();")?;

@@ -116,24 +116,38 @@ pub fn migrate_events_pg_lineage_sql() -> Vec<String> {
                  ADD COLUMN IF NOT EXISTS {col};"
         )
     });
-    let pg_sql = format!(
-        "CREATE INDEX IF NOT EXISTS escurel_events_root_at ON {EVENTS_PG_TABLE_NAME} (tenant, root_event_id, at_ts); \
-         CREATE INDEX IF NOT EXISTS escurel_events_run_at ON {EVENTS_PG_TABLE_NAME} (tenant, run_id, at_ts); \
-         CREATE INDEX IF NOT EXISTS escurel_events_seq ON {EVENTS_PG_TABLE_NAME} (tenant, seq); \
-         CREATE INDEX IF NOT EXISTS escurel_events_label_seq ON {EVENTS_PG_TABLE_NAME} (tenant, label_skill, seq); \
-         CREATE INDEX IF NOT EXISTS escurel_events_status_at ON {EVENTS_PG_TABLE_NAME} \
-             (tenant, status, at_ts DESC NULLS LAST, event_id DESC); \
-         CREATE INDEX IF NOT EXISTS escurel_events_inbox_at ON {EVENTS_PG_TABLE_NAME} \
+    let index_ddls = [
+        format!(
+            "CREATE INDEX IF NOT EXISTS escurel_events_root_at ON {EVENTS_PG_TABLE_NAME} (tenant, root_event_id, at_ts);"
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS escurel_events_run_at ON {EVENTS_PG_TABLE_NAME} (tenant, run_id, at_ts);"
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS escurel_events_seq ON {EVENTS_PG_TABLE_NAME} (tenant, seq);"
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS escurel_events_label_seq ON {EVENTS_PG_TABLE_NAME} (tenant, label_skill, seq);"
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS escurel_events_status_at ON {EVENTS_PG_TABLE_NAME} \
+             (tenant, status, at_ts DESC NULLS LAST, event_id DESC);"
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS escurel_events_inbox_at ON {EVENTS_PG_TABLE_NAME} \
              (tenant, at_ts DESC NULLS LAST, event_id DESC) \
-             WHERE status = 'inbox' AND COALESCE(kind, 'user') <> 'system'; \
-         CREATE INDEX IF NOT EXISTS escurel_events_instance_at ON {EVENTS_PG_TABLE_NAME} \
+             WHERE status = 'inbox' AND COALESCE(kind, 'user') <> 'system';"
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS escurel_events_instance_at ON {EVENTS_PG_TABLE_NAME} \
              (tenant, instance_page_id, at_ts);"
-    );
-    let escaped = pg_sql.replace('\'', "''");
+        ),
+    ];
     alters
-        .chain(std::iter::once(format!(
-            "CALL postgres_execute('{EVENTS_PG_ALIAS}', '{escaped}');"
-        )))
+        .chain(index_ddls.into_iter().map(|pg_sql| {
+            let escaped = pg_sql.replace('\'', "''");
+            format!("CALL postgres_execute('{EVENTS_PG_ALIAS}', '{escaped}');")
+        }))
         .collect()
 }
 
@@ -206,7 +220,7 @@ pub fn attach_events_pg(conn: &Connection, catalog_dsn: &str) -> Result<(), Snap
     // and would keep binding `ON CONFLICT (tenant, event_id)` against
     // the OLD single-column key. Drop the cache so the first insert
     // sees the composite key.
-    conn.execute_batch("CALL pg_clear_cache();")?;
+    conn.execute_batch("CALL postgres_clear_cache();")?;
     Ok(())
 }
 
@@ -269,8 +283,8 @@ mod tests {
     fn lineage_migration_adds_columns_via_duckdb_and_indexes_via_postgres() {
         let sqls = migrate_events_pg_lineage_sql();
         // kind, root_event_id, run_id (0016), seq (0018), and the
-        // gateway-owned revision binding, then the indexes.
-        assert_eq!(sqls.len(), 6, "{sqls:?}");
+        // gateway-owned revision binding, then one postgres_execute per index.
+        assert_eq!(sqls.len(), 12, "{sqls:?}");
         for (sql, col) in sqls.iter().zip([
             "kind",
             "root_event_id",
@@ -283,11 +297,19 @@ mod tests {
                 "{sql}"
             );
         }
-        let idx = &sqls[5];
-        assert!(idx.starts_with(&format!("CALL postgres_execute('{EVENTS_PG_ALIAS}'")));
-        assert!(idx.contains("escurel_events_root_at"));
-        assert!(idx.contains("escurel_events_run_at"));
-        assert!(idx.contains("escurel_events_seq"));
+        let idx_sqls = &sqls[5..];
+        assert_eq!(idx_sqls.len(), 7);
+        for idx in idx_sqls {
+            assert!(idx.starts_with(&format!("CALL postgres_execute('{EVENTS_PG_ALIAS}'")));
+            assert!(
+                !idx.contains("; CREATE INDEX"),
+                "each postgres_execute call must hold a single command: {idx}"
+            );
+        }
+        let joined = idx_sqls.join("\n");
+        assert!(joined.contains("escurel_events_root_at"));
+        assert!(joined.contains("escurel_events_run_at"));
+        assert!(joined.contains("escurel_events_seq"));
         assert!(
             create_events_pg_table_sql().contains("kind              VARCHAR    DEFAULT 'user'")
         );

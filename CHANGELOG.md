@@ -27,6 +27,7 @@ Fixed:
 - **Mobile unpaired copy & test stability** (`#917`): Replaced local daemon copy on unpaired mobile views; added `flock` race retry in test.
 - **Windows atomic write** (`#918`): Gated Unix directory `fsync` on Windows before rename and re-synced `datazoo-link-rs`.
 - **Mobile workspace switching** (`#919`): Preserved active target across duplicate workspace names and triggered sync after switch.
+- **DuckDB 2.0 Postgres extension compatibility:** Split `attach_events_pg` index DDL into single-statement `postgres_execute` calls and switched `pg_clear_cache()` to `postgres_clear_cache()` across `events_pg` and `sql_view`.
 
 Changed:
 - **macOS releases target Apple Silicon (`macos-arm64`, M1 and later) only**: Intel Macs (`macos-amd64`) are no longer built in `release.yml`. Homebrew formula/cask declare `depends_on arch: :arm64`, and the PyPI, MCPB, and plugin launchers fail cleanly with an Apple Silicon message instead of downloading the wrong architecture. Existing Intel Mac installs stay on `v2026.12.08`.
