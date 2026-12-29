@@ -34,19 +34,24 @@ import type { EscurelRunsPanel } from './components/runs-panel/runs-panel';
 import type { EscurelChatPanel } from './components/chat-panel/chat-panel';
 import type { EscurelInboxPanel } from './components/inbox-panel/inbox-panel';
 
-export function createTauriTransport(workspace: string): TauriTransport {
-  return new TauriTransport({ workspace });
+export { clearTauriToolsCache } from './transport/tauri';
+
+export function createTauriTransport(workspace: string, targetId?: string): TauriTransport {
+  return new TauriTransport({ workspace, ...(targetId ? { targetId } : {}) });
 }
 
 export function mountEscurelExplorer(
   container: HTMLElement,
-  options: { workspace: string; initialPageId?: string; compactMobile?: boolean },
+  options: { workspace: string; targetId?: string; initialPageId?: string; compactMobile?: boolean },
 ): EscurelKnowledgeExplorer {
   const el = document.createElement('escurel-knowledge-explorer') as EscurelKnowledgeExplorer;
   if (options.initialPageId) el.initialPageId = options.initialPageId;
   if (options.compactMobile !== undefined) el.compactMobile = Boolean(options.compactMobile);
   el.hostCapabilities = ['show-runs', 'open-run', 'open-thread'];
-  el.transport = new TauriTransport({ workspace: options.workspace });
+  el.transport = new TauriTransport({
+    workspace: options.workspace,
+    ...(options.targetId ? { targetId: options.targetId } : {}),
+  });
   container.replaceChildren(el);
   return el;
 }

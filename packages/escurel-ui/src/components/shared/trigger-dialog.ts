@@ -585,6 +585,7 @@ export class EscurelTriggerDialog extends LitElement {
             .skill=${this.activeSkillObj}
             .runtimes=${this.effectiveRuntimes}
             .selection=${this.targetSelection}
+            .hideStartRunner=${this.compactMobile}
             @escurel-target-change=${(e: CustomEvent<RunTargetChangeDetail>) => {
               this.targetSelection = e.detail.selection;
             }}

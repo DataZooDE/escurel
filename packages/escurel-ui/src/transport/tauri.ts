@@ -95,6 +95,18 @@ const DEDUP_READ_TOOLS = new Set([
   'list_inbox',
 ]);
 const sharedInFlight = new Map<string, Promise<unknown>>();
+const sharedToolsCache = new Map<string, ToolDescriptor[]>();
+
+/** Clear cached `tools/list` descriptors (e.g. after switching/unpairing or in tests). */
+export function clearTauriToolsCache(keyPrefix?: string): void {
+  if (!keyPrefix) {
+    sharedToolsCache.clear();
+    return;
+  }
+  for (const key of sharedToolsCache.keys()) {
+    if (key.startsWith(keyPrefix)) sharedToolsCache.delete(key);
+  }
+}
 
 /**
  * Transport adapter for Tauri Desktop.
@@ -168,21 +180,31 @@ export class TauriTransport implements EscurelTransport {
 
   async listToolDescriptors(): Promise<ToolDescriptor[]> {
     const key = this.cacheKey('tools/list', '', {});
+    const cached = sharedToolsCache.get(key);
+    if (cached) {
+      return [...cached];
+    }
     const existing = sharedInFlight.get(key);
     if (existing) {
-      return (await existing) as ToolDescriptor[];
+      return [...((await existing) as ToolDescriptor[])];
     }
     const pending = this.rpc({
       workspace: this.workspace,
       method: 'tools/list',
       params: {},
     })
-      .then((raw) => normalizeToolDescriptors(raw))
+      .then((raw) => {
+        const descriptors = normalizeToolDescriptors(raw);
+        if (descriptors.length > 0) {
+          sharedToolsCache.set(key, descriptors);
+        }
+        return descriptors;
+      })
       .finally(() => {
         sharedInFlight.delete(key);
       });
     sharedInFlight.set(key, pending);
-    return (await pending) as ToolDescriptor[];
+    return [...((await pending) as ToolDescriptor[])];
   }
 
   async getCapabilities(): Promise<EscurelCapabilities> {

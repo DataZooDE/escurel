@@ -25,6 +25,13 @@
     runtime: { title: "Runtime Details", subtitle: "Running processes, storage, MCP tools, and structured logs" },
   };
 
+  const MOBILE_ALLOWED_VIEWS = new Set(["inbox", "explore", "skills"]);
+  const MOBILE_REMOVED_VIEW_IDS = Object.keys(VIEW_META).filter(
+    (id) => !MOBILE_ALLOWED_VIEWS.has(id)
+  );
+  const ASSISTANT_NOT_RUNNING_MSG =
+    "The assistant isn't running on your computer. Start it on your computer to continue.";
+
   const KNOWN_HARNESSES = ["claude", "codex", "gemini", "agy", "pi", "echo"];
   /** Harnesses the runner accepts as its default; any other default makes it exit. */
   const DEFAULT_HARNESSES = ["claude", "codex", "gemini", "agy", "echo"];
@@ -294,6 +301,7 @@
     inboxMountedKey: null,
     inboxMountToken: 0,
     platformMobile: false,
+    platformVersion: "",
     outboxItems: [],
     qcOpen: false,
     qcFile: null,
@@ -2813,9 +2821,50 @@
 
   let refreshCloudGatewayStatusFn = null;
 
+  function isMobileShell() {
+    return Boolean(
+      state.platformMobile ||
+        document.body?.classList?.contains("mobile-shell") ||
+        document.documentElement?.dataset?.mobile === "true"
+    );
+  }
+
+  function showAssistantNotRunningNotice() {
+    setToast("warning", ASSISTANT_NOT_RUNNING_MSG);
+  }
+
+  function initMobileShell() {
+    document.body?.classList?.add("mobile-shell");
+    for (const viewId of MOBILE_REMOVED_VIEW_IDS) {
+      $(`view-${viewId}`)?.remove();
+    }
+    document.querySelector("aside.sidebar")?.remove();
+    for (const modalId of ["modal-add-ws", "modal-sync-config", "modal-sync-migration"]) {
+      $(modalId)?.remove();
+    }
+    if (!MOBILE_ALLOWED_VIEWS.has(state.activeView)) {
+      state.activeView = "inbox";
+    }
+  }
+
   function setView(viewId) {
-    if (state.platformMobile && viewId === "overview") {
-      viewId = "inbox";
+    if (isMobileShell()) {
+      if (viewId === "settings") {
+        closeOpenWorkbenchDialogs();
+        openMobileSettingsSheet();
+        return;
+      }
+      if (viewId === "overview") {
+        viewId = "inbox";
+      }
+      if (!MOBILE_ALLOWED_VIEWS.has(viewId)) {
+        console.warn(`[mobile] Refusing desktop view "${viewId}"`);
+        if (!MOBILE_ALLOWED_VIEWS.has(state.activeView)) {
+          state.activeView = "inbox";
+          render();
+        }
+        return;
+      }
     }
     if (!VIEW_META[viewId]) return;
     closeOpenWorkbenchDialogs();
@@ -2855,6 +2904,10 @@
   }
 
   function openRuntimeDetails(tab, opts = {}) {
+    if (isMobileShell()) {
+      console.warn("[mobile] Refusing runtime details view");
+      return;
+    }
     if (state.activeView !== "runtime") {
       state.runtimePreviousView = state.activeView || "overview";
     }
@@ -3608,13 +3661,15 @@
 
     state.capabilitiesProbing = true;
     const ws = getEffectiveWorkspaceName(snap);
+    const activeTargetId = snap?.active_target || "local";
     try {
       const mod = await loadExplorerModule();
       const transport =
         window.__TAURI__?.core?.invoke && typeof mod.createTauriTransport === "function"
-          ? mod.createTauriTransport(ws)
+          ? mod.createTauriTransport(ws, activeTargetId)
           : new mod.TauriTransport({
               workspace: ws,
+              targetId: activeTargetId,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
       const [me, tools, runtimesRes] = await Promise.all([
@@ -3764,6 +3819,16 @@
   }
 
   function handleOpenRun(detail) {
+    if (isMobileShell()) {
+      closeOpenWorkbenchDialogs();
+      console.warn("[mobile] Refusing desktop runs view");
+      if ((state.liveOnlineRunnerCount ?? 0) === 0) {
+        showAssistantNotRunningNotice();
+      } else {
+        setToast("warning", "Run history is only available on your computer.");
+      }
+      return;
+    }
     const runId =
       typeof detail === "string"
         ? detail
@@ -3804,6 +3869,12 @@
   }
 
   function handleOpenThread(detail) {
+    if (isMobileShell()) {
+      closeOpenWorkbenchDialogs();
+      console.warn("[mobile] Refusing desktop thread view");
+      setToast("warning", "Run history is only available on your computer.");
+      return;
+    }
     const targetId =
       typeof detail === "string"
         ? detail
@@ -3834,6 +3905,16 @@
 
   /** Runs are not indexed by page, so this opens the full run list. */
   function handleShowRuns() {
+    if (isMobileShell()) {
+      closeOpenWorkbenchDialogs();
+      console.warn("[mobile] Refusing desktop runs view");
+      if ((state.liveOnlineRunnerCount ?? 0) === 0) {
+        showAssistantNotRunningNotice();
+      } else {
+        setToast("warning", "Run history is only available on your computer.");
+      }
+      return;
+    }
     handleOpenRun({});
     if (state.activeView !== "runs" && !isRemoteTargetActive(state.snapshot)) {
       handleStartRunnerEvent();
@@ -3842,6 +3923,10 @@
 
   function handleStartRunnerEvent() {
     closeOpenWorkbenchDialogs();
+    if (isMobileShell()) {
+      showAssistantNotRunningNotice();
+      return;
+    }
     const snap = state.snapshot;
     const otherWs = isRunnerAttachedToOtherWorkspace(snap);
     const runnerWs = snap?.status?.runner?.workspace;
@@ -4747,6 +4832,11 @@
   }
 
   function renderSidebar(snap) {
+    if (isMobileShell()) {
+      renderMobileNavBadges();
+      renderRunIndicators();
+      return;
+    }
     const st = snap?.status;
     const connected = getConnectedClientCount(snap);
     $("nav-clients-count").textContent = `${connected}/${CLIENTS.length}`;
@@ -5405,9 +5495,11 @@
       .then((mod) => {
         if (token !== state.exploreMountToken) return;
         let el;
+        const activeTargetId = state.snapshot?.active_target || "local";
         if (window.__TAURI__?.core?.invoke && typeof mod.mountEscurelExplorer === "function") {
           el = mod.mountEscurelExplorer(mountEl, {
             workspace: wsName,
+            targetId: activeTargetId,
             compactMobile: Boolean(state.platformMobile),
             ...(initialPageId ? { initialPageId } : {}),
           });
@@ -5417,6 +5509,7 @@
           if (initialPageId) el.initialPageId = initialPageId;
           el.transport = new mod.TauriTransport({
             workspace: wsName,
+            targetId: activeTargetId,
             invoke: (cmd, args) => tauriInvoke(cmd, args),
           });
           mountEl.replaceChildren(el);
@@ -7858,6 +7951,7 @@
 
   function renderAddWorkspaceModal(snap) {
     const modal = $("modal-add-ws");
+    if (!modal) return;
     modal.classList.toggle("hidden", !state.addWsOpen);
     if (!state.addWsOpen) return;
 
@@ -7912,6 +8006,10 @@
 
     renderSidebar(snap);
     renderTopbar(snap);
+
+    if (isMobileShell() && !MOBILE_ALLOWED_VIEWS.has(state.activeView)) {
+      state.activeView = "inbox";
+    }
 
     if (
       isRemoteTargetActive(snap) &&
@@ -8321,7 +8419,7 @@
       applyNetCaUi();
     }
     async function refreshNetworkProxySettings() {
-      if (!$("settings-network-group")) return;
+      if (isMobileShell() || !$("settings-network-group")) return;
       try {
         const view = await tauriInvoke("get_proxy_settings_cmd");
         renderNetProxyView(view);
@@ -9615,9 +9713,21 @@
         (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") &&
         !activeEl.closest(".hidden");
       if (isVisibleField && e.key.toLowerCase() !== "r") return;
+      if (isMobileShell()) {
+        if (e.key === ",") {
+          e.preventDefault();
+          setView("settings");
+        } else if (e.key.toLowerCase() === "r") {
+          e.preventDefault();
+          refresh();
+          refreshActiveLiveViews();
+        }
+        return;
+      }
       if (isWizardActive() || !state.snapshot?.binary_path) return;
 
       if (e.key === "\\") {
+        if (isMobileShell()) return;
         e.preventDefault();
         state.sidebarCollapsed = !state.sidebarCollapsed;
         try {
@@ -9629,6 +9739,7 @@
         return;
       }
       if (e.key >= "1" && e.key <= "8") {
+        if (isMobileShell()) return;
         const viewId = VIEW_SHORTCUTS[Number(e.key) - 1];
         if (viewId) {
           e.preventDefault();
@@ -9643,12 +9754,14 @@
       }
       const k = e.key.toLowerCase();
       if (k === "o") {
+        if (isMobileShell()) return;
         const path = getActiveWorkspace(state.snapshot)?.sync_path;
         if (path) {
           e.preventDefault();
           revealPath(path);
         }
       } else if (k === "i") {
+        if (isMobileShell()) return;
         e.preventDefault();
         pickAndIngestFiles(true);
       } else if (k === "r") {
@@ -10264,6 +10377,13 @@
     if (connBtn) connBtn.textContent = activeGw ? "Manage" : "Connect";
     if (acctSection) acctSection.classList.toggle("hidden", !activeGw);
     if (confirmBox) confirmBox.classList.add("hidden");
+    const verRow = $("mobile-settings-version-row");
+    const verEl = $("mobile-settings-version");
+    if (verRow && verEl) {
+      const ver = typeof state.platformVersion === "string" ? state.platformVersion.trim() : "";
+      verEl.textContent = ver ? `v${ver.replace(/^v/, "")}` : "";
+      verRow.classList.toggle("hidden", !ver);
+    }
     initThemePreference();
     setBackgroundInert(true);
     modal.classList.remove("hidden");
@@ -12013,6 +12133,12 @@
         }
       }
       closeMobileSettingsSheet();
+      try {
+        const mod = await loadExplorerModule();
+        mod.clearTauriToolsCache?.();
+      } catch {
+        // ignore
+      }
       setToast("success", "Signed out.");
       await refresh();
     });
@@ -12210,31 +12336,38 @@
   async function detectPlatformInfo() {
     let mobile = false;
     let osName = "desktop";
+    let version = "";
     if (hasIpc()) {
       try {
         const info = await tauriInvoke("platform_info_cmd");
         mobile = Boolean(info?.mobile);
         if (info?.os === "ios" || info?.os === "android") osName = info.os;
         else if (mobile) osName = "android";
+        if (typeof info?.version === "string") version = info.version.trim();
       } catch {
         mobile = false;
       }
     }
     state.platformMobile = mobile;
+    state.platformVersion = version;
     document.documentElement.dataset.platform = osName;
     document.documentElement.dataset.mobile = mobile ? "true" : "false";
     if (mobile) {
-      state.activeView = "inbox";
-      setView("inbox");
+      document.body?.classList?.add("mobile-shell");
     }
   }
 
   document.addEventListener("DOMContentLoaded", async () => {
+    await detectPlatformInfo();
     bindEvents();
     bindCaptureAndMobileEvents();
     bindDragDrop();
     bindTrayEvents();
-    await detectPlatformInfo();
+    if (isMobileShell()) {
+      initMobileShell();
+      state.activeView = "inbox";
+      setView("inbox");
+    }
     await loadOutboxItems();
     await refresh();
     await checkPendingSendTo();

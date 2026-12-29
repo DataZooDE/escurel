@@ -38,6 +38,9 @@ export class EscurelRunTarget extends LitElement {
   @property({ type: Boolean, reflect: true })
   expanded = false;
 
+  @property({ type: Boolean, attribute: 'hide-start-runner', reflect: true })
+  hideStartRunner = false;
+
   private readonly datalistId = `escurel-model-presets-${nextDatalistId++}`;
 
   static override styles = [
@@ -381,7 +384,7 @@ export class EscurelRunTarget extends LitElement {
             <span class="summary-text">${ev.summary}</span>
             <span class="chevron" aria-hidden="true">${this.expanded ? '▾' : '▸'}</span>
           </button>
-          ${ev.canStartRunner
+          ${ev.canStartRunner && !this.hideStartRunner
             ? html`<button
                 type="button"
                 class="inline-start-btn"

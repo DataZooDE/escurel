@@ -167,4 +167,29 @@ describe('<escurel-draft-review>', () => {
     expect(notice).to.exist;
     expect(notice!.textContent).to.include('Live visualization preview is disabled for unapproved drafts');
   });
+
+  it('renders block change previews as safe markdown', async () => {
+    const el = await fixture<EscurelDraftReview>(html`
+      <escurel-draft-review
+        .draft=${makeDraft()}
+        .diff=${makeDiff({
+          block_changes: [
+            {
+              anchor: 'lead-time',
+              kind: 'replace',
+              preview: 'Updated lead time to **14 business days**.<script>window.__xss=1</script>',
+            },
+          ],
+        })}
+      ></escurel-draft-review>
+    `);
+    await el.updateComplete;
+
+    const root = el.shadowRoot!;
+    const blockBody = root.querySelector('.block-body');
+    expect(blockBody).to.exist;
+    expect(blockBody!.querySelector('strong')?.textContent).to.equal('14 business days');
+    expect(blockBody!.querySelector('script')).to.not.exist;
+    expect(blockBody!.textContent).to.not.include('**14 business days**');
+  });
 });

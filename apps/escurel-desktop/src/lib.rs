@@ -1929,11 +1929,60 @@ async fn open_external_url_cmd(app: AppHandle, url: String) -> Result<(), String
         .map_err(|e| format!("failed to open verification URL: {e}"))
 }
 
+const IS_MOBILE_PLATFORM: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+#[cfg(any(test, not(mobile)))]
+const DESKTOP_ONLY_COMMANDS: &[&str] = &[
+    "run_init_cmd",
+    "run_up_cmd",
+    "run_down_cmd",
+    "start_runner_cmd",
+    "save_runner_config_cmd",
+    "stop_runner_cmd",
+    "run_workspace_use_cmd",
+    "run_workspace_add_cmd",
+    "run_ingest_cmd",
+    "run_embedding_set_cmd",
+    "save_api_key_and_set_embedding_cmd",
+    "get_proxy_settings_cmd",
+    "save_proxy_settings_cmd",
+    "clear_proxy_password_cmd",
+    "test_proxy_connection_cmd",
+    "run_restore_cmd",
+    "run_uninstall_dry_run_cmd",
+    "get_runtime_details_cmd",
+    "read_log_tail_cmd",
+    "reveal_path_cmd",
+    "check_update_cmd",
+    "run_doctor_cmd",
+    "run_backup_cmd",
+    "run_connect_cmd",
+    "open_workspace_folder_cmd",
+    "set_autostart_cmd",
+    "os_sendto_status_cmd",
+    "set_os_sendto_cmd",
+    "mobile_status_cmd",
+    "mobile_pair_cmd",
+    "mobile_unpair_cmd",
+];
+
+fn ensure_desktop_command_allowed(command: &str, is_mobile: bool) -> Result<(), String> {
+    if is_mobile {
+        return Err(format!("Unavailable on mobile: {command}"));
+    }
+    Ok(())
+}
+
+fn require_desktop_command(command: &str) -> Result<(), String> {
+    ensure_desktop_command_allowed(command, IS_MOBILE_PLATFORM)
+}
+
 #[tauri::command]
 fn platform_info_cmd() -> Value {
     serde_json::json!({
         "os": platform_os_name(),
         "mobile": cfg!(mobile),
+        "version": env!("CARGO_PKG_VERSION"),
     })
 }
 
@@ -3540,6 +3589,7 @@ async fn pick_files_cmd(
 
 #[tauri::command]
 fn get_proxy_settings_cmd() -> Result<proxy_settings::ProxySettingsView, String> {
+    require_desktop_command("get_proxy_settings_cmd")?;
     proxy_settings::get_proxy_settings()
 }
 
@@ -3547,11 +3597,13 @@ fn get_proxy_settings_cmd() -> Result<proxy_settings::ProxySettingsView, String>
 fn save_proxy_settings_cmd(
     input: proxy_settings::ProxySettingsInput,
 ) -> Result<proxy_settings::ProxySettingsView, String> {
+    require_desktop_command("save_proxy_settings_cmd")?;
     proxy_settings::save_proxy_settings(input)
 }
 
 #[tauri::command]
 fn clear_proxy_password_cmd() -> Result<proxy_settings::ProxySettingsView, String> {
+    require_desktop_command("clear_proxy_password_cmd")?;
     proxy_settings::clear_proxy_password()
 }
 
@@ -3559,6 +3611,18 @@ fn clear_proxy_password_cmd() -> Result<proxy_settings::ProxySettingsView, Strin
 async fn test_proxy_connection_cmd(
     input: Option<proxy_settings::ProxySettingsInput>,
 ) -> proxy_settings::ProxyTestResult {
+    if let Err(msg) = ensure_desktop_command_allowed("test_proxy_connection_cmd", IS_MOBILE_PLATFORM)
+    {
+        return proxy_settings::ProxyTestResult {
+            ok: false,
+            status: "unavailable",
+            headline: msg.clone(),
+            detail: msg,
+            source_label: "Mobile".to_owned(),
+            endpoint: None,
+            latency_ms: 0,
+        };
+    }
     proxy_settings::test_proxy_connection(input, None).await
 }
 
@@ -5071,10 +5135,6 @@ pub fn run() {
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,
-            get_proxy_settings_cmd,
-            save_proxy_settings_cmd,
-            clear_proxy_password_cmd,
-            test_proxy_connection_cmd,
             set_android_system_proxy_cmd,
             pair_from_uri_cmd,
         ]);
@@ -5509,5 +5569,18 @@ mod tests {
             "post-refresh 401 must wipe cached entries"
         );
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn desktop_only_commands_are_rejected_on_mobile() {
+        for cmd in super::DESKTOP_ONLY_COMMANDS {
+            let err = super::ensure_desktop_command_allowed(cmd, true)
+                .expect_err("desktop-only command must be rejected on mobile");
+            assert_eq!(err, format!("Unavailable on mobile: {cmd}"));
+            assert!(
+                super::ensure_desktop_command_allowed(cmd, false).is_ok(),
+                "desktop-only command {cmd} must stay allowed on desktop"
+            );
+        }
     }
 }

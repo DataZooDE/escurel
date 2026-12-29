@@ -425,6 +425,18 @@ export class EscurelDraftReview extends LitElement {
         line-height: 1.45;
       }
 
+      .block-body.md {
+        white-space: normal;
+      }
+
+      .block-body.md > :first-child {
+        margin-top: 0;
+      }
+
+      .block-body.md > :last-child {
+        margin-bottom: 0;
+      }
+
       .preview-card {
         padding: 12px 15px;
         border: 1px solid var(--escurel-border);
@@ -953,7 +965,7 @@ export class EscurelDraftReview extends LitElement {
                           <span class=${`kind-pill ${blk.kind}`}>${blk.kindLabel}</span>
                           <span>${blk.anchor}</span>
                         </div>
-                        <div class="block-body">${blk.preview}</div>
+                        <div class="block-body md">${renderMarkdown(blk.preview)}</div>
                       </div>
                     `,
                   )}</div>`

@@ -6677,6 +6677,30 @@ html[data-platform="ios"] .qc-textarea {
   gap: 8px;
 }
 
+.mobile-settings-version {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 0.8125rem;
+  color: var(--ink-muted);
+}
+
+body.mobile-shell aside.sidebar,
+body.mobile-shell #view-overview,
+body.mobile-shell #view-runs,
+body.mobile-shell #view-chat,
+body.mobile-shell #view-inspector,
+body.mobile-shell #view-ingest,
+body.mobile-shell #view-clients,
+body.mobile-shell #view-search,
+body.mobile-shell #view-health,
+body.mobile-shell #view-settings,
+body.mobile-shell #view-runtime {
+  display: none !important;
+}
+
 .mobile-settings-label {
   font-size: 0.75rem;
   font-weight: 700;

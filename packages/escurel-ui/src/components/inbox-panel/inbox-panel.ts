@@ -3732,6 +3732,7 @@ export class EscurelInboxPanel extends LitElement {
                   .skill=${triageSkillObj}
                   .runtimes=${this.runtimes}
                   .selection=${this.triageTargetSelection}
+                  .hideStartRunner=${this.compactMobile}
                   @escurel-target-change=${(e: CustomEvent<RunTargetChangeDetail>) => {
                     this.triageTargetSelection = e.detail.selection;
                   }}
@@ -4051,6 +4052,7 @@ export class EscurelInboxPanel extends LitElement {
                           .skill=${skillObj}
                           .runtimes=${this.runtimes}
                           .selection=${this.assignedTargetSelection}
+                          .hideStartRunner=${this.compactMobile}
                           @escurel-target-change=${(e: CustomEvent<RunTargetChangeDetail>) => {
                             this.assignedTargetSelection = e.detail.selection;
                           }}

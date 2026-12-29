@@ -2885,6 +2885,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
           .technicalRows=${technical}
           .canShowRuns=${hostCan(this.hostCapabilities, 'show-runs')}
           .canOpenRun=${hostCan(this.hostCapabilities, 'open-run')}
+          .compactMobile=${this.compactMobile}
           @escurel-rail-close=${() => this.closeContextRail()}
           @escurel-rail-open-edge=${(e: CustomEvent<{ edge: NeighbourEdge }>) =>
             void this.openEdge(e.detail.edge)}
