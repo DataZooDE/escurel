@@ -20,7 +20,7 @@ export function webviewHtml(
   );
   const nonce = newNonce();
   return `<!doctype html><html${shell.htmlAttrs ?? ''}><head><meta charset="utf-8" />${shell.titleTag ?? ''}
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; ${shell.fontSrc ?? ''}script-src 'nonce-${nonce}';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; img-src data:; ${shell.fontSrc ?? ''}script-src 'nonce-${nonce}';" />
 <style nonce="${nonce}">${shell.fontCss ?? ''}${extraHead}html,body{margin:0;height:100%}</style></head>
 <body><${tag}></${tag}><script type="module" nonce="${nonce}" src="${script}"></script></body></html>`;
 }

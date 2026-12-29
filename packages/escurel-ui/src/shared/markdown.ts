@@ -124,6 +124,10 @@ export interface VizFenceMeta {
   include: boolean;
   label?: string;
   caption?: string;
+  alt?: string;
+  width?: number;
+  height?: number;
+  theme?: 'light' | 'dark';
   sql: string;
 }
 
@@ -136,6 +140,15 @@ function unquoteVizDirective(raw: string): string {
     return t.slice(1, -1);
   }
   return t;
+}
+
+function parseClampedInt(raw: string | undefined, min: number, max: number): number | undefined {
+  if (!raw) return undefined;
+  const t = raw.trim();
+  if (!/^\d+$/.test(t)) return undefined;
+  const n = Number(t);
+  if (!Number.isSafeInteger(n)) return undefined;
+  return Math.max(min, Math.min(max, n));
 }
 
 /** Parse leading `#| key: value` directives from an `anofox-visualization` fence body. */
@@ -162,14 +175,39 @@ export function parseVizFence(code: string): VizFenceMeta {
     body.push(line);
   }
   const include = opts.get('include')?.toLowerCase() !== 'false';
-  const label = opts.get('label');
-  const caption = opts.get('fig-cap') ?? opts.get('tbl-cap') ?? opts.get('caption');
+  const label = opts.get('label') || undefined;
+  const caption = opts.get('fig-cap') || opts.get('tbl-cap') || opts.get('caption') || undefined;
+  const alt = opts.get('fig-alt') || opts.get('alt') || undefined;
+  const width = parseClampedInt(opts.get('width'), 240, 1600);
+  const height = parseClampedInt(opts.get('height'), 120, 1200);
+  const rawTheme = opts.get('theme');
+  const theme: 'light' | 'dark' | undefined =
+    rawTheme !== undefined
+      ? rawTheme.trim().toLowerCase() === 'dark'
+        ? 'dark'
+        : 'light'
+      : undefined;
   return {
     include,
     ...(label ? { label } : {}),
     ...(caption ? { caption } : {}),
+    ...(alt ? { alt } : {}),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+    ...(theme ? { theme } : {}),
     sql: body.join('\n'),
   };
+}
+
+/** Bucket a measured container width into discrete server cache keys (360 / 600 / 760 / 920). */
+export function bucketVizWidth(width: number, compactMobile = false): number {
+  if (!Number.isFinite(width) || width <= 0) {
+    return compactMobile ? 360 : 760;
+  }
+  if (width <= 520) return 360;
+  if (width <= 700) return 600;
+  if (width <= 860) return 760;
+  return 920;
 }
 
 /** True when a Markdown body contains at least one visible `anofox-visualization` fence. */

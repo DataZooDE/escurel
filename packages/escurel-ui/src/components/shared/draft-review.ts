@@ -2,6 +2,7 @@ import { LitElement, css, html, nothing, type PropertyValues } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import { theme } from '../../theme/theme.css';
 import { markdownStyles, renderMarkdown } from './markdown-view';
+import { hasVizBlocks } from '../../shared/markdown';
 import { buildApprovalBrief, formatApprovalFieldValue } from '../../shared/draftSummary';
 import { formatDraftDiff } from '../../shared/draftDiff';
 import {
@@ -226,6 +227,16 @@ export class EscurelDraftReview extends LitElement {
         background: #fffbeb;
         border-color: #fcd34d;
         font-weight: 600;
+      }
+
+      .draft-viz-notice {
+        padding: 7px 11px;
+        border-radius: 7px;
+        border: 1px solid var(--escurel-border);
+        border-left: 3px solid var(--vscode-editorInfo-foreground, #0b4f4a);
+        background: var(--vscode-editorWidget-background, #f8fafc);
+        color: var(--vscode-foreground, #0f172a);
+        font-size: 0.86em;
       }
 
       .fields-grid {
@@ -573,6 +584,7 @@ export class EscurelDraftReview extends LitElement {
     const diffSummaryLabel = `Diff (${fieldCount} field${fieldCount === 1 ? '' : 's'} · ${lineCount} line${lineCount === 1 ? '' : 's'})`;
 
     const hasBodyPreview = Boolean(brief.renderedBody);
+    const hasDraftViz = hasBodyPreview && hasVizBlocks(brief.renderedBody);
     const showBlockChanges = !brief.isNewPage && brief.blockChanges.length > 0;
     const resolvedTab =
       this.activeTab === 'changes' && !showBlockChanges && hasBodyPreview
@@ -643,6 +655,11 @@ export class EscurelDraftReview extends LitElement {
           : nothing}
         ${brief.baseMoved
           ? html`<div class="banner warn">Target changed since draft — promotion may need a merge.</div>`
+          : nothing}
+        ${hasDraftViz
+          ? html`<div class="draft-viz-notice" role="note">
+              Live visualization preview is disabled for unapproved drafts.
+            </div>`
           : nothing}
 
         ${this.editOpen && this.fieldOrder.length > 0

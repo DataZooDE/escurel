@@ -1,11 +1,14 @@
 import '../components/page-as-ui/page-as-ui';
 import type { EscurelPageAsUi } from '../components/page-as-ui/page-as-ui';
 import { buildPageModel } from '../shared/page';
-import { hasVizBlocks } from '../shared/markdown';
+import { bucketVizWidth, hasVizBlocks } from '../shared/markdown';
 import type { ExpandResponse, Skill } from '../shared/types';
 import { McpAppTransport } from '../transport/mcp-app';
+import type { ExpandVizOptions } from '../transport/types';
 import type { WebviewToHost } from '../shared/protocol';
 import { errorText } from '../transport/errors';
+
+type ThemeProvenance = 'host' | 'user' | 'os';
 
 const root = document.getElementById('app') ?? document.body;
 const transport = new McpAppTransport();
@@ -14,18 +17,131 @@ el.hostCapabilities = ['open-wikilink', 'open-page', 'refresh'];
 root.replaceChildren(el);
 
 let openPageId: string | undefined;
+let openBody = '';
+let openSkillId = 'page';
+let openGeneration = 0;
+let lastVizTheme: 'light' | 'dark' | undefined;
+let lastVizWidth: number | undefined;
+let appliedVizKey: string | undefined;
+let inFlightExpand: { key: string; gen: number } | undefined;
+let resizeTimer: number | undefined;
 
-function openPage(pageId: string): void {
-  openPageId = pageId;
+const colorSchemeMedia =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : undefined;
+
+function detectInitialTheme(): { theme: 'light' | 'dark'; provenance: ThemeProvenance } {
+  const explicit =
+    root?.getAttribute('data-theme') ??
+    root?.closest?.('[data-theme]')?.getAttribute('data-theme') ??
+    (typeof document !== 'undefined'
+      ? document.documentElement?.getAttribute('data-theme') ??
+        document.body?.getAttribute('data-theme')
+      : null);
+  if (explicit === 'dark' || explicit === 'light') {
+    return { theme: explicit, provenance: 'user' };
+  }
+  return { theme: colorSchemeMedia?.matches ? 'dark' : 'light', provenance: 'os' };
+}
+
+const initialTheme = detectInitialTheme();
+let themeProvenance: ThemeProvenance = initialTheme.provenance;
+let currentTheme: 'light' | 'dark' = initialTheme.theme;
+
+function readThemeFromContext(ctx?: Record<string, unknown>): 'light' | 'dark' | undefined {
+  const t = ctx?.theme;
+  if (t === 'dark' || t === 'light') return t;
+  return undefined;
+}
+
+function effectiveTheme(): 'light' | 'dark' {
+  return currentTheme;
+}
+
+function effectiveWidth(): number {
+  const measured = root.clientWidth || document.documentElement?.clientWidth || window.innerWidth || 0;
+  return bucketVizWidth(measured);
+}
+
+function applyThemeAttribute(theme: 'light' | 'dark'): void {
+  document.documentElement?.setAttribute('data-theme', theme);
+  el.setAttribute('data-theme', theme);
+}
+
+function currentVizOptions(): ExpandVizOptions {
+  return {
+    renderViz: true,
+    vizTheme: effectiveTheme(),
+    vizWidth: effectiveWidth(),
+  };
+}
+
+function vizKey(pageId: string, opts: ExpandVizOptions): string {
+  return `${pageId}|${opts.vizTheme ?? ''}|${opts.vizWidth ?? ''}`;
+}
+
+function fetchPageViz(pageId: string, opts: ExpandVizOptions, force = false): void {
+  const key = vizKey(pageId, opts);
+  if (!force && inFlightExpand?.key === key) return;
+  const gen = ++openGeneration;
+  inFlightExpand = { key, gen };
   el.error = undefined;
   void transport
-    .expand(pageId, true, false, true)
+    .expand(pageId, true, false, opts)
     .then((expanded) => {
-      if (openPageId === pageId) hydratePage(expanded);
+      if (gen !== openGeneration || openPageId !== pageId) return;
+      inFlightExpand = undefined;
+      openGeneration += 1;
+      lastVizTheme = opts.vizTheme;
+      lastVizWidth = opts.vizWidth;
+      appliedVizKey = key;
+      hydratePage(expanded, { skipVizRefetch: true });
     })
     .catch((err) => {
-      if (openPageId === pageId) el.error = errorText(err);
+      if (gen !== openGeneration || openPageId !== pageId) return;
+      inFlightExpand = undefined;
+      openGeneration += 1;
+      el.error = errorText(err);
     });
+}
+
+function reloadActiveVizIfChanged(): void {
+  if (!openPageId) return;
+  const pendingForPage = inFlightExpand?.key.startsWith(`${openPageId}|`) === true;
+  if (!hasVizBlocks(openBody) && !pendingForPage) return;
+  const opts = currentVizOptions();
+  const key = vizKey(openPageId, opts);
+  if (key === inFlightExpand?.key) return;
+  if (
+    !inFlightExpand &&
+    appliedVizKey === key &&
+    opts.vizTheme === lastVizTheme &&
+    opts.vizWidth === lastVizWidth
+  ) {
+    return;
+  }
+  fetchPageViz(openPageId, opts, true);
+}
+
+function applyHostTheme(next: 'light' | 'dark' | undefined): void {
+  if (!next) return;
+  themeProvenance = 'host';
+  currentTheme = next;
+  applyThemeAttribute(next);
+  reloadActiveVizIfChanged();
+}
+
+function openPage(pageId: string, options: { force?: boolean } = {}): void {
+  if (pageId !== openPageId) {
+    openBody = '';
+    appliedVizKey = undefined;
+    lastVizTheme = undefined;
+    lastVizWidth = undefined;
+    inFlightExpand = undefined;
+  }
+  openPageId = pageId;
+  fetchPageViz(pageId, currentVizOptions(), options.force === true);
 }
 
 async function openWikilink(wikilink: string): Promise<void> {
@@ -42,7 +158,7 @@ el.addEventListener('escurel-message', (e) => {
   const msg = (e as CustomEvent<WebviewToHost>).detail;
   if (msg.type === 'open-wikilink') void openWikilink(msg.wikilink);
   else if (msg.type === 'open-page') openPage(msg.pageId);
-  else if (msg.type === 'refresh' && openPageId) openPage(openPageId);
+  else if (msg.type === 'refresh' && openPageId) openPage(openPageId, { force: true });
 });
 
 const skillCache = new Map<string, Skill>();
@@ -83,58 +199,127 @@ function renderExpanded(expanded: ExpandResponse, skill: Skill): void {
   transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
 }
 
-function hydratePage(data: unknown): void {
-  const expanded = data as (ExpandResponse & { skill?: Skill }) | null;
-  if (!expanded?.page) return;
-  el.error = undefined;
-  openPageId = expanded.page.page_id;
-  const skillId = expanded.page.skill ?? 'page';
+function renderWithSkillLookup(
+  expanded: ExpandResponse & { skill?: Skill },
+  modelGen: number,
+): void {
+  const targetId = expanded.page?.page_id;
+  const skillId = expanded.page?.skill ?? 'page';
   const payloadSkill =
     expanded.skill && typeof expanded.skill.id === 'string' ? expanded.skill : undefined;
   if (payloadSkill) {
     skillCache.set(payloadSkill.id, payloadSkill);
     renderExpanded(expanded, payloadSkill);
-  } else {
-    const cached = skillCache.get(skillId);
-    if (cached) {
-      renderExpanded(expanded, cached);
-    } else {
-      // Render immediately while resolving real skill autonomy & description via list_skills.
-      renderExpanded(expanded, fallbackSkill(skillId));
-      void ensureSkillsLoaded().then(() => {
-        const resolved = skillCache.get(skillId);
-        if (resolved) {
-          renderExpanded(expanded, resolved);
-        }
-      });
+    return;
+  }
+  const cached = skillCache.get(skillId);
+  if (cached) {
+    renderExpanded(expanded, cached);
+    return;
+  }
+  // Render immediately while resolving real skill autonomy & description via list_skills.
+  renderExpanded(expanded, fallbackSkill(skillId));
+  void ensureSkillsLoaded().then(() => {
+    const resolved = skillCache.get(skillId);
+    if (resolved && modelGen === openGeneration && openPageId === targetId) {
+      renderExpanded(expanded, resolved);
     }
-  }
-  // When Claude called `expand` without `render_viz`, fetch rendered SVGs iframe-side (0 LLM tokens).
-  if (
-    typeof expanded.body === 'string' &&
-    hasVizBlocks(expanded.body) &&
-    !expanded.rendered_viz?.length
-  ) {
-    const targetId = expanded.page.page_id;
-    void transport
-      .expand(targetId, true, false, true)
-      .then((withViz) => {
-        if (openPageId === targetId && withViz.rendered_viz?.length) {
-          const sk = skillCache.get(skillId) ?? fallbackSkill(skillId);
-          renderExpanded(withViz, sk);
-        }
-      })
-      .catch(() => undefined);
-  }
+  });
 }
 
+function hydratePage(data: unknown, opts: { skipVizRefetch?: boolean } = {}): void {
+  const expanded = data as (ExpandResponse & { skill?: Skill }) | null;
+  if (!expanded?.page) return;
+  const targetId = expanded.page.page_id;
+  const nextBody = typeof expanded.body === 'string' ? expanded.body : '';
+  const hasViz = hasVizBlocks(nextBody);
+  const hasRendered = Boolean(expanded.rendered_viz?.length);
+  const skillId = expanded.page.skill ?? 'page';
+
+  // When the host sent a compact payload (no `rendered_viz`), coalesce with any matching
+  // in-flight or already-applied expand and prevent stale skill callbacks from overwriting.
+  if (!opts.skipVizRefetch && hasViz && !hasRendered) {
+    const vizOpts = currentVizOptions();
+    const key = vizKey(targetId, vizOpts);
+    if (openPageId === targetId && appliedVizKey === key) {
+      return;
+    }
+    openPageId = targetId;
+    openBody = nextBody;
+    openSkillId = skillId;
+    if (inFlightExpand?.key === key) {
+      if (el.model?.pageId !== targetId) {
+        renderWithSkillLookup(expanded, inFlightExpand.gen);
+      }
+      return;
+    }
+    el.error = undefined;
+    const compactGen = openGeneration;
+    renderWithSkillLookup(expanded, compactGen);
+    fetchPageViz(targetId, vizOpts, true);
+    return;
+  }
+
+  if (!opts.skipVizRefetch) {
+    openGeneration += 1;
+    inFlightExpand = undefined;
+    if (targetId !== openPageId) {
+      appliedVizKey = undefined;
+      lastVizTheme = undefined;
+      lastVizWidth = undefined;
+    }
+  }
+
+  el.error = undefined;
+  openPageId = targetId;
+  openBody = nextBody;
+  openSkillId = skillId;
+  renderWithSkillLookup(expanded, openGeneration);
+}
+
+transport.onHostContextChange((ctx) => {
+  applyHostTheme(readThemeFromContext(ctx));
+});
+
 transport.onToolResult((result) => {
-  if (result.error) el.error = result.error.message;
-  else hydratePage(result.data);
+  if (result.error) {
+    openGeneration += 1;
+    inFlightExpand = undefined;
+    el.error = result.error.message;
+  } else {
+    hydratePage(result.data);
+  }
 });
 transport.onToolInput((params) => {
   const args = (params.arguments ?? params) as Record<string, unknown>;
   if (typeof args.page_id === 'string') openPage(args.page_id);
 });
 
-void transport.initialize({ name: 'escurel-page', version: '0.1.0' }).catch(() => undefined);
+colorSchemeMedia?.addEventListener?.('change', (ev) => {
+  if (themeProvenance === 'os') {
+    currentTheme = (ev?.matches ?? colorSchemeMedia.matches) ? 'dark' : 'light';
+    applyThemeAttribute(currentTheme);
+    reloadActiveVizIfChanged();
+  }
+});
+
+if (typeof ResizeObserver !== 'undefined') {
+  const ro = new ResizeObserver(() => {
+    transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
+    if (resizeTimer !== undefined) window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      resizeTimer = undefined;
+      reloadActiveVizIfChanged();
+    }, 250);
+  });
+  ro.observe(root);
+}
+
+applyThemeAttribute(effectiveTheme());
+
+void transport
+  .initialize({ name: 'escurel-page', version: '0.1.0' })
+  .then((init) => {
+    applyHostTheme(readThemeFromContext(init?.hostContext));
+  })
+  .catch(() => undefined);

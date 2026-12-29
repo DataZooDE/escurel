@@ -1815,6 +1815,7 @@ async fn dispatch_tools_call(
         "get_operation" => tool_get_operation(indexer, caller, params.arguments).await,
         "resolve" => tool_resolve(indexer, &state.egress, caller, params.arguments).await,
         "expand" => tool_expand(state, indexer, caller, params.arguments).await,
+        "export_page" => tool_export_page(state, indexer, caller, params.arguments).await,
         "fetch_blob" => tool_fetch_blob(indexer, caller, event_acl, params.arguments).await,
         "put_run_transcript" => {
             tools_transcript::tool_put_run_transcript(indexer, caller, params.arguments).await

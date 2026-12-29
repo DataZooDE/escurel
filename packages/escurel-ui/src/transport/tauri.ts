@@ -32,6 +32,7 @@ import type {
 } from '../shared/types';
 import {
   AGENT_SKILL_ID,
+  applyExpandVizArgs,
   buildListInstancesArgs,
   buildSearchArgs,
   deriveCapabilities,
@@ -47,6 +48,7 @@ import {
   type DismissEventResponse,
   type EscurelCapabilities,
   type EscurelTransport,
+  type ExpandVizOptions,
   type ListCredentialsResponse,
   type ListEndpointsResponse,
   type ListPacksResponse,
@@ -162,11 +164,16 @@ export class TauriTransport implements EscurelTransport {
     );
   }
 
-  expand(pageId: string, full?: boolean, raw?: boolean, renderViz?: boolean): Promise<ExpandResponse> {
+  expand(
+    pageId: string,
+    full?: boolean,
+    raw?: boolean,
+    renderViz?: boolean | ExpandVizOptions,
+  ): Promise<ExpandResponse> {
     const args: Record<string, unknown> = { page_id: pageId };
     if (full !== undefined) args.full = full;
     if (raw !== undefined) args.raw = raw;
-    if (renderViz) args.render_viz = true;
+    applyExpandVizArgs(args, renderViz);
     return this.callTool<ExpandResponse>('expand', args);
   }
 

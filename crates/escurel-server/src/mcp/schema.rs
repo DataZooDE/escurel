@@ -125,7 +125,26 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                     "full": { "type": "boolean", "description": "Return ALL chunks of a document instance instead of the bounded lead (REQ-DOC-05)." },
                     "include_schema": { "type": "boolean", "description": "Row pages (`instances: rows`): also return the column schema (`backend_projection.columns`) and the raw source row (`rows`). Default off: the values are in `backend_projection.source` and the frontmatter." },
                     "raw": { "type": "boolean", "description": "Also return the STORED markdown verbatim as `content` — the bytes behind `content_sha256` — for an editor that must show and re-save the author's own text. Plain reads only (never under as_of/scenario)." },
-                    "render_viz": { "type": "boolean", "description": "Execute embedded anofox-visualization blocks ({sql}, viz, anofox-viz) in a read-only sandbox and return drawing-only SVG data URIs under `rendered_viz`. Default false (UI clients opt in; keeps agent context compact)." },
+                    "render_viz": { "type": "boolean", "description": "Execute embedded anofox-visualization blocks ({sql}, viz, anofox-viz) in a read-only sandbox and return drawing-only SVG data URIs under `rendered_viz`. Default false (when false on a viz page, a compact `visualizations` metadata array is returned instead)." },
+                    "viz_summary": { "type": "boolean", "description": "Evaluate embedded anofox-visualization blocks in the read-only sandbox and return compact text summaries and capped data previews under `visualizations` without SVG bytes. Ignored when `render_viz: true`." },
+                    "viz_theme": { "type": "string", "enum": ["light", "dark"], "description": "Theme variant for rendered visualizations or summaries (default: light)." },
+                    "viz_width": { "type": "integer", "minimum": 240, "maximum": 1600, "description": "Target pixel width for rendered visualizations or summaries (default: 760)." }
+                }
+            }),
+        ),
+        tool_entry(
+            "export_page",
+            Execution::Deterministic,
+            Scope::Agent,
+            Touches::READ,
+            "Export an ACL-readable page as standalone zero-script HTML (with embedded safe base64 SVGs and strict CSP) or Markdown with collision-free SVG assets. Uses the exact same read ACL as `expand`.",
+            json!({
+                "type": "object",
+                "required": ["page_id", "format"],
+                "properties": {
+                    "page_id": { "type": "string", "description": "Repo-relative page path, e.g. `markdown/instances/<skill>/<slug>.md`." },
+                    "format": { "type": "string", "enum": ["html", "markdown"], "description": "Output format: standalone `html` or `markdown` + SVG assets." },
+                    "assets_dir": { "type": "string", "description": "Relative directory name for SVG assets when `format` is `markdown` (default: `assets`)." },
                     "viz_theme": { "type": "string", "enum": ["light", "dark"], "description": "Theme variant for rendered visualizations (default: light)." },
                     "viz_width": { "type": "integer", "minimum": 240, "maximum": 1600, "description": "Target pixel width for rendered visualizations (default: 760)." }
                 }

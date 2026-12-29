@@ -224,12 +224,7 @@ impl Client {
         self.transport.call_typed("resolve", args).await
     }
 
-    /// Fetch a page's frontmatter, body, and outbound wikilinks.
-    ///
-    /// A plain read (no `as_of`/`scenario`) also returns the guard pair
-    /// for the read→hash→guarded-write loop: `content_sha256` (always,
-    /// on a server ≥ #408) and `version` (live-CRDT gateways).
-    pub async fn expand(&self, req: ExpandRequest) -> Result<ExpandResponse, Error> {
+    fn expand_args(req: &ExpandRequest) -> Value {
         let mut args = json!({ "page_id": req.page_id });
         if !req.anchor.is_empty() {
             args["anchor"] = json!(req.anchor);
@@ -251,7 +246,77 @@ impl Client {
         if req.raw {
             args["raw"] = json!(true);
         }
+        if req.render_viz {
+            args["render_viz"] = json!(true);
+        }
+        if req.viz_summary {
+            args["viz_summary"] = json!(true);
+        }
+        if let Some(theme) = req.viz_theme.as_deref() {
+            args["viz_theme"] = json!(theme);
+        }
+        if let Some(width) = req.viz_width {
+            args["viz_width"] = json!(width.clamp(240, 1600));
+        }
+        args
+    }
+
+    /// Fetch a page's frontmatter, body, and outbound wikilinks.
+    ///
+    /// A plain read (no `as_of`/`scenario`) also returns the guard pair
+    /// for the read→hash→guarded-write loop: `content_sha256` (always,
+    /// on a server ≥ #408) and `version` (live-CRDT gateways).
+    pub async fn expand(&self, req: ExpandRequest) -> Result<ExpandResponse, Error> {
+        let args = Self::expand_args(&req);
         self.transport.call_typed("expand", args).await
+    }
+
+    /// Fetch a page with visualization options (`render_viz`, `viz_summary`, `viz_theme`,
+    /// `viz_width`), returning the raw JSON response so optional `visualizations` /
+    /// `rendered_viz` fields are preserved verbatim.
+    pub async fn expand_with_viz(
+        &self,
+        page_id: &str,
+        render_viz: bool,
+        viz_summary: bool,
+        viz_theme: Option<&str>,
+        viz_width: Option<u32>,
+    ) -> Result<Value, Error> {
+        let req = ExpandRequest {
+            page_id: page_id.to_owned(),
+            render_viz,
+            viz_summary,
+            viz_theme: viz_theme.map(str::to_owned),
+            viz_width,
+            ..Default::default()
+        };
+        let args = Self::expand_args(&req);
+        self.transport.call("expand", args).await
+    }
+
+    /// Export an ACL-readable page as standalone zero-script HTML or Markdown + SVG assets.
+    pub async fn export_page(
+        &self,
+        page_id: &str,
+        format: &str,
+        assets_dir: Option<&str>,
+        viz_theme: Option<&str>,
+        viz_width: Option<u32>,
+    ) -> Result<Value, Error> {
+        let mut args = json!({
+            "page_id": page_id,
+            "format": format,
+        });
+        if let Some(dir) = assets_dir {
+            args["assets_dir"] = json!(dir);
+        }
+        if let Some(theme) = viz_theme {
+            args["viz_theme"] = json!(theme);
+        }
+        if let Some(width) = viz_width {
+            args["viz_width"] = json!(width.clamp(240, 1600));
+        }
+        self.transport.call("export_page", args).await
     }
 
     /// Typed link-graph traversal.

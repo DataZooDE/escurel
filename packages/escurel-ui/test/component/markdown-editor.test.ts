@@ -124,4 +124,44 @@ describe('escurel-markdown-editor', () => {
     expect(el.mode).to.equal('source');
     expect(el.shadowRoot!.querySelector('.mode-segmented')).to.not.exist;
   });
+
+  it('renders supplied renderedViz blocks inside split/preview panes instead of pending placeholder', async () => {
+    const safeSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>Chart</text></svg>');
+    const doc = [
+      '---',
+      'title: Sales',
+      '---',
+      '```{sql}',
+      '#| label: fig-sales',
+      '#| fig-cap: "Monthly sales"',
+      "SELECT 'Jan'::XAXIS, 10::BARCHART;",
+      '```',
+    ].join('\n');
+
+    const el = await fixture<EscurelMarkdownEditor>(html`
+      <escurel-markdown-editor
+        .value=${doc}
+        .renderedViz=${[
+          {
+            index: 0,
+            label: 'fig-sales',
+            caption: 'Monthly sales',
+            kind: 'chart',
+            src: safeSvg,
+            alt: 'Bar chart of monthly sales',
+          },
+        ]}
+      ></escurel-markdown-editor>
+    `);
+    await el.updateComplete;
+    el.shadowRoot!.querySelector<HTMLButtonElement>('button[data-view="preview"]')!.click();
+    await el.updateComplete;
+
+    const img = el.shadowRoot!.querySelector('figure.anofox-viz[data-viz-label="fig-sales"] img');
+    expect(img).to.exist;
+    expect(img!.getAttribute('src')).to.equal(safeSvg);
+    expect(el.shadowRoot!.querySelector('figure.anofox-viz-pending')).to.not.exist;
+  });
 });

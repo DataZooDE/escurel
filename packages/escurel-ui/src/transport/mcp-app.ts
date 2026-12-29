@@ -34,6 +34,7 @@ import type {
 } from '../shared/types';
 import {
   AGENT_SKILL_ID,
+  applyExpandVizArgs,
   buildListInstancesArgs,
   buildSearchArgs,
   deriveCapabilities,
@@ -49,6 +50,7 @@ import {
   type DismissEventResponse,
   type EscurelCapabilities,
   type EscurelTransport,
+  type ExpandVizOptions,
   type ListCredentialsResponse,
   type ListEndpointsResponse,
   type ListPacksResponse,
@@ -117,6 +119,7 @@ export class McpAppTransport implements EscurelTransport {
   private readonly pending = new Map<number | string, PendingRpc>();
   private readonly toolInputListeners = new Set<(params: Record<string, unknown>) => void>();
   private readonly toolResultListeners = new Set<(result: McpAppToolResult) => void>();
+  private readonly hostContextListeners = new Set<(ctx: Record<string, unknown>) => void>();
 
   private readonly onMessage = (event: MessageEvent): void => {
     if (event.source !== (this.win.parent as unknown)) return;
@@ -154,6 +157,8 @@ export class McpAppTransport implements EscurelTransport {
     } else if (rpc.method === 'ui/notifications/tool-result' && rpc.params) {
       const result = readToolResult(rpc.params);
       for (const cb of this.toolResultListeners) cb(result);
+    } else if (rpc.method === 'ui/notifications/host-context-changed' && rpc.params) {
+      for (const cb of this.hostContextListeners) cb(rpc.params);
     }
   };
 
@@ -171,6 +176,7 @@ export class McpAppTransport implements EscurelTransport {
     this.pending.clear();
     this.toolInputListeners.clear();
     this.toolResultListeners.clear();
+    this.hostContextListeners.clear();
   }
 
   private rpcRequest<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
@@ -206,6 +212,11 @@ export class McpAppTransport implements EscurelTransport {
   onToolResult(cb: (result: McpAppToolResult) => void): () => void {
     this.toolResultListeners.add(cb);
     return () => this.toolResultListeners.delete(cb);
+  }
+
+  onHostContextChange(cb: (ctx: Record<string, unknown>) => void): () => void {
+    this.hostContextListeners.add(cb);
+    return () => this.hostContextListeners.delete(cb);
   }
 
   notifySizeChange(width: number, height: number): void {
@@ -254,11 +265,16 @@ export class McpAppTransport implements EscurelTransport {
     );
   }
 
-  expand(pageId: string, full?: boolean, raw?: boolean, renderViz?: boolean): Promise<ExpandResponse> {
+  expand(
+    pageId: string,
+    full?: boolean,
+    raw?: boolean,
+    renderViz?: boolean | ExpandVizOptions,
+  ): Promise<ExpandResponse> {
     const args: Record<string, unknown> = { page_id: pageId };
     if (full !== undefined) args.full = full;
     if (raw !== undefined) args.raw = raw;
-    if (renderViz) args.render_viz = true;
+    applyExpandVizArgs(args, renderViz);
     return this.callTool<ExpandResponse>('expand', args);
   }
 

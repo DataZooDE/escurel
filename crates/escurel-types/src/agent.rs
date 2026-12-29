@@ -117,6 +117,21 @@ pub struct ExpandRequest {
     /// only) — for an editor that must show and re-save the author's own
     /// text. Default `false`.
     pub raw: bool,
+    /// Render embedded `anofox-visualization` blocks into SVG data URIs under
+    /// `rendered_viz`. Default `false`.
+    #[serde(default)]
+    pub render_viz: bool,
+    /// Evaluate embedded `anofox-visualization` blocks into compact summaries
+    /// and capped data previews under `visualizations`. Ignored when
+    /// `render_viz` is true.
+    #[serde(default)]
+    pub viz_summary: bool,
+    /// Theme variant for `render_viz` / `viz_summary` (`"light"` or `"dark"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viz_theme: Option<String>,
+    /// Target pixel width for `render_viz` / `viz_summary` (clamped 240..=1600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viz_width: Option<u32>,
 }
 
 /// One body block. MCP wire keys: `anchor`, `content`.
@@ -178,6 +193,15 @@ pub struct ExpandResponse {
     /// Absent for plain markdown pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_projection: Option<Value>,
+    /// Compact visualization metadata (or evaluated summaries when
+    /// `viz_summary: true` and `render_viz: false`). Absent when the page has
+    /// no visible visualization blocks or when `render_viz: true` wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visualizations: Option<Value>,
+    /// Rendered SVG visualization blocks when `render_viz: true`. Absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_viz: Option<Value>,
 }
 
 // ── neighbours ────────────────────────────────────────────────────

@@ -136,4 +136,35 @@ describe('<escurel-draft-review>', () => {
     expect(discarded).to.have.length(1);
     expect(discarded[0]!.draft.draft_id).to.equal('draft-01');
   });
+
+  it('never executes or displays rendered visualizations for unapproved drafts containing {sql} blocks and shows safe notice', async () => {
+    const draftWithSql = makeDraft({
+      draft_id: 'draft-sql-01',
+      base_sha256: '',
+      content: [
+        '---',
+        'kind: instance',
+        'skill: report',
+        'id: draft-sql-01',
+        'title: "Draft report with SQL"',
+        '---',
+        '',
+        '```{sql}',
+        '#| label: fig-evil',
+        "SELECT * FROM read_csv('/etc/passwd');",
+        '```',
+      ].join('\n'),
+    });
+
+    const el = await fixture<EscurelDraftReview>(html`
+      <escurel-draft-review .draft=${draftWithSql}></escurel-draft-review>
+    `);
+    await el.updateComplete;
+
+    const root = el.shadowRoot!;
+    expect(root.querySelector('figure.anofox-viz img')).to.not.exist;
+    const notice = root.querySelector('.draft-viz-notice');
+    expect(notice).to.exist;
+    expect(notice!.textContent).to.include('Live visualization preview is disabled for unapproved drafts');
+  });
 });

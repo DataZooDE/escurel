@@ -49,6 +49,7 @@ const COVERAGE: &[(&str, Coverage)] = &[
     ("list_instances", Agent(&["instance", "list"])),
     ("resolve", Agent(&["resolve"])),
     ("expand", Agent(&["page", "expand"])),
+    ("export_page", Agent(&["export"])),
     ("fetch_blob", Agent(&["page", "blob"])),
     ("ingest_upload", Agent(&["ingest"])),
     ("neighbours", Agent(&["link", "neighbours"])),
@@ -387,6 +388,212 @@ async fn every_server_tool_is_covered_by_the_cli() {
             ),
         }
     }
+
+    process.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_export_html_and_markdown_contain_rendered_pictures() {
+    use escurel_test_support::{FixtureBuilder, Role};
+
+    let fixtures = FixtureBuilder::new()
+        .tenant("exp-cli")
+        .skill(
+            "dashboard",
+            "---\nkind: skill\nid: dashboard\ndescription: Dashboards.\nvisibility: public\n---\n# dashboard\n",
+        )
+        .skill(
+            "secret_note",
+            "---\nkind: skill\nid: secret_note\ndescription: Owner-private.\nvisibility: owner\nowner_field: owner\n---\n# secret_note\n",
+        )
+        .instance(
+            "dashboard",
+            "sales",
+            "---\nkind: instance\nskill: dashboard\nid: sales\ntitle: Sales Report\n---\n\n```{sql}\n#| label: bar-1\nSELECT x::XAXIS, y::BARCHART, 'Units'::TITLE FROM (VALUES ('A', 10), ('B', 20)) t(x, y);\n```\n",
+        )
+        .instance(
+            "dashboard",
+            "broken",
+            "---\nkind: instance\nskill: dashboard\nid: broken\ntitle: Broken Report\n---\n\n```{sql}\n#| label: bad-sql\nSELECT * FROM nonexistent_table_xyz;\n```\n",
+        )
+        .instance(
+            "secret_note",
+            "alice-only",
+            "---\nkind: instance\nskill: secret_note\nid: alice-only\nowner: alice\ntitle: Alice Private\n---\n# Secret\n",
+        )
+        .done();
+
+    let process = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        fixtures: Some(fixtures),
+        config_overrides: Default::default(),
+    })
+    .await;
+    let alice_tok = process.mint_token_with_sub("exp-cli", Role::Agent, "alice");
+    let bob_tok = process.mint_token_with_sub("exp-cli", Role::Agent, "bob");
+    let out_dir = tempfile::TempDir::new().unwrap();
+
+    // 1. Standalone HTML export embeds safe base64 SVG, strict CSP, zero <script>.
+    let html_path = out_dir.path().join("sales.html");
+    let out = Command::cargo_bin("escurel")
+        .unwrap()
+        .args([
+            "--server",
+            process.base_url(),
+            "--token",
+            &alice_tok,
+            "export",
+            "markdown/instances/dashboard/sales.md",
+            "--format",
+            "html",
+            "--out",
+            html_path.to_str().unwrap(),
+            "--theme",
+            "dark",
+            "--width",
+            "600",
+        ])
+        .output()
+        .expect("run escurel export html");
+    assert!(
+        out.status.success(),
+        "html export failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("data:image/svg+xml;base64,"));
+    assert!(html.contains("default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';"));
+    assert!(!html.contains("<script"));
+
+    // 2. Markdown export writes collision-free SVG asset files.
+    let md_path = out_dir.path().join("sales.md");
+    let out = Command::cargo_bin("escurel")
+        .unwrap()
+        .args([
+            "--server",
+            process.base_url(),
+            "--token",
+            &alice_tok,
+            "export",
+            "markdown/instances/dashboard/sales.md",
+            "--format",
+            "markdown",
+            "--out",
+            md_path.to_str().unwrap(),
+            "--assets-dir",
+            "charts",
+        ])
+        .output()
+        .expect("run escurel export markdown");
+    assert!(
+        out.status.success(),
+        "markdown export failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let md = std::fs::read_to_string(&md_path).unwrap();
+    assert!(
+        md.contains("charts/0-bar-1.svg"),
+        "md missing asset link: {md}"
+    );
+    let svg_path = out_dir.path().join("charts/0-bar-1.svg");
+    let svg = std::fs::read_to_string(&svg_path).unwrap();
+    assert!(svg.contains("<svg"));
+    assert!(!svg.contains("<script"));
+
+    // 3. Symlink refusal on --out.
+    #[cfg(unix)]
+    {
+        let victim = out_dir.path().join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let sym = out_dir.path().join("sym.html");
+        std::os::unix::fs::symlink(&victim, &sym).unwrap();
+        let out = Command::cargo_bin("escurel")
+            .unwrap()
+            .args([
+                "--server",
+                process.base_url(),
+                "--token",
+                &alice_tok,
+                "export",
+                "markdown/instances/dashboard/sales.md",
+                "--format",
+                "html",
+                "--out",
+                sym.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run escurel export symlink");
+        assert!(!out.status.success(), "symlink target must be refused");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    // 4. ACL-denied caller (bob) fails closed.
+    let denied_path = out_dir.path().join("denied.html");
+    let out = Command::cargo_bin("escurel")
+        .unwrap()
+        .args([
+            "--server",
+            process.base_url(),
+            "--token",
+            &bob_tok,
+            "export",
+            "markdown/instances/secret_note/alice-only.md",
+            "--format",
+            "html",
+            "--out",
+            denied_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run escurel export denied");
+    assert!(!out.status.success(), "ACL-denied export must fail closed");
+    assert!(!denied_path.exists(), "denied export must not create file");
+
+    // 5. Failed viz block causes non-zero exit unless --allow-errors is passed.
+    let broken_path = out_dir.path().join("broken.html");
+    let out_fail = Command::cargo_bin("escurel")
+        .unwrap()
+        .args([
+            "--server",
+            process.base_url(),
+            "--token",
+            &alice_tok,
+            "export",
+            "markdown/instances/dashboard/broken.md",
+            "--format",
+            "html",
+            "--out",
+            broken_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run escurel export broken");
+    assert!(!out_fail.status.success(), "viz error must exit non-zero");
+
+    let out_ok = Command::cargo_bin("escurel")
+        .unwrap()
+        .args([
+            "--server",
+            process.base_url(),
+            "--token",
+            &alice_tok,
+            "export",
+            "markdown/instances/dashboard/broken.md",
+            "--format",
+            "html",
+            "--out",
+            broken_path.to_str().unwrap(),
+            "--allow-errors",
+        ])
+        .output()
+        .expect("run escurel export broken --allow-errors");
+    assert!(
+        out_ok.status.success(),
+        "--allow-errors should exit 0:\nstderr: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let broken_html = std::fs::read_to_string(&broken_path).unwrap();
+    assert!(broken_html.contains("role=\"alert\""));
 
     process.shutdown().await;
 }

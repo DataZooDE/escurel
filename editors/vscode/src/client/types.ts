@@ -146,13 +146,31 @@ export interface PageRef {
   last_written_by?: string | null;
 }
 
+export type VizErrorCode =
+  | 'timeout'
+  | 'sql_error'
+  | 'sandbox_blocked'
+  | 'safety_rejected'
+  | 'setup_failed'
+  | string;
+
+export interface VizActiveFilter {
+  name: string;
+  value: string;
+}
+
 export interface RenderedVizBlock {
   index: number;
   label: string;
   caption?: string;
-  kind: 'chart' | 'table' | 'kpi' | 'dashboard' | string;
+  kind: 'chart' | 'table' | 'kpi' | 'map' | 'diagram' | 'dashboard' | string;
   src?: string;
+  alt?: string;
+  text_summary?: string;
+  truncated?: boolean;
+  active_filters?: VizActiveFilter[];
   error?: string;
+  error_code?: VizErrorCode;
 }
 
 export interface ExpandRequest {

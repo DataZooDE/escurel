@@ -8,13 +8,14 @@
 //! tool added there and not here fails the build's tests.
 
 /// Every tool the gateway declares, in registry order.
-pub const TOOL_NAMES: [&str; 111] = [
+pub const TOOL_NAMES: [&str; 112] = [
     "whoami",
     "list_skills",
     "list_instances",
     "get_operation",
     "resolve",
     "expand",
+    "export_page",
     "fetch_blob",
     "put_run_transcript",
     "ingest_upload",

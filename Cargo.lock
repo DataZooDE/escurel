@@ -78,8 +78,8 @@ dependencies = [
 
 [[package]]
 name = "anofox-visualization"
-version = "2026.12.16"
-source = "git+https://github.com/DataZooDE/anofox-visualization?tag=v2026.12.16#90fb7859ae9fc62235a691449a8b68a3881e11f5"
+version = "2026.12.26"
+source = "git+https://github.com/DataZooDE/anofox-visualization?tag=v2026.12.26#6cb8909793d476c5343ee115ff0b4d1ac074f3c1"
 dependencies = [
  "ggplot-rs",
  "libc",
@@ -2694,6 +2694,7 @@ dependencies = [
  "escurel-types",
  "flate2",
  "hex",
+ "libc",
  "p256",
  "rand 0.8.6",
  "reqwest 0.12.28",
@@ -2816,6 +2817,7 @@ dependencies = [
  "kreuzberg",
  "regex",
  "reqwest 0.12.28",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -307,12 +307,41 @@ describe('lintMarkdownDialect', () => {
       '```{sql}',
       '#| label: fig-reliability',
       '#| fig-cap: "Reliability"',
+      '#| tbl-cap: "Reliability table"',
+      '#| caption: "Alias caption"',
+      '#| fig-alt: "Bar chart showing Q3 reliability at 94 percent"',
+      '#| alt: "Fallback alt"',
+      '#| width: 760',
+      '#| height: 420',
+      '#| theme: dark',
       '#| include: true',
       "SELECT 'Q3'::XAXIS, 94::BARCHART;",
       '```',
     ].join('\n');
 
     expect(lintMarkdownDialect(doc, ctx)).toEqual([]);
+  });
+
+  it('recognizes width, height, theme, fig-alt, and alt viz directives without warnings', () => {
+    const doc = [
+      '```{sql}',
+      '#| width: 360',
+      '#| height: 280',
+      '#| theme: light',
+      '#| fig-alt: "Phone chart description"',
+      '#| alt: "Alt description"',
+      '#| label: fig-phone',
+      '#| fig-cap: "Phone chart"',
+      '#| tbl-cap: "Table cap"',
+      '#| caption: "Caption"',
+      '#| include: true',
+      'SELECT 1::BARCHART;',
+      '```',
+    ].join('\n');
+
+    const dirs = findVizDirectives(doc);
+    expect(dirs.every((d) => d.known && d.validValue)).toBe(true);
+    expect(lintMarkdownDialect(doc)).toEqual([]);
   });
 });
 
@@ -361,6 +390,11 @@ describe('getDialectCompletions', () => {
     expect(labels1).toContain('#| label: ');
     expect(labels1).toContain('#| fig-cap: ');
     expect(labels1).toContain('#| tbl-cap: ');
+    expect(labels1).toContain('#| fig-alt: ');
+    expect(labels1).toContain('#| alt: ');
+    expect(labels1).toContain('#| width: ');
+    expect(labels1).toContain('#| height: ');
+    expect(labels1).toContain('#| theme: ');
     expect(labels1).toContain('#| include: false');
 
     const doc2 = '```{sql}\n#| label: fig-1\nSEL\n```';
