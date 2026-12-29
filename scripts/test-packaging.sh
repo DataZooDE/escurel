@@ -341,6 +341,8 @@ if "desktop" in jobs:
         errors.append("desktop macOS signing step must stay strictly required for tagged releases")
     if "scripts/release-msi-version.sh" not in desktop_run or '("wix", {})["version"]' not in desktop_run:
         errors.append("desktop version injection must derive bundle.windows.wix.version via scripts/release-msi-version.sh")
+    if "cp -R packs " in desktop_run or "examples/personal-kb" not in desktop_run or "examples/project-memory" not in desktop_run:
+        errors.append("desktop_smoke_only must stage packs from examples/personal-kb and examples/project-memory")
     on_block = doc.get("on") if "on" in doc else doc.get(True, {})
     wd_inputs = ((on_block or {}).get("workflow_dispatch") or {}).get("inputs") or {}
     if "dry_run_version" not in wd_inputs or "desktop_smoke_only" not in wd_inputs:
