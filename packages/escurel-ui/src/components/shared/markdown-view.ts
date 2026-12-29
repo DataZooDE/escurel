@@ -606,7 +606,7 @@ export const markdownStyles = css`
     padding: 12px 14px 10px;
     border: 1px solid var(--escurel-border);
     border-radius: 8px;
-    max-width: 920px;
+    max-width: 100%;
     background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
   }
   .md figure.anofox-viz img {

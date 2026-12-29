@@ -181,7 +181,7 @@ const SVG_ALLOWED_ELEMENTS: &[&str] = &[
 
 const SVG_IMAGE_HREF_RASTER_TYPES: &[&str] = &["png", "jpeg", "jpg", "gif", "webp"];
 
-const DEFAULT_LIGHT_THEME: &str = r##"{"extends":"light","palette":["#0d7377","#94a3b8","#d97706","#2563eb","#dc2626","#16a34a"],"dark":{"palette":["#2dd4bf","#64748b","#f59e0b","#60a5fa","#f87171","#4ade80"]}}"##;
+const DEFAULT_LIGHT_THEME: &str = r##"{"extends":"light","palette":["#0d7377","#94a3b8","#d97706","#2563eb","#dc2626","#16a34a"],"dark":{"palette":["#2dd4bf","#64748b","#f59e0b","#60a5fa","#f87171","#4ade80"],"colors":{"bg":"#0f172a","bg2":"#0f172a","card":"#162033","ink":"#e2e8f0","muted":"#94a3b8","line":"#293548","heading":"#f8fafc","accent":"#2dd4bf","accent2":"#14b8a6","positive":"#34d399","negative":"#f87171","warning":"#fbbf24","info":"#5eead4","link":"#5eead4","other":"#64748b"},"chart":{"heading":"#f8fafc","note":"#94a3b8","ink":"#e2e8f0","muted":"#94a3b8","line":"#293548","error":"#f87171","seq_low":"#1e293b"}}}"##;
 
 /// Theme variant requested for rendered visualizations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
