@@ -77,6 +77,8 @@ struct PendingPairState(std::sync::Mutex<Option<PendingPair>>);
 struct PendingGatewaySas {
     pairing_id: String,
     confirm_flag: PathBuf,
+    child: Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 #[cfg(not(mobile))]
@@ -88,6 +90,9 @@ struct PendingGatewaySasState(std::sync::Mutex<Option<PendingGatewaySas>>);
 struct GatewayLinkChildState(std::sync::Mutex<Option<std::process::Child>>);
 
 #[cfg(not(mobile))]
+const GATEWAY_STATUS_CHANGED_EVENT: &str = "escurel://gateway-status-changed";
+
+#[cfg(not(mobile))]
 fn gateway_cli_bin() -> Result<PathBuf, String> {
     cli_bridge::find_escurel_binary(&ProcessEnv, current_exe_dir().as_deref()).ok_or_else(|| {
         "Escurel CLI binary not found. Install escurel CLI alongside Escurel Desktop.".to_owned()
@@ -95,12 +100,64 @@ fn gateway_cli_bin() -> Result<PathBuf, String> {
 }
 
 #[cfg(not(mobile))]
+fn new_hidden_cli_command(bin: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin);
+    cli_bridge::configure_no_window(&mut cmd);
+    cmd
+}
+
+#[cfg(not(mobile))]
+fn emit_gateway_status_changed(app: &AppHandle, payload: Value) {
+    let _ = app.emit(GATEWAY_STATUS_CHANGED_EVENT, payload);
+}
+
+#[cfg(not(mobile))]
+fn spawn_gateway_link_hidden(app: &AppHandle, ca_bundle: Option<String>) -> Result<(), String> {
+    let bin = gateway_cli_bin()?;
+    let mut args = vec!["gateway".to_owned(), "link".to_owned()];
+    if let Some(ca) = ca_bundle
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--ca-bundle".to_owned());
+        args.push(ca);
+    }
+    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock()
+        && let Some(mut prev) = guard.take()
+    {
+        let _ = prev.kill();
+        let _ = prev.wait();
+    }
+    let mut child = new_hidden_cli_command(&bin)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to start escurel gateway link: {e}"))?;
+    if let Ok(Some(status)) = child.try_wait() {
+        return Err(format!(
+            "escurel gateway link exited immediately ({status})"
+        ));
+    }
+    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock() {
+        *guard = Some(child);
+    }
+    emit_gateway_status_changed(
+        app,
+        serde_json::json!({ "event": "link_started", "ok": true }),
+    );
+    Ok(())
+}
+
+#[cfg(not(mobile))]
 #[tauri::command]
 async fn gateway_status_cmd() -> Result<Value, String> {
     let bin = gateway_cli_bin()?;
     tauri::async_runtime::spawn_blocking(move || {
-        let out = std::process::Command::new(&bin)
+        let out = new_hidden_cli_command(&bin)
             .args(["gateway", "status", "--json"])
+            .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| format!("failed to run escurel gateway status: {e}"))?;
         if !out.status.success() {
@@ -131,8 +188,29 @@ async fn gateway_pair_start_cmd(
     let data_dir = resolve_data_dir_from_cache(cached_dir)?;
     let gw_dir = data_dir.join("gateway");
     std::fs::create_dir_all(&gw_dir).map_err(|e| format!("create gateway dir: {e}"))?;
+
+    // Cancel any previous pending pairing attempt cleanly before starting a new one.
+    if let Ok(mut guard) = app.state::<PendingGatewaySasState>().0.lock()
+        && let Some(prev) = guard.take()
+    {
+        prev.cancelled.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&prev.confirm_flag);
+        if let Ok(mut cguard) = prev.child.lock()
+            && let Some(mut c) = cguard.take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
     let flag_path = gw_dir.join(format!("confirm-{}.flag", generate_preview_id()));
     let _ = std::fs::remove_file(&flag_path);
+
+    let ca_bundle_for_link = ca_bundle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     let mut args = vec![
         "gateway".to_owned(),
@@ -156,19 +234,24 @@ async fn gateway_pair_start_cmd(
         args.push("--approval-mode".to_owned());
         args.push(mode);
     }
-    if let Some(ca) = ca_bundle
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(ref ca) = ca_bundle_for_link {
         args.push("--ca-bundle".to_owned());
-        args.push(ca);
+        args.push(ca.clone());
     }
 
     let flag_for_state = flag_path.clone();
+    let app_for_watcher = app.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_for_watcher = Arc::clone(&cancelled);
+    let child_slot: Arc<std::sync::Mutex<Option<std::process::Child>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let child_for_state = Arc::clone(&child_slot);
+
     let sas_val = tauri::async_runtime::spawn_blocking(move || {
         use std::io::{BufRead as _, BufReader};
-        let mut child = std::process::Command::new(&bin)
+        let mut child = new_hidden_cli_command(&bin)
             .args(&args)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -177,27 +260,114 @@ async fn gateway_pair_start_cmd(
             .stdout
             .take()
             .ok_or_else(|| "missing stdout from escurel gateway pair".to_owned())?;
+        let stderr = child.stderr.take();
+        let stderr_handle = stderr.map(|mut err_pipe| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = err_pipe.read_to_string(&mut buf);
+                buf
+            })
+        });
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         let n = reader
             .read_line(&mut line)
             .map_err(|e| format!("failed reading SAS line: {e}"))?;
         if n == 0 {
-            let err_msg = child
-                .wait_with_output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+            let status = child.wait().ok();
+            let err_msg = stderr_handle
+                .and_then(|h| h.join().ok())
+                .map(|s| s.trim().to_owned())
                 .unwrap_or_default();
             return Err(if err_msg.is_empty() {
-                "pairing command exited before emitting SAS code".to_owned()
+                match status {
+                    Some(st) => format!("pairing exited before emitting verification code ({st})"),
+                    None => "pairing command exited before emitting verification code".to_owned(),
+                }
             } else {
                 err_msg
             });
         }
         let val: Value = serde_json::from_str(line.trim())
             .map_err(|e| format!("invalid SAS event JSON: {e}"))?;
+        let pairing_id = val
+            .get("pairing_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if let Ok(mut cguard) = child_slot.lock() {
+            *cguard = Some(child);
+        }
+
+        // Watch remaining stdout/stderr until pairing completes or fails, then notify UI & auto-start relay.
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let mut paired_event: Option<Value> = None;
+            let mut next_line = String::new();
+            loop {
+                next_line.clear();
+                match reader.read_line(&mut next_line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(ev) = serde_json::from_str::<Value>(next_line.trim())
+                            && ev.get("event").and_then(Value::as_str) == Some("paired")
+                        {
+                            paired_event = Some(ev);
+                        }
+                    }
+                }
+            }
+            let status = child_slot
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .and_then(|mut c| c.wait().ok());
+            let err_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+            let _ = std::fs::remove_file(&flag_path);
+
+            if let Ok(mut guard) = app_for_watcher.state::<PendingGatewaySasState>().0.lock()
+                && guard
+                    .as_ref()
+                    .is_some_and(|p| p.pairing_id == pairing_id)
+            {
+                *guard = None;
+            }
+
+            if cancelled_for_watcher.load(Ordering::SeqCst) {
+                return;
+            }
+
+            if status.is_some_and(|s| s.success()) || paired_event.is_some() {
+                let link_res = spawn_gateway_link_hidden(&app_for_watcher, ca_bundle_for_link);
+                let link_err = link_res.err();
+                emit_gateway_status_changed(
+                    &app_for_watcher,
+                    serde_json::json!({
+                        "event": "paired",
+                        "ok": true,
+                        "pairing_id": pairing_id,
+                        "link_started": link_err.is_none(),
+                        "link_error": link_err,
+                    }),
+                );
+            } else {
+                let msg = if err_text.is_empty() {
+                    "Pairing did not complete. Please try again with a fresh link.".to_owned()
+                } else {
+                    err_text
+                };
+                emit_gateway_status_changed(
+                    &app_for_watcher,
+                    serde_json::json!({
+                        "event": "failed",
+                        "ok": false,
+                        "pairing_id": pairing_id,
+                        "error": msg,
+                    }),
+                );
+            }
         });
         Ok::<Value, String>(val)
     })
@@ -213,6 +383,8 @@ async fn gateway_pair_start_cmd(
         *guard = Some(PendingGatewaySas {
             pairing_id,
             confirm_flag: flag_for_state,
+            child: child_for_state,
+            cancelled,
         });
     }
     Ok(sas_val)
@@ -221,19 +393,49 @@ async fn gateway_pair_start_cmd(
 #[cfg(not(mobile))]
 #[tauri::command]
 async fn gateway_pair_confirm_cmd(app: AppHandle) -> Result<Value, String> {
+    let (pairing_id, flag_path) = {
+        let sas_state = app.state::<PendingGatewaySasState>();
+        let guard = sas_state
+            .0
+            .lock()
+            .map_err(|_| "pending gateway pairing lock poisoned".to_owned())?;
+        let pending = guard
+            .as_ref()
+            .ok_or_else(|| "No pending cloud gateway pairing to confirm.".to_owned())?;
+        (pending.pairing_id.clone(), pending.confirm_flag.clone())
+    };
+    std::fs::write(&flag_path, b"confirmed")
+        .map_err(|e| format!("failed to signal SAS confirmation: {e}"))?;
+    Ok(serde_json::json!({
+        "confirmed": true,
+        "pairing_id": pairing_id,
+    }))
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_pair_cancel_cmd(app: AppHandle) -> Result<Value, String> {
     let pending = app
         .state::<PendingGatewaySasState>()
         .0
         .lock()
         .map_err(|_| "pending gateway pairing lock poisoned".to_owned())?
-        .take()
-        .ok_or_else(|| "No pending cloud gateway pairing to confirm.".to_owned())?;
-    std::fs::write(&pending.confirm_flag, b"confirmed")
-        .map_err(|e| format!("failed to signal SAS confirmation: {e}"))?;
-    Ok(serde_json::json!({
-        "confirmed": true,
-        "pairing_id": pending.pairing_id,
-    }))
+        .take();
+    if let Some(p) = pending {
+        p.cancelled.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&p.confirm_flag);
+        if let Ok(mut cguard) = p.child.lock()
+            && let Some(mut c) = cguard.take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+    emit_gateway_status_changed(
+        &app,
+        serde_json::json!({ "event": "cancelled", "ok": false }),
+    );
+    Ok(serde_json::json!({ "cancelled": true }))
 }
 
 #[cfg(not(mobile))]
@@ -242,36 +444,7 @@ async fn gateway_link_start_cmd(
     app: AppHandle,
     ca_bundle: Option<String>,
 ) -> Result<Value, String> {
-    let bin = gateway_cli_bin()?;
-    let mut args = vec!["gateway".to_owned(), "link".to_owned()];
-    if let Some(ca) = ca_bundle
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
-        args.push("--ca-bundle".to_owned());
-        args.push(ca);
-    }
-    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock()
-        && let Some(mut prev) = guard.take()
-    {
-        let _ = prev.kill();
-        let _ = prev.wait();
-    }
-    let mut child = std::process::Command::new(&bin)
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed to start escurel gateway link: {e}"))?;
-    if let Ok(Some(status)) = child.try_wait() {
-        return Err(format!(
-            "escurel gateway link exited immediately ({status})"
-        ));
-    }
-    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock() {
-        *guard = Some(child);
-    }
+    spawn_gateway_link_hidden(&app, ca_bundle)?;
     Ok(serde_json::json!({ "started": true }))
 }
 
@@ -292,6 +465,10 @@ async fn gateway_link_stop_cmd(app: AppHandle) -> Result<Value, String> {
         }
     }
     if tracked_running {
+        emit_gateway_status_changed(
+            &app,
+            serde_json::json!({ "event": "link_stopped", "ok": true }),
+        );
         return Ok(serde_json::json!({ "stopped": true }));
     }
     let cached_dir = app
@@ -331,6 +508,10 @@ async fn gateway_link_stop_cmd(app: AppHandle) -> Result<Value, String> {
     } else {
         false
     };
+    emit_gateway_status_changed(
+        &app,
+        serde_json::json!({ "event": "link_stopped", "ok": true }),
+    );
     Ok(serde_json::json!({ "stopped": stopped }))
 }
 
@@ -572,11 +753,13 @@ async fn gateway_import_drop_key_cmd(
 
 #[cfg(not(mobile))]
 #[tauri::command]
-async fn gateway_unpair_cmd() -> Result<Value, String> {
+async fn gateway_unpair_cmd(app: AppHandle) -> Result<Value, String> {
+    let _ = gateway_link_stop_cmd(app.clone()).await;
     let bin = gateway_cli_bin()?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let out = std::process::Command::new(&bin)
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let out = new_hidden_cli_command(&bin)
             .args(["gateway", "unpair", "--json"])
+            .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| format!("failed to run escurel gateway unpair: {e}"))?;
         if !out.status.success() {
@@ -585,7 +768,12 @@ async fn gateway_unpair_cmd() -> Result<Value, String> {
         serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid gateway unpair JSON: {e}"))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    emit_gateway_status_changed(
+        &app,
+        serde_json::json!({ "event": "unpaired", "ok": true }),
+    );
+    Ok(res)
 }
 
 /// Start OAuth 2.1 PKCE login against an `escurel-gateway` using an exact-port RFC 8252
@@ -4520,6 +4708,7 @@ pub fn run() {
             gateway_status_cmd,
             gateway_pair_start_cmd,
             gateway_pair_confirm_cmd,
+            gateway_pair_cancel_cmd,
             gateway_link_start_cmd,
             gateway_link_stop_cmd,
             gateway_unpair_cmd,

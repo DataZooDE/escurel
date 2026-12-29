@@ -2659,6 +2659,204 @@ code {
   white-space: nowrap;
 }
 
+/* Settings → Cloud Gateway */
+.gw-card {
+  overflow: hidden;
+}
+
+.gw-header-row {
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.gw-status-summary {
+  flex: 1 1 260px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gw-status-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gw-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  border: 1px solid var(--line-strong);
+  background: var(--neutral-soft);
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.gw-status-badge.is-connected {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+  color: var(--success);
+}
+
+.gw-status-badge.is-stopped {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+  color: var(--warning-ink);
+}
+
+.gw-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--ink-subtle);
+  flex-shrink: 0;
+}
+
+.gw-status-badge.is-connected .gw-status-dot {
+  background: var(--success-dot);
+}
+
+.gw-status-badge.is-stopped .gw-status-dot {
+  background: var(--warning-dot);
+}
+
+.gw-status-origin {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.gw-status-meta {
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.gw-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.gw-pair-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.gw-pair-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  width: 100%;
+}
+
+.gw-pair-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.gw-pair-btn {
+  flex: 0 0 auto;
+  height: 34px;
+  padding: 0 16px;
+  white-space: nowrap;
+}
+
+.gw-sas-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  margin: 12px 16px 14px;
+  border: 1px solid var(--primary-border);
+  border-radius: var(--radius-md);
+  background: var(--primary-soft);
+}
+
+.gw-sas-details {
+  flex: 1 1 200px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.gw-sas-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.gw-sas-right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.gw-sas-code {
+  font-family: var(--font-mono);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.gw-sas-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gw-confirm-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  border-top: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.gw-confirm-text {
+  font-size: 12.5px;
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.gw-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.gw-card > #gw-feedback-box {
+  margin: 0 16px 14px;
+}
+
 /* Settings → Network */
 .net-proxy-row {
   flex-direction: column;

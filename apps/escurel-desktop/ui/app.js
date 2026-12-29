@@ -2803,7 +2803,8 @@
     if (viewId === "settings") {
       void loadMobileStatus({ quiet: true });
       void loadOsSendToStatus();
-    void loadNotificationPrefs();
+      void loadNotificationPrefs();
+      void refreshCloudGatewayStatus();
     }
     if (viewId === "skills") {
       void loadMobileSkills(state.snapshot, { force: false });
@@ -7901,31 +7902,143 @@
       renderRuntimeView(state.snapshot);
     });
     $("settings-open-runtime-btn")?.addEventListener("click", () => openRuntimeDetails());
-    async function refreshCloudGatewayStatus() {
+    // Settings → Cloud Gateway (single pairing-link flow; auto-refreshes via backend events)
+    const gwState = {
+      paired: false,
+      linkRunning: false,
+      origin: "",
+      sasPending: false,
+      sasWaitingApproval: false,
+      busy: false,
+      unpairConfirmOpen: false,
+    };
+    const DEFAULT_CLOUD_GATEWAY_URL = "https://gateway.escurel.io";
+    function formatSasCode(raw) {
+      const digits = String(raw || "").replace(/\s+/g, "");
+      if (/^\d{6}$/.test(digits)) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
+      return digits || "—";
+    }
+    function setGwFeedback(kind, text) {
+      const box = $("gw-feedback-box");
+      const msg = $("gw-feedback-text");
+      if (!box || !msg) return;
+      if (!text) {
+        box.classList.add("hidden");
+        box.classList.remove("is-running", "is-ok", "is-warning", "is-error");
+        msg.textContent = "";
+        return;
+      }
+      box.classList.remove("hidden", "is-running", "is-ok", "is-warning", "is-error");
+      if (kind === "running") box.classList.add("is-running");
+      else if (kind === "ok") box.classList.add("is-ok");
+      else if (kind === "warning") box.classList.add("is-warning");
+      else box.classList.add("is-error");
+      msg.textContent = String(text);
+    }
+    function setGwError(err) {
+      setGwFeedback("error", String(err || "Cloud Gateway request failed."));
+    }
+    function applyCloudGatewayUi(st) {
+      const badge = $("gw-status-badge");
+      const badgeLabel = $("gw-status-badge-label");
+      const originEl = $("gw-status-origin");
       const statusEl = $("gw-status-text");
-      if (!statusEl) return;
+      const metaEl = $("gw-status-meta");
+      const pairRow = $("gw-pair-row");
+      const sasBox = $("gw-sas-box");
+      const openBtn = $("gw-open-console-btn");
+      const startBtn = $("gw-link-start-btn");
+      const stopBtn = $("gw-link-stop-btn");
+      const unpairBtn = $("gw-unpair-btn");
+      const unpairStrip = $("gw-unpair-confirm");
+
+      const paired = Boolean(st && st.paired);
+      const linkRunning = Boolean(st && st.link_running);
+      gwState.paired = paired;
+      gwState.linkRunning = linkRunning;
+      gwState.origin = paired && st.gateway_origin ? String(st.gateway_origin) : "";
+
+      if (badge) {
+        badge.classList.remove("is-connected", "is-stopped", "is-disconnected");
+        badge.classList.add(paired ? (linkRunning ? "is-connected" : "is-stopped") : "is-disconnected");
+      }
+      if (badgeLabel) {
+        badgeLabel.textContent = paired ? (linkRunning ? "Connected" : "Relay stopped") : "Not connected";
+      }
+
+      if (paired) {
+        if (originEl) {
+          originEl.textContent = gwState.origin || DEFAULT_CLOUD_GATEWAY_URL;
+          originEl.classList.remove("hidden");
+        }
+        const wsList = Array.isArray(st.workspaces) && st.workspaces.length > 0
+          ? st.workspaces.join(", ")
+          : "personal";
+        if (statusEl) {
+          statusEl.textContent = linkRunning
+            ? `Relay is active for workspace: ${wsList}.`
+            : `Paired for workspace: ${wsList}. Start the relay to reconnect remotely.`;
+        }
+        if (metaEl) {
+          const parts = [];
+          if (st.node_id) parts.push(`Node ${st.node_id}`);
+          if (st.tenant_id) parts.push(`Tenant ${st.tenant_id}`);
+          metaEl.textContent = parts.join(" · ");
+          metaEl.classList.toggle("hidden", parts.length === 0);
+        }
+        // When paired, show ONLY the paired status card — never the initial pairing UI.
+        pairRow?.classList.add("hidden");
+        if (!gwState.sasPending) sasBox?.classList.add("hidden");
+        openBtn?.classList.remove("hidden");
+        startBtn?.classList.toggle("hidden", linkRunning);
+        stopBtn?.classList.toggle("hidden", !linkRunning);
+        unpairBtn?.classList.remove("hidden");
+        unpairStrip?.classList.toggle("hidden", !gwState.unpairConfirmOpen);
+      } else {
+        gwState.unpairConfirmOpen = false;
+        originEl?.classList.add("hidden");
+        metaEl?.classList.add("hidden");
+        if (statusEl) {
+          statusEl.textContent = "Connect this desktop to access your knowledge base from your phone and AI clients without a VPN or open ports.";
+        }
+        pairRow?.classList.toggle("hidden", gwState.sasPending);
+        sasBox?.classList.toggle("hidden", !gwState.sasPending);
+        openBtn?.classList.remove("hidden");
+        startBtn?.classList.add("hidden");
+        stopBtn?.classList.add("hidden");
+        unpairBtn?.classList.add("hidden");
+        unpairStrip?.classList.add("hidden");
+      }
+    }
+    async function refreshCloudGatewayStatus() {
+      const refreshBtn = $("gw-refresh-btn");
+      if (refreshBtn) refreshBtn.disabled = true;
       try {
         const st = await tauriInvoke("gateway_status_cmd");
         if (st && st.paired) {
-          const relayLabel = st.link_running ? "Relay running" : "Relay stopped";
-          statusEl.textContent = `Paired with ${st.gateway_origin} · ${relayLabel} (${(st.workspaces || []).join(", ")})`;
-          $("gw-link-start-btn")?.classList.toggle("hidden", !!st.link_running);
-          $("gw-unpair-btn")?.classList.remove("hidden");
-        } else {
-          statusEl.textContent = "Not paired with a cloud gateway.";
-          $("gw-link-start-btn")?.classList.add("hidden");
-          $("gw-unpair-btn")?.classList.add("hidden");
+          gwState.sasPending = false;
+          gwState.sasWaitingApproval = false;
         }
-      } catch (_err) {
-        statusEl.textContent = "Use OAuth 2.1 sign-in below or direct pairing.";
-        $("gw-pair-row")?.classList.add("hidden");
+        applyCloudGatewayUi(st);
+      } catch (err) {
+        applyCloudGatewayUi(null);
+        setGwError(err);
+      } finally {
+        if (refreshBtn) refreshBtn.disabled = false;
       }
     }
-    function setGwError(err) {
-      const statusEl = $("gw-status-text");
-      if (statusEl) statusEl.textContent = String(err || "Cloud Gateway request failed.");
-    }
-    $("gw-refresh-btn")?.addEventListener("click", () => void refreshCloudGatewayStatus());
+    $("gw-refresh-btn")?.addEventListener("click", () => {
+      setGwFeedback("", "");
+      void refreshCloudGatewayStatus();
+    });
+    $("gw-open-console-btn")?.addEventListener("click", async () => {
+      const targetUrl = gwState.origin || DEFAULT_CLOUD_GATEWAY_URL;
+      try {
+        await tauriInvoke("open_external_url_cmd", { url: targetUrl });
+      } catch (err) {
+        setGwError(err);
+      }
+    });
 
     // Settings → Network (proxy & additional root CA; passwords live exclusively in OS keychain)
     const netProxyState = {
@@ -7984,7 +8097,6 @@
     }
     function collectNetProxyInput() {
       const pwRaw = $("net-proxy-password")?.value || "";
-      const oauthUrl = ($("gw-oauth-url-input")?.value || "").trim();
       return {
         mode: netProxyState.mode,
         host: ($("net-proxy-host")?.value || "").trim(),
@@ -7995,7 +8107,7 @@
         password: pwRaw ? pwRaw : null,
         clear_password: false,
         ca_bundle_path: netProxyState.caBundlePath || "",
-        test_url: oauthUrl,
+        test_url: gwState.origin || "",
       };
     }
     function showNetProxyTestResult(res) {
@@ -8112,55 +8224,192 @@
       }
     });
     void refreshNetworkProxySettings();
+    $("gw-pair-uri-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        $("gw-pair-start-btn")?.click();
+      }
+    });
     $("gw-pair-start-btn")?.addEventListener("click", async () => {
-      const uri = ($("gw-pair-uri-input")?.value || "").trim();
-      if (!uri) return;
+      const input = $("gw-pair-uri-input");
+      const btn = $("gw-pair-start-btn");
+      const uri = (input?.value || "").trim();
+      if (!uri) {
+        setGwFeedback("warning", "Paste an escurel-pair://v2?… link from your gateway Console first.");
+        input?.focus();
+        return;
+      }
+      if (!/^escurel-pair:\/\/v2\?|^epl-pair:\/\/v2\?/i.test(uri)) {
+        setGwFeedback("warning", "That does not look like an escurel-pair://v2?… pairing link.");
+        input?.focus();
+        return;
+      }
+      gwState.busy = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Pairing…";
+      }
+      setGwFeedback("running", "Contacting gateway to verify pairing link…");
       try {
         const sas = await tauriInvoke("gateway_pair_start_cmd", { uri });
+        gwState.sasPending = true;
+        gwState.sasWaitingApproval = false;
         const codeEl = $("gw-sas-code");
-        if (codeEl) codeEl.textContent = sas?.sas || "—";
+        const titleEl = $("gw-sas-title");
+        const subEl = $("gw-sas-subtitle");
+        const confirmBtn = $("gw-sas-confirm-btn");
+        if (codeEl) codeEl.textContent = formatSasCode(sas?.sas);
+        if (titleEl) titleEl.textContent = "Verify this code matches the gateway Console";
+        if (subEl) {
+          const bits = [];
+          if (sas?.gateway_origin) bits.push(sas.gateway_origin);
+          if (sas?.org_name) bits.push(sas.org_name);
+          else if (sas?.tenant_id) bits.push(sas.tenant_id);
+          subEl.textContent = bits.join(" · ");
+        }
+        if (confirmBtn) {
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = "Confirm & Connect";
+          confirmBtn.classList.remove("hidden");
+        }
+        $("gw-pair-row")?.classList.add("hidden");
         $("gw-sas-box")?.classList.remove("hidden");
+        setGwFeedback("", "");
       } catch (err) {
         setGwError(err);
+      } finally {
+        gwState.busy = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Pair";
+        }
       }
     });
     $("gw-sas-confirm-btn")?.addEventListener("click", async () => {
+      const btn = $("gw-sas-confirm-btn");
+      const titleEl = $("gw-sas-title");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Waiting…";
+      }
       try {
         await tauriInvoke("gateway_pair_confirm_cmd");
-        $("gw-sas-box")?.classList.add("hidden");
-        setTimeout(() => void refreshCloudGatewayStatus(), 1500);
+        gwState.sasWaitingApproval = true;
+        if (titleEl) titleEl.textContent = "Waiting for approval in the gateway Console…";
+        btn?.classList.add("hidden");
+        setGwFeedback("running", "Code confirmed on this desktop. Approve the pairing in your browser to finish.");
       } catch (err) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Confirm & Connect";
+        }
         setGwError(err);
       }
+    });
+    $("gw-sas-cancel-btn")?.addEventListener("click", async () => {
+      try {
+        await tauriInvoke("gateway_pair_cancel_cmd");
+      } catch (_err) {
+        // Ignore if already ended
+      }
+      gwState.sasPending = false;
+      gwState.sasWaitingApproval = false;
+      setGwFeedback("", "");
+      void refreshCloudGatewayStatus();
     });
     $("gw-link-start-btn")?.addEventListener("click", async () => {
+      const btn = $("gw-link-start-btn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Starting…";
+      }
+      setGwFeedback("running", "Starting cloud relay…");
       try {
         await tauriInvoke("gateway_link_start_cmd");
-        setTimeout(() => void refreshCloudGatewayStatus(), 1000);
-      } catch (err) {
-        setGwError(err);
-      }
-    });
-    $("gw-unpair-btn")?.addEventListener("click", async () => {
-      try {
-        await tauriInvoke("gateway_unpair_cmd");
+        setGwFeedback("ok", "Cloud relay started.");
         void refreshCloudGatewayStatus();
       } catch (err) {
         setGwError(err);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Start Relay";
+        }
       }
     });
-    $("gw-oauth-login-btn")?.addEventListener("click", async () => {
-      const gatewayUrl = ($("gw-oauth-url-input")?.value || "").trim();
-      const workspace = ($("gw-oauth-ws-input")?.value || "personal").trim() || "personal";
-      if (!gatewayUrl) return;
+    $("gw-link-stop-btn")?.addEventListener("click", async () => {
+      const btn = $("gw-link-stop-btn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Stopping…";
+      }
       try {
-        const started = await tauriInvoke("gateway_oauth_start_cmd", { gatewayUrl, workspace });
-        if (started?.authorize_url) {
-          await tauriInvoke("open_external_url_cmd", { url: started.authorize_url });
-        }
+        await tauriInvoke("gateway_link_stop_cmd");
+        setGwFeedback("ok", "Cloud relay stopped.");
+        void refreshCloudGatewayStatus();
       } catch (err) {
         setGwError(err);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Stop Relay";
+        }
       }
+    });
+    $("gw-unpair-btn")?.addEventListener("click", () => {
+      gwState.unpairConfirmOpen = true;
+      $("gw-unpair-confirm")?.classList.remove("hidden");
+    });
+    $("gw-unpair-cancel-btn")?.addEventListener("click", () => {
+      gwState.unpairConfirmOpen = false;
+      $("gw-unpair-confirm")?.classList.add("hidden");
+    });
+    $("gw-unpair-confirm-btn")?.addEventListener("click", async () => {
+      const btn = $("gw-unpair-confirm-btn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Removing…";
+      }
+      try {
+        await tauriInvoke("gateway_unpair_cmd");
+        gwState.unpairConfirmOpen = false;
+        gwState.sasPending = false;
+        gwState.sasWaitingApproval = false;
+        const input = $("gw-pair-uri-input");
+        if (input) input.value = "";
+        setGwFeedback("ok", "Desktop unpaired from cloud gateway.");
+        void refreshCloudGatewayStatus();
+      } catch (err) {
+        setGwError(err);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Remove Pairing";
+        }
+      }
+    });
+    tauriListen?.("escurel://gateway-status-changed", (event) => {
+      const payload = event?.payload || {};
+      if (payload.event === "paired" && payload.ok) {
+        gwState.sasPending = false;
+        gwState.sasWaitingApproval = false;
+        const input = $("gw-pair-uri-input");
+        if (input) input.value = "";
+        if (payload.link_error) {
+          setGwFeedback("warning", `Paired, but relay could not start: ${payload.link_error}`);
+        } else {
+          setGwFeedback("ok", "Paired and connected to cloud gateway.");
+        }
+      } else if (payload.event === "failed") {
+        gwState.sasPending = false;
+        gwState.sasWaitingApproval = false;
+        setGwError(payload.error || "Pairing failed. Please try again.");
+      } else if (payload.event === "cancelled") {
+        gwState.sasPending = false;
+        gwState.sasWaitingApproval = false;
+        setGwFeedback("", "");
+      }
+      void refreshCloudGatewayStatus();
     });
     tauriListen?.("escurel://gateway-oauth-done", (event) => {
       if (event?.payload?.ok) {

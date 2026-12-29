@@ -1181,47 +1181,65 @@
               </div>
             </div>
 
-            <div class="pref-group">
+            <div id="settings-cloud-gateway-group" class="pref-group">
               <div class="pref-group-label">Cloud Gateway</div>
-              <div class="pref-card">
-                <div class="pref-row">
-                  <div class="pref-row-text">
-                    <div class="pref-row-title">Status</div>
-                    <div id="gw-status-text" class="pref-row-desc">Not paired with a cloud gateway.</div>
-                  </div>
-                  <div class="inline-actions" style="display:flex;gap:8px;">
-                    <button id="gw-refresh-btn" type="button" class="btn btn-sm">Refresh</button>
-                    <button id="gw-link-start-btn" type="button" class="btn btn-sm hidden">Start Relay</button>
-                    <button id="gw-unpair-btn" type="button" class="btn btn-sm hidden">Unpair</button>
-                  </div>
-                </div>
-                <div id="gw-pair-row" class="pref-row" style="flex-direction:column;align-items:stretch;gap:8px;">
-                  <div class="pref-row-text">
-                    <div class="pref-row-title">Pair Desktop with Cloud Gateway</div>
-                    <div class="pref-row-desc">Paste an <code>escurel-pair://v2?...</code> link from your gateway Console.</div>
-                  </div>
-                  <div style="display:flex;gap:8px;">
-                    <input id="gw-pair-uri-input" type="text" class="input" placeholder="escurel-pair://v2?..." autocomplete="off" spellcheck="false" style="flex:1;" />
-                    <button id="gw-pair-start-btn" type="button" class="btn btn-sm btn-primary">Pair</button>
-                  </div>
-                  <div id="gw-sas-box" class="hidden" style="padding:10px 12px;border:1px solid var(--border-subtle,#d0d7de);border-radius:8px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
-                    <div>
-                      <div style="font-size:12px;opacity:0.75;">Confirm this 6-digit code matches the Console:</div>
-                      <div id="gw-sas-code" style="font-family:monospace;font-size:20px;font-weight:700;letter-spacing:0.15em;">—</div>
+              <div class="pref-card gw-card">
+                <div class="pref-row gw-header-row">
+                  <div class="gw-status-summary">
+                    <div class="gw-status-title-row">
+                      <span id="gw-status-badge" class="gw-status-badge is-disconnected">
+                        <span class="gw-status-dot" aria-hidden="true"></span>
+                        <span id="gw-status-badge-label">Not connected</span>
+                      </span>
+                      <span id="gw-status-origin" class="gw-status-origin hidden"></span>
                     </div>
-                    <button id="gw-sas-confirm-btn" type="button" class="btn btn-sm btn-primary">Confirm SAS</button>
+                    <div id="gw-status-text" class="pref-row-desc">Connect this desktop to access your knowledge base from your phone and AI clients without a VPN or open ports.</div>
+                    <div id="gw-status-meta" class="gw-status-meta hidden"></div>
+                  </div>
+                  <div class="gw-actions">
+                    <button id="gw-open-console-btn" type="button" class="btn btn-sm">Open Console</button>
+                    <button id="gw-link-start-btn" type="button" class="btn btn-sm btn-primary hidden">Start Relay</button>
+                    <button id="gw-link-stop-btn" type="button" class="btn btn-sm hidden">Stop Relay</button>
+                    <button id="gw-unpair-btn" type="button" class="btn btn-sm btn-danger hidden">Unpair</button>
+                    <button id="gw-refresh-btn" type="button" class="btn btn-sm btn-ghost" title="Refresh status" aria-label="Refresh Cloud Gateway status">Refresh</button>
                   </div>
                 </div>
-                <div id="gw-oauth-row" class="pref-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+
+                <div id="gw-unpair-confirm" class="gw-confirm-strip hidden" role="alertdialog" aria-label="Confirm unpair">
+                  <span class="gw-confirm-text">Disconnect this desktop from the cloud gateway? Local files and settings stay intact.</span>
+                  <div class="gw-confirm-actions">
+                    <button id="gw-unpair-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
+                    <button id="gw-unpair-confirm-btn" type="button" class="btn btn-sm btn-danger">Remove Pairing</button>
+                  </div>
+                </div>
+
+                <div id="gw-pair-row" class="pref-row gw-pair-row">
                   <div class="pref-row-text">
-                    <div class="pref-row-title">Sign in via Cloud Gateway (OAuth 2.1)</div>
-                    <div class="pref-row-desc">Connect this device using your gateway URL and workspace (PKCE, alongside direct pairing).</div>
+                    <div class="pref-row-title">Pairing link</div>
+                    <div class="pref-row-desc">In the gateway Console, choose <strong>Pair Desktop</strong> and paste the <code>escurel-pair://v2?…</code> link here.</div>
                   </div>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <input id="gw-oauth-url-input" type="url" class="input" placeholder="https://gateway.escurel.io" style="flex:2;min-width:180px;" />
-                    <input id="gw-oauth-ws-input" type="text" class="input" placeholder="personal" value="personal" style="flex:1;min-width:100px;" />
-                    <button id="gw-oauth-login-btn" type="button" class="btn btn-sm">Sign in</button>
+                  <div class="gw-pair-controls">
+                    <input id="gw-pair-uri-input" type="text" class="input gw-pair-input" placeholder="escurel-pair://v2?…" autocomplete="off" spellcheck="false" />
+                    <button id="gw-pair-start-btn" type="button" class="btn btn-sm btn-primary gw-pair-btn">Pair</button>
                   </div>
+                </div>
+
+                <div id="gw-sas-box" class="gw-sas-box hidden" role="region" aria-live="polite">
+                  <div class="gw-sas-details">
+                    <div id="gw-sas-title" class="gw-sas-title">Verify this code matches the gateway Console</div>
+                    <div id="gw-sas-subtitle" class="pref-row-desc"></div>
+                  </div>
+                  <div class="gw-sas-right">
+                    <div id="gw-sas-code" class="gw-sas-code">—</div>
+                    <div class="gw-sas-actions">
+                      <button id="gw-sas-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
+                      <button id="gw-sas-confirm-btn" type="button" class="btn btn-sm btn-primary">Confirm &amp; Connect</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div id="gw-feedback-box" class="net-proxy-test-result hidden" role="status" aria-live="polite">
+                  <div id="gw-feedback-text" class="net-proxy-test-detail"></div>
                 </div>
               </div>
             </div>
