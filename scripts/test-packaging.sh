@@ -339,6 +339,12 @@ if "desktop" in jobs:
     desktop_run = "\n".join(s.get("run") or "" for s in desktop_steps)
     if "APPLE_SIGNING_CERT_B64 secret is required for tagged releases" not in desktop_run or "UNSIGNED_CLI" in desktop_run:
         errors.append("desktop macOS signing step must stay strictly required for tagged releases")
+    if "scripts/release-msi-version.sh" not in desktop_run or '("wix", {})["version"]' not in desktop_run:
+        errors.append("desktop version injection must derive bundle.windows.wix.version via scripts/release-msi-version.sh")
+    on_block = doc.get("on") if "on" in doc else doc.get(True, {})
+    wd_inputs = ((on_block or {}).get("workflow_dispatch") or {}).get("inputs") or {}
+    if "dry_run_version" not in wd_inputs or "desktop_smoke_only" not in wd_inputs:
+        errors.append("release.yml workflow_dispatch must expose dry_run_version and desktop_smoke_only inputs")
     has_dl_cli = any(
         (s.get("uses", "").startswith("actions/download-artifact") and
          "escurel-" in str((s.get("with") or {}).get("name") or ""))

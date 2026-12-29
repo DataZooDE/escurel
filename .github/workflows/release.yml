@@ -21,6 +21,17 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      dry_run_version:
+        description: "Optional CalVer version to inject in dry-run (e.g. 2026.12.29); never creates a Release"
+        required: false
+        type: string
+        default: ""
+      desktop_smoke_only:
+        description: "Run only Linux + Windows desktop packaging jobs (placeholder sidecars, fast MSI/deb check)"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -104,7 +115,7 @@ jobs:
   build:
     name: build ${{ matrix.target_name }}
     needs: [gate, vsix]
-    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') && needs.vsix.result == 'success' }}
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.desktop_smoke_only) && (needs.gate.result == 'success' || needs.gate.result == 'skipped') && needs.vsix.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -121,7 +132,7 @@ jobs:
           - os: macos-latest
             target_name: macos-arm64
             archive: tar.gz
-            # v2026.12.28 Variant A: explicitly opt into unsigned macOS CLI archive while
+            # Variant A: explicitly opt into unsigned macOS CLI archive while
             # Apple signing secrets are absent (mirrors v2026.12.08). Desktop DMG stays
             # disabled and strictly requires signing.
             unsigned_cli: true
@@ -692,7 +703,7 @@ jobs:
   vsix:
     name: build vsix
     needs: gate
-    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.desktop_smoke_only) && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -735,7 +746,7 @@ jobs:
   mcpb:
     name: build mcpb
     needs: gate
-    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.desktop_smoke_only) && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -764,7 +775,7 @@ jobs:
   pypi:
     name: build pypi launcher
     needs: gate
-    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.desktop_smoke_only) && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -818,7 +829,7 @@ jobs:
   desktop:
     name: build desktop ${{ matrix.target_name }}
     needs: [gate, build]
-    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') && needs.build.result == 'success' }}
+    if: ${{ always() && ((github.event_name == 'workflow_dispatch' && inputs.desktop_smoke_only) || ((needs.gate.result == 'success' || needs.gate.result == 'skipped') && needs.build.result == 'success')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -827,7 +838,7 @@ jobs:
             target_name: linux-amd64
             archive: tar.gz
             bundles: appimage,deb
-          # v2026.12.28 Variant A: macOS Desktop DMG is omitted while Apple signing
+          # Variant A: macOS Desktop DMG is omitted while Apple signing
           # secrets are absent; re-enabling macos-arm64 here always requires signing.
           - os: windows-latest
             target_name: windows-amd64
@@ -856,15 +867,24 @@ jobs:
       - name: Resolve version
         id: ver
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN_VERSION: ${{ inputs.dry_run_version }}
         run: |
-          V="$(bash scripts/release-version.sh "$GITHUB_REF")"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "${DRY_RUN_VERSION:-}" ]]; then
+            V="$(bash scripts/release-version.sh "refs/tags/v${DRY_RUN_VERSION}")"
+          else
+            V="$(bash scripts/release-version.sh "$GITHUB_REF")"
+          fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
       - name: Download built CLI + server artifact
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.desktop_smoke_only) }}
         uses: actions/download-artifact@v4
         with:
           name: escurel-${{ steps.ver.outputs.version }}-${{ matrix.target_name }}
           path: .cli-artifact
       - name: Unpack CLI + server artifact
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.desktop_smoke_only) }}
         shell: bash
         env:
           VERSION: ${{ steps.ver.outputs.version }}
@@ -886,6 +906,7 @@ jobs:
         env:
           VERSION: ${{ steps.ver.outputs.version }}
           TARGET_NAME: ${{ matrix.target_name }}
+          DESKTOP_SMOKE_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.desktop_smoke_only }}
         run: |
           set -euo pipefail
           SRC=".cli-stage/escurel-${VERSION}-${TARGET_NAME}"
@@ -893,13 +914,30 @@ jobs:
           rm -rf "$DEST"
           mkdir -p "$DEST"
           TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
+          if [[ "$DESKTOP_SMOKE_ONLY" == "true" ]]; then
+            echo "desktop_smoke_only=true: staging placeholder sidecars for bundle/version check"
+            if [[ "$RUNNER_OS" == "Windows" ]]; then
+              for b in escurel escurel-server escurel-runner escurel-echo-harness; do
+                printf '' > "$DEST/${b}-${TRIPLE}.exe"
+              done
+              LIB_NAME=""
+            else
+              for b in escurel escurel-server escurel-runner escurel-echo-harness; do
+                printf '#!/bin/sh\nexit 0\n' > "$DEST/${b}-${TRIPLE}"
+                chmod +x "$DEST/${b}-${TRIPLE}"
+              done
+              printf '' > "$DEST/libduckdb.so"
+              LIB_NAME="libduckdb.so"
+            fi
+            cp -R packs "$DEST/packs"
+          elif [[ "$RUNNER_OS" == "Windows" ]]; then
             test ! -e "$SRC/duckdb.dll" || { echo "ERROR: unexpected duckdb.dll in $SRC"; exit 1; }
             cp "$SRC/escurel.exe" "$DEST/escurel-${TRIPLE}.exe"
             cp "$SRC/escurel-server.exe" "$DEST/escurel-server-${TRIPLE}.exe"
             cp "$SRC/escurel-runner.exe" "$DEST/escurel-runner-${TRIPLE}.exe"
             cp "$SRC/escurel-echo-harness.exe" "$DEST/escurel-echo-harness-${TRIPLE}.exe"
             LIB_NAME=""
+            cp -R "$SRC/packs" "$DEST/packs"
           else
             cp "$SRC/escurel" "$DEST/escurel-${TRIPLE}"
             cp "$SRC/escurel-server" "$DEST/escurel-server-${TRIPLE}"
@@ -908,17 +946,17 @@ jobs:
             chmod +x "$DEST/escurel-${TRIPLE}" "$DEST/escurel-server-${TRIPLE}" "$DEST/escurel-runner-${TRIPLE}" "$DEST/escurel-echo-harness-${TRIPLE}"
             cp "$SRC/libduckdb.so" "$DEST/libduckdb.so"
             LIB_NAME="libduckdb.so"
+            cp -R "$SRC/packs" "$DEST/packs"
           fi
-          cp -R "$SRC/packs" "$DEST/packs"
-          python3 - "$LIB_NAME" "$DEST/escurel-server-${TRIPLE}" "$DEST/escurel-runner-${TRIPLE}" <<'PY'
+          python3 - "$LIB_NAME" "$DESKTOP_SMOKE_ONLY" "$DEST/escurel-server-${TRIPLE}" "$DEST/escurel-runner-${TRIPLE}" <<'PY'
           import json, os, subprocess, sys
           # Every sidecar that links libduckdb dynamically (empty lib_name on Windows static builds).
-          lib_name, *duckdb_bins = sys.argv[1:]
+          lib_name, smoke_only, *duckdb_bins = sys.argv[1:]
           cfg_path = "apps/escurel-desktop/tauri.conf.json"
           with open(cfg_path, encoding="utf-8") as f:
               base_cfg = json.load(f)
           product = base_cfg.get("productName", "Escurel")
-          if os.name != "nt" and lib_name:
+          if os.name != "nt" and lib_name and smoke_only != "true":
               rpath = f"$ORIGIN:$ORIGIN/../lib/{product}:$ORIGIN/../lib/{product.lower()}"
               for path in duckdb_bins:
                   subprocess.check_call(["patchelf", "--set-rpath", rpath, path])
@@ -955,25 +993,60 @@ jobs:
               f.write("\n")
           PY
           cat apps/escurel-desktop/tauri.ci.json
-      - name: Inject SemVer version into Tauri config (tag builds only)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Inject SemVer and MSI versions into Tauri config (tag or dry_run_version builds)
+        if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.dry_run_version != '') }}
         shell: bash
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
           sv="$(bash scripts/release-semver.sh "$VERSION")"
-          python3 - "$sv" <<'PY'
-          import json, sys
-          sv = sys.argv[1]
-          path = "apps/escurel-desktop/tauri.conf.json"
-          with open(path, encoding="utf-8") as f:
+          msi_ver="$(bash scripts/release-msi-version.sh "$VERSION")"
+          python3 - "$sv" "$msi_ver" <<'PY'
+          import json, re, sys
+          sv, msi_ver = sys.argv[1], sys.argv[2]
+
+          # Tauri config: shown version stays full SemVer (e.g. 2026.12.29);
+          # Windows Installer (MSI) requires major<=255, minor<=255, patch<=65535.
+          cfg_path = "apps/escurel-desktop/tauri.conf.json"
+          with open(cfg_path, encoding="utf-8") as f:
               cfg = json.load(f)
           cfg["version"] = sv
-          with open(path, "w", encoding="utf-8") as f:
+          cfg.setdefault("bundle", {}).setdefault("windows", {}).setdefault("wix", {})["version"] = msi_ver
+          with open(cfg_path, "w", encoding="utf-8") as f:
               json.dump(cfg, f, indent=2)
               f.write("\n")
-          print("tauri.conf.json version ->", sv)
+          print(f"tauri.conf.json version -> {sv} (wix.version -> {msi_ver})")
+
+          # Keep escurel-desktop Cargo.toml/Cargo.lock version aligned so CURRENT_VERSION matches.
+          toml_path = "apps/escurel-desktop/Cargo.toml"
+          with open(toml_path, encoding="utf-8") as f:
+              toml_text = f.read()
+          new_toml, count = re.subn(
+              r'(?m)^version = "[^"]+"$',
+              f'version = "{sv}"',
+              toml_text,
+              count=1,
+          )
+          if count != 1:
+              sys.exit("ERROR: failed to update version in apps/escurel-desktop/Cargo.toml")
+          with open(toml_path, "w", encoding="utf-8") as f:
+              f.write(new_toml)
+
+          lock_path = "apps/escurel-desktop/Cargo.lock"
+          with open(lock_path, encoding="utf-8") as f:
+              lock_text = f.read()
+          new_lock, lock_count = re.subn(
+              r'(name = "escurel-desktop"\nversion = ")[^"]+(")',
+              rf'\g<1>{sv}\g<2>',
+              lock_text,
+              count=1,
+          )
+          if lock_count != 1:
+              sys.exit("ERROR: failed to update escurel-desktop version in apps/escurel-desktop/Cargo.lock")
+          with open(lock_path, "w", encoding="utf-8") as f:
+              f.write(new_lock)
+          print(f"apps/escurel-desktop/Cargo.{{toml,lock}} version -> {sv}")
           PY
       - name: Build Escurel Desktop Tauri bundles
         shell: bash

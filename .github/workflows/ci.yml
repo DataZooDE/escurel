@@ -84,6 +84,11 @@ jobs:
       - name: Release SemVer tests
         run: bash scripts/test-release-semver.sh
 
+      # Windows Installer (MSI) requires major<=255, minor<=255, patch<=65535 and ignores a fourth field
+      # for upgrades: scripts/release-msi-version.sh derives a monotonic MSI version from CalVer tags.
+      - name: Release MSI version tests
+        run: bash scripts/test-release-msi-version.sh
+
       # `git tag -m` strips `#` lines (the BREAKING headings): scripts/release-tag.sh keeps them.
       - name: Release tag message tests
         run: bash scripts/test-release-tag.sh
