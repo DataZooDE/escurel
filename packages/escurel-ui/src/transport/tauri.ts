@@ -87,9 +87,20 @@ function defaultTauriInvoke(): TauriInvokeFn {
   return fn;
 }
 
+const DEDUP_READ_TOOLS = new Set([
+  'list_skills',
+  'list_drafts',
+  'list_runtimes',
+  'list_instances',
+  'list_inbox',
+]);
+const sharedInFlight = new Map<string, Promise<unknown>>();
+
 /**
  * Transport adapter for Tauri Desktop.
  * Routes every call through Rust's `mcp_call_cmd` command so ZERO bearer tokens ever enter WebView JS.
+ * Deduplicates concurrent identical read-only calls across Inbox/Notes/Skills so simultaneous bursts
+ * never fetch the same payload twice, while explicit refreshes always get fresh server state.
  */
 export class TauriTransport implements EscurelTransport {
   private readonly workspace: string;
@@ -105,6 +116,10 @@ export class TauriTransport implements EscurelTransport {
     this.invoke = options.invoke ?? defaultTauriInvoke();
   }
 
+  private cacheKey(method: string, name: string, args: Record<string, unknown>): string {
+    return `${this.targetId ?? ''}|${this.workspace}|${method}|${name}|${JSON.stringify(args)}`;
+  }
+
   /** Rust rejects with `{message, code}`; a view needs the code, never `[object Object]`. */
   private async rpc(args: Record<string, unknown>): Promise<unknown> {
     try {
@@ -115,12 +130,32 @@ export class TauriTransport implements EscurelTransport {
   }
 
   private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
-    const raw = await this.rpc({
+    const isReadDedup = DEDUP_READ_TOOLS.has(name);
+    if (!isReadDedup) {
+      const raw = await this.rpc({
+        workspace: this.workspace,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      return unwrapMcpToolResult<T>(raw);
+    }
+
+    const key = this.cacheKey('tools/call', name, args);
+    const existing = sharedInFlight.get(key);
+    if (existing) {
+      return (await existing) as T;
+    }
+    const pending = this.rpc({
       workspace: this.workspace,
       method: 'tools/call',
       params: { name, arguments: args },
-    });
-    return unwrapMcpToolResult<T>(raw);
+    })
+      .then((raw) => unwrapMcpToolResult<T>(raw))
+      .finally(() => {
+        sharedInFlight.delete(key);
+      });
+    sharedInFlight.set(key, pending);
+    return (await pending) as T;
   }
 
   whoami(): Promise<WhoAmI> {
@@ -132,12 +167,22 @@ export class TauriTransport implements EscurelTransport {
   }
 
   async listToolDescriptors(): Promise<ToolDescriptor[]> {
-    const raw = await this.rpc({
+    const key = this.cacheKey('tools/list', '', {});
+    const existing = sharedInFlight.get(key);
+    if (existing) {
+      return (await existing) as ToolDescriptor[];
+    }
+    const pending = this.rpc({
       workspace: this.workspace,
       method: 'tools/list',
       params: {},
-    });
-    return normalizeToolDescriptors(raw);
+    })
+      .then((raw) => normalizeToolDescriptors(raw))
+      .finally(() => {
+        sharedInFlight.delete(key);
+      });
+    sharedInFlight.set(key, pending);
+    return (await pending) as ToolDescriptor[];
   }
 
   async getCapabilities(): Promise<EscurelCapabilities> {

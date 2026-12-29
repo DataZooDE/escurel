@@ -363,6 +363,11 @@
         <!-- Mobile Compact Top Bar (shown on Android / <=767px) -->
         <header id="mobile-topbar" class="mobile-topbar">
           <div class="mobile-topbar-brand">
+            <button id="mobile-topbar-back-btn" type="button" class="icon-btn mobile-topbar-back-btn hidden" aria-label="Back to Inbox list" title="Back">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m15 18-6-6 6-6" />
+              </svg>
+            </button>
             <h1 id="mobile-topbar-title" class="mobile-topbar-title">Inbox</h1>
             <select id="mobile-target-select" class="mobile-target-select" aria-label="Knowledge base"></select>
           </div>
@@ -2491,7 +2496,7 @@
         </div>
 
         <div class="modal-footer modal-footer-split">
-          <span id="qc-footer-hint" class="sync-footer-note">Saves offline first</span>
+          <span id="qc-footer-hint" class="sync-footer-note">Saved on your phone first</span>
           <div class="header-btn-group">
             <button id="qc-cancel-btn" type="button" class="btn">Cancel</button>
             <button id="qc-open-inbox-btn" type="button" class="btn btn-primary hidden">Open in Inbox</button>

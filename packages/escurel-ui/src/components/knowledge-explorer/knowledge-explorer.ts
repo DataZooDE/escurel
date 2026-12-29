@@ -27,6 +27,7 @@ import '../skill-page/skill-page';
 import '../review-preview/review-preview';
 import '../shared/run-rail';
 import '../shared/draft-review';
+import '../shared/loading-state';
 import type { DraftApproveEventDetail } from '../shared/draft-review';
 import type { EditorPageSummary } from '../shared/markdown-editor';
 import type { EscurelRunRail, RailFactRow, RailLinkItem } from '../shared/run-rail';
@@ -108,6 +109,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
   @state() private rawContent = '';
   @state() private saving = false;
   @state() private loadingPage = false;
+  @state() private loadingLink = false;
+  private searchDebounceTimer?: number;
+  private inFlightPageId = '';
   @state() private statusMessage = '';
   @state() private errorMessage = '';
   @state() private loaded = false;
@@ -839,15 +843,15 @@ export class EscurelKnowledgeExplorer extends LitElement {
         margin: 8px 16px 0;
         padding: 7px 12px;
         border-radius: 7px;
-        border: 1px solid #fcd34d;
-        background: #fffbeb;
-        color: #92400e;
+        border: 1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 14%, var(--vscode-editor-background, #ffffff));
+        color: var(--vscode-editorWarning-foreground, #92400e);
         font-size: 0.88em;
       }
       .page-draft-banner button {
-        border: 1px solid #f59e0b;
-        background: #ffffff;
-        color: #92400e;
+        border: 1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 55%, transparent);
+        background: var(--vscode-editor-background, #ffffff);
+        color: var(--vscode-editorWarning-foreground, #92400e);
         font-weight: 600;
         font-size: 0.9em;
         padding: 3px 10px;
@@ -855,7 +859,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
         cursor: pointer;
       }
       .page-draft-banner button:hover {
-        background: #fef3c7;
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 22%, var(--vscode-editor-background, #ffffff));
       }
       .connections-section {
         margin: 12px 16px 24px;
@@ -1363,28 +1367,38 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.canDeletePage = tools.length === 0 || tools.includes('delete_page');
 
       const failed = new Set<string>();
-      const eagerSkills = skills.filter((s) => !this.isDataFeedSkill(s));
-      const instanceEntries = await Promise.all(
-        eagerSkills.map(async (s) => {
-          try {
-            const res = await t.listInstances(s.id);
-            return [s.id, res.instances] as const;
-          } catch {
-            failed.add(s.id);
-            return [s.id, [] as Instance[]] as const;
-          }
-        }),
-      );
+      const eagerSkills = this.compactMobile
+        ? []
+        : skills.filter((s) => !this.isDataFeedSkill(s));
       let draftsFailed = false;
-      const drafts = this.canListDrafts
-        ? await t.listDrafts().catch(() => {
-            draftsFailed = true;
-            return [] as Draft[];
-          })
-        : [];
+      const [instanceEntries, drafts] = await Promise.all([
+        Promise.all(
+          eagerSkills.map(async (s) => {
+            try {
+              const res = await t.listInstances(s.id);
+              return [s.id, res.instances] as const;
+            } catch {
+              failed.add(s.id);
+              return [s.id, [] as Instance[]] as const;
+            }
+          }),
+        ),
+        this.canListDrafts
+          ? t.listDrafts().catch(() => {
+              draftsFailed = true;
+              return [] as Draft[];
+            })
+          : Promise.resolve([] as Draft[]),
+      ]);
       if (gen !== this.bootstrapGeneration) return;
-      this.instancesBySkill = Object.fromEntries(instanceEntries);
-      this.loadedSkills = Object.fromEntries(eagerSkills.map((s) => [s.id, true]));
+      this.instancesBySkill = {
+        ...this.instancesBySkill,
+        ...Object.fromEntries(instanceEntries),
+      };
+      this.loadedSkills = {
+        ...this.loadedSkills,
+        ...Object.fromEntries(eagerSkills.map((s) => [s.id, true])),
+      };
       this.failedSkills = failed;
       this.drafts = drafts;
       this.draftsFailed = draftsFailed;
@@ -1505,10 +1519,14 @@ export class EscurelKnowledgeExplorer extends LitElement {
     return !d.base_sha256 && !this.findInstance(d.target_page_id);
   }
 
-  private async onSearchInput(e: Event): Promise<void> {
+  private onSearchInput(e: Event): void {
     const value = (e.target as HTMLInputElement).value;
     this.searchQuery = value;
     const gen = ++this.searchGeneration;
+    if (this.searchDebounceTimer !== undefined) {
+      window.clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = undefined;
+    }
     const q = value.trim();
     if (!q || !this.transport) {
       this.searchHits = [];
@@ -1516,14 +1534,21 @@ export class EscurelKnowledgeExplorer extends LitElement {
       return;
     }
     this.searching = true;
-    try {
-      const res = await this.transport.search(q);
-      if (gen === this.searchGeneration) this.searchHits = res.hits;
-    } catch (err) {
-      if (gen === this.searchGeneration) this.errorMessage = errorText(err);
-    } finally {
-      if (gen === this.searchGeneration) this.searching = false;
-    }
+    const transport = this.transport;
+    const run = async () => {
+      try {
+        const res = await transport.search(q);
+        if (gen === this.searchGeneration) this.searchHits = res.hits;
+      } catch (err) {
+        if (gen === this.searchGeneration) this.errorMessage = errorText(err);
+      } finally {
+        if (gen === this.searchGeneration) this.searching = false;
+      }
+    };
+    this.searchDebounceTimer = window.setTimeout(() => {
+      this.searchDebounceTimer = undefined;
+      void run();
+    }, 220);
   }
 
   private async refreshRecentRunsForPage(pageId: string, gen = this.loadGeneration): Promise<void> {
@@ -1545,6 +1570,8 @@ export class EscurelKnowledgeExplorer extends LitElement {
   async openPage(pageId: string): Promise<void> {
     const t = this.transport;
     if (!t) return;
+    if (this.loadingPage && this.inFlightPageId === pageId) return;
+    this.inFlightPageId = pageId;
     const gen = this.navigate({ kind: 'page', pageId });
     const vizGen = this.vizRequestGeneration;
     const vizOpts = this.currentVizOptions();
@@ -1574,7 +1601,10 @@ export class EscurelKnowledgeExplorer extends LitElement {
     } catch (err) {
       if (gen === this.loadGeneration) this.errorMessage = errorText(err);
     } finally {
-      if (gen === this.loadGeneration) this.loadingPage = false;
+      if (gen === this.loadGeneration) {
+        this.loadingPage = false;
+        this.inFlightPageId = '';
+      }
     }
   }
 
@@ -1608,8 +1638,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
   async openWikilink(wikilink: string): Promise<void> {
     const t = this.transport;
-    if (!t) return;
+    if (!t || this.loadingLink) return;
     const gen = this.loadGeneration;
+    this.loadingLink = true;
     try {
       const resolved = await t.resolve(wikilink);
       if (gen !== this.loadGeneration) return;
@@ -1620,6 +1651,8 @@ export class EscurelKnowledgeExplorer extends LitElement {
       }
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.loadingLink = false;
     }
   }
 
@@ -1850,7 +1883,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
         ? '…'
         : isLoaded
           ? String(items.length)
-          : 'feed';
+          : this.isDataFeedSkill(skill)
+            ? 'feed'
+            : '›';
     const skillLabel = skill.title ?? skill.id;
     return html`
       <li class="skill-group">
@@ -1873,7 +1908,14 @@ export class EscurelKnowledgeExplorer extends LitElement {
           ? html`
               <ul class="list instance-list">
                 ${isLoading && !items.length
-                  ? html`<li class="muted loading-row">Loading…</li>`
+                  ? html`<li class="loading-row" style="list-style:none;">
+                      <escurel-loading-state
+                        variant="inline"
+                        label="Loading notes…"
+                        .active=${true}
+                        @escurel-retry=${() => void this.ensureSkillInstances(skill.id)}
+                      ></escurel-loading-state>
+                    </li>`
                   : items.map((inst) => {
                       const instActive =
                         this.activeView.kind === 'page' &&
@@ -1985,10 +2027,19 @@ export class EscurelKnowledgeExplorer extends LitElement {
               <section>
                 <div class="section-heading">
                   <span>Search results</span>
-                  <span>${this.searching ? '…' : this.searchHits.length}</span>
+                  ${this.searching
+                    ? html`<escurel-loading-state variant="inline" label="Searching…" .active=${true}></escurel-loading-state>`
+                    : html`<span>${this.searchHits.length}</span>`}
                 </div>
-                ${this.searchHits.length
-                  ? this.searchHits.map(
+                ${this.searching
+                  ? html`<escurel-loading-state
+                      variant="list"
+                      label="Searching notes…"
+                      .rows=${2}
+                      .active=${true}
+                    ></escurel-loading-state>`
+                  : this.searchHits.length
+                    ? this.searchHits.map(
                       (hit) => {
                         const fm = hit.frontmatter_excerpt as Record<string, unknown> | undefined;
                         const fmTitle =
@@ -2025,10 +2076,18 @@ export class EscurelKnowledgeExplorer extends LitElement {
         ${hasPendingDrafts ? this.renderDraftsSection(true) : nothing}
 
         <section>
-          <div class="section-heading"><span>Skills</span></div>
-          <ul class="list">
-            ${userSkills.map((skill) => this.renderSkillItem(skill))}
-          </ul>
+          <div class="section-heading"><span>${this.compactMobile ? 'Collections' : 'Skills'}</span></div>
+          ${!this.loaded && !this.errorMessage
+            ? html`<escurel-loading-state
+                variant="list"
+                label="Loading notes…"
+                .rows=${3}
+                .active=${true}
+                @escurel-retry=${() => void this.bootstrap()}
+              ></escurel-loading-state>`
+            : html`<ul class="list">
+                ${userSkills.map((skill) => this.renderSkillItem(skill))}
+              </ul>`}
           ${dataFeedSkills.length
             ? html`
                 <details class="system-skills data-feeds" ?open=${activeIsFeed}>
@@ -2323,8 +2382,12 @@ export class EscurelKnowledgeExplorer extends LitElement {
     const deletable = this.isPageDeletable(view);
     return html`
       <main class="pane-document">
-        ${pageBusy
-          ? html`<div class="escurel-progress-bar" role="progressbar" aria-label=${pageBusyLabel}></div>`
+        ${this.loadingLink || pageBusy
+          ? html`<escurel-loading-state
+              variant="bar"
+              label=${this.loadingLink ? 'Opening link…' : pageBusyLabel}
+              .active=${true}
+            ></escurel-loading-state>`
           : nothing}
         <div class="doc-toolbar">
           ${this.renderMobileBackButton()}

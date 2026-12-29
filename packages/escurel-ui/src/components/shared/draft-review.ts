@@ -402,20 +402,20 @@ export class EscurelDraftReview extends LitElement {
 
       .kind-pill.insert {
         color: var(--vscode-charts-green, #166534);
-        border-color: #86efac;
-        background: #f0fdf4;
+        border-color: color-mix(in srgb, var(--vscode-charts-green, #166534) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-charts-green, #166534) 12%, var(--vscode-editor-background, #ffffff));
       }
 
       .kind-pill.delete {
         color: var(--vscode-errorForeground, #991b1b);
-        border-color: #fca5a5;
-        background: #fef2f2;
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #991b1b) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-errorForeground, #991b1b) 12%, var(--vscode-editor-background, #ffffff));
       }
 
       .kind-pill.replace {
-        color: #92400e;
-        border-color: #fcd34d;
-        background: #fffbeb;
+        color: var(--vscode-editorWarning-foreground, #92400e);
+        border-color: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 14%, var(--vscode-editor-background, #ffffff));
       }
 
       .block-body {
@@ -549,16 +549,35 @@ export class EscurelDraftReview extends LitElement {
         width: 100%;
         flex: 1 1 100%;
       }
+      :host([compact-mobile]) .actions {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        width: 100%;
+        flex: 1 1 100%;
+      }
+      :host([compact-mobile]) button.draft-approve {
+        grid-column: 1 / -1;
+        grid-row: 1;
+        order: 0;
+        width: 100%;
+      }
       :host([compact-mobile]) button.ghost {
         color: var(--vscode-foreground, #0f172a);
         border: 1px solid var(--vscode-input-border, var(--escurel-border));
         background: var(--vscode-editor-background, #ffffff);
+        width: 100%;
       }
       :host([compact-mobile]) button.draft-discard {
         margin-left: 0;
+        width: 100%;
       }
-      :host([compact-mobile]) button.draft-approve {
-        order: -1;
+      :host([compact-mobile]) .reject-confirm-row {
+        grid-column: 1 / -1;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        width: 100%;
       }
       :host([compact-mobile]) .sr-only {
         position: absolute;

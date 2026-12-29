@@ -22,6 +22,7 @@ import {
 } from '../../shared/routing';
 import '../shared/run-target';
 import '../shared/trigger-dialog';
+import '../shared/loading-state';
 import '../shared/draft-review';
 import type {
   DraftApproveEventDetail,
@@ -1394,9 +1395,9 @@ export class EscurelInboxPanel extends LitElement {
         margin: 8px 14px 0;
         padding: 7px 11px;
         border-radius: 8px;
-        border: 1px solid color-mix(in srgb, #b45309 38%, transparent);
-        background: #fffbeb;
-        color: #92400e;
+        border: 1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 42%, transparent);
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 14%, var(--vscode-editor-background, #ffffff));
+        color: var(--vscode-editorWarning-foreground, #92400e);
         font-size: 0.86em;
         flex: none;
       }
@@ -3504,7 +3505,9 @@ export class EscurelInboxPanel extends LitElement {
             this.assistExpandedByEvent = { ...this.assistExpandedByEvent, [ev.event_id]: true };
           }}
         >
-          Find another record, ask a harness, or create new
+          ${this.compactMobile
+            ? 'Find another note, ask the assistant, or create new'
+            : 'Find another record, ask a harness, or create new'}
         </button>
       `;
     }
@@ -4440,14 +4443,14 @@ export class EscurelInboxPanel extends LitElement {
                 ${this.compactMobile ? `Incoming (${allGroups.length})` : `Captures (${allGroups.length})`}
               </button>
             </div>
-            ${drafts.length > 0
+            ${drafts.length > 0 && !this.compactMobile
               ? html`<button
                   type="button"
                   class="stack-launch-btn"
                   data-action="review-stack"
                   @click=${() => this.startReviewStack()}
                 >
-                  ${this.compactMobile ? `Review queue (${drafts.length}) →` : `Review stack (${drafts.length})`}
+                  Review stack (${drafts.length})
                 </button>`
               : nothing}
           </div>
@@ -4471,9 +4474,19 @@ export class EscurelInboxPanel extends LitElement {
         ${topBar}
         ${this.renderOutboxBanner()}
         ${this.renderUndoBar()}
-        <div class="empty-state empty-state-margin" role="status">
-          ${this.loading ? 'Loading inbox…' : 'Inbox is clear. Capture an event to trigger a run.'}
-        </div>
+        ${this.loading
+          ? html`<div style="padding: 8px 14px;">
+              <escurel-loading-state
+                variant="list"
+                label="Loading inbox…"
+                .rows=${3}
+                .active=${true}
+                @escurel-retry=${() => void this.refresh()}
+              ></escurel-loading-state>
+            </div>`
+          : html`<div class="empty-state empty-state-margin" role="status">
+              Inbox is clear. Capture an event to trigger a run.
+            </div>`}
       `;
     }
 
@@ -4484,21 +4497,7 @@ export class EscurelInboxPanel extends LitElement {
 
     const hideDetailTop = this.compactMobile && this.mobileDetailOpen;
     const isSplitDetail = this.compactMobile && this.mobileDetailOpen;
-    const backBar = isSplitDetail
-      ? html`<div class="mobile-detail-back-bar">
-          <button
-            type="button"
-            class="mobile-detail-back-btn"
-            aria-label="Back to Inbox list"
-            @click=${() => {
-              this.emitMobileBack();
-            }}
-          >
-            <span aria-hidden="true">←</span>
-            <span>Back</span>
-          </button>
-        </div>`
-      : nothing;
+    const backBar = nothing;
 
     return html`
       ${hideDetailTop ? nothing : topBar}
@@ -4724,7 +4723,9 @@ export class EscurelInboxPanel extends LitElement {
             ${statusAndActions}
           </header>`}
 
-      <nav class="tabs" role="tablist" aria-label=${this.compactMobile ? 'Inbox and History tabs' : 'Inbox and Event Log tabs'} @keydown=${this.onTabKey}>
+      ${this.compactMobile && this.mobileDetailOpen
+        ? nothing
+        : html`<nav class="tabs" role="tablist" aria-label=${this.compactMobile ? 'Inbox and History tabs' : 'Inbox and Event Log tabs'} @keydown=${this.onTabKey}>
         <button
           type="button"
           role="tab"
@@ -4756,7 +4757,7 @@ export class EscurelInboxPanel extends LitElement {
         ${this.hideHeader
           ? html`<span class="tabs-spacer"></span><div class="tabs-actions">${statusAndActions}</div>`
           : nothing}
-      </nav>
+      </nav>`}
 
       <div class=${this.tab === 'log' ? 'body log-view' : 'body'}>
         ${this.errorMessage || this.statusMessage

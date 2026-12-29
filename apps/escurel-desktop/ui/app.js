@@ -10870,14 +10870,18 @@
     const isShareReceipt = Boolean(state.qcReceipt?.isShare);
     const modalTitle = $("qc-modal-title");
     if (modalTitle) {
-      modalTitle.textContent = isSendTo || isStagedShare || isShareReceipt ? "Send to Escurel" : "Quick Capture";
+      modalTitle.textContent = isSendTo || isStagedShare || isShareReceipt
+        ? "Send to Escurel"
+        : state.platformMobile
+          ? "New note"
+          : "Quick Capture";
     }
     const footerHint = $("qc-footer-hint");
     if (footerHint) {
       footerHint.textContent = isSendTo
         ? "Files stay on your device until you send them"
         : state.platformMobile
-          ? "Saves offline first"
+          ? "Saved on your phone first"
           : "Saved durably before sending";
     }
 
@@ -12020,11 +12024,25 @@
         qcBody.style.height = `${Math.max(132, qcBody.scrollHeight)}px`;
       });
     }
+    const setMobileTopbarDetailMode = (detailOpen) => {
+      if (!state.platformMobile) return;
+      $("mobile-topbar-back-btn")?.classList.toggle("hidden", !detailOpen);
+      $("mobile-target-select")?.classList.toggle("hidden", Boolean(detailOpen));
+    };
+    $("mobile-topbar-back-btn")?.addEventListener("click", () => {
+      const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+      if (inboxEl && typeof inboxEl.closeMobileDetail === "function" && inboxEl.closeMobileDetail()) {
+        setMobileTopbarDetailMode(false);
+        popMobileHistoryIfPushed();
+      }
+    });
     // Android back gesture closes open sheets or pops Inbox detail before leaving app
     window.addEventListener("escurel-mobile-detail-open", () => {
+      setMobileTopbarDetailMode(true);
       pushMobileHistory({ escurelInboxDetail: true });
     });
     window.addEventListener("escurel-mobile-detail-close", () => {
+      setMobileTopbarDetailMode(false);
       popMobileHistoryIfPushed();
     });
     window.addEventListener("escurel-mobile-approval-open", (e) => {
@@ -12047,7 +12065,9 @@
       }
       const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
       if (inboxEl && typeof inboxEl.closeMobileDetail === "function") {
-        inboxEl.closeMobileDetail();
+        if (inboxEl.closeMobileDetail()) {
+          setMobileTopbarDetailMode(false);
+        }
       }
     });
     // Pull-to-refresh on mobile views
