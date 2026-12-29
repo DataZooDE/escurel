@@ -13,6 +13,7 @@
   --line-strong: rgba(9, 29, 46, 0.14);
   --primary: #0B5D56;
   --primary-hover: #084742;
+  --primary-ink: #FFFFFF;
   --primary-soft: #E6F2F0;
   --primary-border: #B8DDD9;
   --primary-nav: rgba(11, 93, 86, 0.11);
@@ -53,6 +54,7 @@
     --line-strong: rgba(226, 232, 240, 0.18);
     --primary: #2DD4BF;
     --primary-hover: #5EEAD4;
+    --primary-ink: #042F2E;
     --primary-soft: rgba(45, 212, 191, 0.14);
     --primary-border: rgba(45, 212, 191, 0.35);
     --primary-nav: rgba(45, 212, 191, 0.16);
@@ -87,6 +89,7 @@
   --line-strong: rgba(9, 29, 46, 0.14);
   --primary: #0B5D56;
   --primary-hover: #084742;
+  --primary-ink: #FFFFFF;
   --primary-soft: #E6F2F0;
   --primary-border: #B8DDD9;
   --primary-nav: rgba(11, 93, 86, 0.11);
@@ -120,6 +123,7 @@
   --line-strong: rgba(226, 232, 240, 0.18);
   --primary: #2DD4BF;
   --primary-hover: #5EEAD4;
+  --primary-ink: #042F2E;
   --primary-soft: rgba(45, 212, 191, 0.14);
   --primary-border: rgba(45, 212, 191, 0.35);
   --primary-nav: rgba(45, 212, 191, 0.16);
@@ -486,7 +490,7 @@ code {
   border-radius: var(--radius-sm);
   border: none;
   background: transparent;
-  color: #24384A;
+  color: var(--ink-muted);
   font-family: inherit;
   font-size: 13px;
   font-weight: 520;
@@ -569,7 +573,7 @@ code {
   border-radius: var(--radius-sm);
   border: none;
   background: transparent;
-  color: #24384A;
+  color: var(--ink-muted);
   font-family: inherit;
   font-size: 12.8px;
   font-weight: 510;
@@ -727,7 +731,7 @@ code {
   gap: 16px;
   padding: 0 24px 0 28px;
   border-bottom: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.92);
+  background: var(--canvas-bg);
   user-select: none;
 }
 
@@ -1123,7 +1127,7 @@ code {
   padding: 0 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   color: var(--ink);
   font-family: inherit;
   font-size: 12.8px;
@@ -1136,7 +1140,7 @@ code {
 
 .btn:hover:not(:disabled) {
   background: var(--inset-bg);
-  border-color: rgba(9, 29, 46, 0.22);
+  border-color: var(--line-strong);
 }
 
 .btn:focus-visible,
@@ -1167,7 +1171,7 @@ code {
 .btn-primary {
   background: var(--primary);
   border-color: var(--primary);
-  color: #FFFFFF;
+  color: var(--primary-ink);
   box-shadow: 0 1px 2px rgba(11, 93, 86, 0.18);
 }
 
@@ -1207,7 +1211,7 @@ code {
   height: 28px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   color: var(--ink-muted);
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
@@ -1216,7 +1220,7 @@ code {
 .icon-btn:hover:not(:disabled) {
   background: var(--inset-bg);
   color: var(--ink);
-  border-color: rgba(9, 29, 46, 0.2);
+  border-color: var(--line-strong);
 }
 
 .icon-btn:disabled {
@@ -1478,7 +1482,7 @@ code {
   padding: 0 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
-  background: #FFFFFF;
+  background: var(--canvas-bg);
   color: var(--ink);
   font-family: inherit;
   font-size: 13px;
@@ -2653,6 +2657,182 @@ code {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Settings → Network */
+.net-proxy-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.net-proxy-seg {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.net-proxy-grid {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.net-proxy-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.net-proxy-field-host {
+  flex: 3;
+  min-width: 180px;
+}
+
+.net-proxy-field-port {
+  flex: 1;
+  min-width: 90px;
+}
+
+.net-proxy-auth-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.net-proxy-checkbox {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.net-proxy-auth-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.net-proxy-pw-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.net-proxy-pw-row .net-proxy-field {
+  flex: 1;
+  min-width: 180px;
+}
+
+.net-proxy-pw-row .btn {
+  height: 34px;
+}
+
+.net-proxy-label-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.net-keychain-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--success-soft);
+  border: 1px solid var(--success-border);
+  color: var(--success);
+}
+
+.net-ca-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.net-ca-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--canvas-bg);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.net-proxy-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.net-proxy-result {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--canvas-bg);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.net-proxy-result.is-running {
+  background: var(--canvas-bg);
+  border-color: var(--line-strong);
+}
+
+.net-proxy-result.is-running .net-proxy-result-headline {
+  color: var(--ink-muted);
+}
+
+.net-proxy-result.is-ok {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+}
+
+.net-proxy-result.is-ok .net-proxy-result-headline {
+  color: var(--success);
+}
+
+.net-proxy-result.is-warning {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+}
+
+.net-proxy-result.is-warning .net-proxy-result-headline {
+  color: var(--warning-ink);
+}
+
+.net-proxy-result.is-error {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+
+.net-proxy-result.is-error .net-proxy-result-headline {
+  color: var(--danger);
+}
+
+.net-proxy-result-headline {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.net-proxy-result-detail {
+  margin-top: 2px;
+  color: var(--ink-muted);
 }
 
 /* macOS-style Pill Toggle Switch */

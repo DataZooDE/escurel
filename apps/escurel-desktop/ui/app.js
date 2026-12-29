@@ -7936,9 +7936,9 @@
       hasSavedPassword: false,
     };
     const PROXY_MODE_DESCS = {
-      automatic: "Uses your system network settings.",
-      manual: "Routes remote traffic through the proxy server below.",
-      direct: "Connect directly without a proxy.",
+      automatic: "Recommended for most people. Uses your computer's internet settings.",
+      manual: "Use a proxy server address given by your IT team.",
+      direct: "Connect directly to the internet without a proxy.",
     };
     function applyNetProxyModeUi(mode) {
       netProxyState.mode = mode === "manual" || mode === "direct" ? mode : "automatic";
@@ -7971,10 +7971,10 @@
       const clearBtn = $("net-proxy-clear-pw-btn");
       if (netProxyState.hasSavedPassword) {
         if (badge) {
-          badge.textContent = `· Saved in ${netProxyState.keychainLabel}`;
+          badge.textContent = `Saved in ${netProxyState.keychainLabel}`;
           badge.classList.remove("hidden");
         }
-        if (pwInput) pwInput.placeholder = `Saved in ${netProxyState.keychainLabel}`;
+        if (pwInput) pwInput.placeholder = "Leave blank to keep saved password";
         clearBtn?.classList.remove("hidden");
       } else {
         badge?.classList.add("hidden");
@@ -8003,7 +8003,16 @@
       const headline = $("net-proxy-test-headline");
       const detail = $("net-proxy-test-detail");
       if (!box || !headline || !detail) return;
-      box.classList.remove("hidden");
+      box.classList.remove("hidden", "is-running", "is-ok", "is-warning", "is-error");
+      if (res?.state === "running") {
+        box.classList.add("is-running");
+      } else if (res?.ok) {
+        box.classList.add("is-ok");
+      } else if (res?.status === "wpad_blocked" || res?.status === "auth_needed") {
+        box.classList.add("is-warning");
+      } else {
+        box.classList.add("is-error");
+      }
       const latency = res && typeof res.latency_ms === "number" ? ` (${res.latency_ms} ms)` : "";
       headline.textContent = `${res?.ok ? "✓ " : ""}${res?.headline || "Test finished"}${res?.ok ? latency : ""}`;
       detail.textContent = res?.detail || "";
@@ -8079,12 +8088,27 @@
       }
     });
     $("net-proxy-test-btn")?.addEventListener("click", async () => {
-      showNetProxyTestResult({ ok: false, headline: "Testing connection…", detail: "" });
+      const btn = $("net-proxy-test-btn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Testing…";
+      }
+      showNetProxyTestResult({
+        ok: false,
+        state: "running",
+        headline: "Testing connection…",
+        detail: "Checking that Escurel can reach the internet with these settings.",
+      });
       try {
         const res = await tauriInvoke("test_proxy_connection_cmd", { input: collectNetProxyInput() });
         showNetProxyTestResult(res);
       } catch (err) {
         showNetProxyTestResult({ ok: false, headline: "Test failed", detail: String(err) });
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Test Connection";
+        }
       }
     });
     void refreshNetworkProxySettings();
