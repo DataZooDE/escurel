@@ -92,6 +92,29 @@ describe('renderMarkdown DOM invariants & property checks', () => {
     const zeroHost = mount('0. Zero item\n1. One item');
     hostPool.push(zeroHost);
     expect(zeroHost.querySelector('ol')?.getAttribute('start')).to.equal('0');
+
+    const deepHost = mount(
+      Array.from({ length: 10 }, (_, i) => '  '.repeat(i) + `- Level ${i}`).join('\n'),
+    );
+    hostPool.push(deepHost);
+    assertDomSafe(deepHost);
+    const deepBrs = deepHost.querySelectorAll('br');
+    expect(deepBrs.length).to.be.greaterThanOrEqual(2);
+    expect(deepHost.textContent).to.contain('Level 7');
+    expect(deepHost.textContent).to.contain('Level 9');
+
+    const imgHost = mount(
+      '![](https://example.org/pic.png) ![](assets/fig.png) ![](javascript:alert(1)) ![]()',
+    );
+    hostPool.push(imgHost);
+    assertDomSafe(imgHost);
+    expect(imgHost.querySelectorAll('img')).to.have.length(0);
+    const links = Array.from(imgHost.querySelectorAll('a'));
+    expect(links).to.have.length(1);
+    expect(links[0]!.getAttribute('href')).to.equal('https://example.org/pic.png');
+    expect(imgHost.textContent).to.contain('[image: assets/fig.png]');
+    expect(imgHost.textContent).to.contain('![](javascript:alert(1))');
+    expect(imgHost.textContent).to.contain('[image]');
   });
 
   it('satisfies safety and determinism across fast-check fuzz inputs', () => {

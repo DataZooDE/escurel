@@ -40,7 +40,29 @@ step_clippy_features() {
   cargo clippy -p escurel-server -p escurel-storage --features s3,gcs,graph-store,drive-store -- -D warnings
 }
 
+# Full-stack integration suites (e.g. `escurel-chat-bridge::teams_roundtrip`,
+# ~65-70 FDs/test with no sequential leak) run up to `num_cpus` tests in
+# parallel and exceed the common default soft `ulimit -Sn 1024`. Raise the
+# soft limit up to 8192 when the hard limit permits.
+raise_nofile_soft_limit() {
+  local want=8192 soft hard target
+  soft="$(ulimit -Sn)"
+  hard="$(ulimit -Hn)"
+  if [ "$soft" = unlimited ]; then
+    return 0
+  fi
+  if [ "$hard" = unlimited ] || [ "$hard" -ge "$want" ]; then
+    target="$want"
+  else
+    target="$hard"
+  fi
+  if [ "$soft" -lt "$target" ]; then
+    ulimit -Sn "$target" 2>/dev/null || true
+  fi
+}
+
 step_test() {
+  raise_nofile_soft_limit
   cargo test --workspace --all-targets
 }
 

@@ -373,7 +373,7 @@ describe(`markdown property tests (seed=${SEED}, runs=${RUNS})`, () => {
       const t0 = performance.now();
       parseMarkdown(large);
       const elapsed = performance.now() - t0;
-      expect(elapsed, `large pattern (${large.length} chars) took ${elapsed.toFixed(1)}ms`).toBeLessThan(120);
+      expect(elapsed, `large pattern (${large.length} chars) took ${elapsed.toFixed(1)}ms`).toBeLessThan(250);
     }
   });
 

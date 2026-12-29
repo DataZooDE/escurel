@@ -553,12 +553,15 @@ function parseBlocks(lines: string[], depth: number): Block[] {
             if (it.childLines.length === 0) return undefined;
             const dedented = dedentLines(it.childLines);
             if (depth >= MAX_LIST_DEPTH) {
-              // Past MAX_LIST_DEPTH, keep all text as a flat paragraph without further nesting.
-              const flat = dedented
-                .map((l) => l.trim())
-                .filter((l) => l.length > 0)
-                .join('\n');
-              return flat ? [{ t: 'p', c: [{ t: 'text', v: flat }] }] : undefined;
+              // Past MAX_LIST_DEPTH, keep all text as a flat paragraph with <br> line breaks.
+              const flatLines = dedented.map((l) => l.trim()).filter((l) => l.length > 0);
+              if (flatLines.length === 0) return undefined;
+              const nodes: Inline[] = [];
+              for (let k = 0; k < flatLines.length; k += 1) {
+                if (k > 0) nodes.push({ t: 'br' });
+                nodes.push({ t: 'text', v: flatLines[k]! });
+              }
+              return [{ t: 'p', c: nodes }];
             }
             return parseBlocks(dedented, depth + 1);
           })
@@ -984,6 +987,7 @@ export function parseInline(src: string): Inline[] {
   const tokens: InlineToken[] = [];
   const bracketStack: BracketEntry[] = [];
   let linkEpoch = 0;
+  let activeLinks = 0;
   let delimHead: DelimToken | null = null;
   let delimTail: DelimToken | null = null;
   let delimSeq = 0;
@@ -1177,6 +1181,7 @@ export function parseInline(src: string): Inline[] {
         epoch: linkEpoch,
         prevDelim: delimTail,
       });
+      activeLinks += 1;
       tokens.push({ kind: 'bracket', v: '[' });
       i += 1;
       continue;
@@ -1186,6 +1191,9 @@ export function parseInline(src: string): Inline[] {
     if (ch === ']') {
       const opener = bracketStack.pop();
       const openerActive = opener !== undefined && (opener.image || opener.epoch === linkEpoch);
+      if (opener && !opener.image && openerActive && activeLinks > 0) {
+        activeLinks -= 1;
+      }
       if (opener && openerActive && src[i + 1] === '(' && parenClose) {
         const paren = parenClose.get(i + 1);
         if (
@@ -1204,9 +1212,29 @@ export function parseInline(src: string): Inline[] {
                 kind: 'node',
                 node: { t: 'chart', comparison: ref[1]!, chart: ref[2]!, alt: rawLabel },
               });
-            } else {
+            } else if (rawLabel.trim() !== '') {
               // An image would load a URL on its own; show what it says instead.
               appendTextToken(tokens, rawLabel);
+            } else if (href === '') {
+              appendTextToken(tokens, '[image]');
+            } else if (hasSafeSchemePrefix(src, hrefStart, paren) && safeHref(href)) {
+              // Safe empty-alt remote image: expose a clickable link hint instead of dropping it
+              // silently or auto-loading a remote <img>. Inside an enclosing link opener (badge
+              // pattern `[![](img)](url)`), emit inert text so links never nest.
+              if (activeLinks > 0) {
+                appendTextToken(tokens, `[image: ${href}]`);
+              } else {
+                tokens.push({
+                  kind: 'node',
+                  node: { t: 'link', href, c: [{ t: 'text', v: `[image: ${href}]` }] },
+                });
+              }
+            } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href)) {
+              // Relative non-URL path with empty alt: inert visible hint.
+              appendTextToken(tokens, `[image: ${href}]`);
+            } else {
+              // Unsafe scheme (javascript:, data:, vbscript:, etc.) with empty alt: keep literal inert text.
+              appendTextToken(tokens, src.slice(opener.labelStart - 2, paren + 1));
             }
             i = paren + 1;
             continue;
@@ -1221,6 +1249,7 @@ export function parseInline(src: string): Inline[] {
               truncateDelimsAfter(opener.prevDelim);
               // O(1) invalidation of all outer link openers (forbids nested links).
               linkEpoch += 1;
+              activeLinks = 0;
               tokens.push({ kind: 'node', node: { t: 'link', href, c: labelNodes } });
               i = paren + 1;
               continue;

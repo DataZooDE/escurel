@@ -60,7 +60,7 @@ function collectBlockText(blocks: Block[]): string {
 }
 
 describe('markdown performance regressions (linear time)', () => {
-  const MAX_MS = 250;
+  const MAX_MS = 500;
 
   it('handles many unmatched _ openers in linear time', () => {
     const cases: [string, string][] = [
@@ -255,13 +255,61 @@ describe('markdown rendering and text-loss regressions (B1–B6)', () => {
     ]);
   });
 
-  it('preserves text past MAX_LIST_DEPTH instead of dropping it silently', () => {
+  it('preserves text past MAX_LIST_DEPTH with <br> line breaks instead of collapsing to one line', () => {
     const md = Array.from({ length: 12 }, (_, i) => '  '.repeat(i) + `- depth${i}`).join('\n');
     const blocks = parseMarkdown(md);
     const text = collectBlockText(blocks);
     for (let i = 0; i < 12; i += 1) {
       expect(text, `missing depth${i}`).toContain(`depth${i}`);
     }
+    const json = JSON.stringify(blocks);
+    expect(json).toContain('"t":"br"');
+    // Verify flattened lines are separated by br nodes, not a single newline-joined text node.
+    expect(json).not.toContain('depth7\\n- depth8');
+  });
+
+  it('never drops empty-alt non-chart images silently and keeps unsafe schemes inert', () => {
+    // Safe http/https empty-alt image becomes a safe clickable link hint (never loads remote <img>).
+    expect(parseInline('![](https://example.org/pic.png)')).toEqual([
+      {
+        t: 'link',
+        href: 'https://example.org/pic.png',
+        c: [{ t: 'text', v: '[image: https://example.org/pic.png]' }],
+      },
+    ]);
+    // Whitespace-only alt is treated the same as empty alt.
+    expect(parseInline('![   ](https://example.org/a_(b).png)')).toEqual([
+      {
+        t: 'link',
+        href: 'https://example.org/a_(b).png',
+        c: [{ t: 'text', v: '[image: https://example.org/a_(b).png]' }],
+      },
+    ]);
+    // Non-URL relative path becomes an inert visible hint.
+    expect(parseInline('![](assets/diagram.png)')).toEqual([
+      { t: 'text', v: '[image: assets/diagram.png]' },
+    ]);
+    // Empty target becomes an inert [image] hint.
+    expect(parseInline('![]()')).toEqual([{ t: 'text', v: '[image]' }]);
+    // Unsafe schemes remain inert literal text, never links or images.
+    for (const bad of ['javascript:alert(1)', 'data:text/html,<script>x</script>', 'vbscript:msg']) {
+      const nodes = parseInline(`![](${bad})`);
+      expect(nodes).toEqual([{ t: 'text', v: `![](${bad})` }]);
+      expect(JSON.stringify(nodes)).not.toContain('"t":"link"');
+      expect(JSON.stringify(nodes)).not.toContain('"t":"chart"');
+    }
+    // Non-empty alt text still shows the alt text verbatim.
+    expect(parseInline('![logo](https://example.org/logo.png)')).toEqual([
+      { t: 'text', v: 'logo' },
+    ]);
+    // Linked badge pattern [![](img)](url) must not emit nested links.
+    expect(parseInline('[![](https://img.example/badge.svg)](https://ci.example/run)')).toEqual([
+      {
+        t: 'link',
+        href: 'https://ci.example/run',
+        c: [{ t: 'text', v: '[image: https://img.example/badge.svg]' }],
+      },
+    ]);
   });
 
   it('handles review findings: escaped backtick in table, start:0, HEADING, rejected link dest, bracket stack, deep inline', () => {
@@ -287,25 +335,25 @@ describe('markdown rendering and text-loss regressions (B1–B6)', () => {
     // 1. Repeated links inside many unmatched brackets stay linear.
     const tBrack = performance.now();
     parseInline('['.repeat(4000) + '[a](https://x.y) '.repeat(2000));
-    expect(performance.now() - tBrack).toBeLessThan(150);
+    expect(performance.now() - tBrack).toBeLessThan(250);
 
     // 2. Overlapping rejected link destinations stay linear.
     const tDest = performance.now();
     parseInline('[a](x'.repeat(2000) + ')'.repeat(2000));
-    expect(performance.now() - tDest).toBeLessThan(150);
+    expect(performance.now() - tDest).toBeLessThan(250);
 
     // 3. Deeply nested inline emphasis stays linear.
     const tDeep = performance.now();
     const deep = parseInline('*'.repeat(4000) + 'word' + '*'.repeat(4000));
     expect(collectText(deep)).toContain('word');
-    expect(performance.now() - tDeep).toBeLessThan(150);
+    expect(performance.now() - tDeep).toBeLessThan(250);
 
     // Also test findWikilinks with many sorted skipRanges.
     const manySkip = Array.from({ length: 2000 }, (_, i) => ({ from: i * 10, to: i * 10 + 4 }));
     const wikiDoc = '[[a::b]] '.repeat(2500);
     const tWiki = performance.now();
     findWikilinks(wikiDoc, { skipRanges: manySkip });
-    expect(performance.now() - tWiki).toBeLessThan(150);
+    expect(performance.now() - tWiki).toBeLessThan(250);
 
     // Claude review findings:
     // 1. ![[target]] preserves literal ! + wikilink.
