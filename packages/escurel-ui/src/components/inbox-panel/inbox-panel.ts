@@ -1925,7 +1925,9 @@ export class EscurelInboxPanel extends LitElement {
         void this.pollHarnessStates();
       }
       if (this.tab === 'log') {
-        void this.loadEventLog(false);
+        void this.loadEventLog(false).catch((err) => {
+          this.errorMessage = err instanceof Error ? err.message : String(err);
+        });
       }
       return;
     }
@@ -4904,7 +4906,7 @@ export class EscurelInboxPanel extends LitElement {
               detail: { source: 'inbox-dialog', eventId: e.detail.eventId, runId: e.detail.runId },
             }),
           );
-          void this.loadInbox(false);
+          void this.guard(() => this.loadInbox(false));
         }}
       ></escurel-trigger-dialog>
     `;

@@ -161,9 +161,13 @@ pub(super) async fn tool_list_lineage(
                 agg.parent = runner["event_id"].as_str().map(str::to_owned);
                 (run_id.clone(), agg)
             });
-            // A run is as visible as its first row (its `run-started`, on the
-            // target page or unassigned): one rule for the whole run.
-            agg.visible.get_or_insert(vis);
+            // Enforce every lifecycle row's visibility before aggregating; if any
+            // row is denied, never merge its fields and mark the run hidden.
+            if !vis {
+                agg.visible = Some(false);
+                continue;
+            }
+            agg.visible.get_or_insert(true);
             for key in [
                 "harness",
                 "model",

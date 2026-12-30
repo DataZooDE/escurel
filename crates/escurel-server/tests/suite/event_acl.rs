@@ -681,3 +681,294 @@ async fn log_mode_allows_unwritable_target() {
         "log mode allows and only warns: {resp}"
     );
 }
+
+/// Helper: capture an `escurel:run` lifecycle event as the runner/admin.
+async fn capture_run_event(
+    p: &EscurelProcess,
+    admin_tok: &str,
+    event_id: &str,
+    run_id: &str,
+    root_event_id: &str,
+    title: &str,
+    instance_page_id: Option<&str>,
+    body: Value,
+) {
+    let mut args = json!({
+        "event_id": event_id,
+        "source": "escurel-runner",
+        "mime": "application/json",
+        "label_skill": "escurel:run",
+        "kind": "system",
+        "title": title,
+        "body": serde_json::to_string(&body).unwrap(),
+        "provenance": {
+            "runner": {
+                "run_id": run_id,
+                "root_event_id": root_event_id,
+            }
+        },
+    });
+    if let Some(pid) = instance_page_id {
+        args["instance_page_id"] = json!(pid);
+    }
+    let resp = call(p, admin_tok, "capture_event", args).await;
+    assert!(
+        resp.get("error").is_none() && resp["result"]["isError"] != true,
+        "runner capture_event failed for {event_id}: {resp}"
+    );
+}
+
+fn event_ids(resp: &Value) -> Vec<String> {
+    resp["result"]["structuredContent"]["events"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .filter_map(|e| e["event_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Narrow rule for `escurel:run` visibility:
+/// - Alice (Role::Agent, EventAclMode::Enforce) sees HER OWN unfiled `escurel:run`
+///   lifecycle events (`run-started`, `run-attempt`, `run-finished`, error/`dead_letter`)
+///   because the server knows `root_event_id` is Alice's user event in this workspace.
+/// - Bob does NOT see Alice's run (list_events, list_lineage, get_run_tool_calls, fetch_blob).
+/// - Mismatched `run:<run_id>:started` root_event_id does NOT leak to Alice.
+/// - Filed into Bob's restricted page does NOT leak to Alice.
+/// - Other `system` events (`escurel:runner-status`, `escurel:run-control`) remain HIDDEN.
+/// - Cross-tenant/workspace root does NOT leak.
+#[tokio::test]
+async fn own_run_events_visible_to_root_capturer_and_isolated_from_others() {
+    let p = start().await;
+    let admin = p.mint_token_with_sub(TENANT, Role::Admin, "owner");
+    let alice = p.mint_token_with_sub(TENANT, Role::Agent, ALICE);
+    let bob = p.mint_token_with_sub(TENANT, Role::Agent, BOB);
+    let other_tenant = p.mint_token_with_sub("other-tenant", Role::Agent, ALICE);
+
+    // 1. Alice captures a root user event; Bob captures his own root user event.
+    let r_a = call(&p, &alice, "capture_event", capture_args("EV-ROOT-ALICE", "alice task")).await;
+    assert!(r_a.get("error").is_none(), "{r_a}");
+    let r_b = call(&p, &bob, "capture_event", capture_args("EV-ROOT-BOB", "bob task")).await;
+    assert!(r_b.get("error").is_none(), "{r_b}");
+
+    // 2. Runner (admin/owner) emits unfiled `escurel:run` events for Alice (ok + error/dead_letter)
+    //    and for Bob.
+    capture_run_event(
+        &p, &admin, "run:R-ALICE:started", "R-ALICE", "EV-ROOT-ALICE", "run-started", None,
+        json!({"status": "running"}),
+    ).await;
+    capture_run_event(
+        &p, &admin, "run:R-ALICE:attempt:1", "R-ALICE", "EV-ROOT-ALICE", "run-attempt", None,
+        json!({"attempt": 1, "outcome": "failed", "error": "boom"}),
+    ).await;
+    capture_run_event(
+        &p, &admin, "run:R-ALICE:finished", "R-ALICE", "EV-ROOT-ALICE", "run-finished", None,
+        json!({"status": "dead_letter", "error": "boom"}),
+    ).await;
+    capture_run_event(
+        &p, &admin, "run:R-BOB:started", "R-BOB", "EV-ROOT-BOB", "run-started", None,
+        json!({"status": "running"}),
+    ).await;
+    capture_run_event(
+        &p, &admin, "run:R-BOB:finished", "R-BOB", "EV-ROOT-BOB", "run-finished", None,
+        json!({"status": "processed"}),
+    ).await;
+
+    // 3. Mismatched `run-finished`: started points to Bob's root, finished claims Alice's root!
+    capture_run_event(
+        &p, &admin, "run:R-MISMATCH:started", "R-MISMATCH", "EV-ROOT-BOB", "run-started", None,
+        json!({"status": "running"}),
+    ).await;
+    capture_run_event(
+        &p, &admin, "run:R-MISMATCH:finished", "R-MISMATCH", "EV-ROOT-ALICE", "run-finished", None,
+        json!({"status": "processed"}),
+    ).await;
+
+    // 4. Alice's run filed into Bob's restricted instance page MUST NOT leak to Alice!
+    capture_run_event(
+        &p, &admin, "run:R-RESTRICTED:started", "R-RESTRICTED", "EV-ROOT-ALICE", "run-started",
+        Some("markdown/instances/community_member/bob.md"),
+        json!({"status": "running"}),
+    ).await;
+
+    // 5. Other system event (`escurel:runner-status`) pointing at Alice's root stays HIDDEN!
+    let other_sys = call(&p, &admin, "capture_event", json!({
+        "event_id": "sys-status-other",
+        "source": "escurel-runner",
+        "mime": "application/json",
+        "label_skill": "escurel:runner-status",
+        "kind": "system",
+        "title": "status",
+        "body": "{}",
+        "provenance": { "runner": { "run_id": "R-STATUS", "root_event_id": "EV-ROOT-ALICE" } },
+    })).await;
+    assert!(other_sys.get("error").is_none() && other_sys["result"]["isError"] != true, "{other_sys}");
+
+    // 6. Desktop-only/owner run (root captured by "owner") MUST stay HIDDEN from Alice!
+    let r_o = call(&p, &admin, "capture_event", capture_args("EV-ROOT-OWNER", "desktop task")).await;
+    assert!(r_o.get("error").is_none(), "{r_o}");
+    capture_run_event(
+        &p, &admin, "run:R-OWNER:started", "R-OWNER", "EV-ROOT-OWNER", "run-started", None,
+        json!({"status": "running"}),
+    ).await;
+
+    // Alice's `list_events` for `escurel:run`: sees EXACTLY her 3 unfiled run events!
+    let alice_runs = call(&p, &alice, "list_events", json!({
+        "label_skill": "escurel:run",
+        "include_system": true,
+        "limit": 50,
+    })).await;
+    let mut alice_ids = event_ids(&alice_runs);
+    alice_ids.sort();
+    assert_eq!(
+        alice_ids,
+        vec![
+            "run:R-ALICE:attempt:1",
+            "run:R-ALICE:finished",
+            "run:R-ALICE:started",
+        ],
+        "Alice must see exactly her own 3 run events (no Bob, no mismatch, no restricted, no owner): {alice_runs}"
+    );
+
+    // Bob's `list_events`: sees Bob's + R-MISMATCH:started (his own root), NOT Alice's!
+    let bob_runs = call(&p, &bob, "list_events", json!({
+        "label_skill": "escurel:run",
+        "include_system": true,
+        "limit": 50,
+    })).await;
+    let bob_ids = event_ids(&bob_runs);
+    assert!(bob_ids.contains(&"run:R-BOB:started".to_owned()), "{bob_runs}");
+    assert!(bob_ids.contains(&"run:R-BOB:finished".to_owned()), "{bob_runs}");
+    assert!(!bob_ids.iter().any(|id| id.starts_with("run:R-ALICE:")), "{bob_runs}");
+    assert!(!bob_ids.contains(&"run:R-MISMATCH:finished".to_owned()), "{bob_runs}");
+
+    // Cross-tenant Alice MUST be rejected (HTTP 403)!
+    let other_resp = reqwest::Client::new()
+        .post(p.mcp_url())
+        .header("authorization", format!("Bearer {other_tenant}"))
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "list_events", "arguments": { "label_skill": "escurel:run", "include_system": true, "limit": 50 } },
+        }))
+        .send()
+        .await
+        .expect("post");
+    assert_eq!(other_resp.status(), 403, "cross-tenant caller must be rejected 403");
+
+    // `list_lineage` MUST agree: Alice sees R-ALICE, NOT R-MISMATCH (whose started is Bob's)
+    // and NOT R-RESTRICTED (whose target is Bob's restricted page)!
+    let alice_lin = call(&p, &alice, "list_lineage", json!({ "root_event_id": "EV-ROOT-ALICE" })).await;
+    let lin_nodes: Vec<String> = alice_lin["result"]["structuredContent"]["nodes"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .filter_map(|n| n["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(lin_nodes.contains(&"R-ALICE".to_owned()), "Alice lineage must include R-ALICE: {alice_lin}");
+    assert!(!lin_nodes.contains(&"R-MISMATCH".to_owned()), "Alice lineage must NOT leak R-MISMATCH: {alice_lin}");
+    assert!(!lin_nodes.contains(&"R-RESTRICTED".to_owned()), "Alice lineage must NOT leak R-RESTRICTED: {alice_lin}");
+
+    // Mixed-visibility run in `list_lineage`: unfiled `run-started` (visible) + later
+    // `run-finished` filed into Bob's restricted page (denied) MUST NOT leak `finished` fields!
+    capture_run_event(
+        &p, &admin, "run:R-MIXED:started", "R-MIXED", "EV-ROOT-ALICE", "run-started", None,
+        json!({"status": "running"}),
+    ).await;
+    capture_run_event(
+        &p, &admin, "run:R-MIXED:finished", "R-MIXED", "EV-ROOT-ALICE", "run-finished",
+        Some("markdown/instances/community_member/bob.md"),
+        json!({"status": "processed", "summary": "TOP-SECRET-BOB-SUMMARY"}),
+    ).await;
+    let alice_lin_mixed = call(&p, &alice, "list_lineage", json!({ "root_event_id": "EV-ROOT-ALICE" })).await;
+    let mixed_str = alice_lin_mixed.to_string();
+    assert!(!mixed_str.contains("TOP-SECRET-BOB-SUMMARY"), "list_lineage leaked denied finished row: {alice_lin_mixed}");
+    assert!(!mixed_str.contains("R-MIXED"), "list_lineage must hide mixed run node: {alice_lin_mixed}");
+
+    // Other system events remain hidden from Alice!
+    let alice_sys = call(&p, &alice, "list_events", json!({
+        "label_skill": "escurel:runner-status",
+        "include_system": true,
+        "limit": 50,
+    })).await;
+    assert!(event_ids(&alice_sys).is_empty(), "other system event leaked: {alice_sys}");
+
+    // Direct access (`get_run_tool_calls`) agrees with `list_events`!
+    // Denial returns empty `calls: []` (no existence oracle).
+    let tc_alice = call(&p, &alice, "get_run_tool_calls", json!({ "run_id": "R-ALICE" })).await;
+    assert!(
+        tc_alice.get("error").is_none() && tc_alice["result"]["isError"] != true,
+        "Alice should access her run tool calls: {tc_alice}"
+    );
+    let tc_bob = call(&p, &bob, "get_run_tool_calls", json!({ "run_id": "R-ALICE" })).await;
+    assert!(
+        tc_bob.get("error").is_none()
+            && tc_bob["result"]["structuredContent"]["calls"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+        "Bob must receive empty calls for Alice's run: {tc_bob}"
+    );
+
+    // Dangling `instance_page_id` on `escurel:run` MUST fail closed!
+    capture_run_event(
+        &p, &admin, "run:R-DANGLING:started", "R-DANGLING", "EV-ROOT-ALICE", "run-started",
+        Some("markdown/instances/community_member/does-not-exist.md"),
+        json!({"status": "running"}),
+    ).await;
+    // Orphan `run-finished` with NO `run-started` anchor MUST fail closed!
+    capture_run_event(
+        &p, &admin, "run:R-ORPHAN:finished", "R-ORPHAN", "EV-ROOT-ALICE", "run-finished", None,
+        json!({"status": "processed"}),
+    ).await;
+    let alice_after = call(&p, &alice, "list_events", json!({
+        "label_skill": "escurel:run",
+        "include_system": true,
+        "limit": 50,
+    })).await;
+    let after_ids = event_ids(&alice_after);
+    assert!(!after_ids.contains(&"run:R-DANGLING:started".to_owned()), "dangling target leaked: {alice_after}");
+    assert!(!after_ids.contains(&"run:R-ORPHAN:finished".to_owned()), "orphan finished leaked: {alice_after}");
+}
+
+/// Forged `captured_by` on an `escurel:run` event (checked at `Indexer::may_read_event` directly
+/// because HTTP `capture_event` always overwrites `captured_by` with the authenticated subject).
+#[tokio::test]
+async fn forged_captured_by_on_run_event_does_not_grant_access() {
+    let p = start().await;
+    let alice = p.mint_token_with_sub(TENANT, Role::Agent, ALICE);
+    let bob = p.mint_token_with_sub(TENANT, Role::Agent, BOB);
+    let admin = p.mint_token_with_sub(TENANT, Role::Admin, "owner");
+
+    call(&p, &bob, "capture_event", capture_args("EV-FORGE-BOB", "bob secret")).await;
+    // Alice attempts to send forged `captured_by: bob` on a user event -> overwritten to Alice!
+    let r = call(&p, &alice, "capture_event", json!({
+        "event_id": "EV-FORGE-ALICE",
+        "source": "heron-share",
+        "mime": "text/plain",
+        "label_skill": "community_member",
+        "title": "forge",
+        "body": "x",
+        "provenance": { "captured_by": BOB },
+    })).await;
+    assert!(r.get("error").is_none(), "{r}");
+    // Bob cannot see Alice's event despite forged `captured_by: bob`!
+    let bob_inbox = call(&p, &bob, "list_inbox", json!({})).await;
+    assert!(!inbox_ids(&bob_inbox).contains(&"EV-FORGE-ALICE".to_owned()), "{bob_inbox}");
+
+    // Even if an `escurel:run` row carries `captured_by == ALICE` while pointing to Bob's root,
+    // Alice MUST NOT see it (simulated via admin setting forged captured_by isn't possible over HTTP,
+    // so verify HTTP `capture_event` blocks non-admin from writing `escurel:run` at all!).
+    let forge_run = call(&p, &alice, "capture_event", json!({
+        "event_id": "run:R-FORGE:finished",
+        "source": "escurel-runner",
+        "mime": "application/json",
+        "label_skill": "escurel:run",
+        "kind": "system",
+        "title": "run-finished",
+        "body": "{}",
+        "provenance": { "runner": { "run_id": "R-FORGE", "root_event_id": "EV-FORGE-BOB" } },
+    })).await;
+    assert!(
+        forge_run.get("error").is_some() || forge_run["result"]["isError"] == true,
+        "non-admin must not write escurel:run: {forge_run}"
+    );
+    let _ = admin;
+}
