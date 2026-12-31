@@ -142,6 +142,87 @@ describe('TauriTransport shared in-flight and short-TTL read deduplication', () 
     expect(calls).toBe(2);
   });
 
+  it('does not coalesce post-invalidation reads onto a stale in-flight request', async () => {
+    let calls = 0;
+    let resolveStale!: (v: unknown) => void;
+    let resolveFresh!: (v: unknown) => void;
+    const invoke = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => {
+      const tool = (args?.params as { name?: string })?.name;
+      if (tool === 'list_inbox') {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((r) => {
+            resolveStale = r;
+          });
+        }
+        return new Promise((r) => {
+          resolveFresh = r;
+        });
+      }
+      return mcpText({ ok: true });
+    });
+
+    const t = new TauriTransport({ workspace: 'ws-inflight', targetId: 'local', invoke });
+    const staleReq = t.listInbox({ include_diagnostics: true, limit: 50 });
+    await t.captureEvent({ source: 'manual', body: 'new', label_skill: 'note' });
+
+    // A read started AFTER the mutation while the stale read is still on the wire
+    // must launch a fresh RPC instead of joining staleReq.
+    const freshReq = t.listInbox({ include_diagnostics: true, limit: 50 });
+    expect(calls).toBe(2);
+
+    // Resolve stale first, then fresh; fresh must win and populate cache cleanly.
+    resolveStale(mcpText({ events: [{ event_id: 'stale' }], has_more: false }));
+    expect((await staleReq).events[0]?.event_id).toBe('stale');
+
+    resolveFresh(mcpText({ events: [{ event_id: 'fresh' }], has_more: false }));
+    expect((await freshReq).events[0]?.event_id).toBe('fresh');
+
+    const cached = await t.listInbox({ include_diagnostics: true, limit: 50 });
+    expect(calls).toBe(2);
+    expect(cached.events[0]?.event_id).toBe('fresh');
+  });
+
+  it('scopes invalidation by targetId|workspace without clearing other targets', async () => {
+    let localCalls = 0;
+    let remoteCalls = 0;
+    const invoke = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => {
+      const tool = (args?.params as { name?: string })?.name;
+      if (tool === 'list_runtimes') {
+        return mcpText({ runtimes: [] });
+      }
+      return mcpText({ ok: true });
+    });
+
+    const local = new TauriTransport({
+      workspace: 'shared-ws',
+      targetId: 'local',
+      invoke: async (cmd, args) => {
+        localCalls += 1;
+        return invoke(cmd, args);
+      },
+    });
+    const remote = new TauriTransport({
+      workspace: 'shared-ws',
+      targetId: 'remote:mac',
+      invoke: async (cmd, args) => {
+        remoteCalls += 1;
+        return invoke(cmd, args);
+      },
+    });
+
+    await local.listRuntimes();
+    await remote.listRuntimes();
+    expect(localCalls).toBe(1);
+    expect(remoteCalls).toBe(1);
+
+    clearTauriReadCache('local|shared-ws|', ['list_runtimes']);
+    await local.listRuntimes();
+    await remote.listRuntimes();
+    expect(localCalls).toBe(2);
+    expect(remoteCalls).toBe(1);
+  });
+
   it('does not cache rejected read responses', async () => {
     let calls = 0;
     const invoke = vi.fn(async () => {

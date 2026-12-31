@@ -3619,13 +3619,10 @@
       return;
     }
     const ws = getEffectiveWorkspaceName(snap);
+    const activeTargetId = snap?.active_target || "local";
     try {
-      const raw = await tauriInvoke("mcp_call_cmd", {
-        workspace: ws,
-        method: "tools/call",
-        params: { name: "list_runtimes", arguments: {} },
-      });
-      const unwrapped = unwrapMcpResponse(raw);
+      const transport = await getHostTauriTransport(ws, activeTargetId);
+      const unwrapped = await transport.listRuntimes();
       const onlineCount = countOnlineRuntimes(unwrapped);
       const nextRuntimes = Array.isArray(unwrapped?.runtimes) ? unwrapped.runtimes : [];
       const prevIssuesJson = JSON.stringify(getHarnessProbeIssues());
@@ -5631,6 +5628,7 @@
         if (token !== state[tokenField]) return;
         let el;
         const hasRealTauri = Boolean(window.__TAURI__?.core?.invoke);
+        const activeTargetId = state.snapshot?.active_target || "local";
         if (viewId === "inbox") {
           let offlineStaleActive = false;
           const onOfflineStale = (stale, cachedAtMs) => {
@@ -5654,7 +5652,6 @@
               if (state.notifications.length !== before) renderToasts();
             }
           };
-          const activeTargetId = state.snapshot?.active_target || "local";
           if (hasRealTauri && typeof mod.mountEscurelInbox === "function") {
             el = mod.mountEscurelInbox(mountEl, {
               workspace: wsName,
@@ -5689,6 +5686,7 @@
           if (hasRealTauri && typeof mod.mountEscurelRuns === "function") {
             el = mod.mountEscurelRuns(mountEl, {
               workspace: wsName,
+              targetId: activeTargetId,
               pushActive: state.pushConnected,
               ...(runId ? { initialRunId: runId } : {}),
             });
@@ -5698,6 +5696,7 @@
             el.pushActive = state.pushConnected;
             el.transport = new mod.TauriTransport({
               workspace: wsName,
+              targetId: activeTargetId,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
             mountEl.replaceChildren(el);
@@ -5717,11 +5716,12 @@
           }
         } else if (viewId === "chat") {
           if (hasRealTauri && typeof mod.mountEscurelChat === "function") {
-            el = mod.mountEscurelChat(mountEl, { workspace: wsName });
+            el = mod.mountEscurelChat(mountEl, { workspace: wsName, targetId: activeTargetId });
           } else {
             el = document.createElement("escurel-chat-panel");
             el.transport = new mod.TauriTransport({
               workspace: wsName,
+              targetId: activeTargetId,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
             mountEl.replaceChildren(el);
@@ -5730,6 +5730,7 @@
           if (hasRealTauri && typeof mod.mountEscurelInspector === "function") {
             el = mod.mountEscurelInspector(mountEl, {
               workspace: wsName,
+              targetId: activeTargetId,
               defaultToolProfile,
             });
           } else {
@@ -5737,6 +5738,7 @@
             el.defaultToolProfile = defaultToolProfile;
             el.transport = new mod.TauriTransport({
               workspace: wsName,
+              targetId: activeTargetId,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
             mountEl.replaceChildren(el);
@@ -9718,6 +9720,7 @@
           setView("settings");
         } else if (e.key.toLowerCase() === "r") {
           e.preventDefault();
+          invalidateHostReadCache(state.snapshot);
           refresh();
           refreshActiveLiveViews();
         }
@@ -9874,6 +9877,7 @@
     if (!state.snapshot || !isTargetReachable(state.snapshot)) return;
 
     if (pending.runs) {
+      invalidateHostReadCache(state.snapshot, ["list_runtimes", "list_inbox"]);
       void probeRunMonitor(state.snapshot, { force: true });
       const runsEl = $("runs-mount")?.querySelector("escurel-runs-panel");
       if (runsEl) {
@@ -10035,7 +10039,10 @@
         renderNotificationSettings(state.snapshot);
       }
     });
-    tauriListen("escurel://live-update", () => refreshActiveLiveViews());
+    tauriListen("escurel://live-update", () => {
+      invalidateHostReadCache(state.snapshot);
+      refreshActiveLiveViews();
+    });
     tauriListen("escurel://outbox-changed", (event) => applyOutboxChanged(event?.payload));
     tauriListen("escurel://open-quick-capture", () => openQuickCaptureModal());
     tauriListen("escurel://send-to-files", (event) => void handleSendToFilesEvent(event?.payload));

@@ -115,7 +115,11 @@ interface ReadCacheEntry {
   value: unknown;
   expiresAt: number;
 }
-const sharedInFlight = new Map<string, Promise<unknown>>();
+interface InFlightEntry {
+  toolName: string;
+  promise: Promise<unknown>;
+}
+const sharedInFlight = new Map<string, InFlightEntry>();
 const sharedToolsCache = new Map<string, ToolDescriptor[]>();
 const sharedReadCache = new Map<string, ReadCacheEntry>();
 let readCacheGeneration = 0;
@@ -139,12 +143,20 @@ export function clearTauriReadCache(keyPrefix?: string, toolNames?: string[]): v
   const toolSet = toolNames && toolNames.length > 0 ? new Set(toolNames) : null;
   if (!keyPrefix && !toolSet) {
     sharedReadCache.clear();
-    return;
+  } else {
+    for (const [key, entry] of sharedReadCache.entries()) {
+      if (keyPrefix && !key.startsWith(keyPrefix)) continue;
+      if (toolSet && !toolSet.has(entry.toolName)) continue;
+      sharedReadCache.delete(key);
+    }
   }
-  for (const [key, entry] of sharedReadCache.entries()) {
+  // Evict matching read-tool in-flight requests so callers after an invalidation/mutation
+  // never coalesce onto a stale pre-invalidation request still on the wire.
+  for (const [key, entry] of sharedInFlight.entries()) {
+    if (entry.toolName === '') continue;
     if (keyPrefix && !key.startsWith(keyPrefix)) continue;
     if (toolSet && !toolSet.has(entry.toolName)) continue;
-    sharedReadCache.delete(key);
+    sharedInFlight.delete(key);
   }
 }
 
@@ -153,10 +165,16 @@ export function clearTauriToolsCache(keyPrefix?: string): void {
   clearTauriReadCache(keyPrefix);
   if (!keyPrefix) {
     sharedToolsCache.clear();
+    for (const [key, entry] of sharedInFlight.entries()) {
+      if (entry.toolName === '') sharedInFlight.delete(key);
+    }
     return;
   }
   for (const key of sharedToolsCache.keys()) {
     if (key.startsWith(keyPrefix)) sharedToolsCache.delete(key);
+  }
+  for (const [key, entry] of sharedInFlight.entries()) {
+    if (entry.toolName === '' && key.startsWith(keyPrefix)) sharedInFlight.delete(key);
   }
 }
 
@@ -224,7 +242,7 @@ export class TauriTransport implements EscurelTransport {
     }
     const existing = sharedInFlight.get(key);
     if (existing) {
-      return (await existing) as T;
+      return (await existing.promise) as T;
     }
     const startGen = readCacheGeneration;
     const ttlMs = READ_CACHE_TTL_MS[name] ?? 0;
@@ -245,9 +263,11 @@ export class TauriTransport implements EscurelTransport {
         return result;
       })
       .finally(() => {
-        sharedInFlight.delete(key);
+        if (sharedInFlight.get(key)?.promise === pending) {
+          sharedInFlight.delete(key);
+        }
       });
-    sharedInFlight.set(key, pending);
+    sharedInFlight.set(key, { toolName: name, promise: pending });
     return (await pending) as T;
   }
 
@@ -267,7 +287,7 @@ export class TauriTransport implements EscurelTransport {
     }
     const existing = sharedInFlight.get(key);
     if (existing) {
-      return [...((await existing) as ToolDescriptor[])];
+      return [...((await existing.promise) as ToolDescriptor[])];
     }
     const pending = this.rpc({
       workspace: this.workspace,
@@ -282,9 +302,11 @@ export class TauriTransport implements EscurelTransport {
         return descriptors;
       })
       .finally(() => {
-        sharedInFlight.delete(key);
+        if (sharedInFlight.get(key)?.promise === pending) {
+          sharedInFlight.delete(key);
+        }
       });
-    sharedInFlight.set(key, pending);
+    sharedInFlight.set(key, { toolName: '', promise: pending });
     return [...((await pending) as ToolDescriptor[])];
   }
 

@@ -60,6 +60,7 @@ export function mountEscurelInspector(
   container: HTMLElement,
   options: {
     workspace: string;
+    targetId?: string;
     activeTab?: InspectorTab;
     initialQueryRef?: string;
     defaultToolProfile?: ToolProfileFilter;
@@ -69,31 +70,40 @@ export function mountEscurelInspector(
   if (options.activeTab) el.activeTab = options.activeTab;
   if (options.initialQueryRef) el.initialQueryRef = options.initialQueryRef;
   if (options.defaultToolProfile) el.defaultToolProfile = options.defaultToolProfile;
-  el.transport = new TauriTransport({ workspace: options.workspace });
+  el.transport = new TauriTransport({
+    workspace: options.workspace,
+    ...(options.targetId ? { targetId: options.targetId } : {}),
+  });
   container.replaceChildren(el);
   return el;
 }
 
 export function mountEscurelRuns(
   container: HTMLElement,
-  options: { workspace: string; initialRunId?: string; pushActive?: boolean },
+  options: { workspace: string; targetId?: string; initialRunId?: string; pushActive?: boolean },
 ): EscurelRunsPanel {
   const el = document.createElement('escurel-runs-panel') as EscurelRunsPanel;
   if (options.initialRunId) el.initialRunId = options.initialRunId;
   if (options.pushActive !== undefined) el.pushActive = options.pushActive;
-  el.transport = new TauriTransport({ workspace: options.workspace });
+  el.transport = new TauriTransport({
+    workspace: options.workspace,
+    ...(options.targetId ? { targetId: options.targetId } : {}),
+  });
   container.replaceChildren(el);
   return el;
 }
 
 export function mountEscurelChat(
   container: HTMLElement,
-  options: { workspace: string; channel?: string; channels?: string[] },
+  options: { workspace: string; targetId?: string; channel?: string; channels?: string[] },
 ): EscurelChatPanel {
   const el = document.createElement('escurel-chat-panel') as EscurelChatPanel;
   if (options.channel) el.channel = options.channel;
   if (options.channels) el.channels = options.channels;
-  el.transport = new TauriTransport({ workspace: options.workspace });
+  el.transport = new TauriTransport({
+    workspace: options.workspace,
+    ...(options.targetId ? { targetId: options.targetId } : {}),
+  });
   container.replaceChildren(el);
   return el;
 }
