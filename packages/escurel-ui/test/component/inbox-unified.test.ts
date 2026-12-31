@@ -293,14 +293,44 @@ describe('<escurel-inbox-panel> Phase 1 Unified Inbox', () => {
       flushFired = true;
     });
     el.outboxItems = [
-      { event_id: 'out-1', title: 'Offline note', mime: 'text/plain', status: 'failed', error: 'offline' },
+      {
+        event_id: 'out-1',
+        title: 'Offline note',
+        mime: 'text/plain',
+        status: 'failed',
+        delivery_state: 'saved_local',
+        delivery_label: 'Saved on this phone',
+        error: 'Waiting for your computer to reconnect',
+      },
     ];
     await el.updateComplete;
     const banner = root.querySelector('[data-outbox-banner]');
     expect(banner).to.exist;
+    expect(banner!.classList.contains('needs-attention')).to.equal(false);
+    expect(banner!.getAttribute('data-delivery-state')).to.equal('saved_local');
     expect(banner!.textContent).to.include('Offline note');
+    expect(banner!.textContent).to.include('Waiting for your computer to reconnect');
     banner!.querySelector<HTMLButtonElement>('button[data-action="retry-outbox"]')!.click();
     expect(flushFired).to.equal(true);
+
+    el.outboxItems = [
+      {
+        event_id: 'out-2',
+        title: 'Big video',
+        mime: 'video/mp4',
+        status: 'failed',
+        delivery_state: 'needs_attention',
+        delivery_label: 'Needs attention',
+        action_label: 'File too large',
+        error: 'This file is too large to send.',
+      },
+    ];
+    await el.updateComplete;
+    const warnBanner = root.querySelector('[data-outbox-banner]');
+    expect(warnBanner).to.exist;
+    expect(warnBanner!.classList.contains('needs-attention')).to.equal(true);
+    expect(warnBanner!.getAttribute('data-delivery-state')).to.equal('needs_attention');
+    expect(warnBanner!.textContent).to.include('File too large');
   });
 
   it('surfaces backend issues[].message on { ok: false } draft refusals', async () => {

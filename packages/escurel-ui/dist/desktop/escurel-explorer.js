@@ -11604,11 +11604,17 @@ ${i.target_page_id}`}
         margin: 8px 14px 0;
         padding: 7px 11px;
         border-radius: 8px;
+        border: 1px solid color-mix(in srgb, var(--vscode-textLink-foreground, #0b5d56) 30%, transparent);
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b5d56) 8%, var(--vscode-editor-background, #ffffff));
+        color: var(--vscode-foreground, #0f172a);
+        font-size: 0.86em;
+        flex: none;
+      }
+
+      .outbox-banner.needs-attention {
         border: 1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 42%, transparent);
         background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 14%, var(--vscode-editor-background, #ffffff));
         color: var(--vscode-editorWarning-foreground, #92400e);
-        font-size: 0.86em;
-        flex: none;
       }
 
       .outbox-banner-text {
@@ -12616,19 +12622,24 @@ ${t.body??""}`).slice(0,4);if(s.length&&i.resolve){let h=await Promise.all(s.map
           </div>
         </details>
       </article>
-    `}renderOutboxBanner(){let t=this.outboxItems??[];if(!t.length)return O;let i=t[0],n=t.slice(0,2).map(d=>d.title||d.event_id).join(", "),s=t.length>2?` +${t.length-2} more`:"",o=t.find(d=>d.error)?.error,a=i?.delivery_label||"Saved on this phone",l=i?.action_label||"Retry";return p`
-      <div class="outbox-banner" data-outbox-banner role="status">
+    `}renderOutboxBanner(){let t=this.outboxItems??[];if(!t.length)return O;let i=t.find(h=>h.delivery_state==="needs_attention"),n=!!i,s=i??t[0],o=t.slice(0,2).map(h=>h.title||h.event_id).join(", "),a=t.length>2?` +${t.length-2} more`:"",l=s?.error||t.find(h=>h.error)?.error,d=s?.delivery_label||"Saved on this phone",c=s?.action_label||"Retry",u=n?"needs_attention":s?.delivery_state||"saved_local";return p`
+      <div
+        class="outbox-banner ${n?"needs-attention":""}"
+        data-outbox-banner
+        data-delivery-state=${u}
+        role="status"
+      >
         <span class="outbox-banner-text">
-          <strong>${a} (${t.length}):</strong>
-          <span>${n}${s}</span>
-          ${o?p`<span class="muted">(${o})</span>`:O}
+          <strong>${d} (${t.length}):</strong>
+          <span>${o}${a}</span>
+          ${l?p`<span class="muted">(${l})</span>`:O}
         </span>
         <button
           type="button"
           data-action="retry-outbox"
           @click=${()=>this.dispatchEvent(new CustomEvent("escurel-outbox-flush",{bubbles:!0,composed:!0}))}
         >
-          ${l}
+          ${c}
         </button>
       </div>
     `}renderUndoBar(){if(!this.heldDecisions.length)return O;let t=this.heldDecisions.find(s=>s.id===this.lastHeldId)??this.heldDecisions[this.heldDecisions.length-1],i=t.item.action==="approve"?"Approved":"Discarded",n=this.heldDecisions.length>1?` (+${this.heldDecisions.length-1} more queued)`:"";return p`

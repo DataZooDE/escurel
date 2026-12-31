@@ -78,6 +78,7 @@ export interface InboxOutboxItem {
   title: string;
   mime: string;
   status: string;
+  delivery_state?: string;
   delivery_label?: string;
   action_label?: string;
   error?: string;
@@ -1408,11 +1409,17 @@ export class EscurelInboxPanel extends LitElement {
         margin: 8px 14px 0;
         padding: 7px 11px;
         border-radius: 8px;
+        border: 1px solid color-mix(in srgb, var(--vscode-textLink-foreground, #0b5d56) 30%, transparent);
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b5d56) 8%, var(--vscode-editor-background, #ffffff));
+        color: var(--vscode-foreground, #0f172a);
+        font-size: 0.86em;
+        flex: none;
+      }
+
+      .outbox-banner.needs-attention {
         border: 1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 42%, transparent);
         background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 14%, var(--vscode-editor-background, #ffffff));
         color: var(--vscode-editorWarning-foreground, #92400e);
-        font-size: 0.86em;
-        flex: none;
       }
 
       .outbox-banner-text {
@@ -4272,17 +4279,25 @@ export class EscurelInboxPanel extends LitElement {
   private renderOutboxBanner() {
     const items = this.outboxItems ?? [];
     if (!items.length) return nothing;
-    const first = items[0];
+    const attentionItem = items.find((item) => item.delivery_state === 'needs_attention');
+    const needsAttention = Boolean(attentionItem);
+    const primary = attentionItem ?? items[0];
     const summary = items
       .slice(0, 2)
       .map((item) => item.title || item.event_id)
       .join(', ');
     const more = items.length > 2 ? ` +${items.length - 2} more` : '';
-    const firstErr = items.find((item) => item.error)?.error;
-    const stateLabel = first?.delivery_label || 'Saved on this phone';
-    const actionLabel = first?.action_label || 'Retry';
+    const firstErr = primary?.error || items.find((item) => item.error)?.error;
+    const stateLabel = primary?.delivery_label || 'Saved on this phone';
+    const actionLabel = primary?.action_label || 'Retry';
+    const deliveryState = needsAttention ? 'needs_attention' : primary?.delivery_state || 'saved_local';
     return html`
-      <div class="outbox-banner" data-outbox-banner role="status">
+      <div
+        class="outbox-banner ${needsAttention ? 'needs-attention' : ''}"
+        data-outbox-banner
+        data-delivery-state=${deliveryState}
+        role="status"
+      >
         <span class="outbox-banner-text">
           <strong>${stateLabel} (${items.length}):</strong>
           <span>${summary}${more}</span>

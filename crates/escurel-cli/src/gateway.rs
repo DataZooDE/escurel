@@ -31,7 +31,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use datazoo_link_core::{
-    CoreSigner as _, LocalSigner, b64url_encode, es256_sign, is_valid_workspace_id, sha256_hex,
+    CoreSigner as _, LocalSigner, b64url_decode, b64url_encode, es256_sign, es256_verify,
+    is_valid_workspace_id, sha256_hex,
 };
 use datazoo_link_node::{
     CloudEnrollment, DEFAULT_MAX_REPLAY_ENTRIES, EnrollmentStore, FileEnrollmentStore,
@@ -78,6 +79,10 @@ const DROP_LIST_PAGE_LIMIT: usize = 50;
 const DROP_LIST_MAX_PAGES: usize = 20;
 const DRAIN_RETRY_INTERVAL_SECS: u64 = 30;
 const ALLOWED_LINK_CHANNELS: &[&str] = &["mcp", "events", "ingest", "drop"];
+const GATEWAY_BOOTSTRAP_TOOL: &str = "escurel_gateway_bootstrap";
+const MAX_REGISTERED_SENDERS: usize = 64;
+const SENDER_POP_MAX_SKEW_SECS: i64 = 300;
+const MAX_SEEN_BOOTSTRAP_NONCES: usize = 1024;
 
 pub const GATEWAY_SUBJECT_HEADER: &str = "x-escurel-gateway-subject";
 pub const GATEWAY_TENANT_HEADER: &str = "x-escurel-gateway-tenant";
@@ -635,20 +640,126 @@ fn load_or_create_hpke_keypair(
 fn export_owner_signing_pubkey_b64(enrollment: &CloudEnrollment) -> Result<String> {
     let signer = LocalSigner::from_pem(&enrollment.outpost_privkey_pem)
         .map_err(|e| anyhow::anyhow!("load node signing key: {e}"))?;
+    export_owner_signing_pubkey_b64_from_signer(&signer)
+}
+
+fn export_owner_signing_pubkey_b64_from_signer(signer: &LocalSigner) -> Result<String> {
     let jwk = signer
         .public_keys()
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("node signing key missing public JWK"))?;
-    let x = datazoo_link_core::b64url_decode(&jwk.x)
-        .map_err(|e| anyhow::anyhow!("decode JWK x: {e}"))?;
-    let y = datazoo_link_core::b64url_decode(&jwk.y)
-        .map_err(|e| anyhow::anyhow!("decode JWK y: {e}"))?;
+    let x = b64url_decode(&jwk.x).map_err(|e| anyhow::anyhow!("decode JWK x: {e}"))?;
+    let y = b64url_decode(&jwk.y).map_err(|e| anyhow::anyhow!("decode JWK y: {e}"))?;
     let mut sec1 = Vec::with_capacity(65);
     sec1.push(0x04);
     sec1.extend_from_slice(&x);
     sec1.extend_from_slice(&y);
     Ok(b64url_encode(&sec1))
+}
+
+fn normalize_gateway_origin_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let (host, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        format!(
+            "{}://{}{}",
+            scheme.to_ascii_lowercase(),
+            host.to_ascii_lowercase(),
+            path
+        )
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canonical_drop_key_descriptor_message(
+    gateway_origin: &str,
+    tenant_id: &str,
+    node_id: &str,
+    enrollment_gen: u64,
+    enc_kid: &str,
+    hpke_public_key_b64url: &str,
+    hpke_alg: &str,
+    owner_signing_pubkey_b64: &str,
+) -> Result<String> {
+    for field in [
+        gateway_origin,
+        tenant_id,
+        node_id,
+        enc_kid,
+        hpke_public_key_b64url,
+        hpke_alg,
+        owner_signing_pubkey_b64,
+    ] {
+        if field.is_empty() || field.chars().any(char::is_control) {
+            bail!("drop-key descriptor field contains invalid control characters or is empty");
+        }
+    }
+    Ok(format!(
+        "escurel-drop-key-descriptor/1\n{gateway_origin}\n{tenant_id}\n{node_id}\n{enrollment_gen}\n{enc_kid}\n{hpke_public_key_b64url}\n{hpke_alg}\n{owner_signing_pubkey_b64}"
+    ))
+}
+
+fn canonical_sender_bootstrap_pop_message(
+    gateway_origin: &str,
+    workspace: &str,
+    device_id: &str,
+    pubkey_sec1_b64: &str,
+    ts: i64,
+    nonce: &str,
+) -> String {
+    let norm_origin = normalize_gateway_origin_key(gateway_origin);
+    format!(
+        "escurel-sender-bootstrap/1\n{norm_origin}\n{workspace}\n{device_id}\n{pubkey_sec1_b64}\n{ts}\n{nonce}"
+    )
+}
+
+fn derive_sender_device_id_from_sec1(raw_sec1: &[u8]) -> String {
+    let pk_b64url = b64url_encode(raw_sec1);
+    format!("device-{}", &sha256_hex(pk_b64url.as_bytes())[..16])
+}
+
+fn build_signed_drop_key_descriptor_json(
+    gateway_origin: &str,
+    tenant_id: &str,
+    node_id: &str,
+    enrollment_gen: u64,
+    hpke: &HpkeKeypair,
+    signer: &LocalSigner,
+) -> Result<serde_json::Value> {
+    let clean_origin = gateway_origin.trim().trim_end_matches('/');
+    let desc = hpke.public_descriptor();
+    let owner_pk_b64 = export_owner_signing_pubkey_b64_from_signer(signer)?;
+    let msg = canonical_drop_key_descriptor_message(
+        clean_origin,
+        tenant_id,
+        node_id,
+        enrollment_gen,
+        &desc.enc_kid,
+        &desc.public_key_b64url,
+        &desc.alg,
+        &owner_pk_b64,
+    )?;
+    let sig = signer
+        .sign_es256(msg.as_bytes())
+        .map_err(|e| anyhow::anyhow!("sign drop-key descriptor: {e}"))?;
+    Ok(serde_json::json!({
+        "gateway_url": clean_origin,
+        "gateway_origin": clean_origin,
+        "tenant_id": tenant_id,
+        "node_id": node_id,
+        "enrollment_gen": enrollment_gen,
+        "enc_kid": desc.enc_kid,
+        "hpke_public_key_b64url": desc.public_key_b64url,
+        "hpke_alg": desc.alg,
+        "owner_signing_pubkey_b64": owner_pk_b64,
+        "descriptor_sig": b64url_encode(&sig),
+    }))
 }
 
 fn pid_is_alive(pid: u32) -> bool {
@@ -796,6 +907,205 @@ impl WorkspaceAclChecker for LocalAclChecker {
     }
 }
 
+struct GatewayBootstrapContext {
+    gateway_origin: String,
+    tenant_id: String,
+    node_id: String,
+    enrollment_gen: u64,
+    signer: Arc<LocalSigner>,
+    hpke: Arc<HpkeKeypair>,
+    sender_devices_path: PathBuf,
+    sender_lock: Arc<Mutex<()>>,
+    seen_nonces: Arc<Mutex<BTreeMap<String, i64>>>,
+    drain_notify: Option<Arc<Notify>>,
+}
+
+impl GatewayBootstrapContext {
+    fn handle_tool_call(
+        &self,
+        workspace: &str,
+        authz: &TrustDecision,
+        rpc_id: serde_json::Value,
+        arguments: &serde_json::Value,
+    ) -> std::result::Result<McpForwardResponse, (u16, String)> {
+        let owner_sub = authz.effective_subject.trim();
+        if owner_sub.is_empty() || is_reserved_identity(owner_sub) {
+            return Err((403, "ESC-ACL-DENIED".to_owned()));
+        }
+
+        let mut sender_registered = false;
+        let has_sender_fields = arguments
+            .get("sender_pubkey_sec1_b64")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+
+        if has_sender_fields {
+            if let Err(err_msg) = self.verify_and_register_sender(workspace, owner_sub, arguments) {
+                let err_resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": err_msg }],
+                    },
+                });
+                let bytes = serde_json::to_vec(&err_resp).map_err(|e| (500, e.to_string()))?;
+                let mut headers = BTreeMap::new();
+                headers.insert("content-type".to_owned(), "application/json".to_owned());
+                return Ok(McpForwardResponse {
+                    status: 200,
+                    headers,
+                    body: bytes,
+                });
+            }
+            sender_registered = true;
+        }
+
+        let mut payload = build_signed_drop_key_descriptor_json(
+            &self.gateway_origin,
+            &self.tenant_id,
+            &self.node_id,
+            self.enrollment_gen,
+            &self.hpke,
+            &self.signer,
+        )
+        .map_err(|e| (500, format!("build drop-key descriptor: {e}")))?;
+        payload["sender_registered"] = serde_json::Value::Bool(sender_registered);
+
+        let text = serde_json::to_string(&payload).map_err(|e| (500, e.to_string()))?;
+        let ok_resp = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "content": [{ "type": "text", "text": text }],
+                "structuredContent": payload,
+            },
+        });
+        let bytes = serde_json::to_vec(&ok_resp).map_err(|e| (500, e.to_string()))?;
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        Ok(McpForwardResponse {
+            status: 200,
+            headers,
+            body: bytes,
+        })
+    }
+
+    fn verify_and_register_sender(
+        &self,
+        workspace: &str,
+        owner_sub: &str,
+        arguments: &serde_json::Value,
+    ) -> std::result::Result<(), String> {
+        let req_str = |k: &str| -> std::result::Result<&str, String> {
+            arguments
+                .get(k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("missing `{k}` for sender bootstrap"))
+        };
+        let device_id = req_str("sender_device_id")?;
+        let pubkey_raw_b64 = req_str("sender_pubkey_sec1_b64")?;
+        let pop_nonce = req_str("sender_pop_nonce")?;
+        let pop_sig_b64 = req_str("sender_pop_sig")?;
+        let pop_ts = arguments
+            .get("sender_pop_ts")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| "missing `sender_pop_ts` for sender bootstrap".to_owned())?;
+
+        if !(16..=128).contains(&pop_nonce.len())
+            || !pop_nonce
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err("invalid `sender_pop_nonce`".to_owned());
+        }
+        let now_s = now_unix_s();
+        if (now_s - pop_ts).abs() > SENDER_POP_MAX_SKEW_SECS {
+            return Err("sender proof timestamp out of allowed window".to_owned());
+        }
+        let raw_sec1 = base64::engine::general_purpose::STANDARD
+            .decode(pubkey_raw_b64)
+            .map_err(|_| "invalid `sender_pubkey_sec1_b64` encoding".to_owned())?;
+        if raw_sec1.len() != 65 || raw_sec1[0] != 0x04 {
+            return Err("sender public key must be 65-byte uncompressed SEC1 P-256".to_owned());
+        }
+        let vk = VerifyingKey::from_sec1_bytes(&raw_sec1)
+            .map_err(|_| "invalid P-256 sender verifying key".to_owned())?;
+        let expected_device_id = derive_sender_device_id_from_sec1(&raw_sec1);
+        if device_id != expected_device_id {
+            return Err("`sender_device_id` does not match `sender_pubkey_sec1_b64`".to_owned());
+        }
+        let canonical_std_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_sec1);
+        let sig_bytes = b64url_decode(pop_sig_b64)
+            .map_err(|_| "invalid `sender_pop_sig` base64url encoding".to_owned())?;
+        if sig_bytes.len() != 64 {
+            return Err("`sender_pop_sig` must be 64-byte ES256 signature".to_owned());
+        }
+        let pop_msg = canonical_sender_bootstrap_pop_message(
+            &self.gateway_origin,
+            workspace,
+            device_id,
+            &canonical_std_b64,
+            pop_ts,
+            pop_nonce,
+        );
+        if !es256_verify(&vk, pop_msg.as_bytes(), &sig_bytes) {
+            return Err("sender proof-of-possession signature verification failed".to_owned());
+        }
+
+        // Single-use nonce check (pruned by age & bounded).
+        {
+            let mut nonces = self
+                .seen_nonces
+                .lock()
+                .map_err(|_| "nonce cache poisoned".to_owned())?;
+            nonces.retain(|_, ts| (now_s - *ts).abs() <= SENDER_POP_MAX_SKEW_SECS * 2);
+            let key = format!("{device_id}:{pop_nonce}");
+            if nonces.contains_key(&key) {
+                return Err("replayed sender bootstrap nonce".to_owned());
+            }
+            if nonces.len() >= MAX_SEEN_BOOTSTRAP_NONCES {
+                nonces.clear();
+            }
+            nonces.insert(key, now_s);
+        }
+
+        // Atomically register sender device (never overwrite an existing different key or owner!).
+        let _guard = self
+            .sender_lock
+            .lock()
+            .map_err(|_| "sender lock poisoned".to_owned())?;
+        let mut entries = read_json_opt::<Vec<SenderDeviceEntry>>(&self.sender_devices_path)
+            .map_err(|e| format!("failed to read sender devices store: {e}"))?
+            .unwrap_or_default();
+        if let Some(existing) = entries.iter().find(|e| e.device_id == device_id) {
+            if existing.public_key_sec1_b64 == canonical_std_b64 && existing.owner_sub == owner_sub
+            {
+                return Ok(());
+            }
+            return Err(
+                "sender device is already registered with a different key or account".to_owned(),
+            );
+        }
+        if entries.len() >= MAX_REGISTERED_SENDERS {
+            return Err("maximum number of registered sender devices reached".to_owned());
+        }
+        entries.push(SenderDeviceEntry {
+            device_id: device_id.to_owned(),
+            public_key_sec1_b64: canonical_std_b64,
+            owner_sub: owner_sub.to_owned(),
+        });
+        write_json_0600(&self.sender_devices_path, &entries)
+            .map_err(|e| format!("failed to persist sender device: {e}"))?;
+        if let Some(ref notify) = self.drain_notify {
+            notify.notify_one();
+        }
+        Ok(())
+    }
+}
+
 struct LocalMcpBackend {
     client: reqwest::Client,
     cli_server: Option<String>,
@@ -804,6 +1114,7 @@ struct LocalMcpBackend {
     fallback_url: String,
     fallback_token: Option<String>,
     tenant_id: String,
+    bootstrap: Option<Arc<GatewayBootstrapContext>>,
 }
 
 #[async_trait]
@@ -813,6 +1124,22 @@ impl McpBackend for LocalMcpBackend {
         req: McpForwardRequest,
         authz: &TrustDecision,
     ) -> std::result::Result<McpForwardResponse, (u16, String)> {
+        if req.method == "POST"
+            && let Some(ref bootstrap) = self.bootstrap
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&req.body)
+            && val.get("method").and_then(serde_json::Value::as_str) == Some("tools/call")
+            && val
+                .pointer("/params/name")
+                .and_then(serde_json::Value::as_str)
+                == Some(GATEWAY_BOOTSTRAP_TOOL)
+        {
+            let rpc_id = val.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let args = val
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            return bootstrap.handle_tool_call(&req.workspace, authz, rpc_id, &args);
+        }
         // Re-resolve live `server.lock` dynamically so daemon restarts on fallback ports work seamlessly!
         let (local_url, local_token) = match local::resolve_local_info(
             self.cli_server.as_deref(),
@@ -1786,18 +2113,16 @@ fn cmd_export_drop_key(paths: &GatewayPaths, json_output: bool) -> Result<()> {
     };
     let hpke =
         load_or_create_hpke_keypair(paths, &enrollment.outpost_id, enrollment.enrollment_gen)?;
-    let desc = hpke.public_descriptor();
-    let owner_pk_b64 = export_owner_signing_pubkey_b64(&enrollment)?;
-    let out = serde_json::json!({
-        "gateway_url": enrollment.gateway_origin,
-        "tenant_id": enrollment.tenant_id,
-        "node_id": enrollment.outpost_id,
-        "enrollment_gen": enrollment.enrollment_gen,
-        "enc_kid": desc.enc_kid,
-        "hpke_public_key_b64url": desc.public_key_b64url,
-        "hpke_alg": desc.alg,
-        "owner_signing_pubkey_b64": owner_pk_b64,
-    });
+    let signer = LocalSigner::from_pem(&enrollment.outpost_privkey_pem)
+        .map_err(|e| anyhow::anyhow!("load node signing key: {e}"))?;
+    let out = build_signed_drop_key_descriptor_json(
+        &enrollment.gateway_origin,
+        &enrollment.tenant_id,
+        &enrollment.outpost_id,
+        enrollment.enrollment_gen,
+        &hpke,
+        &signer,
+    )?;
     if json_output {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
@@ -2258,6 +2583,19 @@ async fn cmd_link(
         privkey_pem: enrollment.outpost_privkey_pem.clone(),
         ca_bundle_path: proxy_cfg.ca_bundle_path.clone(),
     });
+    let sender_drain_notify = Arc::new(Notify::new());
+    let bootstrap_ctx = Arc::new(GatewayBootstrapContext {
+        gateway_origin: enrollment.gateway_origin.clone(),
+        tenant_id: enrollment.tenant_id.clone(),
+        node_id: enrollment.outpost_id.clone(),
+        enrollment_gen: enrollment.enrollment_gen,
+        signer: signer.clone(),
+        hpke: hpke.clone(),
+        sender_devices_path: paths.sender_devices(),
+        sender_lock: Arc::new(Mutex::new(())),
+        seen_nonces: Arc::new(Mutex::new(BTreeMap::new())),
+        drain_notify: Some(sender_drain_notify.clone()),
+    });
     let drainer = Arc::new(OfflineDropDrainer::new(
         enrollment.tenant_id.clone(),
         enrollment.outpost_id.clone(),
@@ -2323,6 +2661,7 @@ async fn cmd_link(
             fallback_url: local_server_url,
             fallback_token: local_token,
             tenant_id: enrollment.tenant_id.clone(),
+            bootstrap: Some(bootstrap_ctx),
         }),
         Arc::new(OpenEventHintSource {
             keepalive: sse_keepalive.clone(),
@@ -2457,16 +2796,20 @@ async fn cmd_link(
     let stop_flag = args.stop_flag.clone();
     let wake_flag = args.wake_flag.clone();
 
-    // Periodic retry tick for transient offline-drop failures.
+    // Periodic retry tick (plus immediate wakeup when a new sender device bootstraps).
     let retry_drainer = drainer.clone();
     let retry_lock = drain_lock.clone();
     let retry_cfg = paths.config();
     let retry_sender = paths.sender_devices();
+    let retry_notify = sender_drain_notify;
     let retry_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(DRAIN_RETRY_INTERVAL_SECS));
         tick.tick().await;
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = retry_notify.notified() => {}
+            }
             if let Err(e) =
                 run_drain_serialized(&retry_lock, &retry_drainer, &retry_cfg, &retry_sender).await
             {
@@ -3068,6 +3411,233 @@ mod tests {
         assert!(
             err.to_string().contains("https://"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_bootstrap_tool_returns_signed_descriptor_and_enforces_sender_pop() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = GatewayPaths::new(tmp.path());
+        create_dir_0700(&paths.root).unwrap();
+        let node_signer = Arc::new(LocalSigner::generate().unwrap());
+        let hpke = Arc::new(HpkeKeypair::generate("node-boot-1", 2).unwrap());
+        let ctx = Arc::new(GatewayBootstrapContext {
+            gateway_origin: "https://gateway.escurel.io".to_owned(),
+            tenant_id: "t_joachim".to_owned(),
+            node_id: "node-boot-1".to_owned(),
+            enrollment_gen: 2,
+            signer: node_signer.clone(),
+            hpke: hpke.clone(),
+            sender_devices_path: paths.sender_devices(),
+            sender_lock: Arc::new(Mutex::new(())),
+            seen_nonces: Arc::new(Mutex::new(BTreeMap::new())),
+            drain_notify: None,
+        });
+        let backend = LocalMcpBackend {
+            client: build_loopback_reqwest_client(Duration::from_secs(2)).unwrap(),
+            cli_server: None,
+            cli_workspace: None,
+            cli_config: None,
+            fallback_url: "http://127.0.0.1:1".to_owned(),
+            fallback_token: None,
+            tenant_id: "t_joachim".to_owned(),
+            bootstrap: Some(ctx),
+        };
+
+        let phone_sk = p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let phone_sec1 = phone_sk
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec();
+        let phone_pub_std = base64::engine::general_purpose::STANDARD.encode(&phone_sec1);
+        let phone_dev_id = derive_sender_device_id_from_sec1(&phone_sec1);
+        let ts = now_unix_s();
+        let nonce1 = "nonce-boot-0000000001";
+        let pop_msg = canonical_sender_bootstrap_pop_message(
+            "https://gateway.escurel.io",
+            "personal",
+            &phone_dev_id,
+            &phone_pub_std,
+            ts,
+            nonce1,
+        );
+        let pop_sig = b64url_encode(&es256_sign(&phone_sk, pop_msg.as_bytes()));
+        let authz_joachim = TrustDecision {
+            allowed: true,
+            effective_subject: "joachim@example.com".to_owned(),
+            ..Default::default()
+        };
+
+        let make_req = |args: serde_json::Value| McpForwardRequest {
+            workspace: "personal".to_owned(),
+            method: "POST".to_owned(),
+            path: "/w/personal/mcp".to_owned(),
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": GATEWAY_BOOTSTRAP_TOOL,
+                    "arguments": args,
+                }
+            }))
+            .unwrap(),
+        };
+
+        // 1) Valid PoP registers sender and returns ES256-signed drop-key descriptor.
+        let resp = backend
+            .forward(
+                make_req(serde_json::json!({
+                    "sender_device_id": phone_dev_id,
+                    "sender_pubkey_sec1_b64": phone_pub_std,
+                    "sender_pop_ts": ts,
+                    "sender_pop_nonce": nonce1,
+                    "sender_pop_sig": pop_sig,
+                })),
+                &authz_joachim,
+            )
+            .await
+            .expect("bootstrap must succeed");
+        assert_eq!(resp.status, 200);
+        let val: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let sc = val.pointer("/result/structuredContent").unwrap();
+        assert_eq!(sc["node_id"], "node-boot-1");
+        assert_eq!(sc["tenant_id"], "t_joachim");
+        assert_eq!(sc["enrollment_gen"], 2);
+        assert_eq!(sc["sender_registered"], true);
+
+        // Verify descriptor_sig using owner_signing_pubkey_b64!
+        let owner_pk_raw = b64url_decode(sc["owner_signing_pubkey_b64"].as_str().unwrap()).unwrap();
+        let owner_vk = VerifyingKey::from_sec1_bytes(&owner_pk_raw).unwrap();
+        let d_msg = canonical_drop_key_descriptor_message(
+            sc["gateway_origin"].as_str().unwrap(),
+            sc["tenant_id"].as_str().unwrap(),
+            sc["node_id"].as_str().unwrap(),
+            sc["enrollment_gen"].as_u64().unwrap(),
+            sc["enc_kid"].as_str().unwrap(),
+            sc["hpke_public_key_b64url"].as_str().unwrap(),
+            sc["hpke_alg"].as_str().unwrap(),
+            sc["owner_signing_pubkey_b64"].as_str().unwrap(),
+        )
+        .unwrap();
+        let d_sig = b64url_decode(sc["descriptor_sig"].as_str().unwrap()).unwrap();
+        assert!(es256_verify(&owner_vk, d_msg.as_bytes(), &d_sig));
+
+        // Verify sender persisted to sender_devices.json bound to authz.effective_subject.
+        let dir = load_sender_keys(&paths).unwrap();
+        let rec = dir
+            .lookup_device("t_joachim", &phone_dev_id)
+            .unwrap()
+            .expect("sender must be persisted");
+        assert_eq!(rec.owner_sub, "joachim@example.com");
+
+        // 2) Replayed nonce must fail closed!
+        let replay = backend
+            .forward(
+                make_req(serde_json::json!({
+                    "sender_device_id": phone_dev_id,
+                    "sender_pubkey_sec1_b64": phone_pub_std,
+                    "sender_pop_ts": ts,
+                    "sender_pop_nonce": nonce1,
+                    "sender_pop_sig": pop_sig,
+                })),
+                &authz_joachim,
+            )
+            .await
+            .unwrap();
+        let rval: serde_json::Value = serde_json::from_slice(&replay.body).unwrap();
+        assert_eq!(
+            rval.pointer("/result/isError"),
+            Some(&serde_json::json!(true))
+        );
+
+        // 3) Different account trying to hijack the same sender_device_id must fail closed!
+        let nonce2 = "nonce-boot-0000000002";
+        let pop_msg2 = canonical_sender_bootstrap_pop_message(
+            "https://gateway.escurel.io",
+            "personal",
+            &phone_dev_id,
+            &phone_pub_std,
+            ts,
+            nonce2,
+        );
+        let pop_sig2 = b64url_encode(&es256_sign(&phone_sk, pop_msg2.as_bytes()));
+        let authz_other = TrustDecision {
+            allowed: true,
+            effective_subject: "mallory@example.com".to_owned(),
+            ..Default::default()
+        };
+        let hijack = backend
+            .forward(
+                make_req(serde_json::json!({
+                    "sender_device_id": phone_dev_id,
+                    "sender_pubkey_sec1_b64": phone_pub_std,
+                    "sender_pop_ts": ts,
+                    "sender_pop_nonce": nonce2,
+                    "sender_pop_sig": pop_sig2,
+                })),
+                &authz_other,
+            )
+            .await
+            .unwrap();
+        let hval: serde_json::Value = serde_json::from_slice(&hijack.body).unwrap();
+        assert_eq!(
+            hval.pointer("/result/isError"),
+            Some(&serde_json::json!(true))
+        );
+
+        // 4) Forged PoP signature must fail closed!
+        let nonce3 = "nonce-boot-0000000003";
+        let forged_sig = b64url_encode(&[0u8; 64]);
+        let forged = backend
+            .forward(
+                make_req(serde_json::json!({
+                    "sender_device_id": phone_dev_id,
+                    "sender_pubkey_sec1_b64": phone_pub_std,
+                    "sender_pop_ts": ts,
+                    "sender_pop_nonce": nonce3,
+                    "sender_pop_sig": forged_sig,
+                })),
+                &authz_joachim,
+            )
+            .await
+            .unwrap();
+        let fval: serde_json::Value = serde_json::from_slice(&forged.body).unwrap();
+        assert_eq!(
+            fval.pointer("/result/isError"),
+            Some(&serde_json::json!(true))
+        );
+
+        // 5) Idempotent re-registration for same user with fresh nonce succeeds!
+        let nonce4 = "nonce-boot-0000000004";
+        let pop_msg4 = canonical_sender_bootstrap_pop_message(
+            "https://gateway.escurel.io",
+            "personal",
+            &phone_dev_id,
+            &phone_pub_std,
+            ts,
+            nonce4,
+        );
+        let pop_sig4 = b64url_encode(&es256_sign(&phone_sk, pop_msg4.as_bytes()));
+        let idem = backend
+            .forward(
+                make_req(serde_json::json!({
+                    "sender_device_id": phone_dev_id,
+                    "sender_pubkey_sec1_b64": phone_pub_std,
+                    "sender_pop_ts": ts,
+                    "sender_pop_nonce": nonce4,
+                    "sender_pop_sig": pop_sig4,
+                })),
+                &authz_joachim,
+            )
+            .await
+            .unwrap();
+        let ival: serde_json::Value = serde_json::from_slice(&idem.body).unwrap();
+        assert_eq!(
+            ival.pointer("/result/structuredContent/sender_registered"),
+            Some(&serde_json::json!(true))
         );
     }
 }

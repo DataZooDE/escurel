@@ -4001,8 +4001,19 @@
     }
   }
 
+  function hasAutoRetryableOutboxItems() {
+    return (
+      Array.isArray(state.outboxItems) &&
+      state.outboxItems.some((item) => item?.delivery_state !== "needs_attention")
+    );
+  }
+
   async function flushOutboxAndRefresh(includeNeedsAttention = false) {
     if (!hasIpc()) return { delivered: 0, failed: 0, remaining: 0, errors: [] };
+    if (!includeNeedsAttention && state.outboxFlushing) {
+      return { delivered: 0, failed: 0, remaining: state.outboxItems.length, errors: [] };
+    }
+    state.outboxFlushing = true;
     try {
       const report = await tauriInvoke("outbox_flush_cmd", {
         includeNeedsAttention: Boolean(includeNeedsAttention),
@@ -4016,6 +4027,8 @@
     } catch (err) {
       setToast("warning", `Outbox flush failed: ${errorText(err)}`);
       return { delivered: 0, failed: 1, remaining: state.outboxItems.length, errors: [] };
+    } finally {
+      state.outboxFlushing = false;
     }
   }
 
@@ -10160,6 +10173,9 @@
     state.pollIntervalMs = desiredMs;
     state.pollTimer = setInterval(() => {
       if (document.hidden || state.busy || isWizardActive()) return;
+      if (hasAutoRetryableOutboxItems() && hasIpc()) {
+        void flushOutboxAndRefresh(false);
+      }
       refresh();
     }, desiredMs);
   }
@@ -12459,6 +12475,9 @@
       renderPhoneOfflineBanners();
       invalidateHostReadCache(state.snapshot);
       if (state.snapshot) {
+        if (hasAutoRetryableOutboxItems() && hasIpc()) {
+          void flushOutboxAndRefresh(false);
+        }
         void loadMobileSkills(state.snapshot, { force: true }).finally(() => {
           phoneOfflineBypassOnce = false;
         });
@@ -12548,6 +12567,9 @@
     }
     await loadOutboxItems();
     await refresh();
+    if (hasAutoRetryableOutboxItems() && hasIpc()) {
+      void flushOutboxAndRefresh(false);
+    }
     await checkPendingSendTo();
     void loadOsSendToStatus();
     void loadNotificationPrefs();

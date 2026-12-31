@@ -196,6 +196,13 @@ pub enum PinPolicy {
     Pinned(PinnedTarget),
     /// Explicitly unpinned local loopback daemon.
     UnpinnedLocal,
+    /// Authenticated OAuth Cloud Gateway online capture when the desktop has not yet
+    /// advertised a drop-key descriptor (e.g. older Escurel Desktop binary).
+    /// Offline drops are NEVER permitted under this policy; if an OwnerReceipt is returned
+    /// its event_id, workspace, and content_sha256 bindings are still checked.
+    UnpinnedOAuthOnline {
+        expected_workspace: String,
+    },
 }
 
 /// Outcome returned by [`ReceiptCaptureSender`].
@@ -393,25 +400,200 @@ fn write_streaming_0600<R: std::io::Read>(
     write_res
 }
 
+fn is_in_transit_error(err: &str) -> bool {
+    err.to_ascii_lowercase().starts_with("on_its_way:")
+}
+
 fn is_needs_attention_error(err: &str) -> Option<&'static str> {
     let lower = err.to_ascii_lowercase();
-    if lower.starts_with("on_its_way:") {
+    if lower.starts_with("on_its_way:")
+        || lower.contains("waiting for your computer")
+        || lower.contains("missing signed owner receipt")
+    {
         return None;
     }
-    if lower.contains("offline drop rejected") || lower.contains("drop_nacked") {
+    if lower.contains("offline drop rejected")
+        || lower.contains("drop_nacked")
+        || lower.contains("could not accept this capture")
+    {
         Some("Review capture")
-    } else if lower.contains("401") || lower.contains("revoked") || lower.contains("expired") {
+    } else if lower.contains("security key changed")
+        || lower.contains("security key is incomplete")
+        || lower.contains("verify your computer's security key")
+        || lower.contains("enrollment_gen_mismatch")
+        || lower.contains("key mismatch")
+        || lower.contains("owner receipt es256")
+        || lower.contains("owner receipt owner_node mismatch")
+        || lower.contains("receipt signature verification failed")
+        || lower.contains("node_not_found")
+    {
+        Some("Sign in again")
+    } else if lower.contains("401")
+        || lower.contains("revoked")
+        || lower.contains("expired")
+        || lower.contains("sign in again")
+        || lower.contains("unauthorized")
+    {
         Some("Reconnect laptop")
     } else if lower.contains("413")
         || lower.contains("too large")
         || lower.contains("payload too large")
     {
         Some("File too large")
-    } else if lower.contains("403") || lower.contains("acl") || lower.contains("forbidden") {
+    } else if lower.contains("403")
+        || lower.contains("acl")
+        || lower.contains("forbidden")
+        || lower.contains("permission")
+    {
         Some("Review permissions")
+    } else if lower.contains("ambiguous_node") || lower.contains("multiple computers") {
+        Some("Reconnect computer")
     } else {
         None
     }
+}
+
+/// Convert any raw or legacy outbox error string into concise, jargon-free plain English
+/// suitable for user-facing banners on mobile and desktop.
+#[must_use]
+pub fn humanize_outbox_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Waiting for your computer to reconnect".to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("on_its_way:") {
+        return "Waiting for your computer to come online".to_owned();
+    }
+    if lower.contains("export-drop-key")
+        || lower.contains("hpke key descriptor")
+        || lower.contains("pinned desktop key descriptor")
+        || lower.contains("waiting for your computer")
+        || lower.contains("node_offline")
+        || lower.contains("503")
+        || lower.contains("service unavailable")
+        || lower.contains("connection refused")
+        || lower.contains("failed to connect")
+        || lower.contains("timed out")
+        || lower.contains("offline")
+    {
+        return "Waiting for your computer to reconnect".to_owned();
+    }
+    if lower.contains("missing signed owner receipt") {
+        return "Waiting for confirmation from your computer".to_owned();
+    }
+    if lower.contains("security key changed")
+        || lower.contains("enrollment_gen_mismatch")
+        || lower.contains("owner receipt")
+        || lower.contains("key mismatch")
+    {
+        return "Your computer's security key changed. Please sign in again to reconnect."
+            .to_owned();
+    }
+    if lower.contains("security key is incomplete")
+        || lower.contains("verify your computer's security key")
+    {
+        return "Could not verify your computer's security key. Please sign in again.".to_owned();
+    }
+    if lower.contains("413")
+        || lower.contains("too large")
+        || lower.contains("payload too large")
+        || lower.contains("exceeds limit")
+    {
+        return "This file is too large to send.".to_owned();
+    }
+    if lower.contains("offline drop rejected")
+        || lower.contains("drop_nacked")
+        || lower.contains("could not accept this capture")
+    {
+        return "Your computer could not accept this capture. Try capturing it again.".to_owned();
+    }
+    if lower.contains("401")
+        || lower.contains("invalid_grant")
+        || lower.contains("oauth refresh rejected")
+        || lower.contains("oauth token refresh rejected")
+        || lower.contains("sign-in expired")
+        || lower.contains("unauthorized")
+        || lower.contains("revoked")
+        || lower.contains("expired")
+    {
+        return "Your sign-in expired. Please sign in again.".to_owned();
+    }
+    if lower.contains("403")
+        || lower.contains("forbidden")
+        || lower.contains("insufficient_scope")
+        || lower.contains("acl")
+        || lower.contains("permission")
+    {
+        return "This account doesn't have permission to post to this workspace.".to_owned();
+    }
+    if lower.contains("ambiguous_node") || lower.contains("multiple computers") {
+        return "Multiple computers are connected to this workspace. Reconnect in Settings."
+            .to_owned();
+    }
+    if lower.contains("node_not_found") || lower.contains("paired profile") {
+        return "Your computer could not be found. Please sign in again to reconnect.".to_owned();
+    }
+    let single_line: String = trimmed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if single_line.chars().count() <= 140 {
+        single_line
+    } else {
+        let mut out: String = single_line.chars().take(139).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn verify_unpinned_oauth_online_receipt(
+    receipt: &Value,
+    expected_event_id: &str,
+    expected_workspace: &str,
+    expected_content_sha256: Option<&str>,
+) -> Result<u64, String> {
+    let req_str = |k: &str| -> Result<&str, String> {
+        receipt
+            .get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("owner receipt missing `{k}`"))
+    };
+    let event_id = req_str("event_id")?;
+    let workspace = req_str("workspace")?;
+    let _owner_node = req_str("owner_node")?;
+    let content_sha256 = req_str("content_sha256")?;
+    let _sig = req_str("sig")?;
+    let revision = receipt
+        .get("revision")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "owner receipt missing `revision`".to_owned())?;
+    let _issued = receipt
+        .get("issued_at_unix")
+        .and_then(Value::as_i64)
+        .filter(|&ts| ts > 0)
+        .ok_or_else(|| "owner receipt missing valid `issued_at_unix`".to_owned())?;
+    if event_id != expected_event_id {
+        return Err("owner receipt event_id mismatch".to_owned());
+    }
+    if workspace != expected_workspace {
+        return Err("owner receipt workspace mismatch".to_owned());
+    }
+    if content_sha256.len() != 64 {
+        return Err("owner receipt invalid content_sha256 length".to_owned());
+    }
+    if let Some(exp_sha) = expected_content_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !content_sha256.eq_ignore_ascii_case(exp_sha)
+    {
+        return Err("owner receipt content_sha256 mismatch".to_owned());
+    }
+    Ok(revision)
 }
 
 /// Process-wide mutex keyed by canonical directory path so concurrent in-process
@@ -942,30 +1124,48 @@ impl OutboxStore {
 
             let verified = result.and_then(|outcome| {
                 let mut revision = None;
-                if let PinPolicy::Pinned(pinned) = policy {
-                    if let Some(ref gw_rcpt) = outcome.gateway_owner_receipt {
-                        let rev = crate::device_keys::verify_gateway_owner_receipt_value(
-                            gw_rcpt,
-                            &pinned.signing_pubkey_b64,
-                            &item.event_id,
-                            &pinned.expected_workspace,
-                            &pinned.owner_node,
-                            item.content_sha256.as_deref(),
-                        )?;
-                        revision = Some(rev);
-                    } else if let Some(ref rcpt) = outcome.receipt {
-                        verify_capture_receipt(
-                            rcpt,
-                            &pinned.signing_pubkey_b64,
-                            &item.event_id,
-                            &pinned.expected_workspace,
-                            Some(&pinned.owner_node),
-                            item.content_sha256.as_deref(),
-                        )?;
-                        revision = Some(rcpt.revision);
-                    } else {
-                        return Err("missing signed owner receipt; retaining for retry".to_owned());
+                match policy {
+                    PinPolicy::Pinned(pinned) => {
+                        if let Some(ref gw_rcpt) = outcome.gateway_owner_receipt {
+                            let rev = crate::device_keys::verify_gateway_owner_receipt_value(
+                                gw_rcpt,
+                                &pinned.signing_pubkey_b64,
+                                &item.event_id,
+                                &pinned.expected_workspace,
+                                &pinned.owner_node,
+                                item.content_sha256.as_deref(),
+                            )?;
+                            revision = Some(rev);
+                        } else if let Some(ref rcpt) = outcome.receipt {
+                            verify_capture_receipt(
+                                rcpt,
+                                &pinned.signing_pubkey_b64,
+                                &item.event_id,
+                                &pinned.expected_workspace,
+                                Some(&pinned.owner_node),
+                                item.content_sha256.as_deref(),
+                            )?;
+                            revision = Some(rcpt.revision);
+                        } else {
+                            return Err(
+                                "missing signed owner receipt; retaining for retry".to_owned()
+                            );
+                        }
                     }
+                    PinPolicy::UnpinnedOAuthOnline { expected_workspace } => {
+                        if let Some(ref gw_rcpt) = outcome.gateway_owner_receipt {
+                            let rev = verify_unpinned_oauth_online_receipt(
+                                gw_rcpt,
+                                &item.event_id,
+                                &expected_workspace,
+                                item.content_sha256.as_deref(),
+                            )?;
+                            revision = Some(rev);
+                        } else if let Some(ref rcpt) = outcome.receipt {
+                            revision = Some(rcpt.revision);
+                        }
+                    }
+                    PinPolicy::UnpinnedLocal => {}
                 }
                 Ok((revision, outcome.index_state))
             });
@@ -1013,7 +1213,10 @@ impl OutboxStore {
                     {
                         existing.attempts = existing.attempts.saturating_add(1);
                         existing.last_error = Some(err.clone());
-                        if let Some(action) = is_needs_attention_error(&err) {
+                        if is_in_transit_error(&err) {
+                            existing.delivery_state = DeliveryState::InTransit;
+                            existing.action_label = None;
+                        } else if let Some(action) = is_needs_attention_error(&err) {
                             existing.delivery_state = DeliveryState::NeedsAttention;
                             existing.action_label = Some(action.to_owned());
                         } else {
@@ -1048,7 +1251,10 @@ impl OutboxStore {
         {
             existing.attempts = existing.attempts.saturating_add(1);
             existing.last_error = Some(err.to_owned());
-            if let Some(action) = is_needs_attention_error(err) {
+            if is_in_transit_error(err) {
+                existing.delivery_state = DeliveryState::InTransit;
+                existing.action_label = None;
+            } else if let Some(action) = is_needs_attention_error(err) {
                 existing.delivery_state = DeliveryState::NeedsAttention;
                 existing.action_label = Some(action.to_owned());
             } else {
