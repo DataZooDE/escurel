@@ -363,15 +363,24 @@
         <!-- Mobile Compact Top Bar (shown on Android / <=767px) -->
         <header id="mobile-topbar" class="mobile-topbar">
           <div class="mobile-topbar-brand">
-            <span class="mobile-brand-mark" aria-hidden="true">E</span>
-            <select id="mobile-target-select" class="mobile-target-select" aria-label="Knowledge Base and Target"></select>
+            <button id="mobile-topbar-back-btn" type="button" class="icon-btn mobile-topbar-back-btn hidden" aria-label="Back to Inbox list" title="Back">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m15 18-6-6 6-6" />
+              </svg>
+            </button>
+            <h1 id="mobile-topbar-title" class="mobile-topbar-title">Inbox</h1>
+            <select id="mobile-target-select" class="mobile-target-select" aria-label="Knowledge base"></select>
           </div>
           <div class="mobile-topbar-actions">
-            <button id="mobile-pair-open-btn" type="button" class="btn btn-sm mobile-touch-btn">
-              Pair &amp; Settings
+            <button id="mobile-settings-open-btn" type="button" class="icon-btn mobile-settings-btn" aria-label="Settings" title="Settings">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              </svg>
             </button>
           </div>
         </header>
+        <div id="mobile-ptr-indicator" class="mobile-ptr-indicator hidden" role="status" aria-live="polite">Refreshing…</div>
 
         <header class="topbar" data-tauri-drag-region>
           <div class="topbar-left" data-tauri-drag-region>
@@ -720,16 +729,24 @@
                 </div>
               </div>
             </div>
+            <div id="mobile-offline-banner" class="mobile-offline-banner hidden" role="status" aria-live="polite">
+              <div class="mobile-offline-banner-body">
+                <div id="mobile-offline-title" class="mobile-offline-title">Your computer is not connected right now</div>
+                <div id="mobile-offline-detail" class="mobile-offline-detail">Open Escurel Desktop on your computer to reconnect. Notes you capture meanwhile are kept safely.</div>
+              </div>
+              <button id="mobile-offline-retry-btn" type="button" class="btn btn-sm mobile-touch-btn">Try again</button>
+            </div>
             <div id="inbox-mount" class="workbench-mount hidden"></div>
           </section>
 
           <!-- View: Skills (Mobile-first skill list & manual trigger) -->
           <section id="view-skills" class="view-panel hidden">
-            <div class="mobile-skills-header">
-              <h2 class="mobile-skills-title">Skills</h2>
-              <button id="mobile-skills-refresh-btn" type="button" class="btn btn-sm mobile-touch-btn">
-                Refresh
-              </button>
+            <div id="mobile-skills-offline-banner" class="mobile-offline-banner hidden" role="status" aria-live="polite">
+              <div class="mobile-offline-banner-body">
+                <div id="mobile-skills-offline-title" class="mobile-offline-title">Your computer is not connected right now</div>
+                <div id="mobile-skills-offline-detail" class="mobile-offline-detail">Open Escurel Desktop on your computer to reconnect. Notes you capture meanwhile are kept safely.</div>
+              </div>
+              <button id="mobile-skills-offline-retry-btn" type="button" class="btn btn-sm mobile-touch-btn">Try again</button>
             </div>
             <div id="mobile-skills-list" class="mobile-skills-list"></div>
           </section>
@@ -1181,46 +1198,167 @@
               </div>
             </div>
 
-            <div class="pref-group">
+            <div id="settings-cloud-gateway-group" class="pref-group">
               <div class="pref-group-label">Cloud Gateway</div>
-              <div class="pref-card">
-                <div class="pref-row">
-                  <div class="pref-row-text">
-                    <div class="pref-row-title">Status</div>
-                    <div id="gw-status-text" class="pref-row-desc">Not paired with a cloud gateway.</div>
-                  </div>
-                  <div class="inline-actions" style="display:flex;gap:8px;">
-                    <button id="gw-refresh-btn" type="button" class="btn btn-sm">Refresh</button>
-                    <button id="gw-link-start-btn" type="button" class="btn btn-sm hidden">Start Relay</button>
-                    <button id="gw-unpair-btn" type="button" class="btn btn-sm hidden">Unpair</button>
-                  </div>
-                </div>
-                <div id="gw-pair-row" class="pref-row" style="flex-direction:column;align-items:stretch;gap:8px;">
-                  <div class="pref-row-text">
-                    <div class="pref-row-title">Pair Desktop with Cloud Gateway</div>
-                    <div class="pref-row-desc">Paste an <code>escurel-pair://v2?...</code> link from your gateway Console.</div>
-                  </div>
-                  <div style="display:flex;gap:8px;">
-                    <input id="gw-pair-uri-input" type="text" class="input" placeholder="escurel-pair://v2?..." autocomplete="off" spellcheck="false" style="flex:1;" />
-                    <button id="gw-pair-start-btn" type="button" class="btn btn-sm btn-primary">Pair</button>
-                  </div>
-                  <div id="gw-sas-box" class="hidden" style="padding:10px 12px;border:1px solid var(--border-subtle,#d0d7de);border-radius:8px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
-                    <div>
-                      <div style="font-size:12px;opacity:0.75;">Confirm this 6-digit code matches the Console:</div>
-                      <div id="gw-sas-code" style="font-family:monospace;font-size:20px;font-weight:700;letter-spacing:0.15em;">—</div>
+              <div class="pref-card gw-card">
+                <div class="pref-row gw-header-row">
+                  <div class="gw-status-summary">
+                    <div class="gw-status-title-row">
+                      <span id="gw-status-badge" class="gw-status-badge is-disconnected">
+                        <span class="gw-status-dot" aria-hidden="true"></span>
+                        <span id="gw-status-badge-label">Not connected</span>
+                      </span>
+                      <span id="gw-status-origin" class="gw-status-origin hidden"></span>
                     </div>
-                    <button id="gw-sas-confirm-btn" type="button" class="btn btn-sm btn-primary">Confirm SAS</button>
+                    <div id="gw-status-text" class="pref-row-desc">Connect this desktop to access your knowledge base from your phone and AI clients without a VPN or open ports.</div>
+                    <div id="gw-status-meta" class="gw-status-meta hidden"></div>
+                  </div>
+                  <div class="gw-actions">
+                    <button id="gw-open-console-btn" type="button" class="btn btn-sm">Open Console</button>
+                    <button id="gw-unpair-btn" type="button" class="btn btn-sm btn-danger hidden">Unpair</button>
+                    <button id="gw-refresh-btn" type="button" class="btn btn-sm btn-ghost" title="Refresh status" aria-label="Refresh Cloud Gateway status">Refresh</button>
                   </div>
                 </div>
-                <div id="gw-oauth-row" class="pref-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+
+                <div id="gw-reachable-row" class="pref-row hidden">
                   <div class="pref-row-text">
-                    <div class="pref-row-title">Sign in via Cloud Gateway (OAuth 2.1)</div>
-                    <div class="pref-row-desc">Connect this device using your gateway URL and workspace (PKCE, alongside direct pairing).</div>
+                    <div class="pref-row-title">Reachable from my phone</div>
+                    <div id="gw-reachable-desc" class="pref-row-desc">Keep this computer connected automatically while Escurel Desktop is running.</div>
                   </div>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <input id="gw-oauth-url-input" type="url" class="input" placeholder="https://gateway.escurel.io" style="flex:2;min-width:180px;" />
-                    <input id="gw-oauth-ws-input" type="text" class="input" placeholder="personal" value="personal" style="flex:1;min-width:100px;" />
-                    <button id="gw-oauth-login-btn" type="button" class="btn btn-sm">Sign in</button>
+                  <button
+                    type="button"
+                    id="gw-reachable-toggle"
+                    class="switch"
+                    role="switch"
+                    aria-checked="true"
+                    aria-label="Reachable from my phone"
+                  >
+                    <span class="switch-thumb"></span>
+                  </button>
+                </div>
+
+                <div id="gw-shared-kbs-row" class="pref-row hidden">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Shared knowledge bases</div>
+                    <div id="gw-shared-kbs-hint" class="pref-row-desc">Available on your phone and connected AI clients. To change this list, unpair and pair again.</div>
+                  </div>
+                  <div id="gw-shared-kbs-list" class="gw-kb-chips"></div>
+                </div>
+
+                <div id="gw-unpair-confirm" class="gw-confirm-strip hidden" role="alertdialog" aria-label="Confirm unpair">
+                  <span class="gw-confirm-text">Disconnect this desktop from the cloud gateway? Local files and settings stay intact.</span>
+                  <div class="gw-confirm-actions">
+                    <button id="gw-unpair-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
+                    <button id="gw-unpair-confirm-btn" type="button" class="btn btn-sm btn-danger">Remove Pairing</button>
+                  </div>
+                </div>
+
+                <div id="gw-pair-row" class="pref-row gw-pair-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Pairing link</div>
+                    <div class="pref-row-desc">In the gateway Console, choose <strong>Pair Desktop</strong> and paste the <code>escurel-pair://v2?…</code> link here.</div>
+                  </div>
+                  <div class="gw-pair-controls">
+                    <input id="gw-pair-uri-input" type="text" class="input gw-pair-input" placeholder="escurel-pair://v2?…" autocomplete="off" spellcheck="false" />
+                    <button id="gw-pair-start-btn" type="button" class="btn btn-sm btn-primary gw-pair-btn">Pair</button>
+                  </div>
+                </div>
+
+                <div id="gw-sas-box" class="gw-sas-box hidden" role="region" aria-live="polite">
+                  <div class="gw-sas-details">
+                    <div id="gw-sas-title" class="gw-sas-title">Verify this code matches the gateway Console</div>
+                    <div id="gw-sas-subtitle" class="pref-row-desc"></div>
+                  </div>
+                  <div class="gw-sas-right">
+                    <div id="gw-sas-code" class="gw-sas-code">—</div>
+                    <div class="gw-sas-actions">
+                      <button id="gw-sas-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
+                      <button id="gw-sas-confirm-btn" type="button" class="btn btn-sm btn-primary">Confirm &amp; Connect</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div id="gw-feedback-box" class="net-proxy-test-result hidden" role="status" aria-live="polite">
+                  <div id="gw-feedback-text" class="net-proxy-test-detail"></div>
+                </div>
+              </div>
+            </div>
+
+            <div id="settings-network-group" class="pref-group">
+              <div class="pref-group-label">Network</div>
+              <div class="pref-card">
+                <div class="pref-row net-proxy-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Proxy mode</div>
+                    <div id="net-proxy-mode-desc" class="pref-row-desc">Recommended for most people. Uses your computer's internet settings.</div>
+                  </div>
+                  <div id="net-proxy-mode-seg" class="inline-actions net-proxy-seg" role="radiogroup" aria-label="Proxy mode">
+                    <button type="button" class="btn btn-sm btn-primary" data-proxy-mode="automatic" aria-checked="true">Automatic</button>
+                    <button type="button" class="btn btn-sm" data-proxy-mode="manual" aria-checked="false">Manual</button>
+                    <button type="button" class="btn btn-sm" data-proxy-mode="direct" aria-checked="false">None</button>
+                  </div>
+                </div>
+
+                <div id="net-proxy-manual-fields" class="pref-row net-proxy-row hidden">
+                  <div class="net-proxy-grid">
+                    <label class="net-proxy-field net-proxy-field-host">
+                      <span class="pref-row-desc">Proxy server address</span>
+                      <input id="net-proxy-host" type="text" class="input" placeholder="proxy.company.com" autocomplete="off" spellcheck="false" />
+                    </label>
+                    <label class="net-proxy-field net-proxy-field-port">
+                      <span class="pref-row-desc">Port</span>
+                      <input id="net-proxy-port" type="number" min="1" max="65535" class="input" placeholder="8080" autocomplete="off" />
+                    </label>
+                  </div>
+                  <label class="net-proxy-field">
+                    <span class="pref-row-desc">Skip proxy for (optional) — addresses that should connect directly instead of going through the proxy. Local addresses on this computer always connect directly.</span>
+                    <input id="net-proxy-no-proxy" type="text" class="input" placeholder="intranet.company.com, *.local" autocomplete="off" spellcheck="false" />
+                  </label>
+                  <div class="net-proxy-auth-toggle-row">
+                    <div class="pref-row-text">
+                      <div class="pref-row-title">Sign-in required</div>
+                      <div class="pref-row-desc">Turn this on if your company proxy asks for a username and password.</div>
+                    </div>
+                    <input id="net-proxy-auth-toggle" type="checkbox" class="net-proxy-checkbox" aria-label="Proxy sign-in required" />
+                  </div>
+                  <div id="net-proxy-auth-fields" class="net-proxy-auth-fields hidden">
+                    <label class="net-proxy-field">
+                      <span class="pref-row-desc">Username</span>
+                      <input id="net-proxy-username" type="text" class="input" placeholder="name@company.com" autocomplete="off" spellcheck="false" />
+                    </label>
+                    <div class="net-proxy-pw-row">
+                      <label class="net-proxy-field">
+                        <span class="pref-row-desc net-proxy-label-row">
+                          <span>Password</span>
+                          <span id="net-proxy-keychain-badge" class="net-keychain-badge hidden"></span>
+                        </span>
+                        <input id="net-proxy-password" type="password" class="input" placeholder="Enter proxy password" autocomplete="new-password" />
+                      </label>
+                      <button id="net-proxy-clear-pw-btn" type="button" class="btn btn-sm hidden">Clear</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pref-row net-proxy-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Company security certificate (optional)</div>
+                    <div class="pref-row-desc">Only needed if your IT team gave you a certificate file (.pem or .crt) for your office network.</div>
+                  </div>
+                  <div class="net-ca-row">
+                    <button id="net-ca-pick-btn" type="button" class="btn btn-sm">Choose file…</button>
+                    <span id="net-ca-pill" class="net-ca-pill hidden"></span>
+                    <button id="net-ca-clear-btn" type="button" class="btn btn-sm hidden" aria-label="Remove certificate file">×</button>
+                  </div>
+                </div>
+
+                <div class="pref-row net-proxy-row">
+                  <div class="net-proxy-actions">
+                    <button id="net-proxy-test-btn" type="button" class="btn btn-sm">Test Connection</button>
+                    <button id="net-proxy-save-btn" type="button" class="btn btn-sm btn-primary">Save</button>
+                  </div>
+                  <div id="net-proxy-test-result" class="net-proxy-result hidden" role="status" aria-live="polite">
+                    <div id="net-proxy-test-headline" class="net-proxy-result-headline"></div>
+                    <div id="net-proxy-test-detail" class="net-proxy-result-detail"></div>
                   </div>
                 </div>
               </div>
@@ -1879,12 +2017,12 @@
           <span>Inbox</span>
           <span id="mobile-inbox-badge" class="mobile-tab-badge hidden">0</span>
         </button>
-        <button type="button" class="mobile-nav-tab" data-mobile-view="explore" aria-label="Explore">
+        <button type="button" class="mobile-nav-tab" data-mobile-view="explore" aria-label="Notes">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="7" />
             <path d="m21 21-4.35-4.35" />
           </svg>
-          <span>Explore</span>
+          <span>Notes</span>
         </button>
         <button type="button" class="mobile-nav-tab" data-mobile-view="skills" aria-label="Skills">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1894,9 +2032,9 @@
           </svg>
           <span>Skills</span>
         </button>
-        <button type="button" id="mobile-capture-pill" class="mobile-capture-pill" aria-label="Quick Capture">
+        <button type="button" id="mobile-capture-pill" class="mobile-capture-pill" aria-label="New note">
           <span aria-hidden="true">+</span>
-          <span>Capture</span>
+          <span>New</span>
         </button>
       </nav>
       <div id="toast-slot" class="toast-stack" aria-live="polite" aria-label="Notifications"></div>
@@ -2331,8 +2469,8 @@
             <textarea
               id="qc-body"
               class="input qc-textarea"
-              rows="4"
-              placeholder="Paste text, a link, or jot down a quick note…"
+              rows="5"
+              placeholder="Write a note or paste a link…"
             ></textarea>
           </div>
 
@@ -2343,7 +2481,7 @@
             </div>
             <div class="field">
               <label for="qc-skill">Skill (optional)</label>
-              <input id="qc-skill" type="text" class="input" list="qc-skill-options" placeholder="auto / inbox" autocomplete="off" />
+              <input id="qc-skill" type="text" class="input" list="qc-skill-options" placeholder="Automatic" autocomplete="off" />
               <datalist id="qc-skill-options"></datalist>
             </div>
           </div>
@@ -2358,17 +2496,71 @@
         </div>
 
         <div class="modal-footer modal-footer-split">
-          <span id="qc-footer-hint" class="sync-footer-note">Saved durably before sending</span>
+          <span id="qc-footer-hint" class="sync-footer-note">Saved on your phone first</span>
           <div class="header-btn-group">
             <button id="qc-cancel-btn" type="button" class="btn">Cancel</button>
             <button id="qc-open-inbox-btn" type="button" class="btn btn-primary hidden">Open in Inbox</button>
-            <button id="qc-submit-btn" type="button" class="btn btn-primary">Capture</button>
+            <button id="qc-submit-btn" type="button" class="btn btn-primary">Save</button>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- Mobile Pair & Target Settings Sheet -->
+    <!-- Mobile Settings Sheet (Connection, Theme, Account) -->
+    <div
+      id="modal-mobile-settings"
+      class="modal-backdrop hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="mobile-settings-title"
+    >
+      <div class="modal-sheet mobile-settings-sheet">
+        <div class="modal-header">
+          <h2 id="mobile-settings-title" class="modal-title">Settings</h2>
+          <button id="mobile-settings-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
+        </div>
+        <div class="modal-body mobile-settings-body">
+          <div class="mobile-settings-section">
+            <div class="mobile-settings-label">Connection</div>
+            <div class="mobile-settings-card">
+              <div class="mobile-settings-row-text">
+                <div id="mobile-settings-conn-name" class="mobile-settings-row-title">Not connected</div>
+                <div id="mobile-settings-conn-desc" class="mobile-settings-row-desc">Connect to your computer or sign in to sync your notes.</div>
+              </div>
+              <button id="mobile-pair-open-btn" type="button" class="btn mobile-touch-btn">Connect</button>
+            </div>
+          </div>
+
+          <div class="mobile-settings-section">
+            <div class="mobile-settings-label">Theme</div>
+            <div id="mobile-theme-group" class="mobile-theme-group" role="radiogroup" aria-label="Theme">
+              <button type="button" role="radio" tabindex="0" class="btn mobile-theme-btn" data-theme-choice="system" aria-checked="true">System</button>
+              <button type="button" role="radio" tabindex="-1" class="btn mobile-theme-btn" data-theme-choice="light" aria-checked="false">Light</button>
+              <button type="button" role="radio" tabindex="-1" class="btn mobile-theme-btn" data-theme-choice="dark" aria-checked="false">Dark</button>
+            </div>
+          </div>
+
+          <div id="mobile-settings-account-section" class="mobile-settings-section">
+            <div class="mobile-settings-label">Account</div>
+            <button id="mobile-signout-btn" type="button" class="btn btn-danger-outline mobile-touch-btn mobile-full-btn">Sign out</button>
+            <div id="mobile-signout-confirm" class="mobile-signout-confirm hidden" role="alertdialog" aria-label="Confirm sign out">
+              <span class="mobile-settings-row-desc">Disconnect this phone from your account? Unsent notes stay safely on this phone.</span>
+              <div class="mobile-signout-actions">
+                <button id="mobile-signout-cancel-btn" type="button" class="btn mobile-touch-btn">Cancel</button>
+                <button id="mobile-signout-yes-btn" type="button" class="btn btn-danger mobile-touch-btn">Sign out</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="mobile-settings-version-row" class="mobile-settings-version hidden">
+            <span>App version</span>
+            <span id="mobile-settings-version"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Mobile Pair & Connect Sheet (single path per screen) -->
     <div
       id="modal-mobile-pair"
       class="modal-backdrop hidden"
@@ -2376,76 +2568,139 @@
       aria-modal="true"
       aria-labelledby="mobile-pair-sheet-title"
     >
-      <div class="modal-sheet">
+      <div class="modal-sheet mobile-connect-sheet">
         <div class="modal-header">
-          <h2 id="mobile-pair-sheet-title" class="modal-title">Pair with Desktop</h2>
+          <div class="mobile-connect-head-left">
+            <button id="mobile-pair-back-btn" type="button" class="icon-btn hidden" aria-label="Back">←</button>
+            <h2 id="mobile-pair-sheet-title" class="modal-title">How do you want to connect?</h2>
+          </div>
           <button id="mobile-pair-sheet-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
         </div>
+
         <div class="modal-body qc-body">
-          <p class="sync-panel-note">
-            Scan the QR code in Escurel Desktop → Settings → Mobile Companion, or paste the pairing link.
-          </p>
-          <button id="mobile-scan-qr-btn" type="button" class="btn btn-primary mobile-touch-btn">
-            Scan QR Code
-          </button>
-          <div class="field">
-            <label for="mobile-pair-uri-paste">Pairing link (<code>escurel://pair?...</code>)</label>
-            <input
-              id="mobile-pair-uri-paste"
-              type="text"
-              class="input input-mono"
-              placeholder="escurel://pair?url=https%3A%2F%2F..."
-              autocomplete="off"
-              spellcheck="false"
-            />
+          <!-- Step 1: Choose one path -->
+          <div id="mobile-pair-step-choose" class="mobile-connect-step">
+            <button id="mobile-choose-signin-btn" type="button" class="mobile-choice-card">
+              <span class="mobile-choice-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+                </svg>
+              </span>
+              <span class="mobile-choice-text">
+                <span class="mobile-choice-title">Sign in</span>
+                <span class="mobile-choice-desc">Works anywhere, through gateway.escurel.io</span>
+              </span>
+              <span class="mobile-choice-arrow" aria-hidden="true">›</span>
+            </button>
+
+            <button id="mobile-choose-scan-btn" type="button" class="mobile-choice-card">
+              <span class="mobile-choice-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="7" height="7" rx="1" />
+                  <rect x="14" y="3" width="7" height="7" rx="1" />
+                  <rect x="3" y="14" width="7" height="7" rx="1" />
+                  <path d="M14 14h3v3h-3zM20 14v3M14 20h3M20 20h.01" />
+                </svg>
+              </span>
+              <span class="mobile-choice-text">
+                <span class="mobile-choice-title">Scan code from my computer</span>
+                <span class="mobile-choice-desc">Direct connection to Escurel Desktop</span>
+              </span>
+              <span class="mobile-choice-arrow" aria-hidden="true">›</span>
+            </button>
+
+            <div id="mobile-pair-sheet-list" class="gw-list"></div>
           </div>
-          <div id="mobile-pair-sheet-error" class="field-error hidden" role="alert"></div>
-          <div id="mobile-pair-confirm-panel" class="card hidden" role="region" aria-labelledby="mobile-pair-confirm-question">
-            <p id="mobile-pair-confirm-question" class="sync-panel-note"></p>
+
+          <!-- Step 2: Sign in (one button; address tucked under Change address) -->
+          <div id="mobile-pair-step-signin" class="mobile-connect-step hidden">
+            <p class="sync-panel-note">
+              Sign in with Google or Microsoft. Notes reach your computer even when it sleeps.
+            </p>
+            <div id="mobile-gw-hint" class="mobile-inline-hint hidden" role="status"></div>
+            <div id="mobile-gw-error" class="field-error hidden" role="alert"></div>
+            <button id="mobile-gw-oauth-btn" type="button" class="btn btn-primary mobile-touch-btn mobile-full-btn">
+              Sign in
+            </button>
+            <details id="mobile-gw-address-details" class="disclosure disclosure-compact mobile-address-disclosure">
+              <summary>Change address</summary>
+              <div class="mobile-gw-fields">
+                <div class="field">
+                  <label for="mobile-gw-url-input">Gateway address</label>
+                  <input
+                    id="mobile-gw-url-input"
+                    type="url"
+                    class="input"
+                    value="https://gateway.escurel.io"
+                    placeholder="https://gateway.escurel.io"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="field">
+                  <label for="mobile-gw-ws-input">Knowledge base</label>
+                  <input
+                    id="mobile-gw-ws-input"
+                    type="text"
+                    class="input"
+                    value="personal"
+                    placeholder="personal"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <!-- Step 3: Scan code from computer (camera first; paste link second) -->
+          <div id="mobile-pair-step-scan" class="mobile-connect-step hidden">
+            <p class="sync-panel-note">
+              Open Escurel Desktop → Settings → Mobile Companion, then scan the QR code shown there.
+            </p>
+            <button id="mobile-scan-qr-btn" type="button" class="btn btn-primary mobile-touch-btn mobile-full-btn">
+              Scan QR Code
+            </button>
+            <div id="mobile-pair-sheet-error" class="field-error hidden" role="alert"></div>
+            <details id="mobile-pair-paste-details" class="disclosure disclosure-compact mobile-paste-disclosure">
+              <summary>Paste link instead</summary>
+              <div class="mobile-paste-body">
+                <label for="mobile-pair-uri-paste" class="mobile-field-label">Pairing link</label>
+                <input
+                  id="mobile-pair-uri-paste"
+                  type="text"
+                  class="input input-mono"
+                  placeholder="Paste link from Escurel Desktop"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button id="mobile-pair-uri-submit-btn" type="button" class="btn mobile-touch-btn mobile-full-btn">
+                  Continue
+                </button>
+              </div>
+            </details>
+          </div>
+
+          <!-- Step 4: Confirm direct desktop connection -->
+          <div id="mobile-pair-confirm-panel" class="mobile-connect-step hidden" role="region" aria-labelledby="mobile-pair-confirm-question">
+            <p id="mobile-pair-confirm-question" class="mobile-confirm-question"></p>
             <p id="mobile-pair-confirm-host" class="gw-row-meta"></p>
-            <details id="mobile-pair-confirm-details">
+            <details id="mobile-pair-confirm-details" class="disclosure disclosure-compact">
               <summary>Details</summary>
               <div id="mobile-pair-confirm-meta" class="gw-row-meta"></div>
             </details>
-            <div class="modal-footer modal-footer-split">
-              <button id="mobile-pair-confirm-cancel-btn" type="button" class="btn">Cancel</button>
-              <button id="mobile-pair-confirm-connect-btn" type="button" class="btn btn-primary">Connect</button>
+            <div class="mobile-confirm-actions">
+              <button id="mobile-pair-confirm-connect-btn" type="button" class="btn btn-primary mobile-touch-btn mobile-full-btn">Connect</button>
+              <button id="mobile-pair-confirm-cancel-btn" type="button" class="btn mobile-touch-btn mobile-full-btn">Cancel</button>
             </div>
           </div>
-          <div id="mobile-pair-sheet-list" class="gw-list"></div>
-          <div style="border-top:1px solid var(--border-subtle,#d0d7de);padding-top:12px;margin-top:8px;">
-            <div style="font-size:13px;font-weight:600;margin-bottom:4px;">Or connect via Cloud Gateway (OAuth 2.1)</div>
-            <p class="sync-panel-note" style="margin-bottom:8px;">
-              Sign in with your gateway URL and workspace (supports automatic encrypted offline drop when your desktop sleeps).
-            </p>
-            <div style="display:flex;flex-direction:column;gap:8px;">
-              <input id="mobile-gw-url-input" type="url" class="input" placeholder="https://gateway.escurel.io" autocomplete="off" spellcheck="false" />
-              <div style="display:flex;gap:8px;">
-                <input id="mobile-gw-ws-input" type="text" class="input" placeholder="personal" value="personal" style="flex:1;" />
-                <button id="mobile-gw-oauth-btn" type="button" class="btn btn-primary mobile-touch-btn">Sign in</button>
-              </div>
-              <details id="mobile-gw-keys-details" style="margin-top:4px;">
-                <summary style="font-size:12px;opacity:0.8;cursor:pointer;">Offline Drop Keys (export-drop-key / add-sender)</summary>
-                <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
-                  <button id="mobile-gw-show-sender-key-btn" type="button" class="btn btn-sm">Show My Device Sender Key</button>
-                  <div id="mobile-gw-sender-key-out" class="gw-row-meta" style="font-family:monospace;font-size:11px;word-break:break-all;"></div>
-                  <input id="mobile-gw-drop-key-input" type="text" class="input input-mono" placeholder='{"node_id":"...","enc_kid":"..."}' autocomplete="off" spellcheck="false" />
-                  <button id="mobile-gw-import-drop-key-btn" type="button" class="btn btn-sm">Import Desktop Drop Key</button>
-                </div>
-              </details>
-            </div>
-          </div>
-        </div>
-        <div class="modal-footer modal-footer-split">
-          <button id="mobile-pair-sheet-cancel-btn" type="button" class="btn">Close</button>
-          <button id="mobile-pair-uri-submit-btn" type="button" class="btn btn-primary">
-            Connect Device
-          </button>
         </div>
       </div>
     </div>
 
     <script type="module" src="vendor/escurel-explorer.js"></script>
+    <script src="pair-link.js"></script>
+    <script src="phone-offline.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

@@ -1050,10 +1050,20 @@ describe('<escurel-inbox-panel>', () => {
     await el.updateComplete;
     expect(el.shadowRoot?.textContent).to.not.include('start the local runner');
 
+    // Navigate back from detail view to list before selecting Approvals filter.
+    expect(el.closeMobileDetail()).to.equal(true);
+    await el.updateComplete;
+
     // Draft review remains fully functional on mobile.
     const approvalsBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-inbox-filter="approvals"]');
     expect(approvalsBtn).to.exist;
     approvalsBtn!.click();
+    await wait(40);
+    await el.updateComplete;
+
+    const draftRow = el.shadowRoot?.querySelector<HTMLButtonElement>('.inbox-row.draft-queue-row');
+    expect(draftRow).to.exist;
+    draftRow!.click();
     await wait(40);
     await el.updateComplete;
 

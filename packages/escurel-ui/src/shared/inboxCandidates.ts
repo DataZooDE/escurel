@@ -114,6 +114,7 @@ export function extractIngestDocumentPageId(ev: EscurelEvent): string | undefine
 }
 
 function isSystemSkill(skill: string): boolean {
+  if (typeof skill !== 'string') return false;
   return skill === 'escurel' || skill.startsWith('escurel:') || skill.startsWith('escurel-');
 }
 

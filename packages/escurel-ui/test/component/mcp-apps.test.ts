@@ -3,8 +3,14 @@ import { expect } from '@open-wc/testing';
 type Rpc = { id?: number; method?: string; params?: { name?: string; arguments?: Record<string, unknown> }; result?: unknown };
 
 /** Hosts one BUILT app in an iframe the way an MCP host does: real postMessage, real document. */
-async function host(name: string, tools: Record<string, (args: Record<string, unknown>) => unknown> = {}) {
+async function host(
+  name: string,
+  tools: Record<string, (args: Record<string, unknown>) => unknown> = {},
+  options: { hostContext?: Record<string, unknown>; width?: number; height?: number; initialPrefersDark?: boolean } = {},
+) {
   const frame = document.createElement('iframe');
+  if (options.width) frame.style.width = `${options.width}px`;
+  if (options.height) frame.style.height = `${options.height}px`;
   const received: Rpc[] = [];
   let ready!: () => void;
   const initialized = new Promise<void>((r) => (ready = r));
@@ -15,17 +21,59 @@ async function host(name: string, tools: Record<string, (args: Record<string, un
     const { id, method, params } = e.data;
     if (method === 'ui/notifications/initialized') ready();
     if (id === undefined || !method) return;
-    if (method === 'ui/initialize') return post({ id, result: {} });
+    if (method === 'ui/initialize') return post({ id, result: options.hostContext ? { hostContext: options.hostContext } : {} });
     const tool = tools[params?.name ?? ''];
-    post({ id, result: tool ? { structuredContent: tool(params!.arguments ?? {}) } : { isError: true, content: [{ type: 'text', text: `no ${params?.name ?? method}` }] } });
+    if (!tool) {
+      return post({ id, result: { isError: true, content: [{ type: 'text', text: `no ${params?.name ?? method}` }] } });
+    }
+    const maybe = tool(params!.arguments ?? {});
+    Promise.resolve(maybe).then(
+      (value) => {
+        if (value && typeof value === 'object' && '__isError' in (value as Record<string, unknown>)) {
+          const msg = String((value as { message?: unknown }).message ?? 'error');
+          post({ id, result: { isError: true, content: [{ type: 'text', text: msg }] } });
+        } else {
+          post({ id, result: { structuredContent: value } });
+        }
+      },
+      (err) => {
+        post({ id, result: { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }] } });
+      },
+    );
   };
   window.addEventListener('message', onMessage);
-  frame.src = `/dist/mcp-apps/${name}.html`;
+  if (options.initialPrefersDark !== undefined) {
+    const rawHtml = await fetch(`/dist/mcp-apps/${name}.html`).then((r) => r.text());
+    const shim = `<base href="/dist/mcp-apps/"><script>
+      (function () {
+        var dark = ${JSON.stringify(options.initialPrefersDark)};
+        var listeners = [];
+        var mql = {
+          get matches() { return dark; },
+          media: '(prefers-color-scheme: dark)',
+          addEventListener: function (ev, fn) { if (ev === 'change') listeners.push(fn); },
+          removeEventListener: function (ev, fn) { if (ev === 'change') listeners = listeners.filter(function (f) { return f !== fn; }); },
+          addListener: function (fn) { listeners.push(fn); },
+          removeListener: function (fn) { listeners = listeners.filter(function (f) { return f !== fn; }); },
+        };
+        window.matchMedia = function () { return mql; };
+        window.__setOsDark = function (next) {
+          dark = !!next;
+          var ev = { matches: dark, media: mql.media };
+          listeners.slice().forEach(function (fn) { fn(ev); });
+        };
+      })();
+    </script>`;
+    frame.srcdoc = rawHtml.replace('<head>', `<head>${shim}`);
+  } else {
+    frame.src = `/dist/mcp-apps/${name}.html`;
+  }
   document.body.append(frame);
   await initialized;
   const settle = () => new Promise((r) => setTimeout(r, 80));
   await settle();
   return {
+    win: () => frame.contentWindow! as Window & { __setOsDark?: (dark: boolean) => void },
     doc: () => frame.contentDocument!,
     received,
     settle,
@@ -445,6 +493,426 @@ describe('built MCP Apps in a host (UI-13, UI-17, UI-18)', function () {
     h.post({ id: 'bye', method: 'ui/resource-teardown', params: {} });
     await h.settle();
     expect(h.received.at(-1)).to.deep.include({ id: 'bye', result: {} });
+    h.done();
+  });
+
+  it('page app forwards SEP-1865 hostContext theme, dynamic theme switch, and bucketed width to expand', async () => {
+    const expandArgs: Array<Record<string, unknown>> = [];
+    const safeSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>');
+    const vizPage = (theme?: unknown) => ({
+      page: { page_id: 'dashboard/q3.md', skill: 'dashboard', slug: 'q3', page_kind: 'instance' },
+      frontmatter: { title: 'Q3 Viz' },
+      body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+      rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: safeSvg, alt: `Chart ${String(theme ?? 'light')}` }],
+    });
+
+    const h = await host(
+      'page',
+      {
+        list_skills: () => ({ skills: [] }),
+        expand: (a) => {
+          expandArgs.push(a);
+          return vizPage(a.viz_theme);
+        },
+      },
+      { hostContext: { theme: 'dark' }, width: 380, height: 600 },
+    );
+
+    // Compact initial result without rendered_viz triggers iframe-side expand with host theme & width.
+    await h.result({
+      content: [],
+      structuredContent: {
+        page: { page_id: 'dashboard/q3.md', skill: 'dashboard', slug: 'q3', page_kind: 'instance' },
+        frontmatter: { title: 'Q3 Viz' },
+        body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('dark');
+    expect(expandArgs.length).to.be.greaterThan(0);
+    expect(expandArgs[0]).to.deep.include({
+      page_id: 'dashboard/q3.md',
+      render_viz: true,
+      viz_theme: 'dark',
+      viz_width: 360,
+    });
+
+    // Dynamic host theme switch reloads with updated viz_theme.
+    h.post({ method: 'ui/notifications/host-context-changed', params: { theme: 'light' } });
+    await new Promise((r) => setTimeout(r, 120));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('light');
+    expect(expandArgs.at(-1)?.viz_theme).to.equal('light');
+    h.done();
+  });
+
+  it('explorer app applies SEP-1865 hostContext theme and reacts to host-context-changed', async () => {
+    const expandArgs: Array<Record<string, unknown>> = [];
+    const safeSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>');
+    const h = await host(
+      'explorer',
+      {
+        list_skills: () => ({ skills: [] }),
+        list_instances: () => ({ instances: [], next_cursor: null }),
+        neighbours: () => ({ edges: [] }),
+        expand: (a) => {
+          expandArgs.push(a);
+          return {
+            page: { page_id: String(a.page_id), skill: 'dashboard', slug: 'q3', page_kind: 'instance' },
+            frontmatter: { title: 'Q3' },
+            body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+            blocks: [],
+            wikilinks_out: [],
+            rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: safeSvg }],
+          };
+        },
+      },
+      { hostContext: { theme: 'dark' }, width: 420, height: 640 },
+    );
+
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('dark');
+    await h.result({ content: [], structuredContent: { page_id: 'dashboard/q3.md' } });
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(expandArgs.at(-1)).to.deep.include({
+      render_viz: true,
+      viz_theme: 'dark',
+      viz_width: 360,
+    });
+
+    h.post({ method: 'ui/notifications/host-context-changed', params: { theme: 'light' } });
+    await new Promise((r) => setTimeout(r, 380));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('light');
+    expect(expandArgs.at(-1)?.viz_theme).to.equal('light');
+    h.done();
+  });
+
+  it('page app tracks OS theme provenance so matchMedia switches dynamically until host overrides', async () => {
+    const expandArgs: Array<Record<string, unknown>> = [];
+    const safeSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>OS</text></svg>');
+
+    const h = await host(
+      'page',
+      {
+        list_skills: () => ({ skills: [] }),
+        expand: (a) => {
+          expandArgs.push(a);
+          return {
+            page: { page_id: 'dashboard/os.md', skill: 'dashboard', slug: 'os', page_kind: 'instance' },
+            frontmatter: { title: 'OS Theme' },
+            body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+            rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: safeSvg }],
+          };
+        },
+      },
+      { width: 640, height: 600, initialPrefersDark: false },
+    );
+
+    await h.result({
+      content: [],
+      structuredContent: {
+        page: { page_id: 'dashboard/os.md', skill: 'dashboard', slug: 'os', page_kind: 'instance' },
+        frontmatter: { title: 'OS Theme' },
+        body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('light');
+    expect(expandArgs.at(-1)?.viz_theme).to.equal('light');
+
+    // OS switches light -> dark with no host override.
+    h.win().__setOsDark!(true);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('dark');
+    expect(expandArgs.at(-1)?.viz_theme).to.equal('dark');
+
+    // OS switches dark -> light.
+    h.win().__setOsDark!(false);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('light');
+    expect(expandArgs.at(-1)?.viz_theme).to.equal('light');
+
+    // Host sets explicit override -> OS changes must no longer override it.
+    h.post({ method: 'ui/notifications/host-context-changed', params: { theme: 'dark' } });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('dark');
+    h.win().__setOsDark!(false);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('dark');
+    h.done();
+  });
+
+  it('explorer app tracks OS theme provenance so matchMedia switches dynamically until host overrides', async () => {
+    const expandArgs: Array<Record<string, unknown>> = [];
+    const safeSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>OS</text></svg>');
+    const h = await host(
+      'explorer',
+      {
+        list_skills: () => ({ skills: [] }),
+        list_instances: () => ({ instances: [], next_cursor: null }),
+        neighbours: () => ({ edges: [] }),
+        expand: (a) => {
+          expandArgs.push(a);
+          return {
+            page: { page_id: String(a.page_id), skill: 'dashboard', slug: 'os', page_kind: 'instance' },
+            frontmatter: { title: 'OS' },
+            body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+            blocks: [],
+            wikilinks_out: [],
+            rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: safeSvg }],
+          };
+        },
+      },
+      { width: 640, height: 600, initialPrefersDark: false },
+    );
+
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('light');
+    await h.result({ content: [], structuredContent: { page_id: 'dashboard/os.md' } });
+    await new Promise((r) => setTimeout(r, 120));
+    expect(expandArgs.at(-1)?.viz_theme).to.equal('light');
+
+    h.win().__setOsDark!(true);
+    await new Promise((r) => setTimeout(r, 380));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('dark');
+    expect(expandArgs.at(-1)?.viz_theme).to.equal('dark');
+
+    h.post({ method: 'ui/notifications/host-context-changed', params: { theme: 'light' } });
+    await new Promise((r) => setTimeout(r, 380));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('light');
+    h.win().__setOsDark!(true);
+    await new Promise((r) => setTimeout(r, 380));
+    expect(h.doc().documentElement.getAttribute('data-theme')).to.equal('light');
+    h.done();
+  });
+
+  it('page app coalesces duplicate tool-input and compact tool-result expands for the same page/theme/width', async () => {
+    let expandCount = 0;
+    let releaseExpand!: (val: unknown) => void;
+    const safeSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>DEDUP</text></svg>');
+    const h = await host(
+      'page',
+      {
+        list_skills: () => ({ skills: [] }),
+        expand: (a) => {
+          expandCount += 1;
+          return new Promise((resolve) => {
+            releaseExpand = () =>
+              resolve({
+                page: { page_id: String(a.page_id), skill: 'dashboard', slug: 'q3', page_kind: 'instance' },
+                frontmatter: { title: 'Q3 Dedup' },
+                body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+                rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: safeSvg }],
+              });
+          });
+        },
+      },
+      { hostContext: { theme: 'dark' }, width: 380, height: 600 },
+    );
+
+    h.post({ method: 'ui/notifications/tool-input', params: { arguments: { page_id: 'dashboard/q3.md' } } });
+    await new Promise((r) => setTimeout(r, 30));
+    // Compact tool-result arrives while tool-input's expand is still in flight.
+    await h.result({
+      content: [],
+      structuredContent: {
+        page: { page_id: 'dashboard/q3.md', skill: 'dashboard', slug: 'q3', page_kind: 'instance' },
+        frontmatter: { title: 'Q3 Dedup' },
+        body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+      },
+    });
+    expect(expandCount).to.equal(1);
+
+    releaseExpand(undefined);
+    await new Promise((r) => setTimeout(r, 80));
+    const pageEl = h.doc().querySelector('escurel-page-as-ui') as { model?: { renderedViz?: Array<{ src?: string }> } };
+    expect(pageEl?.model?.renderedViz?.[0]?.src).to.equal(safeSvg);
+    h.done();
+  });
+
+  it('page app guards deferred skill resolution so stale compact response never overwrites newer rendered model', async () => {
+    let releaseSkills!: () => void;
+    const skillsReady = new Promise<unknown>((resolve) => {
+      releaseSkills = () =>
+        resolve({
+          skills: [
+            {
+              id: 'dashboard',
+              description: 'Real skill description',
+              required_frontmatter: [],
+              optional_frontmatter: [],
+              is_event_typed: false,
+              visibility: 'public',
+              owner_field: null,
+              backend: { kind: 'markdown' },
+              capabilities: { writable: true, granularity: 'page', search: 'hybrid', supports_crdt: false },
+              layer: 'overlay',
+              autonomy: 'auto',
+            },
+          ],
+        });
+    });
+    const safeSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>KEEP</text></svg>');
+    const h = await host(
+      'page',
+      {
+        list_skills: () => skillsReady,
+        expand: () => ({
+          page: { page_id: 'dashboard/race.md', skill: 'dashboard', slug: 'race', page_kind: 'instance' },
+          frontmatter: { title: 'Race Test' },
+          body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+          rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: safeSvg }],
+        }),
+      },
+      { hostContext: { theme: 'light' }, width: 640, height: 600 },
+    );
+
+    await h.result({
+      content: [],
+      structuredContent: {
+        page: { page_id: 'dashboard/race.md', skill: 'dashboard', slug: 'race', page_kind: 'instance' },
+        frontmatter: { title: 'Race Test' },
+        body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const pageEl = h.doc().querySelector('escurel-page-as-ui') as {
+      model?: { renderedViz?: Array<{ src?: string }>; skill?: { description?: string } };
+    };
+    expect(pageEl?.model?.renderedViz?.[0]?.src).to.equal(safeSvg);
+
+    // Resolve delayed list_skills AFTER the rendered expand has already replaced the compact model.
+    releaseSkills();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(pageEl?.model?.renderedViz?.[0]?.src).to.equal(safeSvg);
+    h.done();
+  });
+
+  it('page app shows visible error + Retry on failed viz expand and only marks applied theme/width on success', async () => {
+    const expandThemes: string[] = [];
+    let shouldFail = true;
+    const safeSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>RECOVERED</text></svg>');
+    const h = await host(
+      'page',
+      {
+        list_skills: () => ({ skills: [] }),
+        expand: (a) => {
+          expandThemes.push(String(a.viz_theme));
+          if (shouldFail) {
+            return { __isError: true, message: 'Render timed out' };
+          }
+          return {
+            page: { page_id: 'dashboard/err.md', skill: 'dashboard', slug: 'err', page_kind: 'instance' },
+            frontmatter: { title: 'Err Recovery' },
+            body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+            rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: safeSvg }],
+          };
+        },
+      },
+      { hostContext: { theme: 'dark' }, width: 640, height: 600 },
+    );
+
+    await h.result({
+      content: [],
+      structuredContent: {
+        page: { page_id: 'dashboard/err.md', skill: 'dashboard', slug: 'err', page_kind: 'instance' },
+        frontmatter: { title: 'Err Recovery' },
+        body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const root = h.doc().querySelector('escurel-page-as-ui')!.shadowRoot!;
+    expect(root.textContent).to.include('Render timed out');
+    expect(root.querySelector('.anofox-viz-pending')).to.not.exist;
+    const retryBtn = root.querySelector<HTMLButtonElement>('button.viz-retry-btn');
+    expect(retryBtn).to.exist;
+
+    // Retry succeeds with dark theme (not suppressed as already applied).
+    shouldFail = false;
+    retryBtn!.click();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(expandThemes).to.deep.equal(['dark', 'dark']);
+    expect(root.querySelector('figure.anofox-viz img')?.getAttribute('src')).to.equal(safeSvg);
+    h.done();
+  });
+
+  it('page app cancels in-flight dark fetch when toggled light -> dark -> light quickly', async () => {
+    const lightSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>LIGHT</text></svg>');
+    const darkSvg =
+      'data:image/svg+xml;base64,' +
+      btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>DARK</text></svg>');
+    const calls: string[] = [];
+    let releaseDark!: () => void;
+    const darkGate = new Promise<void>((resolve) => {
+      releaseDark = resolve;
+    });
+    const h = await host(
+      'page',
+      {
+        list_skills: () => ({ skills: [] }),
+        expand: async (a) => {
+          const theme = String(a.viz_theme);
+          calls.push(theme);
+          if (theme === 'dark') {
+            await darkGate;
+            return {
+              page: { page_id: 'dashboard/toggle.md', skill: 'dashboard', slug: 'toggle', page_kind: 'instance' },
+              frontmatter: { title: 'Toggle Test' },
+              body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+              rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: darkSvg }],
+            };
+          }
+          return {
+            page: { page_id: 'dashboard/toggle.md', skill: 'dashboard', slug: 'toggle', page_kind: 'instance' },
+            frontmatter: { title: 'Toggle Test' },
+            body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+            rendered_viz: [{ index: 0, label: 'fig-1', kind: 'chart', src: lightSvg }],
+          };
+        },
+      },
+      { hostContext: { theme: 'light' }, width: 640, height: 600 },
+    );
+
+    await h.result({
+      content: [],
+      structuredContent: {
+        page: { page_id: 'dashboard/toggle.md', skill: 'dashboard', slug: 'toggle', page_kind: 'instance' },
+        frontmatter: { title: 'Toggle Test' },
+        body: '```{sql}\n#| label: fig-1\nSELECT 1::BARCHART;\n```',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Toggle dark (stays in flight), then immediately back to light before dark resolves.
+    h.post({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { theme: 'dark' } });
+    await new Promise((r) => setTimeout(r, 20));
+    h.post({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { theme: 'light' } });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Stale dark response returns late — must NOT overwrite light chart.
+    releaseDark();
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(calls).to.deep.equal(['light', 'dark', 'light']);
+    const img = h.doc().querySelector('escurel-page-as-ui')!.shadowRoot!.querySelector('figure.anofox-viz img');
+    expect(img?.getAttribute('src')).to.equal(lightSvg);
     h.done();
   });
 });

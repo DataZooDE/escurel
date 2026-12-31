@@ -4,9 +4,11 @@ pub mod cli_bridge;
 pub mod device_keys;
 pub mod federation;
 pub mod gateway_client;
+pub mod gateway_supervisor;
 pub mod http_client;
 pub mod outbox;
 pub mod profiles;
+pub mod proxy_settings;
 pub mod read_cache;
 pub mod ws_push;
 
@@ -76,6 +78,8 @@ struct PendingPairState(std::sync::Mutex<Option<PendingPair>>);
 struct PendingGatewaySas {
     pairing_id: String,
     confirm_flag: PathBuf,
+    child: Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 #[cfg(not(mobile))]
@@ -83,8 +87,7 @@ struct PendingGatewaySas {
 struct PendingGatewaySasState(std::sync::Mutex<Option<PendingGatewaySas>>);
 
 #[cfg(not(mobile))]
-#[derive(Default)]
-struct GatewayLinkChildState(std::sync::Mutex<Option<std::process::Child>>);
+const GATEWAY_STATUS_CHANGED_EVENT: &str = "escurel://gateway-status-changed";
 
 #[cfg(not(mobile))]
 fn gateway_cli_bin() -> Result<PathBuf, String> {
@@ -94,21 +97,361 @@ fn gateway_cli_bin() -> Result<PathBuf, String> {
 }
 
 #[cfg(not(mobile))]
-#[tauri::command]
-async fn gateway_status_cmd() -> Result<Value, String> {
+fn new_hidden_cli_command(bin: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin);
+    cli_bridge::configure_no_window(&mut cmd);
+    cmd
+}
+
+#[cfg(not(mobile))]
+fn emit_gateway_status_changed(app: &AppHandle, payload: Value) {
+    let _ = app.emit(GATEWAY_STATUS_CHANGED_EVENT, payload);
+}
+
+#[cfg(not(mobile))]
+fn desktop_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    resolve_data_dir_from_cache(cached_dir)
+}
+
+#[cfg(not(mobile))]
+fn update_phone_reachability_state(app: &AppHandle, state: gateway_supervisor::ReachabilityState) {
+    app.state::<gateway_supervisor::GatewaySupervisorState>()
+        .set_state(state.clone());
+    let tray_label = gateway_supervisor::format_tray_phone_label(&state);
+    tray::set_phone_status_label(app, &tray_label);
+    let err_msg = match &state {
+        gateway_supervisor::ReachabilityState::Error { reason } => Some(reason.clone()),
+        _ => None,
+    };
+    emit_gateway_status_changed(
+        app,
+        serde_json::json!({
+            "event": "reachability_changed",
+            "ok": state.is_connected(),
+            "reachability_state": state,
+            "reachability_label": state.label(),
+            "reachability_error": err_msg,
+        }),
+    );
+}
+
+#[cfg(not(mobile))]
+fn query_gateway_status_raw() -> Result<Value, String> {
     let bin = gateway_cli_bin()?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let out = std::process::Command::new(&bin)
-            .args(["gateway", "status", "--json"])
-            .output()
-            .map_err(|e| format!("failed to run escurel gateway status: {e}"))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    let out = new_hidden_cli_command(&bin)
+        .args(["gateway", "status", "--json"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to run escurel gateway status: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid gateway status JSON: {e}"))
+}
+
+#[cfg(not(mobile))]
+fn enrich_gateway_status(app: &AppHandle, mut val: Value) -> Value {
+    let paired = val.get("paired").and_then(Value::as_bool).unwrap_or(false);
+    let cli_link_running = val
+        .get("link_running")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let reachable_from_phone = desktop_data_dir(app)
+        .map(|d| gateway_supervisor::ReachabilityPrefs::load(&d).reachable_from_phone)
+        .unwrap_or(true);
+    let mut state = app
+        .state::<gateway_supervisor::GatewaySupervisorState>()
+        .snapshot();
+    if !paired {
+        state = gateway_supervisor::ReachabilityState::NotPaired;
+    } else if !reachable_from_phone && !cli_link_running {
+        state = gateway_supervisor::ReachabilityState::Off;
+    } else if matches!(state, gateway_supervisor::ReachabilityState::NotPaired) {
+        state = if cli_link_running {
+            gateway_supervisor::ReachabilityState::Connected
+        } else {
+            gateway_supervisor::ReachabilityState::Connecting { attempt: 1 }
+        };
+    } else if cli_link_running && matches!(state, gateway_supervisor::ReachabilityState::Off) {
+        state = gateway_supervisor::ReachabilityState::Connected;
+    }
+    let err_msg = match &state {
+        gateway_supervisor::ReachabilityState::Error { reason } => Some(reason.clone()),
+        _ => None,
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "reachable_from_phone".to_owned(),
+            Value::Bool(reachable_from_phone),
+        );
+        obj.insert(
+            "reachability_state".to_owned(),
+            serde_json::to_value(&state).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "reachability_label".to_owned(),
+            Value::String(state.label()),
+        );
+        obj.insert(
+            "reachability_error".to_owned(),
+            err_msg.map(Value::String).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "link_running".to_owned(),
+            Value::Bool(cli_link_running || state.is_connected()),
+        );
+    }
+    val
+}
+
+#[cfg(not(mobile))]
+fn stop_gateway_supervisor(app: &AppHandle, next_state: gateway_supervisor::ReachabilityState) {
+    app.state::<gateway_supervisor::GatewaySupervisorState>()
+        .stop_and_kill();
+    update_phone_reachability_state(app, next_state);
+}
+
+#[cfg(not(mobile))]
+fn start_gateway_supervisor(app: &AppHandle, ca_bundle: Option<String>) -> Result<(), String> {
+    let bin = gateway_cli_bin()?;
+    let sup = app.state::<gateway_supervisor::GatewaySupervisorState>();
+    let my_gen = sup.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    sup.stop_flag.store(false, Ordering::SeqCst);
+    if let Ok(mut guard) = sup.child.lock()
+        && let Some(mut prev) = guard.take()
+    {
+        let _ = prev.kill();
+        let _ = prev.wait();
+    }
+
+    let stop_flag = Arc::clone(&sup.stop_flag);
+    let generation = Arc::clone(&sup.generation);
+    let child_slot = Arc::clone(&sup.child);
+    let app_loop = app.clone();
+    let ca_clean = ca_bundle
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    std::thread::spawn(move || {
+        use std::io::{BufRead as _, BufReader};
+        let mut consecutive_failures: u32 = 0;
+
+        loop {
+            if stop_flag.load(Ordering::SeqCst) || generation.load(Ordering::SeqCst) != my_gen {
+                break;
+            }
+            update_phone_reachability_state(
+                &app_loop,
+                gateway_supervisor::ReachabilityState::Connecting {
+                    attempt: consecutive_failures + 1,
+                },
+            );
+
+            let mut args = vec!["gateway".to_owned(), "link".to_owned()];
+            if let Some(ref ca) = ca_clean {
+                args.push("--ca-bundle".to_owned());
+                args.push(ca.clone());
+            }
+
+            let spawned = new_hidden_cli_command(&bin)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn();
+
+            let mut child = match spawned {
+                Ok(c) => c,
+                Err(e) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let reason = gateway_supervisor::sanitize_error_reason(&e.to_string(), 120);
+                    update_phone_reachability_state(
+                        &app_loop,
+                        gateway_supervisor::ReachabilityState::Error { reason },
+                    );
+                    let delay =
+                        gateway_supervisor::reconnect_delay(consecutive_failures.saturating_sub(1));
+                    let mut slept = Duration::ZERO;
+                    while slept < delay {
+                        if stop_flag.load(Ordering::SeqCst)
+                            || generation.load(Ordering::SeqCst) != my_gen
+                        {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                        slept += Duration::from_millis(200);
+                    }
+                    continue;
+                }
+            };
+
+            let last_error = Arc::new(std::sync::Mutex::new(String::new()));
+            let last_err_for_reader = Arc::clone(&last_error);
+            let saw_ready = Arc::new(AtomicBool::new(false));
+            let saw_ready_for_reader = Arc::clone(&saw_ready);
+            let stderr_pipe = child.stderr.take();
+            let app_for_reader = app_loop.clone();
+            let stop_for_reader = Arc::clone(&stop_flag);
+            let gen_for_reader = Arc::clone(&generation);
+
+            let reader_handle = stderr_pipe.map(|pipe| {
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(pipe);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if stop_for_reader.load(Ordering::SeqCst)
+                            || gen_for_reader.load(Ordering::SeqCst) != my_gen
+                        {
+                            break;
+                        }
+                        match gateway_supervisor::parse_link_stderr_line(&line) {
+                            gateway_supervisor::LinkStderrEvent::Ready => {
+                                saw_ready_for_reader.store(true, Ordering::SeqCst);
+                                update_phone_reachability_state(
+                                    &app_for_reader,
+                                    gateway_supervisor::ReachabilityState::Connected,
+                                );
+                            }
+                            gateway_supervisor::LinkStderrEvent::Disconnected(reason) => {
+                                let msg = if reason.is_empty() {
+                                    "connection lost, retrying".to_owned()
+                                } else {
+                                    reason
+                                };
+                                if let Ok(mut g) = last_err_for_reader.lock() {
+                                    *g = msg.clone();
+                                }
+                                update_phone_reachability_state(
+                                    &app_for_reader,
+                                    gateway_supervisor::ReachabilityState::Error { reason: msg },
+                                );
+                            }
+                            gateway_supervisor::LinkStderrEvent::FatalText(msg) => {
+                                eprintln!("[escurel-desktop] gateway link error: {msg}");
+                                if let Ok(mut g) = last_err_for_reader.lock() {
+                                    *g = msg;
+                                }
+                            }
+                            gateway_supervisor::LinkStderrEvent::Ignored => {}
+                        }
+                    }
+                })
+            });
+
+            if let Ok(mut guard) = child_slot.lock() {
+                if stop_flag.load(Ordering::SeqCst) || generation.load(Ordering::SeqCst) != my_gen {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                *guard = Some(child);
+            }
+
+            let exit_status = loop {
+                if stop_flag.load(Ordering::SeqCst) || generation.load(Ordering::SeqCst) != my_gen {
+                    if let Ok(mut guard) = child_slot.lock()
+                        && let Some(mut c) = guard.take()
+                    {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    break None;
+                }
+                let polled = child_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| {
+                        let res = guard.as_mut()?.try_wait().ok()?;
+                        if res.is_some() {
+                            let _ = guard.take();
+                        }
+                        res
+                    });
+                if let Some(st) = polled {
+                    break Some(st);
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            };
+
+            if let Some(h) = reader_handle {
+                let _ = h.join();
+            }
+
+            if stop_flag.load(Ordering::SeqCst) || generation.load(Ordering::SeqCst) != my_gen {
+                break;
+            }
+
+            if saw_ready.load(Ordering::SeqCst) {
+                consecutive_failures = 0;
+            }
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            let captured = last_error
+                .lock()
+                .ok()
+                .map(|g| g.trim().to_owned())
+                .unwrap_or_default();
+            let reason = if !captured.is_empty() {
+                captured
+            } else if let Some(st) = exit_status {
+                format!("disconnected ({st})")
+            } else {
+                "disconnected".to_owned()
+            };
+            update_phone_reachability_state(
+                &app_loop,
+                gateway_supervisor::ReachabilityState::Error { reason },
+            );
+
+            let delay = gateway_supervisor::reconnect_delay(consecutive_failures.saturating_sub(1));
+            let mut slept = Duration::ZERO;
+            while slept < delay {
+                if stop_flag.load(Ordering::SeqCst) || generation.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                slept += Duration::from_millis(200);
+            }
         }
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid gateway status JSON: {e}"))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    });
+    Ok(())
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_status_cmd(app: AppHandle) -> Result<Value, String> {
+    let raw = tauri::async_runtime::spawn_blocking(query_gateway_status_raw)
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(enrich_gateway_status(&app, raw))
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_set_reachable_cmd(app: AppHandle, enabled: bool) -> Result<Value, String> {
+    let data_dir = desktop_data_dir(&app)?;
+    gateway_supervisor::ReachabilityPrefs {
+        reachable_from_phone: enabled,
+    }
+    .save(&data_dir)?;
+
+    let raw = tauri::async_runtime::spawn_blocking(query_gateway_status_raw)
+        .await
+        .map_err(|e| e.to_string())??;
+    let paired = raw.get("paired").and_then(Value::as_bool).unwrap_or(false);
+
+    if gateway_supervisor::should_run_link(paired, enabled) {
+        start_gateway_supervisor(&app, None)?;
+    } else if paired {
+        stop_gateway_supervisor(&app, gateway_supervisor::ReachabilityState::Off);
+    } else {
+        stop_gateway_supervisor(&app, gateway_supervisor::ReachabilityState::NotPaired);
+    }
+    Ok(enrich_gateway_status(&app, raw))
 }
 
 #[cfg(not(mobile))]
@@ -130,8 +473,29 @@ async fn gateway_pair_start_cmd(
     let data_dir = resolve_data_dir_from_cache(cached_dir)?;
     let gw_dir = data_dir.join("gateway");
     std::fs::create_dir_all(&gw_dir).map_err(|e| format!("create gateway dir: {e}"))?;
+
+    // Cancel any previous pending pairing attempt cleanly before starting a new one.
+    if let Ok(mut guard) = app.state::<PendingGatewaySasState>().0.lock()
+        && let Some(prev) = guard.take()
+    {
+        prev.cancelled.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&prev.confirm_flag);
+        if let Ok(mut cguard) = prev.child.lock()
+            && let Some(mut c) = cguard.take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
     let flag_path = gw_dir.join(format!("confirm-{}.flag", generate_preview_id()));
     let _ = std::fs::remove_file(&flag_path);
+
+    let ca_bundle_for_link = ca_bundle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     let mut args = vec![
         "gateway".to_owned(),
@@ -155,19 +519,24 @@ async fn gateway_pair_start_cmd(
         args.push("--approval-mode".to_owned());
         args.push(mode);
     }
-    if let Some(ca) = ca_bundle
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(ref ca) = ca_bundle_for_link {
         args.push("--ca-bundle".to_owned());
-        args.push(ca);
+        args.push(ca.clone());
     }
 
     let flag_for_state = flag_path.clone();
+    let app_for_watcher = app.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_for_watcher = Arc::clone(&cancelled);
+    let child_slot: Arc<std::sync::Mutex<Option<std::process::Child>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let child_for_state = Arc::clone(&child_slot);
+
     let sas_val = tauri::async_runtime::spawn_blocking(move || {
         use std::io::{BufRead as _, BufReader};
-        let mut child = std::process::Command::new(&bin)
+        let mut child = new_hidden_cli_command(&bin)
             .args(&args)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -176,27 +545,120 @@ async fn gateway_pair_start_cmd(
             .stdout
             .take()
             .ok_or_else(|| "missing stdout from escurel gateway pair".to_owned())?;
+        let stderr = child.stderr.take();
+        let stderr_handle = stderr.map(|mut err_pipe| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = err_pipe.read_to_string(&mut buf);
+                buf
+            })
+        });
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         let n = reader
             .read_line(&mut line)
             .map_err(|e| format!("failed reading SAS line: {e}"))?;
         if n == 0 {
-            let err_msg = child
-                .wait_with_output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+            let status = child.wait().ok();
+            let err_msg = stderr_handle
+                .and_then(|h| h.join().ok())
+                .map(|s| s.trim().to_owned())
                 .unwrap_or_default();
             return Err(if err_msg.is_empty() {
-                "pairing command exited before emitting SAS code".to_owned()
+                match status {
+                    Some(st) => format!("pairing exited before emitting verification code ({st})"),
+                    None => "pairing command exited before emitting verification code".to_owned(),
+                }
             } else {
                 err_msg
             });
         }
         let val: Value = serde_json::from_str(line.trim())
             .map_err(|e| format!("invalid SAS event JSON: {e}"))?;
+        let pairing_id = val
+            .get("pairing_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if let Ok(mut cguard) = child_slot.lock() {
+            *cguard = Some(child);
+        }
+
+        // Watch remaining stdout/stderr until pairing completes or fails, then notify UI & auto-start relay.
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let mut paired_event: Option<Value> = None;
+            let mut next_line = String::new();
+            loop {
+                next_line.clear();
+                match reader.read_line(&mut next_line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(ev) = serde_json::from_str::<Value>(next_line.trim())
+                            && ev.get("event").and_then(Value::as_str) == Some("paired")
+                        {
+                            paired_event = Some(ev);
+                        }
+                    }
+                }
+            }
+            let status = child_slot
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .and_then(|mut c| c.wait().ok());
+            let err_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+            let _ = std::fs::remove_file(&flag_path);
+
+            if let Ok(mut guard) = app_for_watcher.state::<PendingGatewaySasState>().0.lock()
+                && guard
+                    .as_ref()
+                    .is_some_and(|p| p.pairing_id == pairing_id)
+            {
+                *guard = None;
+            }
+
+            if cancelled_for_watcher.load(Ordering::SeqCst) {
+                return;
+            }
+
+            if status.is_some_and(|s| s.success()) || paired_event.is_some() {
+                if let Ok(data_dir) = desktop_data_dir(&app_for_watcher) {
+                    let _ = gateway_supervisor::ReachabilityPrefs {
+                        reachable_from_phone: true,
+                    }
+                    .save(&data_dir);
+                }
+                let link_res = start_gateway_supervisor(&app_for_watcher, ca_bundle_for_link);
+                let link_err = link_res.err();
+                emit_gateway_status_changed(
+                    &app_for_watcher,
+                    serde_json::json!({
+                        "event": "paired",
+                        "ok": true,
+                        "pairing_id": pairing_id,
+                        "link_started": link_err.is_none(),
+                        "link_error": link_err,
+                    }),
+                );
+            } else {
+                let msg = if err_text.is_empty() {
+                    "Pairing did not complete. Please try again with a fresh link.".to_owned()
+                } else {
+                    err_text
+                };
+                emit_gateway_status_changed(
+                    &app_for_watcher,
+                    serde_json::json!({
+                        "event": "failed",
+                        "ok": false,
+                        "pairing_id": pairing_id,
+                        "error": msg,
+                    }),
+                );
+            }
         });
         Ok::<Value, String>(val)
     })
@@ -212,6 +674,8 @@ async fn gateway_pair_start_cmd(
         *guard = Some(PendingGatewaySas {
             pairing_id,
             confirm_flag: flag_for_state,
+            child: child_for_state,
+            cancelled,
         });
     }
     Ok(sas_val)
@@ -220,19 +684,49 @@ async fn gateway_pair_start_cmd(
 #[cfg(not(mobile))]
 #[tauri::command]
 async fn gateway_pair_confirm_cmd(app: AppHandle) -> Result<Value, String> {
+    let (pairing_id, flag_path) = {
+        let sas_state = app.state::<PendingGatewaySasState>();
+        let guard = sas_state
+            .0
+            .lock()
+            .map_err(|_| "pending gateway pairing lock poisoned".to_owned())?;
+        let pending = guard
+            .as_ref()
+            .ok_or_else(|| "No pending cloud gateway pairing to confirm.".to_owned())?;
+        (pending.pairing_id.clone(), pending.confirm_flag.clone())
+    };
+    std::fs::write(&flag_path, b"confirmed")
+        .map_err(|e| format!("failed to signal SAS confirmation: {e}"))?;
+    Ok(serde_json::json!({
+        "confirmed": true,
+        "pairing_id": pairing_id,
+    }))
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn gateway_pair_cancel_cmd(app: AppHandle) -> Result<Value, String> {
     let pending = app
         .state::<PendingGatewaySasState>()
         .0
         .lock()
         .map_err(|_| "pending gateway pairing lock poisoned".to_owned())?
-        .take()
-        .ok_or_else(|| "No pending cloud gateway pairing to confirm.".to_owned())?;
-    std::fs::write(&pending.confirm_flag, b"confirmed")
-        .map_err(|e| format!("failed to signal SAS confirmation: {e}"))?;
-    Ok(serde_json::json!({
-        "confirmed": true,
-        "pairing_id": pending.pairing_id,
-    }))
+        .take();
+    if let Some(p) = pending {
+        p.cancelled.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&p.confirm_flag);
+        if let Ok(mut cguard) = p.child.lock()
+            && let Some(mut c) = cguard.take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+    emit_gateway_status_changed(
+        &app,
+        serde_json::json!({ "event": "cancelled", "ok": false }),
+    );
+    Ok(serde_json::json!({ "cancelled": true }))
 }
 
 #[cfg(not(mobile))]
@@ -241,96 +735,27 @@ async fn gateway_link_start_cmd(
     app: AppHandle,
     ca_bundle: Option<String>,
 ) -> Result<Value, String> {
-    let bin = gateway_cli_bin()?;
-    let mut args = vec!["gateway".to_owned(), "link".to_owned()];
-    if let Some(ca) = ca_bundle
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
-        args.push("--ca-bundle".to_owned());
-        args.push(ca);
+    if let Ok(data_dir) = desktop_data_dir(&app) {
+        let _ = gateway_supervisor::ReachabilityPrefs {
+            reachable_from_phone: true,
+        }
+        .save(&data_dir);
     }
-    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock()
-        && let Some(mut prev) = guard.take()
-    {
-        let _ = prev.kill();
-        let _ = prev.wait();
-    }
-    let mut child = std::process::Command::new(&bin)
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed to start escurel gateway link: {e}"))?;
-    if let Ok(Some(status)) = child.try_wait() {
-        return Err(format!(
-            "escurel gateway link exited immediately ({status})"
-        ));
-    }
-    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock() {
-        *guard = Some(child);
-    }
+    start_gateway_supervisor(&app, ca_bundle)?;
     Ok(serde_json::json!({ "started": true }))
 }
 
 #[cfg(not(mobile))]
 #[tauri::command]
 async fn gateway_link_stop_cmd(app: AppHandle) -> Result<Value, String> {
-    let mut tracked_running = false;
-    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock()
-        && let Some(mut child) = guard.take()
-    {
-        match child.try_wait() {
-            Ok(Some(_)) => {}
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                tracked_running = true;
-            }
+    if let Ok(data_dir) = desktop_data_dir(&app) {
+        let _ = gateway_supervisor::ReachabilityPrefs {
+            reachable_from_phone: false,
         }
+        .save(&data_dir);
     }
-    if tracked_running {
-        return Ok(serde_json::json!({ "stopped": true }));
-    }
-    let cached_dir = app
-        .state::<LocalDataDirCache>()
-        .0
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-    let pid_path = data_dir.join("gateway").join("link.pid");
-    let stopped = if let Ok(raw) = std::fs::read_to_string(&pid_path)
-        && let Ok(pid) = raw.trim().parse::<u32>()
-    {
-        #[cfg(unix)]
-        {
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = pid;
-        }
-        let _ = std::fs::remove_file(&pid_path);
-        true
-    } else {
-        false
-    };
-    Ok(serde_json::json!({ "stopped": stopped }))
+    stop_gateway_supervisor(&app, gateway_supervisor::ReachabilityState::Off);
+    Ok(serde_json::json!({ "stopped": true }))
 }
 
 /// Send a capture through the configured Cloud Gateway with automatic RFC 9180 HPKE
@@ -571,11 +996,13 @@ async fn gateway_import_drop_key_cmd(
 
 #[cfg(not(mobile))]
 #[tauri::command]
-async fn gateway_unpair_cmd() -> Result<Value, String> {
+async fn gateway_unpair_cmd(app: AppHandle) -> Result<Value, String> {
+    stop_gateway_supervisor(&app, gateway_supervisor::ReachabilityState::NotPaired);
     let bin = gateway_cli_bin()?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let out = std::process::Command::new(&bin)
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let out = new_hidden_cli_command(&bin)
             .args(["gateway", "unpair", "--json"])
+            .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| format!("failed to run escurel gateway unpair: {e}"))?;
         if !out.status.success() {
@@ -584,7 +1011,12 @@ async fn gateway_unpair_cmd() -> Result<Value, String> {
         serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid gateway unpair JSON: {e}"))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    emit_gateway_status_changed(
+        &app,
+        serde_json::json!({ "event": "unpaired", "ok": true }),
+    );
+    Ok(res)
 }
 
 /// Start OAuth 2.1 PKCE login against an `escurel-gateway` using an exact-port RFC 8252
@@ -626,6 +1058,7 @@ async fn gateway_oauth_start_cmd(
     let app_for_task = app.clone();
     let ca_for_task = ca_override.clone();
     let dd_for_task = data_dir.clone();
+    let client_for_task = client.clone();
     tauri::async_runtime::spawn(async move {
         let result = async {
             let code = gateway_client::await_loopback_oauth_callback(
@@ -634,14 +1067,14 @@ async fn gateway_oauth_start_cmd(
                 Duration::from_secs(180),
             )
             .await?;
-            let c = gateway_client::build_gateway_http_client(
-                dd_for_task.as_deref(),
-                ca_for_task.as_deref(),
-            )?;
-            let tokens = gateway_client::exchange_auth_code(&c, &session, &code).await?;
-            let account_sub =
-                gateway_client::fetch_account_sub(&c, &session.gateway_url, &tokens.access_token)
-                    .await?;
+            let tokens =
+                gateway_client::exchange_auth_code(&client_for_task, &session, &code).await?;
+            let account_sub = gateway_client::fetch_account_sub(
+                &client_for_task,
+                &session.gateway_url,
+                &tokens.access_token,
+            )
+            .await?;
             let dd = dd_for_task
                 .ok_or_else(|| "missing app data directory for OAuth token storage".to_owned())?;
             let profile_name = gateway_client::gateway_profile_name_for_account(
@@ -1497,11 +1930,69 @@ async fn open_external_url_cmd(app: AppHandle, url: String) -> Result<(), String
         .map_err(|e| format!("failed to open verification URL: {e}"))
 }
 
+const IS_MOBILE_PLATFORM: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+#[cfg(test)]
+const DESKTOP_ONLY_COMMANDS: &[&str] = &[
+    "run_init_cmd",
+    "run_up_cmd",
+    "run_down_cmd",
+    "start_runner_cmd",
+    "save_runner_config_cmd",
+    "stop_runner_cmd",
+    "run_workspace_use_cmd",
+    "run_workspace_add_cmd",
+    "run_ingest_cmd",
+    "run_embedding_set_cmd",
+    "save_api_key_and_set_embedding_cmd",
+    "get_proxy_settings_cmd",
+    "save_proxy_settings_cmd",
+    "clear_proxy_password_cmd",
+    "test_proxy_connection_cmd",
+    "run_restore_cmd",
+    "run_uninstall_dry_run_cmd",
+    "get_runtime_details_cmd",
+    "read_log_tail_cmd",
+    "reveal_path_cmd",
+    "check_update_cmd",
+    "run_doctor_cmd",
+    "run_backup_cmd",
+    "run_connect_cmd",
+    "open_workspace_folder_cmd",
+    "set_autostart_cmd",
+    "os_sendto_status_cmd",
+    "set_os_sendto_cmd",
+    "mobile_status_cmd",
+    "mobile_pair_cmd",
+    "mobile_unpair_cmd",
+];
+
+fn ensure_desktop_command_allowed(command: &str, is_mobile: bool) -> Result<(), String> {
+    if is_mobile {
+        return Err(format!("Unavailable on mobile: {command}"));
+    }
+    Ok(())
+}
+
+fn require_desktop_command(command: &str) -> Result<(), String> {
+    ensure_desktop_command_allowed(command, IS_MOBILE_PLATFORM)
+}
+
+fn platform_version_string() -> &'static str {
+    option_env!("ESCUREL_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+fn platform_build_string() -> &'static str {
+    option_env!("ESCUREL_BUILD_NUMBER").unwrap_or("")
+}
+
 #[tauri::command]
 fn platform_info_cmd() -> Value {
     serde_json::json!({
         "os": platform_os_name(),
         "mobile": cfg!(mobile),
+        "version": platform_version_string(),
+        "build": platform_build_string(),
     })
 }
 
@@ -3106,6 +3597,77 @@ async fn pick_files_cmd(
         .collect())
 }
 
+#[tauri::command]
+fn get_proxy_settings_cmd() -> Result<proxy_settings::ProxySettingsView, String> {
+    require_desktop_command("get_proxy_settings_cmd")?;
+    proxy_settings::get_proxy_settings()
+}
+
+#[tauri::command]
+fn save_proxy_settings_cmd(
+    input: proxy_settings::ProxySettingsInput,
+) -> Result<proxy_settings::ProxySettingsView, String> {
+    require_desktop_command("save_proxy_settings_cmd")?;
+    proxy_settings::save_proxy_settings(input)
+}
+
+#[tauri::command]
+fn clear_proxy_password_cmd() -> Result<proxy_settings::ProxySettingsView, String> {
+    require_desktop_command("clear_proxy_password_cmd")?;
+    proxy_settings::clear_proxy_password()
+}
+
+#[tauri::command]
+async fn test_proxy_connection_cmd(
+    input: Option<proxy_settings::ProxySettingsInput>,
+) -> proxy_settings::ProxyTestResult {
+    if let Err(msg) = ensure_desktop_command_allowed("test_proxy_connection_cmd", IS_MOBILE_PLATFORM)
+    {
+        return proxy_settings::ProxyTestResult {
+            ok: false,
+            status: "unavailable",
+            headline: msg.clone(),
+            detail: msg,
+            source_label: "Mobile".to_owned(),
+            endpoint: None,
+            latency_ms: 0,
+        };
+    }
+    proxy_settings::test_proxy_connection(input, None).await
+}
+
+#[tauri::command]
+fn set_android_system_proxy_cmd(
+    host: Option<String>,
+    port: u16,
+    exclusions: Vec<String>,
+    is_pac: bool,
+) {
+    proxy_settings::update_android_system_proxy(host, port, exclusions, is_pac);
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn pick_ca_bundle_file_cmd(app: AppHandle) -> Result<Option<String>, String> {
+    let dialog = app
+        .dialog()
+        .file()
+        .set_title("Choose Additional Root Certificate")
+        .add_filter("PEM Certificates", &["pem", "crt", "cer"]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    dialog.pick_file(move |choice| {
+        let _ = tx.send(choice);
+    });
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| format!("certificate file dialog task failed: {e}"))?;
+    let state = app.state::<UserPickedPaths>();
+    for choice in picked.iter() {
+        state.remember(PathBuf::from(file_path_to_string(choice.clone())));
+    }
+    Ok(picked.map(file_path_to_string))
+}
+
 #[cfg(not(mobile))]
 #[tauri::command]
 async fn pick_key_file_cmd(app: AppHandle) -> Result<Option<String>, String> {
@@ -4298,7 +4860,8 @@ pub fn run() {
     #[cfg(not(mobile))]
     let builder = builder
         .manage(PendingGatewaySasState::default())
-        .manage(GatewayLinkChildState::default())
+        .manage(gateway_supervisor::GatewaySupervisorState::default())
+        .manage(tray::TrayPhoneStatus::default())
         .manage(UserPickedPaths::default())
         .manage(PendingSendToPaths::default())
         .manage(SyncLoginManager::default())
@@ -4382,6 +4945,42 @@ pub fn run() {
                 if maybe_started {
                     let _ = handle.emit("escurel://status-updated", ());
                 }
+
+                // Auto-connect to Cloud Gateway when paired and "Reachable from my phone" is on.
+                let gw_raw = tauri::async_runtime::spawn_blocking(query_gateway_status_raw)
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                if let Some(st) = gw_raw {
+                    let paired = st.get("paired").and_then(Value::as_bool).unwrap_or(false);
+                    let cli_running = st
+                        .get("link_running")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let reachable = desktop_data_dir(&handle)
+                        .map(|d| {
+                            gateway_supervisor::ReachabilityPrefs::load(&d).reachable_from_phone
+                        })
+                        .unwrap_or(true);
+                    if !paired {
+                        update_phone_reachability_state(
+                            &handle,
+                            gateway_supervisor::ReachabilityState::NotPaired,
+                        );
+                    } else if !reachable {
+                        update_phone_reachability_state(
+                            &handle,
+                            gateway_supervisor::ReachabilityState::Off,
+                        );
+                    } else if cli_running {
+                        update_phone_reachability_state(
+                            &handle,
+                            gateway_supervisor::ReachabilityState::Connected,
+                        );
+                    } else {
+                        let _ = start_gateway_supervisor(&handle, None);
+                    }
+                }
             });
             Ok(())
         })
@@ -4421,6 +5020,12 @@ pub fn run() {
             pick_folder_cmd,
             pick_files_cmd,
             pick_key_file_cmd,
+            pick_ca_bundle_file_cmd,
+            get_proxy_settings_cmd,
+            save_proxy_settings_cmd,
+            clear_proxy_password_cmd,
+            test_proxy_connection_cmd,
+            set_android_system_proxy_cmd,
             pick_backup_archive_cmd,
             run_restore_cmd,
             run_uninstall_dry_run_cmd,
@@ -4455,8 +5060,10 @@ pub fn run() {
             cancel_pending_pair_cmd,
             poll_pair_status_cmd,
             gateway_status_cmd,
+            gateway_set_reachable_cmd,
             gateway_pair_start_cmd,
             gateway_pair_confirm_cmd,
+            gateway_pair_cancel_cmd,
             gateway_link_start_cmd,
             gateway_link_stop_cmd,
             gateway_unpair_cmd,
@@ -4468,6 +5075,11 @@ pub fn run() {
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,
+            get_proxy_settings_cmd,
+            save_proxy_settings_cmd,
+            clear_proxy_password_cmd,
+            test_proxy_connection_cmd,
+            set_android_system_proxy_cmd,
             pair_from_uri_cmd,
             take_pending_send_to_cmd,
             inspect_local_paths_cmd,
@@ -4533,6 +5145,7 @@ pub fn run() {
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,
+            set_android_system_proxy_cmd,
             pair_from_uri_cmd,
         ]);
 
@@ -4543,6 +5156,12 @@ pub fn run() {
             std::process::exit(1);
         })
         .run(|app_handle, event| {
+            #[cfg(not(mobile))]
+            if matches!(event, tauri::RunEvent::Exit) {
+                app_handle
+                    .state::<gateway_supervisor::GatewaySupervisorState>()
+                    .stop_and_kill();
+            }
             #[cfg(all(not(mobile), target_os = "macos"))]
             match event {
                 tauri::RunEvent::Reopen {
@@ -4960,5 +5579,25 @@ mod tests {
             "post-refresh 401 must wipe cached entries"
         );
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn desktop_only_commands_are_rejected_on_mobile() {
+        for cmd in super::DESKTOP_ONLY_COMMANDS {
+            let err = super::ensure_desktop_command_allowed(cmd, true)
+                .expect_err("desktop-only command must be rejected on mobile");
+            assert_eq!(err, format!("Unavailable on mobile: {cmd}"));
+            assert!(
+                super::ensure_desktop_command_allowed(cmd, false).is_ok(),
+                "desktop-only command {cmd} must stay allowed on desktop"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_info_includes_real_version_and_build_number() {
+        let info = super::platform_info_cmd();
+        assert_eq!(info["version"].as_str(), Some("2026.12.29"));
+        assert_eq!(info["build"].as_str(), Some("9"));
     }
 }

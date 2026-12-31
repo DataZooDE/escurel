@@ -11,10 +11,11 @@ use datazoo_link_core::{
     JsonValue,
 };
 use datazoo_link_node::{
-    CloudEnrollment, DispatchContext, FileEnrollmentStore, FileReplayLedger, FrameSender,
-    HyperlessHttpClient, LoopbackDispatcher, McpCallMeta, NodeTrustPolicy, PairingClaimRequest,
-    PairingClient, PairingClientConfig, ProxyConfig, RelayEvent, RelayLinkClient, RelayLinkConfig,
-    TrustDecision, DEFAULT_MAX_REPLAY_ENTRIES,
+    make_proxy_auths, make_proxy_resolver, CloudEnrollment, DispatchContext, FileEnrollmentStore,
+    FileReplayLedger, FrameSender, HyperlessHttpClient, LoopbackDispatcher, McpCallMeta,
+    NodeTrustPolicy, PairingClaimRequest, PairingClient, PairingClientConfig, ProxyConfig,
+    ProxyMode, RelayEvent, RelayLinkClient, RelayLinkConfig, TrustDecision,
+    DEFAULT_MAX_REPLAY_ENTRIES,
 };
 use tokio::sync::Mutex;
 
@@ -193,11 +194,18 @@ fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn parse_proxy(arg: &str) -> Option<ProxyConfig> {
+fn parse_proxy(arg: &str) -> ProxyConfig {
     if arg.is_empty() || arg == "direct" {
-        None
+        ProxyConfig {
+            mode: ProxyMode::Direct,
+            ..Default::default()
+        }
     } else {
-        Some(ProxyConfig::parse(arg).expect("valid proxy URL"))
+        ProxyConfig {
+            mode: ProxyMode::Manual,
+            manual_url: Some(arg.to_owned()),
+            ..Default::default()
+        }
     }
 }
 
@@ -224,7 +232,7 @@ async fn main() {
             let skew_s: i64 = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(0);
 
             let clock = Arc::new(SkewedClock { offset_s: skew_s });
-            let http = Arc::new(HyperlessHttpClient::new(proxy, false));
+            let http = Arc::new(HyperlessHttpClient::new(&proxy, false));
             let store = Arc::new(FileEnrollmentStore::new(&enr_path, false));
             let replay_path = enr_path.with_extension("replay.json");
             let replay = Arc::new(
@@ -325,7 +333,8 @@ async fn main() {
             let cfg = RelayLinkConfig {
                 outpost_version: "0.1.0-rust".to_owned(),
                 ca_bundle_path: Some(ca_pem),
-                proxy,
+                proxy_resolver: Some(make_proxy_resolver(&proxy)),
+                proxy_auths: make_proxy_auths(&proxy),
                 heartbeat_interval_ms: 5_000,
                 heartbeat_lease_ms: 20_000,
                 reconnect_base_ms: 150,
@@ -354,6 +363,11 @@ async fn main() {
                         RelayEvent::TrustUpdated { bundle_version } => serde_json::json!({
                             "event": "trust_updated",
                             "bundle_version": bundle_version
+                        }),
+                        RelayEvent::ProxyResolved(res) => serde_json::json!({
+                            "event": "proxy_resolved",
+                            "source": res.source.source_id(),
+                            "source_label": res.source_label
                         }),
                         RelayEvent::StateChanged(_) => return,
                     };

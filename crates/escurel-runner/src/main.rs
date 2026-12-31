@@ -514,12 +514,16 @@ async fn serve() -> anyhow::Result<()> {
     // over `/ws` (or `/w/<workspace>/ws`) and wakes the matching loop instantly
     // instead of waiting for the fallback poll interval.
     if let (Some(_), Some(source)) = (config.tenant.as_ref(), tokens.clone()) {
+        let proxy_cfg_path = std::env::var_os("ESCUREL_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
         tokio::spawn(ws_wake::ws_wake_loop(
             config.gateway_url.clone(),
             source,
             wakes.clone(),
             Arc::clone(&draining),
             Arc::clone(&shutdown),
+            proxy_cfg_path,
         ));
     }
 

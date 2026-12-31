@@ -2039,7 +2039,7 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-fn configure_no_window(cmd: &mut Command) {
+pub(crate) fn configure_no_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;

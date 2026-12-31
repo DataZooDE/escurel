@@ -25,6 +25,13 @@
     runtime: { title: "Runtime Details", subtitle: "Running processes, storage, MCP tools, and structured logs" },
   };
 
+  const MOBILE_ALLOWED_VIEWS = new Set(["inbox", "explore", "skills"]);
+  const MOBILE_REMOVED_VIEW_IDS = Object.keys(VIEW_META).filter(
+    (id) => !MOBILE_ALLOWED_VIEWS.has(id)
+  );
+  const ASSISTANT_NOT_RUNNING_MSG =
+    "The assistant isn't running on your computer. Start it on your computer to continue.";
+
   const KNOWN_HARNESSES = ["claude", "codex", "gemini", "agy", "pi", "echo"];
   /** Harnesses the runner accepts as its default; any other default makes it exit. */
   const DEFAULT_HARNESSES = ["claude", "codex", "gemini", "agy", "echo"];
@@ -178,7 +185,44 @@
     if (!fn) {
       return Promise.reject(new Error(`Tauri IPC unavailable for "${cmd}"`));
     }
-    return fn(cmd, args);
+    if (
+      cmd === "mcp_call_cmd" &&
+      typeof state !== "undefined" &&
+      state?.platformMobile &&
+      typeof phoneOfflineBackoff !== "undefined" &&
+      phoneOfflineBackoff &&
+      !phoneOfflineBypassOnce
+    ) {
+      if (phoneOfflineBackoff.state().offlineSinceMs !== null && !phoneOfflineBackoff.canAttempt()) {
+        return Promise.reject(new Error("HTTP 503: NODE_OFFLINE"));
+      }
+    }
+    const p = fn(cmd, args);
+    if (
+      cmd === "mcp_call_cmd" &&
+      typeof state !== "undefined" &&
+      state?.platformMobile &&
+      typeof phoneOfflineBackoff !== "undefined" &&
+      phoneOfflineBackoff
+    ) {
+      return p.then(
+        (res) => {
+          if (phoneOfflineBackoff.state().offlineSinceMs !== null) {
+            phoneOfflineBackoff.reset();
+            if (typeof renderPhoneOfflineBanners === "function") renderPhoneOfflineBanners();
+          }
+          return res;
+        },
+        (err) => {
+          if (typeof isPhoneOfflineErr === "function" && isPhoneOfflineErr(err)) {
+            phoneOfflineBackoff.recordOffline();
+            if (typeof renderPhoneOfflineBanners === "function") renderPhoneOfflineBanners();
+          }
+          throw err;
+        }
+      );
+    }
+    return p;
   }
 
   function tauriListen(event, cb) {
@@ -257,6 +301,8 @@
     inboxMountedKey: null,
     inboxMountToken: 0,
     platformMobile: false,
+    platformVersion: "",
+    platformBuild: "",
     outboxItems: [],
     qcOpen: false,
     qcFile: null,
@@ -2774,9 +2820,52 @@
     }
   }
 
+  let refreshCloudGatewayStatusFn = null;
+
+  function isMobileShell() {
+    return Boolean(
+      state.platformMobile ||
+        document.body?.classList?.contains("mobile-shell") ||
+        document.documentElement?.dataset?.mobile === "true"
+    );
+  }
+
+  function showAssistantNotRunningNotice() {
+    setToast("warning", ASSISTANT_NOT_RUNNING_MSG);
+  }
+
+  function initMobileShell() {
+    document.body?.classList?.add("mobile-shell");
+    for (const viewId of MOBILE_REMOVED_VIEW_IDS) {
+      $(`view-${viewId}`)?.remove();
+    }
+    document.querySelector("aside.sidebar")?.remove();
+    for (const modalId of ["modal-add-ws", "modal-sync-config", "modal-sync-migration"]) {
+      $(modalId)?.remove();
+    }
+    if (!MOBILE_ALLOWED_VIEWS.has(state.activeView)) {
+      state.activeView = "inbox";
+    }
+  }
+
   function setView(viewId) {
-    if (state.platformMobile && viewId === "overview") {
-      viewId = "inbox";
+    if (isMobileShell()) {
+      if (viewId === "settings") {
+        closeOpenWorkbenchDialogs();
+        openMobileSettingsSheet();
+        return;
+      }
+      if (viewId === "overview") {
+        viewId = "inbox";
+      }
+      if (!MOBILE_ALLOWED_VIEWS.has(viewId)) {
+        console.warn(`[mobile] Refusing desktop view "${viewId}"`);
+        if (!MOBILE_ALLOWED_VIEWS.has(state.activeView)) {
+          state.activeView = "inbox";
+          render();
+        }
+        return;
+      }
     }
     if (!VIEW_META[viewId]) return;
     closeOpenWorkbenchDialogs();
@@ -2803,7 +2892,10 @@
     if (viewId === "settings") {
       void loadMobileStatus({ quiet: true });
       void loadOsSendToStatus();
-    void loadNotificationPrefs();
+      void loadNotificationPrefs();
+      if (typeof refreshCloudGatewayStatusFn === "function") {
+        void refreshCloudGatewayStatusFn();
+      }
     }
     if (viewId === "skills") {
       void loadMobileSkills(state.snapshot, { force: false });
@@ -2813,6 +2905,10 @@
   }
 
   function openRuntimeDetails(tab, opts = {}) {
+    if (isMobileShell()) {
+      console.warn("[mobile] Refusing runtime details view");
+      return;
+    }
     if (state.activeView !== "runtime") {
       state.runtimePreviousView = state.activeView || "overview";
     }
@@ -3513,7 +3609,7 @@
   }
 
   async function probeOnlineRuntimesForLocal(snap) {
-    if (!snap || !hasIpc() || isRemoteTargetActive(snap) || !isTargetReachable(snap)) {
+    if (!snap || !hasIpc() || !isTargetReachable(snap)) {
       if (state.liveOnlineRunnerCount !== 0 || state.liveRuntimes.length !== 0) {
         state.liveOnlineRunnerCount = 0;
         state.liveRuntimes = [];
@@ -3566,13 +3662,15 @@
 
     state.capabilitiesProbing = true;
     const ws = getEffectiveWorkspaceName(snap);
+    const activeTargetId = snap?.active_target || "local";
     try {
       const mod = await loadExplorerModule();
       const transport =
         window.__TAURI__?.core?.invoke && typeof mod.createTauriTransport === "function"
-          ? mod.createTauriTransport(ws)
+          ? mod.createTauriTransport(ws, activeTargetId)
           : new mod.TauriTransport({
               workspace: ws,
+              targetId: activeTargetId,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
       const [me, tools, runtimesRes] = await Promise.all([
@@ -3722,6 +3820,16 @@
   }
 
   function handleOpenRun(detail) {
+    if (isMobileShell()) {
+      closeOpenWorkbenchDialogs();
+      console.warn("[mobile] Refusing desktop runs view");
+      if ((state.liveOnlineRunnerCount ?? 0) === 0) {
+        showAssistantNotRunningNotice();
+      } else {
+        setToast("warning", "Run history is only available on your computer.");
+      }
+      return;
+    }
     const runId =
       typeof detail === "string"
         ? detail
@@ -3762,6 +3870,12 @@
   }
 
   function handleOpenThread(detail) {
+    if (isMobileShell()) {
+      closeOpenWorkbenchDialogs();
+      console.warn("[mobile] Refusing desktop thread view");
+      setToast("warning", "Run history is only available on your computer.");
+      return;
+    }
     const targetId =
       typeof detail === "string"
         ? detail
@@ -3792,6 +3906,16 @@
 
   /** Runs are not indexed by page, so this opens the full run list. */
   function handleShowRuns() {
+    if (isMobileShell()) {
+      closeOpenWorkbenchDialogs();
+      console.warn("[mobile] Refusing desktop runs view");
+      if ((state.liveOnlineRunnerCount ?? 0) === 0) {
+        showAssistantNotRunningNotice();
+      } else {
+        setToast("warning", "Run history is only available on your computer.");
+      }
+      return;
+    }
     handleOpenRun({});
     if (state.activeView !== "runs" && !isRemoteTargetActive(state.snapshot)) {
       handleStartRunnerEvent();
@@ -3800,6 +3924,11 @@
 
   function handleStartRunnerEvent() {
     closeOpenWorkbenchDialogs();
+    if (isMobileShell()) {
+      syncMobileTopbarState();
+      showAssistantNotRunningNotice();
+      return;
+    }
     const snap = state.snapshot;
     const otherWs = isRunnerAttachedToOtherWorkspace(snap);
     const runnerWs = snap?.status?.runner?.workspace;
@@ -4206,7 +4335,7 @@
         };
         if (snap.error && !state.toast) {
           const msg = state.platformMobile && /loopback|daemon/i.test(String(snap.error))
-            ? "Not connected yet — tap Pair & Settings to connect to your desktop or Cloud Gateway."
+            ? "Not connected yet — tap the gear to connect to your computer or Cloud Gateway."
             : `Could not refresh status: ${snap.error}`;
           setToast("warning", msg);
           state.statusPollErrorToast = true;
@@ -4705,6 +4834,11 @@
   }
 
   function renderSidebar(snap) {
+    if (isMobileShell()) {
+      renderMobileNavBadges();
+      renderRunIndicators();
+      return;
+    }
     const st = snap?.status;
     const connected = getConnectedClientCount(snap);
     $("nav-clients-count").textContent = `${connected}/${CLIENTS.length}`;
@@ -4919,8 +5053,67 @@
     return raw;
   }
 
+  let phoneOfflineBypassOnce = false;
+  const phoneOfflineBackoff =
+    typeof window !== "undefined" && window.EscurelPhoneOffline
+      ? window.EscurelPhoneOffline.createOfflineBackoff()
+      : null;
+
+  function isPhoneOfflineErr(err) {
+    return Boolean(
+      typeof window !== "undefined" &&
+        window.EscurelPhoneOffline &&
+        window.EscurelPhoneOffline.isComputerOfflineError(err)
+    );
+  }
+
+  function renderPhoneOfflineBanners() {
+    if (!phoneOfflineBackoff || !window.EscurelPhoneOffline) return;
+    const st = phoneOfflineBackoff.state();
+    const active = Boolean(state.platformMobile && st.offlineSinceMs !== null);
+    const msg = window.EscurelPhoneOffline.formatOfflineBanner(st.offlineSinceMs);
+    for (const [wrapId, titleId, detailId] of [
+      ["mobile-offline-banner", "mobile-offline-title", "mobile-offline-detail"],
+      ["mobile-skills-offline-banner", "mobile-skills-offline-title", "mobile-skills-offline-detail"],
+    ]) {
+      const wrap = $(wrapId);
+      if (!wrap) continue;
+      wrap.classList.toggle("hidden", !active);
+      const t = $(titleId);
+      const d = $(detailId);
+      if (t) t.textContent = msg.title;
+      if (d) d.textContent = msg.detail;
+    }
+    const inboxMount = $("inbox-mount");
+    if (state.platformMobile && inboxMount) {
+      inboxMount.classList.toggle("hidden", active);
+    }
+    const skillsList = $("mobile-skills-list");
+    if (state.platformMobile && skillsList) {
+      skillsList.classList.toggle("hidden", active);
+    }
+  }
+
+  function markPhoneOffline(err) {
+    if (!phoneOfflineBackoff || !isPhoneOfflineErr(err)) return false;
+    phoneOfflineBackoff.recordOffline();
+    renderPhoneOfflineBanners();
+    return true;
+  }
+
+  function clearPhoneOffline() {
+    if (!phoneOfflineBackoff) return;
+    if (phoneOfflineBackoff.state().offlineSinceMs !== null) {
+      phoneOfflineBackoff.reset();
+      renderPhoneOfflineBanners();
+    }
+  }
+
   async function probeLiveCounts(snap, { force = false } = {}) {
     if (!snap || !hasIpc() || !isTargetReachable(snap)) return;
+    if (state.platformMobile && !force && phoneOfflineBackoff && !phoneOfflineBackoff.canAttempt()) {
+      return;
+    }
     const ws = getEffectiveWorkspaceName(snap);
     const key = `${getTargetKey(snap)}::${ws}`;
     if (state.liveCountsProbing) {
@@ -4931,18 +5124,45 @@
     state.liveCountsProbing = true;
     state.liveCountsPending = false;
     try {
+      let sawOfflineErr = null;
+      let sawSuccess = false;
       const call = (name, args = {}) =>
         tauriInvoke("mcp_call_cmd", {
           workspace: ws,
           method: "tools/call",
           params: { name, arguments: args },
-        }).then(unwrapMcpResponse).catch(() => null);
+        })
+          .then((r) => {
+            sawSuccess = true;
+            return unwrapMcpResponse(r);
+          })
+          .catch((err) => {
+            if (state.platformMobile && isPhoneOfflineErr(err)) sawOfflineErr = err;
+            return null;
+          });
+      const isKnownOffline = Boolean(
+        state.platformMobile && phoneOfflineBackoff && phoneOfflineBackoff.state().offlineSinceMs !== null
+      );
+      if (isKnownOffline) {
+        // Send ONE lightweight probe instead of fanning out 4 parallel calls while offline.
+        const probeRes = await call("list_skills");
+        if (!probeRes) {
+          if (sawOfflineErr) markPhoneOffline(sawOfflineErr);
+          return;
+        }
+        clearPhoneOffline();
+      }
       const [skillsRes, draftsRes, inboxRes, docsRes] = await Promise.all([
         call("list_skills"),
         call("list_drafts"),
         call("list_inbox", { limit: 50 }),
         call("list_instances", { skill_id: "document", limit: 10 }),
       ]);
+      if (sawOfflineErr && !sawSuccess) {
+        markPhoneOffline(sawOfflineErr);
+        return;
+      }
+      if (sawSuccess) clearPhoneOffline();
       if (!state.snapshot || getEffectiveWorkspaceName(state.snapshot) !== ws) return;
       const allSkills = Array.isArray(skillsRes?.skills) ? skillsRes.skills : Array.isArray(skillsRes) ? skillsRes : [];
       const userSkills = allSkills.filter((s) => s?.id && !String(s.id).startsWith("escurel:") && s.role !== "report");
@@ -5238,7 +5458,7 @@
         }
         if (startBtn) {
           startBtn.disabled = state.busy;
-          startBtn.textContent = "Pair & Settings";
+          startBtn.textContent = "Connect";
         }
       } else {
         if (stoppedTitle) {
@@ -5277,9 +5497,11 @@
       .then((mod) => {
         if (token !== state.exploreMountToken) return;
         let el;
+        const activeTargetId = state.snapshot?.active_target || "local";
         if (window.__TAURI__?.core?.invoke && typeof mod.mountEscurelExplorer === "function") {
           el = mod.mountEscurelExplorer(mountEl, {
             workspace: wsName,
+            targetId: activeTargetId,
             compactMobile: Boolean(state.platformMobile),
             ...(initialPageId ? { initialPageId } : {}),
           });
@@ -5289,6 +5511,7 @@
           if (initialPageId) el.initialPageId = initialPageId;
           el.transport = new mod.TauriTransport({
             workspace: wsName,
+            targetId: activeTargetId,
             invoke: (cmd, args) => tauriInvoke(cmd, args),
           });
           mountEl.replaceChildren(el);
@@ -5333,7 +5556,7 @@
       stoppedEl.classList.remove("hidden");
       if (startBtn) {
         startBtn.disabled = state.busy;
-        startBtn.textContent = state.platformMobile ? "Pair & Settings" : "Start Daemon";
+        startBtn.textContent = state.platformMobile ? "Connect" : "Start Daemon";
       }
       const titleEl = $(`${viewId}-unavailable-title`);
       if (titleEl) {
@@ -5352,7 +5575,7 @@
                 : viewId === "chat"
                   ? "open Chat"
                   : "open Inspector";
-          descEl.textContent = `Connect via direct pairing (escurel://pair) or sign in to a Cloud Gateway to ${viewLabel}.`;
+          descEl.textContent = `Connect to your computer or sign in to a Cloud Gateway to ${viewLabel}.`;
         } else {
           descEl.textContent =
             viewId === "inbox"
@@ -5368,7 +5591,13 @@
     }
 
     stoppedEl.classList.add("hidden");
-    mountEl.classList.remove("hidden");
+    const mobileOfflineNow = Boolean(
+      viewId === "inbox" &&
+        state.platformMobile &&
+        phoneOfflineBackoff &&
+        phoneOfflineBackoff.state().offlineSinceMs !== null
+    );
+    mountEl.classList.toggle("hidden", mobileOfflineNow);
 
     const tagName =
       viewId === "inbox"
@@ -7724,6 +7953,7 @@
 
   function renderAddWorkspaceModal(snap) {
     const modal = $("modal-add-ws");
+    if (!modal) return;
     modal.classList.toggle("hidden", !state.addWsOpen);
     if (!state.addWsOpen) return;
 
@@ -7779,13 +8009,18 @@
     renderSidebar(snap);
     renderTopbar(snap);
 
+    if (isMobileShell() && !MOBILE_ALLOWED_VIEWS.has(state.activeView)) {
+      state.activeView = "inbox";
+    }
+
     if (
       isRemoteTargetActive(snap) &&
       state.capabilitiesTargetKey === getTargetKey(snap) &&
       (state.activeView === "inbox" || state.activeView === "runs" || state.activeView === "chat") &&
-      !isWorkbenchViewVisible(state.activeView, snap)
+      !isWorkbenchViewVisible(state.activeView, snap) &&
+      !(state.platformMobile && state.activeView === "inbox")
     ) {
-      state.activeView = "overview";
+      state.activeView = state.platformMobile ? "inbox" : "overview";
       renderSidebar(snap);
       renderTopbar(snap);
     }
@@ -7901,80 +8136,529 @@
       renderRuntimeView(state.snapshot);
     });
     $("settings-open-runtime-btn")?.addEventListener("click", () => openRuntimeDetails());
-    async function refreshCloudGatewayStatus() {
+    // Settings → Cloud Gateway (single pairing-link flow; auto-connects while desktop runs)
+    const gwState = {
+      paired: false,
+      reachableFromPhone: true,
+      reachabilityKind: "not_paired",
+      reachabilityLabel: "Not connected",
+      origin: "",
+      sasPending: false,
+      sasWaitingApproval: false,
+      busy: false,
+      unpairConfirmOpen: false,
+    };
+    const DEFAULT_CLOUD_GATEWAY_URL = "https://gateway.escurel.io";
+    function formatSasCode(raw) {
+      const digits = String(raw || "").replace(/\s+/g, "");
+      if (/^\d{6}$/.test(digits)) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
+      return digits || "—";
+    }
+    function setGwFeedback(kind, text) {
+      const box = $("gw-feedback-box");
+      const msg = $("gw-feedback-text");
+      if (!box || !msg) return;
+      if (!text) {
+        box.classList.add("hidden");
+        box.classList.remove("is-running", "is-ok", "is-warning", "is-error");
+        msg.textContent = "";
+        return;
+      }
+      box.classList.remove("hidden", "is-running", "is-ok", "is-warning", "is-error");
+      if (kind === "running") box.classList.add("is-running");
+      else if (kind === "ok") box.classList.add("is-ok");
+      else if (kind === "warning") box.classList.add("is-warning");
+      else box.classList.add("is-error");
+      msg.textContent = String(text);
+    }
+    function setGwError(err) {
+      setGwFeedback("error", String(err || "Cloud Gateway request failed."));
+    }
+    function applyCloudGatewayUi(st) {
+      const badge = $("gw-status-badge");
+      const badgeLabel = $("gw-status-badge-label");
+      const originEl = $("gw-status-origin");
       const statusEl = $("gw-status-text");
-      if (!statusEl) return;
+      const metaEl = $("gw-status-meta");
+      const pairRow = $("gw-pair-row");
+      const reachableRow = $("gw-reachable-row");
+      const reachableToggle = $("gw-reachable-toggle");
+      const reachableDesc = $("gw-reachable-desc");
+      const sharedKbsRow = $("gw-shared-kbs-row");
+      const sharedKbsList = $("gw-shared-kbs-list");
+      const sasBox = $("gw-sas-box");
+      const openBtn = $("gw-open-console-btn");
+      const unpairBtn = $("gw-unpair-btn");
+      const unpairStrip = $("gw-unpair-confirm");
+
+      const paired = Boolean(st && st.paired);
+      const reachable = st && typeof st.reachable_from_phone === "boolean" ? st.reachable_from_phone : true;
+      const rState = st && st.reachability_state && typeof st.reachability_state === "object"
+        ? st.reachability_state
+        : null;
+      const rKind = rState?.kind || (paired ? (st.link_running ? "connected" : (reachable ? "connecting" : "off")) : "not_paired");
+      const rLabel = (st && st.reachability_label)
+        || (rKind === "connected" ? "Connected" : rKind === "connecting" ? "Connecting…" : rKind === "off" ? "Off" : rKind === "error" ? `Error: ${st?.reachability_error || "disconnected"}` : "Not connected");
+
+      gwState.paired = paired;
+      gwState.reachableFromPhone = reachable;
+      gwState.reachabilityKind = rKind;
+      gwState.reachabilityLabel = rLabel;
+      gwState.origin = paired && st.gateway_origin ? String(st.gateway_origin) : "";
+
+      if (badge) {
+        badge.classList.remove("is-connected", "is-stopped", "is-disconnected", "is-connecting", "is-error");
+        if (!paired) badge.classList.add("is-disconnected");
+        else if (rKind === "connected") badge.classList.add("is-connected");
+        else if (rKind === "connecting") badge.classList.add("is-connecting");
+        else if (rKind === "error") badge.classList.add("is-error");
+        else badge.classList.add("is-stopped");
+      }
+      if (badgeLabel) {
+        badgeLabel.textContent = rLabel;
+      }
+
+      if (paired) {
+        if (originEl) {
+          originEl.textContent = gwState.origin || DEFAULT_CLOUD_GATEWAY_URL;
+          originEl.classList.remove("hidden");
+        }
+        const wsList = Array.isArray(st.workspaces) && st.workspaces.length > 0
+          ? st.workspaces
+          : ["personal"];
+        if (statusEl) {
+          if (rKind === "connected") {
+            statusEl.textContent = "Your phone and connected AI clients can reach this computer right now.";
+          } else if (rKind === "connecting") {
+            statusEl.textContent = "Connecting automatically in the background…";
+          } else if (rKind === "error") {
+            statusEl.textContent = st?.reachability_error
+              ? `Connection interrupted (${st.reachability_error}). Retrying automatically.`
+              : "Connection interrupted. Retrying automatically.";
+          } else {
+            statusEl.textContent = "Turn on \"Reachable from my phone\" to connect this computer automatically.";
+          }
+        }
+        if (metaEl) {
+          const parts = [];
+          if (st.node_id) parts.push(`Node ${st.node_id}`);
+          if (st.tenant_id) parts.push(`Tenant ${st.tenant_id}`);
+          metaEl.textContent = parts.join(" · ");
+          metaEl.classList.toggle("hidden", parts.length === 0);
+        }
+        if (reachableRow) reachableRow.classList.remove("hidden");
+        if (reachableToggle) reachableToggle.setAttribute("aria-checked", reachable ? "true" : "false");
+        if (reachableDesc) {
+          reachableDesc.textContent = reachable
+            ? "Keep this computer connected automatically while Escurel Desktop is running."
+            : "Off — your phone will see \"Your computer is not connected right now\".";
+        }
+        if (sharedKbsRow && sharedKbsList) {
+          sharedKbsList.replaceChildren();
+          for (const wsName of wsList) {
+            sharedKbsList.appendChild(el("span", { class: "gw-kb-chip", text: String(wsName) }));
+          }
+          sharedKbsRow.classList.remove("hidden");
+        }
+        // When paired, show ONLY the paired status card — never the initial pairing UI.
+        pairRow?.classList.add("hidden");
+        if (!gwState.sasPending) sasBox?.classList.add("hidden");
+        openBtn?.classList.remove("hidden");
+        unpairBtn?.classList.remove("hidden");
+        unpairStrip?.classList.toggle("hidden", !gwState.unpairConfirmOpen);
+      } else {
+        gwState.unpairConfirmOpen = false;
+        originEl?.classList.add("hidden");
+        metaEl?.classList.add("hidden");
+        reachableRow?.classList.add("hidden");
+        sharedKbsRow?.classList.add("hidden");
+        if (statusEl) {
+          statusEl.textContent = "Connect this desktop to access your knowledge base from your phone and AI clients without a VPN or open ports.";
+        }
+        pairRow?.classList.toggle("hidden", gwState.sasPending);
+        sasBox?.classList.toggle("hidden", !gwState.sasPending);
+        openBtn?.classList.remove("hidden");
+        unpairBtn?.classList.add("hidden");
+        unpairStrip?.classList.add("hidden");
+      }
+    }
+    async function refreshCloudGatewayStatus() {
+      const refreshBtn = $("gw-refresh-btn");
+      if (refreshBtn) refreshBtn.disabled = true;
       try {
         const st = await tauriInvoke("gateway_status_cmd");
         if (st && st.paired) {
-          const relayLabel = st.link_running ? "Relay running" : "Relay stopped";
-          statusEl.textContent = `Paired with ${st.gateway_origin} · ${relayLabel} (${(st.workspaces || []).join(", ")})`;
-          $("gw-link-start-btn")?.classList.toggle("hidden", !!st.link_running);
-          $("gw-unpair-btn")?.classList.remove("hidden");
-        } else {
-          statusEl.textContent = "Not paired with a cloud gateway.";
-          $("gw-link-start-btn")?.classList.add("hidden");
-          $("gw-unpair-btn")?.classList.add("hidden");
+          gwState.sasPending = false;
+          gwState.sasWaitingApproval = false;
         }
-      } catch (_err) {
-        statusEl.textContent = "Use OAuth 2.1 sign-in below or direct pairing.";
-        $("gw-pair-row")?.classList.add("hidden");
+        applyCloudGatewayUi(st);
+      } catch (err) {
+        applyCloudGatewayUi(null);
+        setGwError(err);
+      } finally {
+        if (refreshBtn) refreshBtn.disabled = false;
       }
     }
-    function setGwError(err) {
-      const statusEl = $("gw-status-text");
-      if (statusEl) statusEl.textContent = String(err || "Cloud Gateway request failed.");
-    }
-    $("gw-refresh-btn")?.addEventListener("click", () => void refreshCloudGatewayStatus());
-    $("gw-pair-start-btn")?.addEventListener("click", async () => {
-      const uri = ($("gw-pair-uri-input")?.value || "").trim();
-      if (!uri) return;
+    refreshCloudGatewayStatusFn = refreshCloudGatewayStatus;
+    $("gw-refresh-btn")?.addEventListener("click", () => {
+      setGwFeedback("", "");
+      void refreshCloudGatewayStatus();
+    });
+    $("gw-open-console-btn")?.addEventListener("click", async () => {
+      const targetUrl = gwState.origin || DEFAULT_CLOUD_GATEWAY_URL;
       try {
-        const sas = await tauriInvoke("gateway_pair_start_cmd", { uri });
-        const codeEl = $("gw-sas-code");
-        if (codeEl) codeEl.textContent = sas?.sas || "—";
-        $("gw-sas-box")?.classList.remove("hidden");
+        await tauriInvoke("open_external_url_cmd", { url: targetUrl });
       } catch (err) {
         setGwError(err);
+      }
+    });
+
+    // Settings → Network (proxy & additional root CA; passwords live exclusively in OS keychain)
+    const netProxyState = {
+      mode: "automatic",
+      caBundlePath: "",
+      caBundleName: "",
+      keychainLabel: "Keychain",
+      hasSavedPassword: false,
+    };
+    const PROXY_MODE_DESCS = {
+      automatic: "Recommended for most people. Uses your computer's internet settings.",
+      manual: "Use a proxy server address given by your IT team.",
+      direct: "Connect directly to the internet without a proxy.",
+    };
+    function applyNetProxyModeUi(mode) {
+      netProxyState.mode = mode === "manual" || mode === "direct" ? mode : "automatic";
+      document.querySelectorAll("#net-proxy-mode-seg [data-proxy-mode]").forEach((btn) => {
+        const active = btn.getAttribute("data-proxy-mode") === netProxyState.mode;
+        btn.classList.toggle("btn-primary", active);
+        btn.setAttribute("aria-checked", active ? "true" : "false");
+      });
+      const descEl = $("net-proxy-mode-desc");
+      if (descEl) descEl.textContent = PROXY_MODE_DESCS[netProxyState.mode] || "";
+      $("net-proxy-manual-fields")?.classList.toggle("hidden", netProxyState.mode !== "manual");
+    }
+    function applyNetCaUi() {
+      const pill = $("net-ca-pill");
+      const clearBtn = $("net-ca-clear-btn");
+      if (netProxyState.caBundlePath) {
+        if (pill) {
+          pill.textContent = netProxyState.caBundleName || netProxyState.caBundlePath;
+          pill.classList.remove("hidden");
+        }
+        clearBtn?.classList.remove("hidden");
+      } else {
+        pill?.classList.add("hidden");
+        clearBtn?.classList.add("hidden");
+      }
+    }
+    function applyNetKeychainUi() {
+      const badge = $("net-proxy-keychain-badge");
+      const pwInput = $("net-proxy-password");
+      const clearBtn = $("net-proxy-clear-pw-btn");
+      if (netProxyState.hasSavedPassword) {
+        if (badge) {
+          badge.textContent = `Saved in ${netProxyState.keychainLabel}`;
+          badge.classList.remove("hidden");
+        }
+        if (pwInput) pwInput.placeholder = "Leave blank to keep saved password";
+        clearBtn?.classList.remove("hidden");
+      } else {
+        badge?.classList.add("hidden");
+        if (pwInput) pwInput.placeholder = "Enter proxy password";
+        clearBtn?.classList.add("hidden");
+      }
+    }
+    function collectNetProxyInput() {
+      const pwRaw = $("net-proxy-password")?.value || "";
+      return {
+        mode: netProxyState.mode,
+        host: ($("net-proxy-host")?.value || "").trim(),
+        port: ($("net-proxy-port")?.value || "").trim(),
+        no_proxy: ($("net-proxy-no-proxy")?.value || "").trim(),
+        has_auth: Boolean($("net-proxy-auth-toggle")?.checked),
+        username: ($("net-proxy-username")?.value || "").trim(),
+        password: pwRaw ? pwRaw : null,
+        clear_password: false,
+        ca_bundle_path: netProxyState.caBundlePath || "",
+        test_url: gwState.origin || "",
+      };
+    }
+    function showNetProxyTestResult(res) {
+      const box = $("net-proxy-test-result");
+      const headline = $("net-proxy-test-headline");
+      const detail = $("net-proxy-test-detail");
+      if (!box || !headline || !detail) return;
+      box.classList.remove("hidden", "is-running", "is-ok", "is-warning", "is-error");
+      if (res?.state === "running") {
+        box.classList.add("is-running");
+      } else if (res?.ok) {
+        box.classList.add("is-ok");
+      } else if (res?.status === "wpad_blocked" || res?.status === "auth_needed") {
+        box.classList.add("is-warning");
+      } else {
+        box.classList.add("is-error");
+      }
+      const latency = res && typeof res.latency_ms === "number" ? ` (${res.latency_ms} ms)` : "";
+      headline.textContent = `${res?.ok ? "✓ " : ""}${res?.headline || "Test finished"}${res?.ok ? latency : ""}`;
+      detail.textContent = res?.detail || "";
+    }
+    function renderNetProxyView(view) {
+      if (!view) return;
+      netProxyState.keychainLabel = view.keychain_label || "Keychain";
+      netProxyState.hasSavedPassword = Boolean(view.has_saved_password);
+      netProxyState.caBundlePath = view.ca_bundle_path || "";
+      netProxyState.caBundleName = view.ca_bundle_name || "";
+      applyNetProxyModeUi(view.mode || "automatic");
+      if ($("net-proxy-host")) $("net-proxy-host").value = view.host || "";
+      if ($("net-proxy-port")) $("net-proxy-port").value = view.port || "";
+      if ($("net-proxy-no-proxy")) $("net-proxy-no-proxy").value = view.no_proxy || "";
+      const hasAuth = Boolean(view.has_auth);
+      if ($("net-proxy-auth-toggle")) $("net-proxy-auth-toggle").checked = hasAuth;
+      $("net-proxy-auth-fields")?.classList.toggle("hidden", !hasAuth);
+      if ($("net-proxy-username")) $("net-proxy-username").value = view.username || "";
+      if ($("net-proxy-password")) $("net-proxy-password").value = "";
+      applyNetKeychainUi();
+      applyNetCaUi();
+    }
+    async function refreshNetworkProxySettings() {
+      if (isMobileShell() || !$("settings-network-group")) return;
+      try {
+        const view = await tauriInvoke("get_proxy_settings_cmd");
+        renderNetProxyView(view);
+      } catch (_err) {
+        // Optional on minimal builds without Tauri IPC
+      }
+    }
+    document.querySelectorAll("#net-proxy-mode-seg [data-proxy-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        applyNetProxyModeUi(btn.getAttribute("data-proxy-mode") || "automatic");
+      });
+    });
+    $("net-proxy-auth-toggle")?.addEventListener("change", (e) => {
+      $("net-proxy-auth-fields")?.classList.toggle("hidden", !e.target.checked);
+    });
+    $("net-ca-pick-btn")?.addEventListener("click", async () => {
+      try {
+        const picked = await tauriInvoke("pick_ca_bundle_file_cmd");
+        if (picked) {
+          netProxyState.caBundlePath = String(picked);
+          netProxyState.caBundleName = String(picked).split(/[/\\]/).pop() || String(picked);
+          applyNetCaUi();
+        }
+      } catch (err) {
+        showNetProxyTestResult({ ok: false, headline: "Could not open file picker", detail: String(err) });
+      }
+    });
+    $("net-ca-clear-btn")?.addEventListener("click", () => {
+      netProxyState.caBundlePath = "";
+      netProxyState.caBundleName = "";
+      applyNetCaUi();
+    });
+    $("net-proxy-clear-pw-btn")?.addEventListener("click", async () => {
+      try {
+        const view = await tauriInvoke("clear_proxy_password_cmd");
+        renderNetProxyView(view);
+        showNetProxyTestResult({ ok: true, headline: `Removed password from ${netProxyState.keychainLabel}`, detail: "" });
+      } catch (err) {
+        showNetProxyTestResult({ ok: false, headline: "Could not clear saved password", detail: String(err) });
+      }
+    });
+    $("net-proxy-save-btn")?.addEventListener("click", async () => {
+      try {
+        const view = await tauriInvoke("save_proxy_settings_cmd", { input: collectNetProxyInput() });
+        renderNetProxyView(view);
+        showNetProxyTestResult({ ok: true, headline: "Network settings saved", detail: "Changes apply immediately to new connections." });
+      } catch (err) {
+        showNetProxyTestResult({ ok: false, headline: "Could not save settings", detail: String(err) });
+      }
+    });
+    $("net-proxy-test-btn")?.addEventListener("click", async () => {
+      const btn = $("net-proxy-test-btn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Testing…";
+      }
+      showNetProxyTestResult({
+        ok: false,
+        state: "running",
+        headline: "Testing connection…",
+        detail: "Checking that Escurel can reach the internet with these settings.",
+      });
+      try {
+        const res = await tauriInvoke("test_proxy_connection_cmd", { input: collectNetProxyInput() });
+        showNetProxyTestResult(res);
+      } catch (err) {
+        showNetProxyTestResult({ ok: false, headline: "Test failed", detail: String(err) });
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Test Connection";
+        }
+      }
+    });
+    void refreshNetworkProxySettings();
+    $("gw-pair-uri-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        $("gw-pair-start-btn")?.click();
+      }
+    });
+    $("gw-pair-start-btn")?.addEventListener("click", async () => {
+      const input = $("gw-pair-uri-input");
+      const btn = $("gw-pair-start-btn");
+      const uri = (input?.value || "").trim();
+      if (!uri) {
+        setGwFeedback("warning", "Paste an escurel-pair://v2?… link from your gateway Console first.");
+        input?.focus();
+        return;
+      }
+      if (!/^escurel-pair:\/\/v2\?|^epl-pair:\/\/v2\?/i.test(uri)) {
+        setGwFeedback("warning", "That does not look like an escurel-pair://v2?… pairing link.");
+        input?.focus();
+        return;
+      }
+      gwState.busy = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Pairing…";
+      }
+      setGwFeedback("running", "Contacting gateway to verify pairing link…");
+      try {
+        const sas = await tauriInvoke("gateway_pair_start_cmd", { uri });
+        gwState.sasPending = true;
+        gwState.sasWaitingApproval = false;
+        const codeEl = $("gw-sas-code");
+        const titleEl = $("gw-sas-title");
+        const subEl = $("gw-sas-subtitle");
+        const confirmBtn = $("gw-sas-confirm-btn");
+        if (codeEl) codeEl.textContent = formatSasCode(sas?.sas);
+        if (titleEl) titleEl.textContent = "Verify this code matches the gateway Console";
+        if (subEl) {
+          const bits = [];
+          if (sas?.gateway_origin) bits.push(sas.gateway_origin);
+          if (sas?.org_name) bits.push(sas.org_name);
+          else if (sas?.tenant_id) bits.push(sas.tenant_id);
+          subEl.textContent = bits.join(" · ");
+        }
+        if (confirmBtn) {
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = "Confirm & Connect";
+          confirmBtn.classList.remove("hidden");
+        }
+        $("gw-pair-row")?.classList.add("hidden");
+        $("gw-sas-box")?.classList.remove("hidden");
+        setGwFeedback("", "");
+      } catch (err) {
+        setGwError(err);
+      } finally {
+        gwState.busy = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Pair";
+        }
       }
     });
     $("gw-sas-confirm-btn")?.addEventListener("click", async () => {
+      const btn = $("gw-sas-confirm-btn");
+      const titleEl = $("gw-sas-title");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Waiting…";
+      }
       try {
         await tauriInvoke("gateway_pair_confirm_cmd");
-        $("gw-sas-box")?.classList.add("hidden");
-        setTimeout(() => void refreshCloudGatewayStatus(), 1500);
+        gwState.sasWaitingApproval = true;
+        if (titleEl) titleEl.textContent = "Waiting for approval in the gateway Console…";
+        btn?.classList.add("hidden");
+        setGwFeedback("running", "Code confirmed on this desktop. Approve the pairing in your browser to finish.");
       } catch (err) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Confirm & Connect";
+        }
         setGwError(err);
       }
     });
-    $("gw-link-start-btn")?.addEventListener("click", async () => {
+    $("gw-sas-cancel-btn")?.addEventListener("click", async () => {
       try {
-        await tauriInvoke("gateway_link_start_cmd");
-        setTimeout(() => void refreshCloudGatewayStatus(), 1000);
+        await tauriInvoke("gateway_pair_cancel_cmd");
+      } catch (_err) {
+        // Ignore if already ended
+      }
+      gwState.sasPending = false;
+      gwState.sasWaitingApproval = false;
+      setGwFeedback("", "");
+      void refreshCloudGatewayStatus();
+    });
+    $("gw-reachable-toggle")?.addEventListener("click", async () => {
+      const btn = $("gw-reachable-toggle");
+      const next = !gwState.reachableFromPhone;
+      if (btn) btn.disabled = true;
+      setGwFeedback("running", next ? "Connecting…" : "Disconnecting…");
+      try {
+        const st = await tauriInvoke("gateway_set_reachable_cmd", { enabled: next });
+        setGwFeedback("", "");
+        applyCloudGatewayUi(st);
       } catch (err) {
         setGwError(err);
+      } finally {
+        if (btn) btn.disabled = false;
       }
     });
-    $("gw-unpair-btn")?.addEventListener("click", async () => {
+    $("gw-unpair-btn")?.addEventListener("click", () => {
+      gwState.unpairConfirmOpen = true;
+      $("gw-unpair-confirm")?.classList.remove("hidden");
+    });
+    $("gw-unpair-cancel-btn")?.addEventListener("click", () => {
+      gwState.unpairConfirmOpen = false;
+      $("gw-unpair-confirm")?.classList.add("hidden");
+    });
+    $("gw-unpair-confirm-btn")?.addEventListener("click", async () => {
+      const btn = $("gw-unpair-confirm-btn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Removing…";
+      }
       try {
         await tauriInvoke("gateway_unpair_cmd");
+        gwState.unpairConfirmOpen = false;
+        gwState.sasPending = false;
+        gwState.sasWaitingApproval = false;
+        const input = $("gw-pair-uri-input");
+        if (input) input.value = "";
+        setGwFeedback("ok", "Desktop unpaired from cloud gateway.");
         void refreshCloudGatewayStatus();
       } catch (err) {
         setGwError(err);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Remove Pairing";
+        }
       }
     });
-    $("gw-oauth-login-btn")?.addEventListener("click", async () => {
-      const gatewayUrl = ($("gw-oauth-url-input")?.value || "").trim();
-      const workspace = ($("gw-oauth-ws-input")?.value || "personal").trim() || "personal";
-      if (!gatewayUrl) return;
-      try {
-        const started = await tauriInvoke("gateway_oauth_start_cmd", { gatewayUrl, workspace });
-        if (started?.authorize_url) {
-          await tauriInvoke("open_external_url_cmd", { url: started.authorize_url });
+    tauriListen?.("escurel://gateway-status-changed", (event) => {
+      const payload = event?.payload || {};
+      if (payload.event === "paired" && payload.ok) {
+        gwState.sasPending = false;
+        gwState.sasWaitingApproval = false;
+        const input = $("gw-pair-uri-input");
+        if (input) input.value = "";
+        if (payload.link_error) {
+          setGwFeedback("warning", `Paired, but couldn't connect automatically: ${payload.link_error}`);
+        } else {
+          setGwFeedback("ok", "Paired — connecting automatically.");
         }
-      } catch (err) {
-        setGwError(err);
+      } else if (payload.event === "failed") {
+        gwState.sasPending = false;
+        gwState.sasWaitingApproval = false;
+        setGwError(payload.error || "Pairing failed. Please try again.");
+      } else if (payload.event === "cancelled") {
+        gwState.sasPending = false;
+        gwState.sasWaitingApproval = false;
+        setGwFeedback("", "");
       }
+      void refreshCloudGatewayStatus();
     });
     tauriListen?.("escurel://gateway-oauth-done", (event) => {
       if (event?.payload?.ok) {
@@ -8981,6 +9665,8 @@
         }
         if (state.qcOpen) {
           closeQuickCaptureModal();
+        } else if (!$("modal-mobile-settings")?.classList.contains("hidden")) {
+          closeMobileSettingsSheet();
         } else if (state.mobilePairSheetOpen) {
           closeMobilePairSheet();
         } else if (state.syncModalOpen) {
@@ -9029,9 +9715,21 @@
         (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") &&
         !activeEl.closest(".hidden");
       if (isVisibleField && e.key.toLowerCase() !== "r") return;
+      if (isMobileShell()) {
+        if (e.key === ",") {
+          e.preventDefault();
+          setView("settings");
+        } else if (e.key.toLowerCase() === "r") {
+          e.preventDefault();
+          refresh();
+          refreshActiveLiveViews();
+        }
+        return;
+      }
       if (isWizardActive() || !state.snapshot?.binary_path) return;
 
       if (e.key === "\\") {
+        if (isMobileShell()) return;
         e.preventDefault();
         state.sidebarCollapsed = !state.sidebarCollapsed;
         try {
@@ -9043,6 +9741,7 @@
         return;
       }
       if (e.key >= "1" && e.key <= "8") {
+        if (isMobileShell()) return;
         const viewId = VIEW_SHORTCUTS[Number(e.key) - 1];
         if (viewId) {
           e.preventDefault();
@@ -9057,12 +9756,14 @@
       }
       const k = e.key.toLowerCase();
       if (k === "o") {
+        if (isMobileShell()) return;
         const path = getActiveWorkspace(state.snapshot)?.sync_path;
         if (path) {
           e.preventDefault();
           revealPath(path);
         }
       } else if (k === "i") {
+        if (isMobileShell()) return;
         e.preventDefault();
         pickAndIngestFiles(true);
       } else if (k === "r") {
@@ -9582,12 +10283,165 @@
   function renderMobileNavBadges() {
     const badge = $("mobile-inbox-badge");
     if (!badge) return;
-    const n = state.liveCounts?.inbox ?? 0;
+    const loaded = state.liveCounts && typeof state.liveCounts.inbox === "number";
+    const n = loaded ? state.liveCounts.inbox : 0;
     badge.textContent = String(n);
-    badge.classList.toggle("hidden", n <= 0);
+    badge.classList.toggle("hidden", !loaded || n <= 0);
+    const inboxTab = document.querySelector('#mobile-bottom-nav .mobile-nav-tab[data-mobile-view="inbox"]');
+    if (inboxTab) {
+      inboxTab.setAttribute(
+        "aria-label",
+        loaded && n > 0 ? `Inbox, ${n} ${n === 1 ? "item" : "items"}` : "Inbox"
+      );
+    }
+  }
+
+  function applyThemePreference(choice) {
+    const mode = choice === "light" || choice === "dark" ? choice : "system";
+    try {
+      localStorage.setItem("escurel_theme", mode);
+    } catch {
+      // Optional storage
+    }
+    if (mode === "system") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.dataset.theme = mode;
+    }
+    document.querySelectorAll("#mobile-theme-group .mobile-theme-btn").forEach((btn) => {
+      const selected = btn.dataset.themeChoice === mode;
+      btn.setAttribute("aria-checked", selected ? "true" : "false");
+      btn.setAttribute("tabindex", selected ? "0" : "-1");
+    });
+  }
+
+  let mobileSettingsOpener = null;
+  let mobileHistoryDepth = 0;
+  function pushMobileHistory(marker) {
+    try {
+      window.history?.pushState?.(marker, "");
+      mobileHistoryDepth += 1;
+    } catch {
+      // ignore
+    }
+  }
+  function popMobileHistoryIfPushed() {
+    if (mobileHistoryDepth > 0) {
+      mobileHistoryDepth -= 1;
+      try {
+        window.history?.back?.();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  function setBackgroundInert(inert) {
+    const shell = document.querySelector(".app-shell");
+    if (!shell) return;
+    if (inert) {
+      shell.setAttribute("inert", "");
+    } else {
+      shell.removeAttribute("inert");
+    }
+  }
+
+  function initThemePreference() {
+    let saved = "system";
+    try {
+      saved = localStorage.getItem("escurel_theme") || "system";
+    } catch {
+      saved = "system";
+    }
+    applyThemePreference(saved);
+  }
+
+  function openMobileSettingsSheet() {
+    const modal = $("modal-mobile-settings");
+    if (!modal) return;
+    mobileSettingsOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const snap = state.snapshot;
+    const connName = $("mobile-settings-conn-name");
+    const connDesc = $("mobile-settings-conn-desc");
+    const connBtn = $("mobile-pair-open-btn");
+    const acctSection = $("mobile-settings-account-section");
+    const confirmBox = $("mobile-signout-confirm");
+    const activeGw = (snap?.remote_gateways || []).find((g) => `remote:${g.name}` === getActiveTargetId(snap));
+    if (connName) {
+      connName.textContent = activeGw
+        ? `${activeGw.name} (${activeGw.workspace || "personal"})`
+        : "Not connected";
+    }
+    if (connDesc) {
+      connDesc.textContent = activeGw
+        ? "Connected"
+        : "Connect to your computer or sign in to sync your notes.";
+    }
+    if (connBtn) connBtn.textContent = activeGw ? "Manage" : "Connect";
+    if (acctSection) acctSection.classList.toggle("hidden", !activeGw);
+    if (confirmBox) confirmBox.classList.add("hidden");
+    const verRow = $("mobile-settings-version-row");
+    const verEl = $("mobile-settings-version");
+    if (verRow && verEl) {
+      const ver = typeof state.platformVersion === "string" ? state.platformVersion.trim() : "";
+      const build = typeof state.platformBuild === "string" ? state.platformBuild.trim() : "";
+      if (ver && build) {
+        verEl.textContent = `${ver.replace(/^v/, "")} · build ${build}`;
+      } else if (ver) {
+        verEl.textContent = `v${ver.replace(/^v/, "")}`;
+      } else {
+        verEl.textContent = "";
+      }
+      verRow.classList.toggle("hidden", !verEl.textContent);
+    }
+    initThemePreference();
+    setBackgroundInert(true);
+    modal.classList.remove("hidden");
+    $("mobile-settings-close-btn")?.focus();
+    pushMobileHistory({ escurelSheet: "settings" });
+  }
+
+  function closeMobileSettingsSheet(fromPopState = false) {
+    const modal = $("modal-mobile-settings");
+    if (!modal || modal.classList.contains("hidden")) return;
+    modal.classList.add("hidden");
+    $("mobile-signout-confirm")?.classList.add("hidden");
+    setBackgroundInert(false);
+    if (!fromPopState) popMobileHistoryIfPushed();
+    mobileSettingsOpener?.focus?.();
+    mobileSettingsOpener = null;
+  }
+
+  function syncMobileTopbarState() {
+    if (!isMobileShell()) return;
+    const inboxEl = state.activeView === "inbox"
+      ? $("inbox-mount")?.querySelector("escurel-inbox-panel")
+      : null;
+    const detailOpen = Boolean(
+      inboxEl &&
+        (inboxEl.isMobileDetailOpen ||
+          inboxEl.shadowRoot?.querySelector(".triage-split.mobile-detail-open"))
+    );
+    const approvalOpen = Boolean(
+      detailOpen &&
+        inboxEl &&
+        (inboxEl.isMobileApprovalOpen ||
+          inboxEl.shadowRoot?.querySelector("escurel-draft-review"))
+    );
+    $("mobile-topbar-back-btn")?.classList.toggle("hidden", !detailOpen);
+    $("mobile-target-select")?.classList.toggle("hidden", detailOpen);
+    $("mobile-capture-pill")?.classList.toggle("hidden", approvalOpen);
   }
 
   function renderMobileShell(snap) {
+    const topTitle = $("mobile-topbar-title");
+    if (topTitle) {
+      topTitle.textContent =
+        state.activeView === "explore"
+          ? "Notes"
+          : state.activeView === "skills"
+            ? "Skills"
+            : "Inbox";
+    }
     const tabs = document.querySelectorAll("#mobile-bottom-nav .mobile-nav-tab");
     for (const tab of tabs) {
       const view = tab.dataset.mobileView;
@@ -9595,6 +10449,7 @@
       tab.classList.toggle("active", active);
       tab.setAttribute("aria-current", active ? "page" : "false");
     }
+    syncMobileTopbarState();
 
     const select = $("mobile-target-select");
     if (!select) return;
@@ -9637,6 +10492,9 @@
 
   async function loadMobileSkills(snap, { force = false } = {}) {
     if (!snap || !hasIpc() || !isTargetReachable(snap)) return;
+    if (state.platformMobile && !force && phoneOfflineBackoff && !phoneOfflineBackoff.canAttempt()) {
+      return;
+    }
     const ws = getEffectiveWorkspaceName(snap);
     const key = `${getTargetKey(snap)}::${ws}`;
     if (!force && state.mobileSkillsLoadedKey === key) return;
@@ -9646,6 +10504,7 @@
         method: "tools/call",
         params: { name: "list_skills", arguments: {} },
       }).then(unwrapMcpResponse);
+      clearPhoneOffline();
       const all = Array.isArray(res?.skills) ? res.skills : Array.isArray(res) ? res : [];
       state.mobileSkills = all.filter(
         (s) =>
@@ -9657,7 +10516,11 @@
       );
       state.mobileSkillsLoadedKey = key;
       if (state.activeView === "skills") renderMobileSkillsView(state.snapshot);
-    } catch {
+    } catch (err) {
+      if (state.platformMobile && markPhoneOffline(err)) {
+        if (state.activeView === "skills") renderMobileSkillsView(state.snapshot);
+        return;
+      }
       // Keep previous list if offline.
     }
   }
@@ -9665,8 +10528,15 @@
   function renderMobileSkillsView(snap) {
     const list = $("mobile-skills-list");
     if (!list) return;
+    renderPhoneOfflineBanners();
     list.replaceChildren();
     if (!state.mobileSkills.length) {
+      const offlineNow = Boolean(
+        state.platformMobile && phoneOfflineBackoff && phoneOfflineBackoff.state().offlineSinceMs !== null
+      );
+      if (offlineNow) {
+        return;
+      }
       const empty = el("div", { class: "explore-empty-card" }, [
         el("div", { class: "explore-empty-title", text: isTargetReachable(snap) ? "No skills yet" : "Not connected yet" }),
         el("p", {
@@ -9676,18 +10546,27 @@
             : "Pair with your desktop or sign in to a Cloud Gateway to browse skills.",
         }),
         ...(!isTargetReachable(snap)
-          ? [el("button", { type: "button", class: "btn btn-primary mobile-touch-btn", text: "Pair & Settings", onClick: () => openMobilePairSheet() })]
+          ? [el("button", { type: "button", class: "btn btn-primary mobile-touch-btn", text: "Connect", onClick: () => openMobilePairSheet() })]
           : []),
       ]);
       list.appendChild(empty);
       return;
     }
     for (const skill of state.mobileSkills) {
-      const triggerBtn = el("button", {
+      const addBtn = el("button", {
         type: "button",
-        class: "btn btn-sm btn-primary mobile-touch-btn",
-        text: "Capture",
-        onclick: () => openQuickCaptureModal({ skill: skill.id }),
+        class: "btn btn-sm mobile-touch-btn",
+        text: "Add",
+        onclick: () => {
+          openQuickCaptureModal({ skill: skill.id });
+          pushMobileHistory({ escurelSheet: "capture" });
+        },
+      });
+      const runBtn = el("button", {
+        type: "button",
+        class: "btn btn-sm mobile-touch-btn",
+        text: "Start",
+        onclick: () => openMobileSkillRun(skill),
       });
       list.appendChild(
         el("div", { class: "mobile-skill-card" }, [
@@ -9695,9 +10574,47 @@
             el("div", { class: "mobile-skill-card-name", text: skill.title || skill.name || skill.id }),
             el("div", { class: "mobile-skill-card-desc", text: skill.description || skill.id }),
           ]),
-          triggerBtn,
+          el("div", { class: "mobile-skill-card-actions" }, [addBtn, runBtn]),
         ])
       );
+    }
+  }
+
+  async function openMobileSkillRun(skill) {
+    const snap = state.snapshot;
+    if (!snap || !hasIpc() || !isTargetReachable(snap)) {
+      openMobileSettingsSheet();
+      return;
+    }
+    const ws = getEffectiveWorkspaceName(snap);
+    try {
+      const res = await tauriInvoke("mcp_call_cmd", {
+        workspace: ws,
+        method: "tools/call",
+        params: { name: "list_runtimes", arguments: {} },
+      }).then(unwrapMcpResponse);
+      const runtimes = Array.isArray(res?.runtimes) ? res.runtimes : Array.isArray(res) ? res : [];
+      const online = runtimes.some((r) => isRuntimeOnline(r));
+      if (!online) {
+        setToast("warning", "Your computer's runner is off. Start it on your computer to run tasks.");
+        return;
+      }
+      setView("inbox");
+      setTimeout(() => {
+        const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+        if (inboxEl) {
+          inboxEl.triggerSkill = skill.id || "";
+          if ("triggerOpen" in inboxEl) {
+            inboxEl.triggerOpen = true;
+          }
+        }
+      }, 150);
+    } catch (err) {
+      if (isPhoneOfflineErr(err)) {
+        markPhoneOffline(err);
+      } else {
+        setToast("warning", "Could not start this task right now. Try again.");
+      }
     }
   }
 
@@ -10010,8 +10927,11 @@
     return "FILE";
   }
 
+  let qcOpener = null;
   function openQuickCaptureModal(prefill = {}) {
+    qcOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     state.qcOpen = true;
+    setBackgroundInert(true);
     state.qcReceipt = null;
     state.qcSubmitting = false;
     const incomingStaged = Array.isArray(prefill.stagedFiles)
@@ -10084,7 +11004,10 @@
     state.qcStagedFiles = [];
     state.qcReceipt = null;
     state.qcSubmitting = false;
+    setBackgroundInert(false);
     renderQuickCaptureModal(state.snapshot);
+    qcOpener?.focus?.();
+    qcOpener = null;
   }
 
   function renderQuickCaptureModal(_snap) {
@@ -10098,13 +11021,19 @@
     const isShareReceipt = Boolean(state.qcReceipt?.isShare);
     const modalTitle = $("qc-modal-title");
     if (modalTitle) {
-      modalTitle.textContent = isSendTo || isStagedShare || isShareReceipt ? "Send to Escurel" : "Quick Capture";
+      modalTitle.textContent = isSendTo || isStagedShare || isShareReceipt
+        ? "Send to Escurel"
+        : state.platformMobile
+          ? "New note"
+          : "Quick Capture";
     }
     const footerHint = $("qc-footer-hint");
     if (footerHint) {
       footerHint.textContent = isSendTo
-        ? "Files stay local until you send them"
-        : "Saved durably before sending";
+        ? "Files stay on your device until you send them"
+        : state.platformMobile
+          ? "Saved on your phone first"
+          : "Saved durably before sending";
     }
 
     const formBody = $("qc-form-body");
@@ -10266,7 +11195,7 @@
       clearBtn?.classList.add("hidden");
     }
     if (submitBtn) {
-      setButtonLoading(submitBtn, state.qcSubmitting, "Saving…", "Capture");
+      setButtonLoading(submitBtn, state.qcSubmitting, "Saving…", state.platformMobile ? "Save" : "Capture");
       submitBtn.disabled = state.qcSubmitting;
     }
   }
@@ -10764,12 +11693,19 @@
     }
   }
 
-  function openMobilePairSheet() {
+  function openMobilePairSheet(step = "choose") {
     state.mobilePairSheetOpen = true;
+    state.mobilePairStep = step;
     state.mobilePairSheetError = "";
+    state.mobileGwError = "";
+    state.mobileGwHint = "";
     state.pendingPairUri = null;
     const input = $("mobile-pair-uri-paste");
     if (input) input.value = "";
+    const gwInput = $("mobile-gw-url-input");
+    if (gwInput && !gwInput.value.trim()) {
+      gwInput.value = "https://gateway.escurel.io";
+    }
     renderMobilePairSheet(state.snapshot);
   }
 
@@ -10777,7 +11713,10 @@
     state.mobilePairPreviewSeq = (state.mobilePairPreviewSeq || 0) + 1;
     state.mobilePairPreviewInFlight = false;
     state.mobilePairSheetOpen = false;
+    state.mobilePairStep = "choose";
     state.mobilePairSheetError = "";
+    state.mobileGwError = "";
+    state.mobileGwHint = "";
     state.pendingPairUri = null;
     if (hasIpc()) {
       void tauriInvoke("cancel_pending_pair_cmd").catch(() => {});
@@ -10791,7 +11730,7 @@
     state.mobilePairPreviewInFlight = false;
     state.pendingPairUri = null;
     state.mobilePairSheetError = "";
-    state.mobilePairSheetOpen = false;
+    state.mobilePairStep = "choose";
     if (hasIpc()) {
       void tauriInvoke("cancel_pending_pair_cmd").catch(() => {});
     }
@@ -10801,19 +11740,50 @@
   function renderMobilePairSheet(snap) {
     const modal = $("modal-mobile-pair");
     if (!modal) return;
-    const confirmPanel = $("mobile-pair-confirm-panel");
-    const pending = state.pendingPairUri;
-    if (confirmPanel) {
-      confirmPanel.classList.toggle("hidden", !state.mobilePairSheetOpen || !pending);
-    }
     modal.classList.toggle("hidden", !state.mobilePairSheetOpen);
     if (!state.mobilePairSheetOpen) return;
-    const errEl = $("mobile-pair-sheet-error");
-    if (errEl) {
-      errEl.textContent = state.mobilePairSheetError || "";
-      errEl.classList.toggle("hidden", !state.mobilePairSheetError);
+
+    const pending = state.pendingPairUri;
+    const step = pending ? "confirm" : (state.mobilePairStep || "choose");
+
+    const titleEl = $("mobile-pair-sheet-title");
+    if (titleEl) {
+      titleEl.textContent =
+        step === "signin"
+          ? "Sign in"
+          : step === "scan"
+            ? "Scan code"
+            : step === "confirm"
+              ? "Connect to desktop"
+              : "How do you want to connect?";
     }
-    if (confirmPanel && pending) {
+    const backBtn = $("mobile-pair-back-btn");
+    if (backBtn) {
+      backBtn.classList.toggle("hidden", step === "choose");
+    }
+
+    $("mobile-pair-step-choose")?.classList.toggle("hidden", step !== "choose");
+    $("mobile-pair-step-signin")?.classList.toggle("hidden", step !== "signin");
+    $("mobile-pair-step-scan")?.classList.toggle("hidden", step !== "scan");
+    $("mobile-pair-confirm-panel")?.classList.toggle("hidden", step !== "confirm");
+
+    const scanErrEl = $("mobile-pair-sheet-error");
+    if (scanErrEl) {
+      scanErrEl.textContent = state.mobilePairSheetError || "";
+      scanErrEl.classList.toggle("hidden", !state.mobilePairSheetError);
+    }
+    const gwHintEl = $("mobile-gw-hint");
+    if (gwHintEl) {
+      gwHintEl.textContent = state.mobileGwHint || "";
+      gwHintEl.classList.toggle("hidden", !state.mobileGwHint);
+    }
+    const gwErrEl = $("mobile-gw-error");
+    if (gwErrEl) {
+      gwErrEl.textContent = state.mobileGwError || "";
+      gwErrEl.classList.toggle("hidden", !state.mobileGwError);
+    }
+
+    if (step === "confirm" && pending) {
       const preview = pending.preview || {};
       const q = $("mobile-pair-confirm-question");
       if (q) {
@@ -10834,6 +11804,7 @@
       const cancelBtn = $("mobile-pair-confirm-cancel-btn");
       if (cancelBtn) cancelBtn.disabled = Boolean(state.mobilePairConfirmBusy);
     }
+
     const list = $("mobile-pair-sheet-list");
     if (!list) return;
     list.replaceChildren();
@@ -10914,22 +11885,83 @@
     }
   }
 
+  async function handleIncomingPairOrGatewayLink(rawInput) {
+    const classifier = window.EscurelPairLink?.classifyPairInput;
+    const classified = classifier
+      ? classifier(rawInput)
+      : { kind: rawInput && String(rawInput).trim() ? "desktop_qr" : "empty", uri: String(rawInput || "").trim(), error: "Paste a pairing link first." };
+
+    if (classified.kind === "empty" || classified.kind === "invalid") {
+      state.mobilePairStep = "scan";
+      state.mobilePairSheetOpen = true;
+      state.mobilePairSheetError = classified.error;
+      renderMobilePairSheet(state.snapshot);
+      return;
+    }
+
+    if (classified.kind === "gateway_desktop_link") {
+      // Never use or log the pairing code inside escurel-pair://v2 on the phone.
+      const gwInput = $("mobile-gw-url-input");
+      if (gwInput && classified.origin) {
+        gwInput.value = classified.origin;
+      } else if (gwInput && !gwInput.value.trim()) {
+        gwInput.value = "https://gateway.escurel.io";
+      }
+      state.mobilePairSheetOpen = true;
+      state.mobilePairSheetError = "";
+      state.mobileGwError = "";
+      state.mobileGwHint = classified.message;
+      state.mobilePairStep = "signin";
+      renderMobilePairSheet(state.snapshot);
+      return;
+    }
+
+    await handleIncomingPairUri(classified.uri);
+  }
+
   async function scanPairingQr() {
     try {
+      let content = "";
       if (typeof window.__ESCUREL_SCAN_QR__ === "function") {
         const scanned = await window.__ESCUREL_SCAN_QR__();
-        if (scanned) await handleIncomingPairUri(String(scanned));
-        return;
-      }
-      const scanner = window.__TAURI__?.barcodeScanner;
-      if (scanner && typeof scanner.scan === "function") {
+        content = scanned ? String(scanned).trim() : "";
+      } else {
+        const scanner = window.__TAURI__?.barcodeScanner;
+        if (!scanner || typeof scanner.scan !== "function") {
+          state.mobilePairSheetError = "Camera scanner is unavailable here — paste the link below.";
+          renderMobilePairSheet(state.snapshot);
+          return;
+        }
+        if (typeof scanner.checkPermissions === "function" && typeof scanner.requestPermissions === "function") {
+          const perm = await scanner.checkPermissions();
+          if (perm !== "granted") {
+            const req = await scanner.requestPermissions();
+            if (req !== "granted") {
+              state.mobilePairSheetError = "Camera permission is required to scan a QR code.";
+              renderMobilePairSheet(state.snapshot);
+              return;
+            }
+          }
+        }
         const result = await scanner.scan({ formats: ["QR_CODE"] });
-        const content = result?.content || result?.value || "";
-        if (content) await handleIncomingPairUri(String(content));
+        if (typeof result === "string") {
+          content = result.trim();
+        } else {
+          content = String(result?.content || result?.value || result?.rawValue || "").trim();
+        }
+      }
+      if (!content) {
+        state.mobilePairSheetError = "No QR code detected — try again or paste the link below.";
+        renderMobilePairSheet(state.snapshot);
         return;
       }
-      state.mobilePairSheetError = "Camera scanner is unavailable here — paste the pairing link below.";
-      renderMobilePairSheet(state.snapshot);
+      // Show scanned link only when it is a phone pairing link (never retain desktop secrets).
+      const pasteInput = $("mobile-pair-uri-paste");
+      if (pasteInput && content.toLowerCase().startsWith("escurel://pair")) {
+        pasteInput.value = content;
+        pasteInput.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      await handleIncomingPairOrGatewayLink(content);
     } catch (err) {
       state.mobilePairSheetError = errorText(err);
       renderMobilePairSheet(state.snapshot);
@@ -11088,17 +12120,174 @@
         if (view) setView(view);
       });
     }
-    $("mobile-capture-pill")?.addEventListener("click", () => openQuickCaptureModal());
-    $("mobile-pair-open-btn")?.addEventListener("click", openMobilePairSheet);
-    $("mobile-gw-oauth-btn")?.addEventListener("click", async () => {
-      const gatewayUrl = ($("mobile-gw-url-input")?.value || "").trim();
-      const workspace = ($("mobile-gw-ws-input")?.value || "personal").trim() || "personal";
-      if (!gatewayUrl) {
-        state.mobilePairSheetError = "Enter your Cloud Gateway URL (e.g. https://gateway.escurel.io).";
-        renderMobilePairSheet(state.snapshot);
+    $("mobile-capture-pill")?.addEventListener("click", () => {
+      openQuickCaptureModal();
+      pushMobileHistory({ escurelSheet: "capture" });
+    });
+    $("mobile-settings-open-btn")?.addEventListener("click", openMobileSettingsSheet);
+    $("mobile-settings-close-btn")?.addEventListener("click", () => closeMobileSettingsSheet(false));
+    $("mobile-pair-open-btn")?.addEventListener("click", () => {
+      closeMobileSettingsSheet(true);
+      openMobilePairSheet("choose");
+      pushMobileHistory({ escurelSheet: "pair" });
+    });
+    const themeBtns = Array.from(document.querySelectorAll("#mobile-theme-group .mobile-theme-btn"));
+    themeBtns.forEach((btn, idx) => {
+      btn.addEventListener("click", () => applyThemePreference(btn.dataset.themeChoice));
+      btn.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+        e.preventDefault();
+        const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : themeBtns.length - 1)) % themeBtns.length;
+        const nextBtn = themeBtns[nextIdx];
+        if (nextBtn) {
+          applyThemePreference(nextBtn.dataset.themeChoice);
+          nextBtn.focus();
+        }
+      });
+    });
+    $("mobile-signout-btn")?.addEventListener("click", () => {
+      $("mobile-signout-confirm")?.classList.remove("hidden");
+    });
+    $("mobile-signout-cancel-btn")?.addEventListener("click", () => {
+      $("mobile-signout-confirm")?.classList.add("hidden");
+    });
+    $("mobile-signout-yes-btn")?.addEventListener("click", async () => {
+      const snap = state.snapshot;
+      const activeId = getActiveTargetId(snap);
+      if (activeId.startsWith("remote:")) {
+        const name = activeId.slice("remote:".length);
+        try {
+          await tauriInvoke("clear_remote_gateway_cmd", { name });
+        } catch (err) {
+          setToast("warning", `Could not sign out: ${errorText(err)}`);
+          return;
+        }
+      }
+      closeMobileSettingsSheet();
+      try {
+        const mod = await loadExplorerModule();
+        mod.clearTauriToolsCache?.();
+      } catch {
+        // ignore
+      }
+      setToast("success", "Signed out.");
+      await refresh();
+    });
+    // Auto-grow Quick Capture note field (min 132px, grows as user types)
+    const qcBody = $("qc-body");
+    if (qcBody) {
+      qcBody.addEventListener("input", () => {
+        qcBody.style.height = "auto";
+        qcBody.style.height = `${Math.max(132, qcBody.scrollHeight)}px`;
+      });
+    }
+    $("mobile-topbar-back-btn")?.addEventListener("click", () => {
+      const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+      if (inboxEl && typeof inboxEl.closeMobileDetail === "function" && inboxEl.closeMobileDetail()) {
+        syncMobileTopbarState();
+        popMobileHistoryIfPushed();
+      } else {
+        syncMobileTopbarState();
+      }
+    });
+    // Android back gesture closes open sheets or pops Inbox detail before leaving app
+    window.addEventListener("escurel-mobile-detail-open", () => {
+      syncMobileTopbarState();
+      pushMobileHistory({ escurelInboxDetail: true });
+    });
+    window.addEventListener("escurel-mobile-detail-close", () => {
+      syncMobileTopbarState();
+      popMobileHistoryIfPushed();
+    });
+    window.addEventListener("escurel-mobile-approval-open", () => {
+      if (!isMobileShell()) return;
+      syncMobileTopbarState();
+    });
+    window.addEventListener("popstate", () => {
+      if (mobileHistoryDepth > 0) mobileHistoryDepth -= 1;
+      if (state.qcOpen) {
+        closeQuickCaptureModal();
         return;
       }
+      if (!$("modal-mobile-pair")?.classList.contains("hidden")) {
+        closeMobilePairSheet();
+        return;
+      }
+      if (!$("modal-mobile-settings")?.classList.contains("hidden")) {
+        closeMobileSettingsSheet(true);
+        return;
+      }
+      const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+      if (inboxEl && typeof inboxEl.closeMobileDetail === "function") {
+        inboxEl.closeMobileDetail();
+      }
+      syncMobileTopbarState();
+    });
+    // Pull-to-refresh on mobile views
+    let ptrStartY = null;
+    const viewBody = $("view-body");
+    if (viewBody) {
+      viewBody.addEventListener(
+        "touchstart",
+        (e) => {
+          if (!state.platformMobile) return;
+          if (viewBody.scrollTop <= 0 && e.touches?.length === 1) {
+            ptrStartY = e.touches[0].clientY;
+          } else {
+            ptrStartY = null;
+          }
+        },
+        { passive: true }
+      );
+      viewBody.addEventListener(
+        "touchend",
+        (e) => {
+          if (!state.platformMobile || ptrStartY === null) return;
+          const endY = e.changedTouches?.[0]?.clientY ?? ptrStartY;
+          const dy = endY - ptrStartY;
+          ptrStartY = null;
+          if (dy > 72 && viewBody.scrollTop <= 0) {
+            const ptr = $("mobile-ptr-indicator");
+            ptr?.classList.remove("hidden");
+            void Promise.resolve(retryOffline()).finally(() => {
+              setTimeout(() => ptr?.classList.add("hidden"), 450);
+            });
+          }
+        },
+        { passive: true }
+      );
+    }
+    initThemePreference();
+    $("mobile-pair-back-btn")?.addEventListener("click", () => {
+      if (state.pendingPairUri) {
+        cancelPendingPair();
+        return;
+      }
+      state.mobilePairStep = "choose";
       state.mobilePairSheetError = "";
+      state.mobileGwError = "";
+      state.mobileGwHint = "";
+      renderMobilePairSheet(state.snapshot);
+    });
+    $("mobile-choose-signin-btn")?.addEventListener("click", () => {
+      state.mobilePairStep = "signin";
+      state.mobileGwError = "";
+      state.mobileGwHint = "";
+      const gwInput = $("mobile-gw-url-input");
+      if (gwInput && !gwInput.value.trim()) gwInput.value = "https://gateway.escurel.io";
+      renderMobilePairSheet(state.snapshot);
+    });
+    $("mobile-choose-scan-btn")?.addEventListener("click", () => {
+      state.mobilePairStep = "scan";
+      state.mobilePairSheetError = "";
+      renderMobilePairSheet(state.snapshot);
+    });
+    $("mobile-gw-oauth-btn")?.addEventListener("click", async () => {
+      const gatewayUrl = ($("mobile-gw-url-input")?.value || "").trim() || "https://gateway.escurel.io";
+      const workspace = ($("mobile-gw-ws-input")?.value || "personal").trim() || "personal";
+      const gwInput = $("mobile-gw-url-input");
+      if (gwInput && !gwInput.value.trim()) gwInput.value = gatewayUrl;
+      state.mobileGwError = "";
       renderMobilePairSheet(state.snapshot);
       try {
         const started = await tauriInvoke("gateway_oauth_start_cmd", { gatewayUrl, workspace });
@@ -11106,54 +12295,39 @@
           await tauriInvoke("open_external_url_cmd", { url: started.authorize_url });
         }
       } catch (err) {
-        state.mobilePairSheetError = String(err);
-        renderMobilePairSheet(state.snapshot);
-      }
-    });
-    $("mobile-gw-show-sender-key-btn")?.addEventListener("click", async () => {
-      try {
-        const info = await tauriInvoke("gateway_export_sender_key_cmd");
-        const out = $("mobile-gw-sender-key-out");
-        const shQuote = (v) => `'${String(v ?? "").replace(/'/g, "'\\''")}'`;
-        if (!info?.account_sub) {
-          if (out) out.textContent = "Sign in to Cloud Gateway first, then click again to generate the add-sender command.";
-        } else if (out) {
-          out.textContent = `escurel gateway add-sender --device-id ${shQuote(info.device_id)} --pubkey-sec1-b64 ${shQuote(info.pubkey_sec1_b64)} --owner-sub ${shQuote(info.account_sub)}`;
-        }
-      } catch (err) {
-        state.mobilePairSheetError = String(err);
-        renderMobilePairSheet(state.snapshot);
-      }
-    });
-    $("mobile-gw-import-drop-key-btn")?.addEventListener("click", async () => {
-      const descriptorJson = ($("mobile-gw-drop-key-input")?.value || "").trim();
-      const target = String(state.snapshot?.active_target || "");
-      const profileName = target.startsWith("remote:") ? target.slice(7) : "";
-      if (!profileName || !descriptorJson) {
-        state.mobilePairSheetError = "Sign in to a Cloud Gateway first and paste the JSON from `escurel gateway export-drop-key`.";
-        renderMobilePairSheet(state.snapshot);
-        return;
-      }
-      try {
-        await tauriInvoke("gateway_import_drop_key_cmd", { profileName, descriptorJson });
-        state.mobilePairSheetError = "";
-        const out = $("mobile-gw-sender-key-out");
-        if (out) out.textContent = "Desktop offline-drop key imported and pinned.";
-      } catch (err) {
-        state.mobilePairSheetError = String(err);
+        state.mobileGwError = errorText(err);
         renderMobilePairSheet(state.snapshot);
       }
     });
     $("mobile-pair-sheet-close-btn")?.addEventListener("click", closeMobilePairSheet);
-    $("mobile-pair-sheet-cancel-btn")?.addEventListener("click", closeMobilePairSheet);
     $("mobile-pair-confirm-cancel-btn")?.addEventListener("click", cancelPendingPair);
     $("mobile-pair-confirm-connect-btn")?.addEventListener("click", () => void confirmPendingPair());
     $("mobile-scan-qr-btn")?.addEventListener("click", () => void scanPairingQr());
     $("mobile-pair-uri-submit-btn")?.addEventListener("click", () => {
       const uri = $("mobile-pair-uri-paste")?.value || "";
-      void handleIncomingPairUri(uri);
+      void handleIncomingPairOrGatewayLink(uri);
     });
-    $("mobile-skills-refresh-btn")?.addEventListener("click", () => void loadMobileSkills(state.snapshot, { force: true }));
+    const retryOffline = () => {
+      if (phoneOfflineBackoff) phoneOfflineBackoff.reset();
+      phoneOfflineBypassOnce = true;
+      renderPhoneOfflineBanners();
+      if (state.snapshot) {
+        void loadMobileSkills(state.snapshot, { force: true }).finally(() => {
+          phoneOfflineBypassOnce = false;
+        });
+        void probeLiveCounts(state.snapshot, { force: true });
+        if (state.activeView === "inbox") {
+          const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+          if (inboxEl && typeof inboxEl.refresh === "function") void inboxEl.refresh();
+          else renderWorkbenchView("inbox", state.snapshot);
+        }
+      } else {
+        phoneOfflineBypassOnce = false;
+      }
+    };
+    $("mobile-offline-retry-btn")?.addEventListener("click", retryOffline);
+    $("mobile-skills-offline-retry-btn")?.addEventListener("click", retryOffline);
+    $("mobile-skills-refresh-btn")?.addEventListener("click", retryOffline);
     $("mobile-target-select")?.addEventListener("change", async (e) => {
       const val = String(e.target?.value || "");
       const sep = val.indexOf("::");
@@ -11188,27 +12362,42 @@
 
   async function detectPlatformInfo() {
     let mobile = false;
+    let osName = "desktop";
+    let version = "";
+    let build = "";
     if (hasIpc()) {
       try {
         const info = await tauriInvoke("platform_info_cmd");
         mobile = Boolean(info?.mobile);
+        if (info?.os === "ios" || info?.os === "android") osName = info.os;
+        else if (mobile) osName = "android";
+        if (typeof info?.version === "string") version = info.version.trim();
+        if (info?.build !== undefined && info?.build !== null) build = String(info.build).trim();
       } catch {
         mobile = false;
       }
     }
     state.platformMobile = mobile;
-    document.documentElement.dataset.platform = mobile ? "android" : "desktop";
+    state.platformVersion = version;
+    state.platformBuild = build;
+    document.documentElement.dataset.platform = osName;
+    document.documentElement.dataset.mobile = mobile ? "true" : "false";
     if (mobile) {
-      state.activeView = "inbox";
+      document.body?.classList?.add("mobile-shell");
     }
   }
 
   document.addEventListener("DOMContentLoaded", async () => {
+    await detectPlatformInfo();
     bindEvents();
     bindCaptureAndMobileEvents();
     bindDragDrop();
     bindTrayEvents();
-    await detectPlatformInfo();
+    if (isMobileShell()) {
+      initMobileShell();
+      state.activeView = "inbox";
+      setView("inbox");
+    }
     await loadOutboxItems();
     await refresh();
     await checkPendingSendTo();

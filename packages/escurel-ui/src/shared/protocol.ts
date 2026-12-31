@@ -6,6 +6,7 @@ import type { PageAugmentView } from './augment';
 // Shared by both tsconfigs, so nothing here may import `vscode` or Node.
 
 import type { PreviewModel } from './preview';
+import type { RenderedVizBlock } from './types';
 
 export interface FieldView {
   name: string;
@@ -95,14 +96,7 @@ export interface PageModel {
    */
   charts?: Record<string, { src: string; alt: string }>;
   /** Server-rendered `anofox-visualization` blocks embedded in `body`. */
-  renderedViz?: {
-    index: number;
-    label: string;
-    caption?: string;
-    kind: string;
-    src?: string;
-    error?: string;
-  }[];
+  renderedViz?: RenderedVizBlock[];
 }
 
 export type HostToWebview =

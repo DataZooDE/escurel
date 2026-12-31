@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -7,7 +8,10 @@ use datazoo_link_core::{is_loopback_host, parse_url, ErrorCode, LinkError, Resul
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
-use crate::proxy::{connect_tcp_with_proxy, ProxyConfig};
+use crate::proxy::{
+    decide_proxy_async, make_proxy_auths, make_proxy_resolver, open_proxy_tunnel, ProxyAuthFactory,
+    ProxyConfig, ProxyResolver,
+};
 use crate::tls::{build_tls_client_config, server_name_for_host};
 
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 4 << 20;
@@ -34,16 +38,51 @@ pub trait HttpClient: Send + Sync {
     async fn send(&self, req: &HttpRequest) -> Result<HttpResponse>;
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone)]
 pub struct HyperlessHttpClient {
-    pub proxy: Option<ProxyConfig>,
+    pub resolver: Arc<dyn ProxyResolver>,
+    pub auths: Vec<ProxyAuthFactory>,
+    pub ca_bundle_path: Option<PathBuf>,
     pub allow_insecure_loopback: bool,
 }
 
+impl std::fmt::Debug for HyperlessHttpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HyperlessHttpClient")
+            .field("resolver_source", &self.resolver.source_name())
+            .field("auth_count", &self.auths.len())
+            .field("ca_bundle_path", &self.ca_bundle_path)
+            .field("allow_insecure_loopback", &self.allow_insecure_loopback)
+            .finish()
+    }
+}
+
+impl Default for HyperlessHttpClient {
+    fn default() -> Self {
+        Self::new(&ProxyConfig::default(), false)
+    }
+}
+
 impl HyperlessHttpClient {
-    pub fn new(proxy: Option<ProxyConfig>, allow_insecure_loopback: bool) -> Self {
+    pub fn new(proxy_cfg: &ProxyConfig, allow_insecure_loopback: bool) -> Self {
         Self {
-            proxy,
+            resolver: make_proxy_resolver(proxy_cfg),
+            auths: make_proxy_auths(proxy_cfg),
+            ca_bundle_path: proxy_cfg.ca_bundle_path.clone(),
+            allow_insecure_loopback,
+        }
+    }
+
+    pub fn with_resolver(
+        resolver: Arc<dyn ProxyResolver>,
+        auths: Vec<ProxyAuthFactory>,
+        ca_bundle_path: Option<PathBuf>,
+        allow_insecure_loopback: bool,
+    ) -> Self {
+        Self {
+            resolver,
+            auths,
+            ca_bundle_path,
             allow_insecure_loopback,
         }
     }
@@ -179,16 +218,21 @@ impl HttpClient for HyperlessHttpClient {
             format!("{}:{port}", u.host)
         };
         let timeout = Duration::from_millis(req.timeout_ms.max(100));
-        let tcp = connect_tcp_with_proxy(
-            u.host_unbracketed(),
-            port,
-            self.proxy.as_ref(),
+        let decision = decide_proxy_async(
+            req.url.clone(),
+            Some(self.resolver.clone()),
+            self.auths.clone(),
             timeout,
         )
         .await?;
+        let tcp = open_proxy_tunnel(u.host_unbracketed(), port, &decision, timeout).await?;
 
         if u.is_tls() {
-            let tls_cfg = build_tls_client_config(req.ca_bundle_path.as_deref())?;
+            let ca_path = req
+                .ca_bundle_path
+                .as_deref()
+                .or(self.ca_bundle_path.as_deref());
+            let tls_cfg = build_tls_client_config(ca_path)?;
             let connector = TlsConnector::from(tls_cfg);
             let sni = server_name_for_host(&u.host)?;
             let tls_stream = tokio::time::timeout(timeout, connector.connect(sni, tcp))

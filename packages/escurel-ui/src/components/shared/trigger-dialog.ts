@@ -33,6 +33,7 @@ export class EscurelTriggerDialog extends LitElement {
   @property({ type: String }) mode: 'run' | 'plan' = 'run';
   @property({ attribute: false }) skills: Skill[] = [];
   @property({ attribute: false }) runtimes?: Runtime[];
+  @property({ type: Boolean, attribute: 'compact-mobile', reflect: true }) compactMobile = false;
 
   @state() private loadedRuntimes?: Runtime[];
   @state() private selectedSkill = '';
@@ -57,7 +58,20 @@ export class EscurelTriggerDialog extends LitElement {
         display: contents;
       }
       dialog::backdrop {
-        background: color-mix(in srgb, var(--vscode-foreground, #0f172a) 28%, transparent);
+        background: rgba(15, 23, 42, 0.48);
+        backdrop-filter: blur(2px);
+      }
+      :host([compact-mobile]) .close-btn {
+        width: 48px;
+        height: 48px;
+        font-size: 22px;
+        border-radius: 999px;
+        border: 1px solid var(--escurel-border);
+      }
+      :host([compact-mobile]) button,
+      :host([compact-mobile]) input,
+      :host([compact-mobile]) select {
+        min-height: 48px;
       }
       .dialog {
         width: min(460px, calc(100vw - 32px));
@@ -355,7 +369,10 @@ export class EscurelTriggerDialog extends LitElement {
     );
   }
 
+  private pendingEventId?: string;
+
   private async submit(): Promise<void> {
+    if (this.submitting) return;
     if (!this.transport?.captureEvent) {
       this.errorMessage = 'This transport does not support capturing trigger events.';
       return;
@@ -370,11 +387,15 @@ export class EscurelTriggerDialog extends LitElement {
       this.errorMessage = route.detail || route.summary;
       return;
     }
+    if (!this.pendingEventId) {
+      this.pendingEventId = `mob_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    }
     this.submitting = true;
     this.errorMessage = '';
     try {
       const payload = buildManualTriggerEvent({
         skill,
+        eventId: this.pendingEventId,
         ...(this.selectedPageId.trim() ? { pageId: this.selectedPageId.trim() } : {}),
         mode: this.selectedMode,
         ...(this.targetSelection.harness ? { harness: this.targetSelection.harness } : {}),
@@ -386,6 +407,7 @@ export class EscurelTriggerDialog extends LitElement {
         ...(this.bodyInput.trim() ? { body: this.bodyInput.trim() } : {}),
       });
       const res = await this.transport.captureEvent(payload);
+      this.pendingEventId = undefined;
       this.confirmation = {
         eventId: res.event_id,
         ...(res.run_id ? { runId: res.run_id } : {}),
@@ -426,7 +448,9 @@ export class EscurelTriggerDialog extends LitElement {
           : 'Queue'
         : this.selectedMode === 'plan'
           ? 'Make Plan'
-          : 'Run';
+          : this.compactMobile
+            ? 'Start'
+            : 'Run';
 
     if (this.selectedSkill && this.loadedSuggestionsSkill !== this.selectedSkill) {
       queueMicrotask(() => {
@@ -463,7 +487,7 @@ export class EscurelTriggerDialog extends LitElement {
         }}
       >
         <div class="header">
-          <h2 id="trigger-title">Run Skill</h2>
+          <h2 id="trigger-title">${this.compactMobile ? 'Start task' : 'Run Skill'}</h2>
           <button
             type="button"
             class="close-btn"
@@ -517,7 +541,7 @@ export class EscurelTriggerDialog extends LitElement {
               name="pageId"
               type="text"
               list="trigger-page-options"
-              placeholder="Search or choose a record… (optional)"
+              placeholder="Choose a record (optional)"
               .value=${this.selectedPageId}
               @input=${(e: Event) => {
                 this.selectedPageId = (e.target as HTMLInputElement).value;
@@ -561,6 +585,7 @@ export class EscurelTriggerDialog extends LitElement {
             .skill=${this.activeSkillObj}
             .runtimes=${this.effectiveRuntimes}
             .selection=${this.targetSelection}
+            .hideStartRunner=${this.compactMobile}
             @escurel-target-change=${(e: CustomEvent<RunTargetChangeDetail>) => {
               this.targetSelection = e.detail.selection;
             }}

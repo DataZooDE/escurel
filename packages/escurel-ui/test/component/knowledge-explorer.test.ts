@@ -151,7 +151,7 @@ describe('<escurel-knowledge-explorer>', () => {
     expect(searchInput).to.exist;
     searchInput!.value = 'Gothenburg';
     searchInput!.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 280));
     await el.updateComplete;
 
     expect(transport.calls.some((c) => c.method === 'search' && c.args[0] === 'Gothenburg')).to.be.true;
@@ -532,13 +532,18 @@ describe('<escurel-knowledge-explorer>', () => {
     // 1. Page loading indicator
     const openPromise = el.openPage('instances/vendor/nordic-freight');
     await el.updateComplete;
-    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.exist;
+    const pageLoader = el.shadowRoot?.querySelector('escurel-loading-state[variant="bar"]') as
+      | (HTMLElement & { active?: boolean; label?: string })
+      | null;
+    expect(pageLoader).to.exist;
+    expect(pageLoader?.active).to.equal(true);
+    expect(pageLoader?.label).to.equal('Loading page…');
     expect(el.shadowRoot?.textContent).to.include('Loading page…');
     deferExpand = false;
     resolveExpand(await base.expand('instances/vendor/nordic-freight', true, true, true));
     await openPromise;
     await el.updateComplete;
-    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.not.exist;
+    expect(el.shadowRoot?.querySelector('escurel-loading-state[variant="bar"]')).to.not.exist;
 
     // 2. Saving raw markdown spinner + progress bar
     el.shadowRoot?.querySelector<HTMLButtonElement>('button.toggle-raw')?.click();
@@ -546,13 +551,18 @@ describe('<escurel-knowledge-explorer>', () => {
     const saveBtn = () => el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="save-raw"]');
     saveBtn()?.click();
     await el.updateComplete;
-    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.exist;
+    const saveLoader = el.shadowRoot?.querySelector('escurel-loading-state[variant="bar"]') as
+      | (HTMLElement & { active?: boolean; label?: string })
+      | null;
+    expect(saveLoader).to.exist;
+    expect(saveLoader?.active).to.equal(true);
+    expect(saveLoader?.label).to.equal('Saving changes…');
     expect(saveBtn()?.querySelector('.escurel-spinner')).to.exist;
     expect(saveBtn()?.textContent).to.include('Saving…');
     resolveSave({ ok: true, page_id: 'instances/vendor/nordic-freight', new_version: 'v2', issues: [] });
     await new Promise((r) => setTimeout(r, 40));
     await el.updateComplete;
-    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.not.exist;
+    expect(el.shadowRoot?.querySelector('escurel-loading-state[variant="bar"]')).to.not.exist;
 
     // 3. Approving draft spinner + progress bar
     await el.openDraft('draft-nordic-sla-01');

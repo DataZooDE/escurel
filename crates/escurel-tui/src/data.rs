@@ -229,10 +229,15 @@ pub struct DataSource {
 impl DataSource {
     /// Build a data source over an existing connected client.
     pub fn new(client: Client) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap_or_default();
+        let proxy_cfg =
+            escurel_net::load_effective_proxy_config(None, None, None).unwrap_or_default();
+        let http = escurel_net::build_multi_url_reqwest_client(
+            &proxy_cfg,
+            Some(Duration::from_secs(3)),
+            Duration::from_secs(3),
+            reqwest::redirect::Policy::default(),
+        )
+        .unwrap_or_default();
         let inner = DataSourceInner {
             client,
             endpoint: String::new(),
@@ -256,10 +261,16 @@ impl DataSource {
     pub async fn connect(endpoint: &str, token: SecretString) -> anyhow::Result<Self> {
         let client = Client::connect(endpoint, token.clone()).await?;
         let (gateway_root, active_workspace) = split_workspace_endpoint(endpoint);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap_or_default();
+        let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, None)
+            .map_err(|e| anyhow::anyhow!("invalid proxy configuration: {e}"))?;
+        let http = escurel_net::build_reqwest_client_for_opts(
+            endpoint,
+            &proxy_cfg,
+            Some(Duration::from_secs(3)),
+            Duration::from_secs(3),
+            reqwest::redirect::Policy::default(),
+        )
+        .map_err(|e| anyhow::anyhow!("build HTTP client: {e}"))?;
         let mut workspace_targets = BTreeMap::new();
         let mut workspace_order = Vec::new();
         if let Some(ws) = active_workspace.as_ref() {
@@ -319,10 +330,16 @@ impl DataSource {
             .ok_or_else(|| anyhow::anyhow!("at least one workspace target is required"))?
             .clone();
         let client = Client::connect(&active.endpoint, active.token.clone()).await?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap_or_default();
+        let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, None)
+            .map_err(|e| anyhow::anyhow!("invalid proxy configuration: {e}"))?;
+        let http = escurel_net::build_reqwest_client_for_opts(
+            &active.endpoint,
+            &proxy_cfg,
+            Some(Duration::from_secs(3)),
+            Duration::from_secs(3),
+            reqwest::redirect::Policy::default(),
+        )
+        .map_err(|e| anyhow::anyhow!("build HTTP client: {e}"))?;
         let workspaces = workspace_order.clone();
         let inner = DataSourceInner {
             client,

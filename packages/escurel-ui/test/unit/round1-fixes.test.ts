@@ -164,7 +164,7 @@ describe('Round 1 UI fixes — unit tests', () => {
 
   it('provides semantic Spotlight search and master-detail triage for inbox-panel assignment', () => {
     const src = readFileSync(resolve('src/components/inbox-panel/inbox-panel.ts'), 'utf8');
-    expect(src).toContain('placeholder="Search records semantically or by keyword…"');
+    expect(src).toContain("Search records semantically or by keyword…");
     expect(src).toContain('data-spotlight-search=');
     expect(src).not.toContain('<datalist');
   });

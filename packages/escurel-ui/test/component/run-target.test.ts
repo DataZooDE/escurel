@@ -250,4 +250,13 @@ describe('streamlined <escurel-trigger-dialog>', () => {
       requires: { harness: 'codex', labels: ['runner:macbook-air'] },
     });
   });
+
+  it('hides the Start Runner button when hideStartRunner is true', async () => {
+    const el = await fixture<HTMLElement>(html`
+      <escurel-run-target .runtimes=${[]} .hideStartRunner=${true}></escurel-run-target>
+    `);
+    await (el as unknown as { updateComplete: Promise<boolean> }).updateComplete;
+    const btn = el.shadowRoot?.querySelector('button[data-action="start-runner"]');
+    expect(btn).to.not.exist;
+  });
 });

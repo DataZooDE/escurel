@@ -158,7 +158,10 @@ fn runner(gw: &EscurelProcess, sleep_ms: u64) -> RunningRunner {
 /// The bridge binary, restartable on the same state file.
 struct Bridge {
     child: Option<Child>,
+    requested_listen: String,
     listen: String,
+    listen_rx: Option<std::sync::mpsc::Receiver<String>>,
+    stdout_thread: Option<std::thread::JoinHandle<()>>,
     env: Vec<(String, String)>,
     /// Where the bridge's stdout (its JSON log) goes, when a test reads it.
     log: Option<std::path::PathBuf>,
@@ -166,10 +169,12 @@ struct Bridge {
 }
 
 impl Bridge {
-    /// The bridge on `listen` (kept across restarts: its JWKS URL is in the
-    /// gateway's config), talking to the gateway at `gateway_url`.
+    /// The bridge binding `requested_listen` (`127.0.0.1:0` for minted bridges
+    /// so there is no `free_port()` TOCTOU race; fixed port for self-signed
+    /// bridges whose JWKS URL is in the gateway's config), talking to the
+    /// gateway at `gateway_url`.
     fn spawn(
-        listen: String,
+        requested_listen: String,
         gateway_url: &str,
         auth_env: Vec<(&'static str, String)>,
         bf: &BotFramework,
@@ -224,7 +229,10 @@ impl Bridge {
         let log = keep_log.then(|| state.path().join("bridge.log"));
         let mut bridge = Self {
             child: None,
-            listen,
+            listen: requested_listen.clone(),
+            requested_listen,
+            listen_rx: None,
+            stdout_thread: None,
             env,
             log,
             _state: state,
@@ -234,21 +242,53 @@ impl Bridge {
     }
 
     fn start(&mut self) {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::process::Stdio;
+
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-chat-bridge"));
-        cmd.env("ESCUREL_BRIDGE_LISTEN", &self.listen);
+        cmd.env("ESCUREL_BRIDGE_LISTEN", &self.requested_listen);
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
-        if let Some(log) = &self.log {
-            cmd.stdout(std::fs::File::create(log).expect("bridge log"));
-        }
-        self.child = Some(cmd.spawn().expect("spawn escurel-chat-bridge"));
+        cmd.stdout(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn escurel-chat-bridge");
+        let stdout = child.stdout.take().expect("bridge stdout pipe");
+        let mut log_file = self
+            .log
+            .as_ref()
+            .map(|log| std::fs::File::create(log).expect("bridge log"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stdout_thread = std::thread::spawn(move || {
+            let mut sent = false;
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if let Some(file) = log_file.as_mut() {
+                    let _ = writeln!(file, "{line}");
+                    let _ = file.flush();
+                }
+                if !sent
+                    && let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && v["msg"] == "escurel-chat-bridge listening"
+                    && let Some(addr) = v["listen"].as_str()
+                {
+                    let _ = tx.send(addr.to_owned());
+                    sent = true;
+                }
+            }
+        });
+        self.child = Some(child);
+        self.listen_rx = Some(rx);
+        self.stdout_thread = Some(stdout_thread);
     }
 
     fn kill(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        self.listen_rx = None;
+        if let Some(thread) = self.stdout_thread.take() {
+            let _ = thread.join();
         }
     }
 
@@ -267,6 +307,29 @@ impl Bridge {
     /// `false` when the bridge exited before it became healthy.
     async fn try_healthy(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(30);
+        // Wait for THIS child process to report its bound listener address
+        // before probing `/healthz`: prevents both `free_port()` TOCTOU races
+        // and mistaking a sibling server's `/healthz` for this bridge.
+        while let Some(rx) = &self.listen_rx {
+            if let Some(status) = self.child.as_mut().and_then(|c| c.try_wait().unwrap()) {
+                eprintln!("bridge exited before it became healthy: {status:?}");
+                return false;
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(bound) => {
+                    self.listen = bound;
+                    self.listen_rx = None;
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let status = self.child.as_mut().map(|c| c.wait().unwrap());
+                    eprintln!("bridge exited before reporting its listener: {status:?}");
+                    return false;
+                }
+            }
+            assert!(Instant::now() < deadline, "bridge never bound its listener");
+        }
         loop {
             if let Some(status) = self.child.as_mut().and_then(|c| c.try_wait().unwrap()) {
                 eprintln!("bridge exited before it became healthy: {status:?}");
@@ -360,7 +423,13 @@ async fn world(run_ms: u64) -> World {
 async fn world_with(setup: Setup) -> World {
     let bridge_key = ExtraIssuer::start_with_own_key(BRIDGE_KID).await;
     let token_file = tempfile::tempdir().unwrap();
-    let listen = format!("127.0.0.1:{}", free_port());
+    // Minted bridges bind `127.0.0.1:0` directly (no `free_port()` TOCTOU race).
+    // Self-signed bridges still need their JWKS URL up front for the gateway config.
+    let listen = if setup.self_signed {
+        format!("127.0.0.1:{}", free_port())
+    } else {
+        "127.0.0.1:0".to_owned()
+    };
     let dirs = Dirs {
         graph: DirectoryStandIn::graph().await,
         google: DirectoryStandIn::google().await,
@@ -444,19 +513,7 @@ async fn world_with(setup: Setup) -> World {
         &setup.bridge_env,
         setup.keep_log,
     );
-    // `free_port` can lose its port to a parallel test before the bridge binds it; a minted
-    // bridge's port is named nowhere else, so take another (a self-signed one's is the gateway's
-    // JWKS URL and cannot move).
-    let mut tries = 0;
-    while !bridge.try_healthy().await {
-        tries += 1;
-        assert!(
-            tries < 3 && !setup.self_signed,
-            "bridge exited before it became healthy"
-        );
-        bridge.listen = format!("127.0.0.1:{}", free_port());
-        bridge.start();
-    }
+    bridge.wait_healthy().await;
     World {
         gw,
         bf,
@@ -1868,4 +1925,29 @@ async fn with_gateway_verification_a_forged_object_id_is_refused_by_the_gateway(
         "the bridge's lookup, then the gateway's own"
     );
     assert!(chat_events(&w.gw).await.is_empty(), "no run");
+}
+
+#[tokio::test]
+async fn bridge_wait_ignores_a_foreign_healthz_on_the_requested_port() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let foreign_addr = listener.local_addr().unwrap().to_string();
+    let foreign = tokio::spawn(async move {
+        let app = Router::new().route("/healthz", get(|| async { "ok" }));
+        let _ = axum::serve(listener, app).await;
+    });
+    let bf = bot_framework().await;
+    let mut bridge = Bridge::spawn(
+        foreign_addr,
+        "http://127.0.0.1:1",
+        vec![("ESCUREL_BRIDGE_GATEWAY_TOKEN", "dummy".to_owned())],
+        &bf,
+        &[],
+        false,
+    );
+    let healthy = bridge.try_healthy().await;
+    foreign.abort();
+    assert!(
+        !healthy,
+        "try_healthy must not mistake another server's /healthz for the bridge"
+    );
 }

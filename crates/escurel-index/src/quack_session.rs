@@ -44,6 +44,30 @@ impl SessionWatchdog {
     where
         F: Fn() + Send + 'static,
     {
+        Self::arm_inner(interrupt, deadline, None)
+    }
+
+    /// Arm a watchdog that, once `deadline` elapses, calls `interrupt`
+    /// immediately and keeps calling it every `repeat_interval` until disarmed
+    /// or dropped. This closes the DuckDB gap where an interrupt arriving
+    /// between statements (or before a follow-up panel starts) would otherwise
+    /// be cleared before the next query executes.
+    #[must_use]
+    pub fn arm_repeating<F>(interrupt: F, deadline: Duration, repeat_interval: Duration) -> Self
+    where
+        F: Fn() + Send + 'static,
+    {
+        Self::arm_inner(
+            interrupt,
+            deadline,
+            Some(repeat_interval.max(Duration::from_millis(5))),
+        )
+    }
+
+    fn arm_inner<F>(interrupt: F, deadline: Duration, repeat_interval: Option<Duration>) -> Self
+    where
+        F: Fn() + Send + 'static,
+    {
         let cancel = Arc::new(AtomicBool::new(false));
         let fired = Arc::new(AtomicBool::new(false));
         let join = {
@@ -56,11 +80,18 @@ impl SessionWatchdog {
                         return;
                     }
                     if start.elapsed() >= deadline {
-                        // Interrupt exactly once, then exit. A second session on
-                        // the connection is a separate concern (the deploy caps
-                        // concurrency to one delegated session).
-                        interrupt();
                         fired.store(true, Ordering::Release);
+                        interrupt();
+                        let Some(interval) = repeat_interval else {
+                            return;
+                        };
+                        while !cancel.load(Ordering::Acquire) {
+                            std::thread::sleep(interval);
+                            if cancel.load(Ordering::Acquire) {
+                                return;
+                            }
+                            interrupt();
+                        }
                         return;
                     }
                     std::thread::sleep(TICK.min(deadline));

@@ -527,11 +527,18 @@ impl DriveStore {
                 (DriveAuth::ServiceAccount(account), service_editor)
             }
         };
-        let http = reqwest::Client::builder()
-            .timeout(cfg.request_timeout)
-            .connect_timeout(cfg.request_timeout.min(Duration::from_secs(10)))
-            .build()
-            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        let proxy_cfg =
+            escurel_net::load_effective_proxy_config(None, None, None).map_err(|e| {
+                StoreError::Io(std::io::Error::other(format!("drive: proxy config: {e}")))
+            })?;
+        let http = escurel_net::build_reqwest_client_for_opts(
+            &cfg.api_base,
+            &proxy_cfg,
+            Some(cfg.request_timeout),
+            cfg.request_timeout.min(Duration::from_secs(10)),
+            reqwest::redirect::Policy::default(),
+        )
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         Ok(Self {
             http,
             cfg: DriveConfig {

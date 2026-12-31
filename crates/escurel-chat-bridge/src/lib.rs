@@ -78,7 +78,8 @@ pub async fn run(cfg: BridgeConfig) -> Result<(), StartError> {
     let resumed = bridge.resume()?;
     bridge.start_sweep();
     let listener = tokio::net::TcpListener::bind(&listen).await?;
-    tracing::info!(listen = %listen, resumed, "escurel-chat-bridge listening");
+    let bound = listener.local_addr()?;
+    tracing::info!(listen = %bound, resumed, "escurel-chat-bridge listening");
     axum::serve(listener, http::router(bridge, version))
         .with_graceful_shutdown(shutdown())
         .await?;

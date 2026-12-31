@@ -50,13 +50,13 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ConfigKey {
         name: "VERSION",
         component: "Server",
-        default: "0.0.0-dev",
+        default: "build version (CARGO_PKG_VERSION)",
         doc: "body of `GET /version` (alias of `ESCUREL_VERSION`)",
     },
     ConfigKey {
         name: "ESCUREL_VERSION",
         component: "Server",
-        default: "0.0.0-dev",
+        default: "build version (CARGO_PKG_VERSION)",
         doc: "body of `GET /version`",
     },
     ConfigKey {

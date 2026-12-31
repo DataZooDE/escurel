@@ -84,6 +84,7 @@ const EXPECTED: &[&str] = &[
     "embedding_reload:orchestration",
     "expand:deterministic",
     "export_pack:deterministic",
+    "export_page:deterministic",
     "fetch_blob:deterministic",
     "ingest_upload:orchestration",
     "get_operation:deterministic",

@@ -8,6 +8,8 @@ import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -576,6 +578,129 @@ try {
         } finally {
           await srv.close();
         }
+      }
+    });
+
+    await test("server/index.mjs routes HTTPS through HTTPS_PROXY CONNECT with additive ESCUREL_CA_BUNDLE and bypasses NO_PROXY", async () => {
+      const certDir = path.join(tmpRoot, "proxy-tls");
+      fs.mkdirSync(certDir, { recursive: true });
+      const keyPath = path.join(certDir, "server.key");
+      const certPath = path.join(certDir, "server.crt");
+      const gen = spawnSync(
+        "openssl",
+        [
+          "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+          "-keyout", keyPath, "-out", certPath,
+          "-days", "1", "-subj", "/CN=fake-release.escurel.test",
+          "-addext", "subjectAltName=DNS:fake-release.escurel.test",
+          "-addext", "basicConstraints=CA:TRUE",
+        ],
+        { encoding: "utf8" },
+      );
+      if (gen.status !== 0) {
+        skipped += 1;
+        console.log(`skip: openssl unavailable (${gen.stderr || gen.error?.message})`);
+        return;
+      }
+
+      const relRoot = path.join(tmpRoot, "proxy-releases");
+      const relPDir = path.join(relRoot, "latest", "download");
+      fs.mkdirSync(relPDir, { recursive: true });
+      const pVer = "2026.12.28";
+      const pArch = `escurel-${pVer}-${host.target}.${host.ext}`;
+      const pArchPath = path.join(relPDir, pArch);
+      buildMockArchive(pArchPath, pVer, host, "via-proxy");
+      const pHash = sha256File(pArchPath);
+      fs.writeFileSync(path.join(relPDir, "SHA256SUMS"), `${pHash}  ${pArch}\n`);
+
+      const tlsServer = https.createServer(
+        { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) },
+        (req, res) => {
+          const reqPath = (req.url || "/").split("?")[0];
+          const fullPath = path.resolve(relRoot, "." + reqPath);
+          if (!fullPath.startsWith(path.resolve(relRoot)) || !fs.existsSync(fullPath)) {
+            res.writeHead(404);
+            res.end("not found");
+            return;
+          }
+          res.writeHead(200);
+          fs.createReadStream(fullPath).pipe(res);
+        },
+      );
+      await new Promise((r) => tlsServer.listen(0, "127.0.0.1", r));
+      const tlsPort = tlsServer.address().port;
+
+      let connectHits = 0;
+      const proxySockets = new Set();
+      const proxy = http.createServer();
+      proxy.on("connect", (req, clientSocket, head) => {
+        connectHits += 1;
+        proxySockets.add(clientSocket);
+        clientSocket.on("close", () => proxySockets.delete(clientSocket));
+        const upstream = net.connect(tlsPort, "127.0.0.1", () => {
+          proxySockets.add(upstream);
+          upstream.on("close", () => proxySockets.delete(upstream));
+          clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (head && head.length) upstream.write(head);
+          upstream.pipe(clientSocket);
+          clientSocket.pipe(upstream);
+        });
+        upstream.on("error", () => clientSocket.destroy());
+        clientSocket.on("error", () => upstream.destroy());
+      });
+      await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
+      const proxyPort = proxy.address().port;
+
+      try {
+        // RED: without ESCUREL_CA_BUNDLE, self-signed TLS MUST fail closed.
+        const rFail = await runNodeAsync(
+          [entryPath, "--version"],
+          makeEnv(path.join(tmpRoot, "p-home-fail"), path.join(tmpRoot, "p-data-fail"), {
+            HTTPS_PROXY: `http://127.0.0.1:${proxyPort}`,
+            ESCUREL_RELEASE_BASE_URL: `https://fake-release.escurel.test:${tlsPort}`,
+          }),
+        );
+        assert.notEqual(rFail.status, 0, "untrusted CA via proxy must fail closed");
+        assert.ok(connectHits >= 1, "expected CONNECT request to hit proxy");
+
+        // GREEN: with additive ESCUREL_CA_BUNDLE, CONNECT + TLS succeeds.
+        const hitsBefore = connectHits;
+        const rOk = await runNodeAsync(
+          [entryPath, "--version"],
+          makeEnv(path.join(tmpRoot, "p-home-ok"), path.join(tmpRoot, "p-data-ok"), {
+            HTTPS_PROXY: `http://127.0.0.1:${proxyPort}`,
+            ESCUREL_CA_BUNDLE: certPath,
+            ESCUREL_RELEASE_BASE_URL: `https://fake-release.escurel.test:${tlsPort}`,
+          }),
+        );
+        assert.equal(rOk.status, 0, `proxied HTTPS with CA failed: ${rOk.stderr}`);
+        assert.equal(JSON.parse(rOk.stdout).tag, "via-proxy");
+        assert.ok(connectHits > hitsBefore, "expected CONNECT hits during proxied download");
+
+        // NO_PROXY bypass: direct loopback server receives request with 0 new proxy hits.
+        const hitsLoop = connectHits;
+        const directSrv = await startStaticServer(relRoot);
+        try {
+          const rDirect = await runNodeAsync(
+            [entryPath, "--version"],
+            makeEnv(path.join(tmpRoot, "p-home-direct"), path.join(tmpRoot, "p-data-direct"), {
+              HTTPS_PROXY: `http://127.0.0.1:${proxyPort}`,
+              HTTP_PROXY: `http://127.0.0.1:${proxyPort}`,
+              ESCUREL_RELEASE_BASE_URL: directSrv.baseUrl,
+            }),
+          );
+          assert.equal(rDirect.status, 0, `loopback bypass failed: ${rDirect.stderr}`);
+          assert.equal(connectHits, hitsLoop, "loopback must bypass proxy unconditionally");
+          assert.ok(directSrv.hits.length >= 2, "expected direct hits on loopback server");
+        } finally {
+          await directSrv.close();
+        }
+      } finally {
+        for (const s of proxySockets) s.destroy();
+        proxy.closeAllConnections?.();
+        tlsServer.closeAllConnections?.();
+        await new Promise((r) => proxy.close(() => r()));
+        await new Promise((r) => tlsServer.close(() => r()));
       }
     });
 

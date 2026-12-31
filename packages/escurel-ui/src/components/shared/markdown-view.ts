@@ -8,8 +8,10 @@ import {
   type AlertVariant,
   type Block,
   type Inline,
+  type VizFenceMeta,
 } from '../../shared/markdown';
 import type { RenderedVizBlock } from '../../shared/types';
+import { warnIcon } from './icons';
 
 const ALERT_LABELS: Record<AlertVariant, string> = {
   note: 'Note',
@@ -18,6 +20,29 @@ const ALERT_LABELS: Record<AlertVariant, string> = {
   warning: 'Warning',
   caution: 'Caution',
 };
+
+const VIZ_ERROR_LABELS: Record<string, string> = {
+  timeout: 'Timed out',
+  sql_error: 'SQL error',
+  sandbox_blocked: 'Blocked by sandbox',
+  safety_rejected: 'Safety check failed',
+  setup_failed: 'Setup failed',
+};
+
+const VIZ_KIND_LABELS: Record<string, string> = {
+  chart: 'Chart',
+  table: 'Table',
+  kpi: 'KPI',
+  map: 'Map',
+  diagram: 'Diagram',
+  dashboard: 'Dashboard',
+};
+
+/** Optional host settings passed into `renderMarkdown`. */
+export interface RenderMarkdownOptions {
+  /** Show a keyboard-operable Retry button on failed visualization blocks when the host supports refresh. */
+  canRetry?: boolean;
+}
 
 /** A chart the host has fetched and checked: a `data:` image and its text description. */
 export interface ChartImage {
@@ -34,10 +59,32 @@ export type ChartImages = ReadonlyMap<string, ChartImage>;
 // Set for the duration of one (synchronous) render; the templates it builds close over nothing else.
 let charts: ChartImages | undefined;
 let vizBlocks: readonly RenderedVizBlock[] | undefined;
+let vizOptions: RenderMarkdownOptions | undefined;
 let vizCursor = 0;
 
 /** Only drawing-only base64 SVG data URIs emitted by the server are accepted for `<img src>`. */
 const SAFE_SVG_DATA_URI = /^data:image\/svg\+xml;base64,[A-Za-z0-9+/=]+$/;
+
+function vizAltText(meta: VizFenceMeta, match: RenderedVizBlock, caption?: string): string {
+  const directiveAlt = meta.alt?.trim();
+  if (directiveAlt) return directiveAlt;
+  const serverAlt = match.alt?.trim();
+  if (serverAlt) return serverAlt;
+  const kindLabel = VIZ_KIND_LABELS[match.kind] ?? 'Visualization';
+  const isOpaqueLabel =
+    !match.label || /^viz-\d+$/i.test(match.label);
+  const title = caption?.trim() || (!isOpaqueLabel ? match.label : undefined);
+  const summary = match.text_summary?.trim();
+  if (title && summary) return `${kindLabel}: ${title} — ${summary}`;
+  if (title) return `${kindLabel}: ${title}`;
+  if (summary) return `${kindLabel}: ${summary}`;
+  return `${kindLabel} visualization`;
+}
+
+function vizErrorBadge(errorCode?: string): string {
+  if (!errorCode) return 'Render error';
+  return VIZ_ERROR_LABELS[errorCode] ?? 'Render error';
+}
 
 /**
  * Markdown as elements. The tree comes from `parseMarkdown`, which already refuses everything
@@ -49,15 +96,18 @@ export function renderMarkdown(
   src: string,
   resolved?: ChartImages,
   renderedViz?: readonly RenderedVizBlock[],
+  options?: RenderMarkdownOptions,
 ): TemplateResult {
   charts = resolved;
   vizBlocks = renderedViz;
+  vizOptions = options;
   vizCursor = 0;
   try {
     return html`${parseMarkdown(src).map(block)}`;
   } finally {
     charts = undefined;
     vizBlocks = undefined;
+    vizOptions = undefined;
     vizCursor = 0;
   }
 }
@@ -73,6 +123,8 @@ function plainText(nodes: Inline[]): string {
           return n.label ?? n.target;
         case 'chart':
           return n.alt;
+        case 'br':
+          return '\n';
         default:
           return plainText(n.c);
       }
@@ -93,6 +145,8 @@ function inline(nodes: Inline[]): TemplateResult[] {
         return html`<del>${inline(n.c)}</del>`;
       case 'code':
         return html`<code>${n.v}</code>`;
+      case 'br':
+        return html`<br />`;
       case 'link':
         // A webview hands a click on an http(s) link to the system browser. The tooltip says where it
         // REALLY goes, and a label that reads as a different address is marked.
@@ -173,7 +227,10 @@ function block(b: Block): TemplateResult {
         ${b.items.map((item, idx) => listItem(item, b.checked?.[idx], b.sub?.[idx]))}
       </ul>`;
     case 'ol':
-      return html`<ol class=${b.checked ? 'has-tasks' : ''}>
+      return html`<ol
+        class=${b.checked ? 'has-tasks' : ''}
+        start=${b.start !== undefined && b.start !== 1 ? b.start : nothing}
+      >
         ${b.items.map((item, idx) => listItem(item, b.checked?.[idx], b.sub?.[idx]))}
       </ol>`;
     case 'code': {
@@ -187,35 +244,94 @@ function block(b: Block): TemplateResult {
           vizBlocks?.find((v) => v.index === idx);
         const caption = meta.caption ?? match?.caption;
         if (match?.src && SAFE_SVG_DATA_URI.test(match.src)) {
+          const alt = vizAltText(meta, match, caption);
           return html`<figure
             class="anofox-viz"
             data-viz-kind=${match.kind}
-            data-viz-label=${match.label}
+            data-viz-label=${match.label ?? nothing}
           >
-            <img
-              src=${match.src}
-              alt=${caption ?? match.label ?? 'Anofox visualization'}
-            />
+            ${match.active_filters?.length
+              ? html`<div
+                  class="viz-active-filters"
+                  role="region"
+                  aria-label="Default filter values"
+                >
+                  <span class="viz-filters-label">Defaults:</span>
+                  ${match.active_filters.map(
+                    (f) => html`<span class="viz-filter-pill">
+                      <span class="viz-filter-name">${f.name}</span> =
+                      <span class="viz-filter-value">${f.value}</span>
+                    </span>`,
+                  )}
+                  <span class="viz-filters-note">Static view uses declared defaults</span>
+                </div>`
+              : nothing}
+            <img src=${match.src} alt=${alt} />
             <div class="viz-footer">
               ${caption ? html`<figcaption>${caption}</figcaption>` : html`<span></span>`}
-              <details class="viz-sql">
-                <summary>SQL</summary>
-                <pre><code>${meta.sql}</code></pre>
-              </details>
+              <div class="viz-footer-meta">
+                ${match.truncated
+                  ? html`<span class="viz-badge viz-truncated-badge">Data truncated</span>`
+                  : nothing}
+                <details class="viz-sql">
+                  <summary>SQL</summary>
+                  <pre><code>${meta.sql}</code></pre>
+                </details>
+              </div>
             </div>
+            ${match.text_summary
+              ? html`<details class="viz-a11y-summary">
+                  <summary>Data &amp; description</summary>
+                  <div class="viz-a11y-body">${match.text_summary}</div>
+                </details>`
+              : nothing}
           </figure>`;
         }
         if (match?.error) {
-          return html`<figure class="anofox-viz anofox-viz-error" data-viz-label=${match.label}>
+          const badge = vizErrorBadge(match.error_code);
+          const showRetry = Boolean(vizOptions?.canRetry);
+          return html`<figure
+            class="anofox-viz anofox-viz-error"
+            role="alert"
+            data-viz-label=${match.label ?? nothing}
+            data-viz-error-code=${match.error_code ?? nothing}
+          >
+            <div class="viz-error-head">
+              <span class="viz-error-icon" aria-hidden="true">${warnIcon()}</span>
+              <span class="viz-badge viz-error-badge">${badge}</span>
+              ${showRetry
+                ? html`<button
+                    type="button"
+                    class="viz-retry-btn"
+                    @click=${(e: Event) =>
+                      (e.currentTarget as HTMLElement).dispatchEvent(
+                        new CustomEvent<{ label?: string; index: number }>('escurel-viz-retry', {
+                          detail: {
+                            ...(match.label ? { label: match.label } : {}),
+                            index: match.index,
+                          },
+                          bubbles: true,
+                          composed: true,
+                        }),
+                      )}
+                  >
+                    Retry
+                  </button>`
+                : nothing}
+            </div>
             <div class="viz-error-msg">${match.error}</div>
-            ${caption ? html`<figcaption>${caption}</figcaption>` : ''}
+            ${caption ? html`<figcaption>${caption}</figcaption>` : nothing}
             <details class="viz-sql">
               <summary>SQL</summary>
               <pre><code>${meta.sql}</code></pre>
             </details>
           </figure>`;
         }
-        return html`<figure class="anofox-viz anofox-viz-pending">
+        return html`<figure
+          class="anofox-viz anofox-viz-pending"
+          role="status"
+          aria-busy="true"
+        >
           <div class="viz-pending-msg">
             ${caption ? `${caption} — ` : ''}Anofox visualization
           </div>
@@ -490,17 +606,51 @@ export const markdownStyles = css`
     padding: 12px 14px 10px;
     border: 1px solid var(--escurel-border);
     border-radius: 8px;
-    max-width: 920px;
+    max-width: 100%;
     background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
   }
   .md figure.anofox-viz img {
     display: block;
-    width: auto;
+    width: 100%;
     max-width: 100%;
-    max-height: 460px;
     height: auto;
     margin-inline: auto;
     border-radius: 4px;
+  }
+  .md figure.anofox-viz .viz-active-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+    padding: 6px 8px;
+    border: 1px solid var(--escurel-border);
+    border-radius: 6px;
+    background: var(--vscode-editor-background);
+    font-size: 0.8em;
+    color: var(--escurel-muted);
+  }
+  .md figure.anofox-viz .viz-filters-label {
+    font-weight: 600;
+    color: var(--vscode-foreground);
+  }
+  .md figure.anofox-viz .viz-filter-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--escurel-border);
+    background: var(--vscode-badge-background, var(--vscode-editorWidget-background));
+    color: var(--vscode-badge-foreground, var(--vscode-foreground));
+  }
+  .md figure.anofox-viz .viz-filter-name {
+    font-weight: 600;
+  }
+  .md figure.anofox-viz .viz-filters-note {
+    margin-left: auto;
+    font-size: 0.92em;
+    color: var(--escurel-muted);
   }
   .md figure.anofox-viz .viz-footer {
     display: flex;
@@ -512,6 +662,13 @@ export const markdownStyles = css`
     padding-top: 6px;
     border-top: 1px solid var(--escurel-border);
   }
+  .md figure.anofox-viz .viz-footer-meta {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-left: auto;
+  }
   .md figure.anofox-viz figcaption {
     flex: 1 1 220px;
     margin: 0;
@@ -519,7 +676,24 @@ export const markdownStyles = css`
     color: var(--escurel-muted);
     line-height: 1.4;
   }
-  .md figure.anofox-viz details.viz-sql {
+  .md .viz-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--escurel-border);
+    font-size: 0.78em;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    background: var(--vscode-badge-background, var(--vscode-editorWidget-background));
+    color: var(--vscode-badge-foreground, var(--vscode-foreground));
+  }
+  .md .viz-truncated-badge {
+    border-color: var(--vscode-editorWarning-foreground);
+    color: color-mix(in srgb, var(--vscode-editorWarning-foreground) 75%, var(--vscode-foreground));
+  }
+  .md figure.anofox-viz details.viz-sql,
+  .md figure.anofox-viz details.viz-a11y-summary {
     margin: 0;
     font-size: 0.8em;
     color: var(--escurel-muted);
@@ -527,10 +701,31 @@ export const markdownStyles = css`
   .md figure.anofox-viz details.viz-sql[open] {
     flex: 1 0 100%;
   }
-  .md figure.anofox-viz details.viz-sql summary {
+  .md figure.anofox-viz details.viz-a11y-summary {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--escurel-border);
+  }
+  .md figure.anofox-viz details.viz-sql summary,
+  .md figure.anofox-viz details.viz-a11y-summary summary {
     cursor: pointer;
     user-select: none;
+    border-radius: 3px;
+  }
+  .md figure.anofox-viz details.viz-sql summary {
     text-align: right;
+  }
+  .md figure.anofox-viz details.viz-sql summary:focus-visible,
+  .md figure.anofox-viz details.viz-a11y-summary summary:focus-visible,
+  .md figure.anofox-viz .viz-retry-btn:focus-visible {
+    outline: 2px solid var(--vscode-focusBorder);
+    outline-offset: 2px;
+  }
+  .md figure.anofox-viz .viz-a11y-body {
+    margin-top: 5px;
+    color: var(--vscode-foreground);
+    line-height: 1.45;
+    white-space: pre-wrap;
   }
   .md figure.anofox-viz details.viz-sql pre {
     margin: 6px 0 0;
@@ -538,6 +733,34 @@ export const markdownStyles = css`
   }
   .md figure.anofox-viz-error {
     border-color: var(--vscode-errorForeground);
+    border-left-width: 3px;
+  }
+  .md .viz-error-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    margin-bottom: 6px;
+  }
+  .md .viz-error-icon {
+    display: inline-flex;
+    color: var(--vscode-errorForeground);
+  }
+  .md .viz-error-badge {
+    border-color: var(--vscode-errorForeground);
+    color: var(--vscode-errorForeground);
+  }
+  .md .viz-retry-btn {
+    margin-left: auto;
+    font: inherit;
+    font-size: 0.8em;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: 5px;
+    border: 1px solid var(--escurel-border);
+    background: var(--vscode-button-secondaryBackground);
+    color: var(--vscode-button-secondaryForeground);
+    cursor: pointer;
   }
   .md .viz-error-msg {
     color: var(--vscode-errorForeground);
@@ -546,6 +769,23 @@ export const markdownStyles = css`
   .md .viz-pending-msg {
     color: var(--escurel-muted);
     font-size: 0.9em;
+  }
+  @media print {
+    .md figure.anofox-viz {
+      break-inside: avoid;
+      page-break-inside: avoid;
+      background: #FFFFFF;
+      border-color: #CBD5E1;
+      box-shadow: none;
+    }
+    .md figure.anofox-viz[data-viz-kind="dashboard"],
+    .md figure.anofox-viz[data-viz-kind="table"] {
+      break-inside: auto;
+      page-break-inside: auto;
+    }
+    .md .viz-retry-btn {
+      display: none;
+    }
   }
   .md .md-table-wrap,
   .md .table-wrap {

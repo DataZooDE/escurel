@@ -227,6 +227,7 @@ mod update_page_concurrency;
 mod update_page_strict_cas;
 mod usage_report;
 mod validate_tool;
+mod viz_security;
 mod webhook;
 mod whoami;
 mod write_acl;

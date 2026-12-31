@@ -32,6 +32,7 @@ import type {
 } from '../shared/types';
 import {
   AGENT_SKILL_ID,
+  applyExpandVizArgs,
   buildListInstancesArgs,
   buildSearchArgs,
   deriveCapabilities,
@@ -47,6 +48,7 @@ import {
   type DismissEventResponse,
   type EscurelCapabilities,
   type EscurelTransport,
+  type ExpandVizOptions,
   type ListCredentialsResponse,
   type ListEndpointsResponse,
   type ListPacksResponse,
@@ -85,9 +87,32 @@ function defaultTauriInvoke(): TauriInvokeFn {
   return fn;
 }
 
+const DEDUP_READ_TOOLS = new Set([
+  'list_skills',
+  'list_drafts',
+  'list_runtimes',
+  'list_instances',
+  'list_inbox',
+]);
+const sharedInFlight = new Map<string, Promise<unknown>>();
+const sharedToolsCache = new Map<string, ToolDescriptor[]>();
+
+/** Clear cached `tools/list` descriptors (e.g. after switching/unpairing or in tests). */
+export function clearTauriToolsCache(keyPrefix?: string): void {
+  if (!keyPrefix) {
+    sharedToolsCache.clear();
+    return;
+  }
+  for (const key of sharedToolsCache.keys()) {
+    if (key.startsWith(keyPrefix)) sharedToolsCache.delete(key);
+  }
+}
+
 /**
  * Transport adapter for Tauri Desktop.
  * Routes every call through Rust's `mcp_call_cmd` command so ZERO bearer tokens ever enter WebView JS.
+ * Deduplicates concurrent identical read-only calls across Inbox/Notes/Skills so simultaneous bursts
+ * never fetch the same payload twice, while explicit refreshes always get fresh server state.
  */
 export class TauriTransport implements EscurelTransport {
   private readonly workspace: string;
@@ -103,6 +128,10 @@ export class TauriTransport implements EscurelTransport {
     this.invoke = options.invoke ?? defaultTauriInvoke();
   }
 
+  private cacheKey(method: string, name: string, args: Record<string, unknown>): string {
+    return `${this.targetId ?? ''}|${this.workspace}|${method}|${name}|${JSON.stringify(args)}`;
+  }
+
   /** Rust rejects with `{message, code}`; a view needs the code, never `[object Object]`. */
   private async rpc(args: Record<string, unknown>): Promise<unknown> {
     try {
@@ -113,12 +142,32 @@ export class TauriTransport implements EscurelTransport {
   }
 
   private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
-    const raw = await this.rpc({
+    const isReadDedup = DEDUP_READ_TOOLS.has(name);
+    if (!isReadDedup) {
+      const raw = await this.rpc({
+        workspace: this.workspace,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      return unwrapMcpToolResult<T>(raw);
+    }
+
+    const key = this.cacheKey('tools/call', name, args);
+    const existing = sharedInFlight.get(key);
+    if (existing) {
+      return (await existing) as T;
+    }
+    const pending = this.rpc({
       workspace: this.workspace,
       method: 'tools/call',
       params: { name, arguments: args },
-    });
-    return unwrapMcpToolResult<T>(raw);
+    })
+      .then((raw) => unwrapMcpToolResult<T>(raw))
+      .finally(() => {
+        sharedInFlight.delete(key);
+      });
+    sharedInFlight.set(key, pending);
+    return (await pending) as T;
   }
 
   whoami(): Promise<WhoAmI> {
@@ -130,12 +179,32 @@ export class TauriTransport implements EscurelTransport {
   }
 
   async listToolDescriptors(): Promise<ToolDescriptor[]> {
-    const raw = await this.rpc({
+    const key = this.cacheKey('tools/list', '', {});
+    const cached = sharedToolsCache.get(key);
+    if (cached) {
+      return [...cached];
+    }
+    const existing = sharedInFlight.get(key);
+    if (existing) {
+      return [...((await existing) as ToolDescriptor[])];
+    }
+    const pending = this.rpc({
       workspace: this.workspace,
       method: 'tools/list',
       params: {},
-    });
-    return normalizeToolDescriptors(raw);
+    })
+      .then((raw) => {
+        const descriptors = normalizeToolDescriptors(raw);
+        if (descriptors.length > 0) {
+          sharedToolsCache.set(key, descriptors);
+        }
+        return descriptors;
+      })
+      .finally(() => {
+        sharedInFlight.delete(key);
+      });
+    sharedInFlight.set(key, pending);
+    return [...((await pending) as ToolDescriptor[])];
   }
 
   async getCapabilities(): Promise<EscurelCapabilities> {
@@ -162,11 +231,16 @@ export class TauriTransport implements EscurelTransport {
     );
   }
 
-  expand(pageId: string, full?: boolean, raw?: boolean, renderViz?: boolean): Promise<ExpandResponse> {
+  expand(
+    pageId: string,
+    full?: boolean,
+    raw?: boolean,
+    renderViz?: boolean | ExpandVizOptions,
+  ): Promise<ExpandResponse> {
     const args: Record<string, unknown> = { page_id: pageId };
     if (full !== undefined) args.full = full;
     if (raw !== undefined) args.raw = raw;
-    if (renderViz) args.render_viz = true;
+    applyExpandVizArgs(args, renderViz);
     return this.callTool<ExpandResponse>('expand', args);
   }
 

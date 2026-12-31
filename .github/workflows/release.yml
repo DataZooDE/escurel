@@ -540,9 +540,14 @@ jobs:
             mv "$d" "$d.hidden" || { echo "ERROR: could not hide $d"; exit 1; }
             hidden+=("$d")
           done
-          if ! runner_version="$(env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH \
-              VERSION="$VERSION" "./$STAGE/escurel-runner${EXE}" --version)"; then
+          if ! runner_version="$(env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u VERSION -u ESCUREL_VERSION \
+              "./$STAGE/escurel-runner${EXE}" --version)"; then
             echo "ERROR: staged escurel-runner --version failed"
+            exit 1
+          fi
+          if ! server_version="$(env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u VERSION -u ESCUREL_VERSION \
+              "./$STAGE/escurel-server${EXE}" --version)"; then
+            echo "ERROR: staged escurel-server --version failed"
             exit 1
           fi
           unhide
@@ -550,11 +555,25 @@ jobs:
             echo "ERROR: unexpected runner version: $runner_version"
             exit 1
           fi
+          if [[ "$server_version" != "escurel-server $VERSION" ]]; then
+            echo "ERROR: unexpected server version: $server_version"
+            exit 1
+          fi
+          cli_version="$(env -u VERSION -u ESCUREL_VERSION "./$STAGE/escurel${EXE}" --version)"
+          if [[ "$cli_version" != "escurel $VERSION" ]]; then
+            echo "ERROR: unexpected cli version: $cli_version"
+            exit 1
+          fi
           if [[ ! -f "$STAGE/escurel-echo-harness${EXE}" ]]; then
             echo "ERROR: escurel-echo-harness is not staged"
             exit 1
           fi
-          echo "runner OK: $runner_version"
+          echo_version="$(env -u VERSION -u ESCUREL_VERSION "./$STAGE/escurel-echo-harness${EXE}" --version)"
+          if [[ "$echo_version" != "escurel-echo-harness $VERSION" && "$echo_version" != "echo-harness $VERSION" ]]; then
+            echo "ERROR: unexpected echo-harness version: $echo_version"
+            exit 1
+          fi
+          echo "versions OK: $cli_version | $server_version | $runner_version | $echo_version"
 
           if ! vsix_dry_run="$("./$STAGE/escurel${EXE}" connect vscode --dry-run --settings-path "./smokedata/vscode-settings.json")"; then
             echo "ERROR: escurel connect vscode --dry-run failed"
@@ -569,7 +588,6 @@ jobs:
           ESCUREL_SERVER_DATA_DIR="smokedata" \
           ESCUREL_SERVER_LISTEN_HTTP="127.0.0.1:18080" \
           ESCUREL_OBSERVABILITY_METRICS_LISTEN="127.0.0.1:0" \
-          VERSION="$VERSION" \
             "./$STAGE/escurel-server${EXE}" > smoke.log 2>&1 &
           pid=$!
 
@@ -582,7 +600,14 @@ jobs:
 
           if [[ "$ok" == "1" ]]; then
             echo "healthz OK"
-            echo "version endpoint: $(curl -fsS http://127.0.0.1:18080/version || echo '?')"
+            srv_ver="$(curl -fsS http://127.0.0.1:18080/version || echo '?')"
+            echo "version endpoint: $srv_ver"
+            if [[ "$srv_ver" != "$VERSION" ]]; then
+              echo "ERROR: GET /version returned '$srv_ver', expected '$VERSION'"
+              kill "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+              exit 1
+            fi
           fi
           kill "$pid" 2>/dev/null || true
           wait "$pid" 2>/dev/null || true

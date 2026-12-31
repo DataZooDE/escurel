@@ -112,7 +112,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--version" | "-V" => {
                 let v = std::env::var("VERSION")
                     .or_else(|_| std::env::var("ESCUREL_VERSION"))
-                    .unwrap_or_else(|_| "0.0.0-dev".to_owned());
+                    .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
                 println!("escurel-server {v}");
                 return Ok(());
             }

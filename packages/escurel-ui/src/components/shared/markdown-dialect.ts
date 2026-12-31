@@ -135,6 +135,11 @@ const KNOWN_VIZ_DIRECTIVES = new Set([
   'fig-cap',
   'tbl-cap',
   'caption',
+  'fig-alt',
+  'alt',
+  'width',
+  'height',
+  'theme',
   'include',
 ]);
 
@@ -380,22 +385,53 @@ export function findWikilinks(
 ): WikilinkMatch[] {
   const skip = opts?.skipRanges ?? [];
   const matches: WikilinkMatch[] = [];
+  if (!doc.includes('[[')) return matches;
+
+  // Pre-index `]]`, `[`, and `\n` positions so hostile runs of unclosed `[[` stay O(n).
+  const sortedSkip =
+    skip.length > 1 ? [...skip].sort((a, b) => a.from - b.from || a.to - b.to) : skip;
+  let skipCur = 0;
+  const inSortedSkip = (p: number): boolean => {
+    while (skipCur < sortedSkip.length && sortedSkip[skipCur]!.to <= p) skipCur += 1;
+    const r = sortedSkip[skipCur];
+    return r !== undefined && p >= r.from && p < r.to;
+  };
+  const closes: number[] = [];
+  const opens: number[] = [];
+  const newlines: number[] = [];
+  for (let i = 0; i < doc.length; i += 1) {
+    const ch = doc[i]!;
+    if (ch === '[') opens.push(i);
+    else if (ch === '\n') newlines.push(i);
+    else if (ch === ']' && doc[i + 1] === ']') closes.push(i);
+  }
+  let closeCur = 0;
+  let openCur = 0;
+  let nlCur = 0;
   let pos = 0;
 
   while (pos < doc.length - 1) {
     const start = doc.indexOf('[[', pos);
     if (start === -1) break;
-    if (isInRanges(start, skip)) {
+    if (inSortedSkip(start)) {
       pos = start + 2;
       continue;
     }
-    const end = doc.indexOf(']]', start + 2);
-    if (end === -1) break;
+    const minPos = start + 2;
+    while (closeCur < closes.length && closes[closeCur]! < minPos) closeCur += 1;
+    if (closeCur >= closes.length) break;
+    const end = closes[closeCur]!;
+    while (openCur < opens.length && opens[openCur]! < minPos) openCur += 1;
+    if (openCur < opens.length && opens[openCur]! < end) {
+      pos = start + 2;
+      continue;
+    }
+    while (nlCur < newlines.length && newlines[nlCur]! < minPos) nlCur += 1;
+    if (nlCur < newlines.length && newlines[nlCur]! < end) {
+      pos = start + 2;
+      continue;
+    }
     const inner = doc.slice(start + 2, end);
-    if (inner.includes('\n') || inner.includes('[')) {
-      pos = start + 2;
-      continue;
-    }
     const bar = inner.indexOf('|');
     const target = (bar === -1 ? inner : inner.slice(0, bar)).trim();
     const label = bar === -1 ? undefined : inner.slice(bar + 1).trim();
@@ -649,7 +685,7 @@ export function lintMarkdownDialect(
         from: d.keyFrom,
         to: Math.max(d.keyFrom + 1, d.keyTo),
         severity: 'warning',
-        message: `Unknown visualization directive \`#| ${d.key}:\`. Known directives: label, fig-cap, tbl-cap, caption, include.`,
+        message: `Unknown visualization directive \`#| ${d.key}:\`. Known directives: label, fig-cap, tbl-cap, caption, fig-alt, alt, width, height, theme, include.`,
         source: 'escurel-dialect',
       });
     } else if (d.key === 'include' && !d.validValue) {
@@ -724,6 +760,11 @@ export function getDialectCompletions(
             { label: '#| fig-cap: ', type: 'keyword', detail: 'figure caption', apply: '#| fig-cap: ""' },
             { label: '#| tbl-cap: ', type: 'keyword', detail: 'table caption', apply: '#| tbl-cap: ""' },
             { label: '#| caption: ', type: 'keyword', detail: 'caption alias', apply: '#| caption: ""' },
+            { label: '#| fig-alt: ', type: 'keyword', detail: 'accessible alt text', apply: '#| fig-alt: ""' },
+            { label: '#| alt: ', type: 'keyword', detail: 'accessible alt text alias', apply: '#| alt: ""' },
+            { label: '#| width: ', type: 'keyword', detail: 'chart width in px', apply: '#| width: ' },
+            { label: '#| height: ', type: 'keyword', detail: 'chart height in px', apply: '#| height: ' },
+            { label: '#| theme: ', type: 'keyword', detail: 'theme override (light|dark)', apply: '#| theme: ' },
             { label: '#| include: false', type: 'keyword', detail: 'hide setup chunk', apply: '#| include: false' },
             { label: '#| include: true', type: 'keyword', detail: 'show chunk output', apply: '#| include: true' },
           ],

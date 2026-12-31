@@ -192,6 +192,7 @@ export function buildManualTriggerEvent(req: {
   runnerLabel?: string;
   title?: string;
   body?: string;
+  eventId?: string;
   extraProvenance?: Record<string, unknown>;
 }): CaptureEventRequest {
   const skill = req.skill.trim();
@@ -228,7 +229,9 @@ export function buildManualTriggerEvent(req: {
     ...(req.extraProvenance ?? {}),
   };
 
+  const eventId = req.eventId?.trim();
   return {
+    ...(eventId ? { event_id: eventId } : {}),
     label_skill: skill,
     ...(target ? { instance_page_id: target } : {}),
     source: 'workbench',
@@ -451,6 +454,31 @@ export interface UnavailableCapabilityHint {
 /** Canonical system skill id for agent profile instances in `escurel-server`. */
 export const AGENT_SKILL_ID = 'escurel-agent';
 
+export interface ExpandVizOptions {
+  renderViz?: boolean;
+  vizTheme?: 'light' | 'dark';
+  vizWidth?: number;
+}
+
+/** Populate `expand` viz wire arguments from a backward-compatible boolean or `ExpandVizOptions`. */
+export function applyExpandVizArgs(
+  args: Record<string, unknown>,
+  renderViz?: boolean | ExpandVizOptions,
+): void {
+  if (typeof renderViz === 'boolean') {
+    if (renderViz) args.render_viz = true;
+    return;
+  }
+  if (!renderViz) return;
+  if (renderViz.renderViz) args.render_viz = true;
+  if (renderViz.vizTheme === 'light' || renderViz.vizTheme === 'dark') {
+    args.viz_theme = renderViz.vizTheme;
+  }
+  if (typeof renderViz.vizWidth === 'number' && Number.isFinite(renderViz.vizWidth)) {
+    args.viz_width = Math.max(240, Math.min(1600, Math.round(renderViz.vizWidth)));
+  }
+}
+
 /**
  * Host-agnostic transport contract shared by VS Code webviews, Tauri Desktop, and SEP-1865 MCP Apps.
  * Implementations never expose raw bearer tokens or API keys to browser/WebView JS.
@@ -464,7 +492,12 @@ export interface EscurelTransport {
     cursor?: string,
     filter?: Record<string, string>,
   ): Promise<ListInstancesResponse>;
-  expand(pageId: string, full?: boolean, raw?: boolean, renderViz?: boolean): Promise<ExpandResponse>;
+  expand(
+    pageId: string,
+    full?: boolean,
+    raw?: boolean,
+    renderViz?: boolean | ExpandVizOptions,
+  ): Promise<ExpandResponse>;
   search(query: string, opts?: Omit<SearchRequest, 'q'>): Promise<SearchResponse>;
   resolve(wikilink: string): Promise<ResolveResponse>;
   neighbours(

@@ -489,33 +489,18 @@ impl EscurelHttpClient {
         config: EscurelHttpClientConfig,
         ca_bundle_override: Option<&std::path::Path>,
     ) -> Result<Self, HttpMcpError> {
-        let mut builder = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout);
         let ca_opt = ca_bundle_override
             .map(std::path::PathBuf::from)
             .or_else(|| crate::gateway_client::resolve_debug_ca_bundle_path(None));
-        if let Some(ca_path) = ca_opt {
-            let pem = std::fs::read(&ca_path).map_err(|e| {
-                HttpMcpError::msg(
-                    format!("failed to read CA bundle {}: {e}", ca_path.display()),
-                    None,
-                )
-            })?;
-            let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
-                HttpMcpError::msg(
-                    format!("failed to parse CA bundle {}: {e}", ca_path.display()),
-                    None,
-                )
-            })?;
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-        let client = builder
-            .build()
-            .map_err(|e| HttpMcpError::msg(format!("failed to build HTTP client: {e}"), None))?;
+        let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, ca_opt.as_deref())
+            .map_err(|e| HttpMcpError::msg(format!("invalid proxy configuration: {e}"), None))?;
+        let client = escurel_net::build_multi_url_reqwest_client(
+            &proxy_cfg,
+            Some(config.request_timeout),
+            config.connect_timeout,
+            Policy::none(),
+        )
+        .map_err(|e| HttpMcpError::msg(format!("failed to build HTTP client: {e}"), None))?;
         Ok(Self { client, config })
     }
 
@@ -1008,11 +993,26 @@ impl EscurelHttpClient {
                 rpc_err.status = Some(st.as_u16());
                 return Err(rpc_err);
             }
-            let snippet = truncate_snippet(&body_text);
-            let msg = if snippet.is_empty() {
-                format!("MCP HTTP {code}")
+            let msg = if let Ok(v) = serde_json::from_str::<Value>(&body_text)
+                && let Some(friendly) = v
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let err_code = v.get("error").and_then(Value::as_str).unwrap_or("");
+                if err_code.eq_ignore_ascii_case("NODE_OFFLINE") {
+                    format!("NODE_OFFLINE: {friendly}")
+                } else {
+                    format!("MCP HTTP {code}: {friendly}")
+                }
             } else {
-                format!("MCP HTTP {code}: {snippet}")
+                let snippet = truncate_snippet(&body_text);
+                if snippet.is_empty() {
+                    format!("MCP HTTP {code}")
+                } else {
+                    format!("MCP HTTP {code}: {snippet}")
+                }
             };
             return Err(HttpMcpError::with_status(msg, None, Some(code), token));
         }
@@ -1034,11 +1034,26 @@ impl EscurelHttpClient {
                 rpc_err.status = Some(status.as_u16());
                 return Err(rpc_err);
             }
-            let snippet = truncate_snippet(&body_text);
-            let msg = if snippet.is_empty() {
-                format!("MCP HTTP {}", status.as_u16())
+            let msg = if let Ok(v) = serde_json::from_str::<Value>(&body_text)
+                && let Some(friendly) = v
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let err_code = v.get("error").and_then(Value::as_str).unwrap_or("");
+                if err_code.eq_ignore_ascii_case("NODE_OFFLINE") {
+                    format!("NODE_OFFLINE: {friendly}")
+                } else {
+                    format!("MCP HTTP {}: {friendly}", status.as_u16())
+                }
             } else {
-                format!("MCP HTTP {}: {snippet}", status.as_u16())
+                let snippet = truncate_snippet(&body_text);
+                if snippet.is_empty() {
+                    format!("MCP HTTP {}", status.as_u16())
+                } else {
+                    format!("MCP HTTP {}: {snippet}", status.as_u16())
+                }
             };
             return Err(HttpMcpError::with_status(
                 msg,

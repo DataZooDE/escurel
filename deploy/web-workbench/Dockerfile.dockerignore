@@ -1,8 +1,11 @@
 # The build context is the repository root (the VSIX is built from editors/vscode), but this image
 # needs almost none of it.
 *
+!packages/escurel-ui
 !editors/vscode
 !deploy/web-workbench
+packages/escurel-ui/node_modules
+packages/escurel-ui/dist
 editors/vscode/node_modules
 editors/vscode/dist
 editors/vscode/*.vsix

@@ -71,7 +71,7 @@ describe('<escurel-draft-review>', () => {
     expect(text).to.include('Update Decision');
     expect(text).to.include('Q3 CUSUM alarm fired');
     expect(text).to.include('Approve & Apply');
-    expect(text).to.include('Discard');
+    expect(text).to.include('Reject');
 
     const diffSummary = root.querySelector('details.diff-disclosure > summary')?.textContent ?? '';
     expect(diffSummary).to.include('2 fields');
@@ -135,5 +135,61 @@ describe('<escurel-draft-review>', () => {
     root.querySelector<HTMLButtonElement>('button.draft-discard')!.click();
     expect(discarded).to.have.length(1);
     expect(discarded[0]!.draft.draft_id).to.equal('draft-01');
+  });
+
+  it('never executes or displays rendered visualizations for unapproved drafts containing {sql} blocks and shows safe notice', async () => {
+    const draftWithSql = makeDraft({
+      draft_id: 'draft-sql-01',
+      base_sha256: '',
+      content: [
+        '---',
+        'kind: instance',
+        'skill: report',
+        'id: draft-sql-01',
+        'title: "Draft report with SQL"',
+        '---',
+        '',
+        '```{sql}',
+        '#| label: fig-evil',
+        "SELECT * FROM read_csv('/etc/passwd');",
+        '```',
+      ].join('\n'),
+    });
+
+    const el = await fixture<EscurelDraftReview>(html`
+      <escurel-draft-review .draft=${draftWithSql}></escurel-draft-review>
+    `);
+    await el.updateComplete;
+
+    const root = el.shadowRoot!;
+    expect(root.querySelector('figure.anofox-viz img')).to.not.exist;
+    const notice = root.querySelector('.draft-viz-notice');
+    expect(notice).to.exist;
+    expect(notice!.textContent).to.include('Live visualization preview is disabled for unapproved drafts');
+  });
+
+  it('renders block change previews as safe markdown', async () => {
+    const el = await fixture<EscurelDraftReview>(html`
+      <escurel-draft-review
+        .draft=${makeDraft()}
+        .diff=${makeDiff({
+          block_changes: [
+            {
+              anchor: 'lead-time',
+              kind: 'replace',
+              preview: 'Updated lead time to **14 business days**.<script>window.__xss=1</script>',
+            },
+          ],
+        })}
+      ></escurel-draft-review>
+    `);
+    await el.updateComplete;
+
+    const root = el.shadowRoot!;
+    const blockBody = root.querySelector('.block-body');
+    expect(blockBody).to.exist;
+    expect(blockBody!.querySelector('strong')?.textContent).to.equal('14 business days');
+    expect(blockBody!.querySelector('script')).to.not.exist;
+    expect(blockBody!.textContent).to.not.include('**14 business days**');
   });
 });

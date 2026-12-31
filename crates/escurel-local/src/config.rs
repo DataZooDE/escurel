@@ -145,6 +145,8 @@ pub struct LocalConfig {
     #[serde(default)]
     pub runner: RunnerSection,
     #[serde(default)]
+    pub network: NetworkSection,
+    #[serde(default)]
     pub workspaces: BTreeMap<String, WorkspaceSection>,
     #[serde(flatten)]
     pub extra: toml::Table,
@@ -385,6 +387,198 @@ pub fn validate_runner_section(runner: &RunnerSection) -> Result<(), String> {
     }
     if let Some(labels) = runner.labels.as_ref() {
         validate_runner_labels(labels)?;
+    }
+    Ok(())
+}
+
+/// Outbound network mode configured under `[network.proxy].mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkProxyMode {
+    /// Environment (`HTTPS_PROXY`/`NO_PROXY`) -> OS system proxy -> direct.
+    #[default]
+    Automatic,
+    /// Explicit manual proxy URL (`[network.proxy].url`) + optional `no_proxy`.
+    Manual,
+    /// Bypass all proxies unconditionally (UI label: "None").
+    #[serde(alias = "none")]
+    Direct,
+}
+
+impl NetworkProxyMode {
+    /// Parse a proxy mode string (`automatic`, `manual`, `direct`, or `none`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "automatic" | "auto" => Ok(Self::Automatic),
+            "manual" => Ok(Self::Manual),
+            "direct" | "none" => Ok(Self::Direct),
+            other => Err(format!(
+                "invalid proxy mode `{other}`; expected `automatic`, `manual`, or `direct`"
+            )),
+        }
+    }
+
+    /// Canonical serialized name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Manual => "manual",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+/// `[network]` section in `config.toml`.
+#[derive(Debug, Default, Clone, Deserialize, PartialEq)]
+pub struct NetworkSection {
+    #[serde(default)]
+    pub proxy: Option<NetworkProxySection>,
+    #[serde(flatten)]
+    pub extra: toml::Table,
+}
+
+/// `[network.proxy]` section in `config.toml`.
+///
+/// Proxy passwords are **never** stored in `config.toml` — they live exclusively
+/// in the OS keychain (`keyring` service `io.escurel.proxy`, account `manual-proxy`).
+#[derive(Debug, Default, Clone, Deserialize, PartialEq)]
+pub struct NetworkProxySection {
+    #[serde(default)]
+    pub mode: NetworkProxyMode,
+    #[serde(default, alias = "manual_url")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub no_proxy: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub ca_bundle_path: Option<String>,
+    #[serde(flatten)]
+    pub extra: toml::Table,
+}
+
+impl NetworkSection {
+    /// Returns `true` when no proxy config or unknown `[network]` keys are set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.proxy
+            .as_ref()
+            .is_none_or(NetworkProxySection::is_empty)
+            && self.extra.is_empty()
+    }
+}
+
+impl NetworkProxySection {
+    /// Returns `true` when every field is at its default/empty value.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.mode == NetworkProxyMode::Automatic
+            && self.url.is_none()
+            && self.no_proxy.is_none()
+            && self.username.is_none()
+            && self.ca_bundle_path.is_none()
+            && self.extra.is_empty()
+    }
+}
+
+/// Reject plaintext userinfo (`user:pass@` or `user@`) and invalid schemes in a proxy URL
+/// before persisting it to disk.
+pub fn validate_proxy_url_no_userinfo(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("proxy URL must not be empty".to_owned());
+    }
+    if trimmed.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        return Err("proxy URL must not contain control characters".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("socks://")
+        || lower.starts_with("socks4://")
+        || lower.starts_with("socks4a://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://")
+    {
+        return Err(
+            "SOCKS proxies are not supported yet; use an HTTP proxy (http://host:port) or direct"
+                .to_owned(),
+        );
+    }
+    let rest = if let Some(after) = lower.strip_prefix("http://") {
+        &trimmed[trimmed.len() - after.len()..]
+    } else if lower.contains("://") {
+        return Err(
+            "unsupported proxy URL scheme; expected http://host[:port] or host:port".to_owned(),
+        );
+    } else {
+        trimmed
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.contains('@') {
+        return Err(
+            "proxy URL must not contain credentials (user:pass@); store passwords in the OS keychain via `escurel proxy set --password-stdin`"
+                .to_owned(),
+        );
+    }
+    if authority.is_empty() {
+        return Err("proxy URL is missing host".to_owned());
+    }
+    // Check path/query is empty or just `/`
+    if let Some(after_auth) = rest.strip_prefix(authority)
+        && !after_auth.is_empty()
+        && after_auth != "/"
+    {
+        return Err("proxy URL must not include a path, query, or fragment".to_owned());
+    }
+    // Reject bare hostname without scheme and without explicit :port (per spec parity).
+    if !lower.starts_with("http://") {
+        let has_port = if let Some(after_bracket) = authority.strip_prefix('[') {
+            after_bracket
+                .split_once(']')
+                .is_some_and(|(_, tail)| tail.starts_with(':') && tail.len() > 1)
+        } else {
+            authority
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        };
+        if !has_port {
+            return Err(
+                "proxy address must include :port (e.g. proxy.company.com:8080)".to_owned(),
+            );
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate `[network.proxy]`, rejecting plaintext `password` keys and URL userinfo.
+pub fn validate_network_proxy_section(proxy: &NetworkProxySection) -> Result<(), String> {
+    for forbidden in ["password", "pass", "proxy_password", "secret"] {
+        if proxy.extra.contains_key(forbidden) {
+            return Err(format!(
+                "[network.proxy].{forbidden} is forbidden; store proxy passwords in the OS keychain via `escurel proxy set --password-stdin`"
+            ));
+        }
+    }
+    if let Some(ref raw_url) = proxy.url {
+        validate_proxy_url_no_userinfo(raw_url)?;
+    } else if proxy.mode == NetworkProxyMode::Manual {
+        return Err("[network.proxy].url is required when mode = \"manual\"".to_owned());
+    }
+    if let Some(ref ca) = proxy.ca_bundle_path {
+        let trimmed = ca.trim();
+        if trimmed.is_empty() {
+            return Err("[network.proxy].ca_bundle_path must not be empty when set".to_owned());
+        }
+        if trimmed.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(
+                "[network.proxy].ca_bundle_path must not contain control characters".to_owned(),
+            );
+        }
+    }
+    if let Some(ref user) = proxy.username
+        && user.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+    {
+        return Err("[network.proxy].username must not contain control characters".to_owned());
     }
     Ok(())
 }
@@ -687,6 +881,9 @@ impl Serialize for LocalConfig {
         if !self.runner.is_empty() {
             map.serialize_entry("runner", &self.runner)?;
         }
+        if !self.network.is_empty() {
+            map.serialize_entry("network", &self.network)?;
+        }
         map.serialize_entry("workspaces", &self.workspaces)?;
         emit_extra(&mut map, &self.extra, true)?;
         map.end()
@@ -776,6 +973,34 @@ impl Serialize for RunnerSection {
         emit_opt(&mut map, "listen_http", &self.listen_http)?;
         emit_opt(&mut map, "poll_interval_secs", &self.poll_interval_secs)?;
         emit_opt(&mut map, "workspace", &self.workspace)?;
+        emit_extra(&mut map, &self.extra, false)?;
+        emit_extra(&mut map, &self.extra, true)?;
+        map.end()
+    }
+}
+
+impl Serialize for NetworkSection {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        emit_extra(&mut map, &self.extra, false)?;
+        if let Some(ref proxy) = self.proxy
+            && !proxy.is_empty()
+        {
+            map.serialize_entry("proxy", proxy)?;
+        }
+        emit_extra(&mut map, &self.extra, true)?;
+        map.end()
+    }
+}
+
+impl Serialize for NetworkProxySection {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("mode", &self.mode)?;
+        emit_opt(&mut map, "url", &self.url)?;
+        emit_opt(&mut map, "no_proxy", &self.no_proxy)?;
+        emit_opt(&mut map, "username", &self.username)?;
+        emit_opt(&mut map, "ca_bundle_path", &self.ca_bundle_path)?;
         emit_extra(&mut map, &self.extra, false)?;
         emit_extra(&mut map, &self.extra, true)?;
         map.end()
@@ -1366,5 +1591,75 @@ pack = "personal-kb"
             crate::paths::read_oauth_client_secret_file(&secret_path).as_deref(),
             Some("gd-file-secret")
         );
+    }
+
+    #[test]
+    fn network_proxy_config_roundtrips_and_rejects_plaintext_secrets() {
+        let raw = r#"
+[server]
+mode = "local"
+
+[network.proxy]
+mode = "manual"
+url = "http://proxy.corp.local:8080"
+no_proxy = "*.local, 10.0.0.0/8"
+username = "alice"
+ca_bundle_path = "/etc/ssl/corp-ca.pem"
+"#;
+        let cfg = LocalConfig::from_toml_str(raw).expect("parse network.proxy");
+        let proxy = cfg.network.proxy.as_ref().expect("proxy section present");
+        assert_eq!(proxy.mode, NetworkProxyMode::Manual);
+        assert_eq!(proxy.url.as_deref(), Some("http://proxy.corp.local:8080"));
+        validate_network_proxy_section(proxy).expect("valid proxy config");
+
+        let serialized = cfg.to_toml_pretty().expect("serialize");
+        let reparsed = LocalConfig::from_toml_str(&serialized).expect("reparse");
+        assert_eq!(reparsed.network, cfg.network);
+
+        // Aliases: manual_url and mode = "none"
+        let aliased = r#"
+[network.proxy]
+mode = "none"
+manual_url = "proxy.corp.local:3128"
+"#;
+        let acfg = LocalConfig::from_toml_str(aliased).expect("parse alias");
+        let aproxy = acfg.network.proxy.as_ref().unwrap();
+        assert_eq!(aproxy.mode, NetworkProxyMode::Direct);
+        assert_eq!(aproxy.url.as_deref(), Some("proxy.corp.local:3128"));
+        validate_network_proxy_section(aproxy).expect("valid aliased config");
+
+        // Reject plaintext password in TOML
+        let with_pw = r#"
+[network.proxy]
+mode = "manual"
+url = "http://proxy.corp.local:8080"
+password = "secret"
+"#;
+        let pw_cfg = LocalConfig::from_toml_str(with_pw).expect("parse with pw");
+        let err = validate_network_proxy_section(pw_cfg.network.proxy.as_ref().unwrap())
+            .expect_err("must reject password key");
+        assert!(err.contains("forbidden") && !err.contains("secret"));
+
+        // Reject userinfo in URL
+        let err = validate_proxy_url_no_userinfo("http://alice:hunter2@proxy.corp.local:8080")
+            .expect_err("must reject userinfo");
+        assert!(!err.contains("hunter2") && err.contains("keychain"));
+
+        // Reject SOCKS URL
+        let err = validate_proxy_url_no_userinfo("socks5://proxy.corp.local:1080")
+            .expect_err("must reject socks");
+        assert!(err.contains("SOCKS"));
+
+        // Reject manual mode without url
+        let missing_url = NetworkProxySection {
+            mode: NetworkProxyMode::Manual,
+            ..Default::default()
+        };
+        assert!(validate_network_proxy_section(&missing_url).is_err());
+
+        // Reject bare host without port
+        assert!(validate_proxy_url_no_userinfo("proxy.corp.local").is_err());
+        assert!(validate_proxy_url_no_userinfo("[::1]:8080").is_ok());
+        assert!(validate_proxy_url_no_userinfo("http://proxy.corp.local").is_ok());
     }
 }

@@ -12,6 +12,7 @@ workspace = true
 async-trait = "0.1"
 base64 = "0.22"
 datazoo-link-core = { path = "../datazoo-link-core" }
+datazoo-link-os-proxy = { path = "../datazoo-link-os-proxy" }
 fs2 = "0.4"
 futures-util = "0.3"
 http = "1"

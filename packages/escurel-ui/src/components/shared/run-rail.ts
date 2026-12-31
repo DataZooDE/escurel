@@ -69,6 +69,7 @@ export class EscurelRunRail extends LitElement {
   @property({ attribute: false }) technicalRows: RailFactRow[] = [];
   @property({ type: Boolean }) canShowRuns = false;
   @property({ type: Boolean }) canOpenRun = false;
+  @property({ type: Boolean, attribute: 'compact-mobile', reflect: true }) compactMobile = false;
 
   @state() private selectedSkill = '';
   @state() private selectedMode: 'run' | 'plan' = 'run';
@@ -593,6 +594,7 @@ export class EscurelRunRail extends LitElement {
           .skill=${this.activeSkillObj}
           .runtimes=${this.runtimes}
           .selection=${this.targetSelection}
+          .hideStartRunner=${this.compactMobile}
           @escurel-target-change=${(e: CustomEvent<RunTargetChangeDetail>) => {
             this.targetSelection = e.detail.selection;
           }}

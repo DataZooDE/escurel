@@ -22,6 +22,7 @@ import {
 } from '../../shared/routing';
 import '../shared/run-target';
 import '../shared/trigger-dialog';
+import '../shared/loading-state';
 import '../shared/draft-review';
 import type {
   DraftApproveEventDetail,
@@ -95,6 +96,7 @@ const PREFETCH_LIMIT = 6;
 const PREFETCH_CONCURRENCY = 2;
 
 function isSystemSkillId(skillId: string): boolean {
+  if (typeof skillId !== 'string') return false;
   return skillId === 'escurel' || skillId.startsWith('escurel:') || skillId.startsWith('escurel-');
 }
 
@@ -152,6 +154,50 @@ export class EscurelInboxPanel extends LitElement {
   @state() private inboxFilter: InboxFilter = 'all';
   @state() private selectedEventId?: string;
   @state() private selectedDraftId?: string;
+  @state() private mobileDetailOpen = false;
+
+  private lastMobileRowKey?: string;
+
+  get isMobileDetailOpen(): boolean {
+    return Boolean(this.compactMobile && this.mobileDetailOpen);
+  }
+
+  get isMobileApprovalOpen(): boolean {
+    return Boolean(this.compactMobile && this.mobileDetailOpen && this.selectedDraftId);
+  }
+
+  /** Called by host shell on Android system back gesture; returns true if handled. */
+  closeMobileDetail(): boolean {
+    if (!this.compactMobile || !this.mobileDetailOpen) return false;
+    this.mobileDetailOpen = false;
+    this.dispatchEvent(
+      new CustomEvent('escurel-mobile-detail-close', {
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    this.dispatchEvent(
+      new CustomEvent('escurel-mobile-approval-open', {
+        detail: { open: false },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    const key = this.lastMobileRowKey;
+    if (key) {
+      void this.updateComplete.then(() => {
+        const el = this.renderRoot.querySelector<HTMLElement>(
+          `[data-draft-id="${key}"], [data-event-id="${key}"]`,
+        );
+        el?.focus();
+      });
+    }
+    return true;
+  }
+
+  private emitMobileBack(): void {
+    this.closeMobileDetail();
+  }
 
   @state() private drafts: Draft[] = [];
   @state() private canListDrafts = false;
@@ -217,6 +263,7 @@ export class EscurelInboxPanel extends LitElement {
   @state() private previewPage?: { pageId: string; title: string; skill: string; summary?: string; body: string };
 
   @state() private triggerOpen = false;
+  @property({ type: String }) triggerSkill = '';
   @state() private lastCaptured?: { eventId: string; runId?: string };
   @state() private triggeringEventKey = '';
   @state() private triggeredRunByEvent: Record<string, { eventId: string; runId?: string; mode: 'run' | 'plan' }> = {};
@@ -376,7 +423,7 @@ export class EscurelInboxPanel extends LitElement {
         color: var(--vscode-textLink-foreground, #1d4ed8);
       }
       .badge.teal {
-        color: #0b6b63;
+        color: var(--vscode-textLink-foreground, #0b5d56);
       }
 
       .event-status-dot {
@@ -429,9 +476,9 @@ export class EscurelInboxPanel extends LitElement {
       input[type='text']:focus,
       select:focus,
       textarea:focus {
-        outline: 2px solid color-mix(in srgb, #0b6b63 35%, transparent);
+        outline: 2px solid var(--vscode-focusBorder, #0b5d56);
         outline-offset: 0;
-        border-color: #0b6b63;
+        border-color: var(--vscode-focusBorder, #0b5d56);
       }
 
       textarea {
@@ -489,9 +536,23 @@ export class EscurelInboxPanel extends LitElement {
       }
 
       .banner.ok {
-        color: #0b6b63;
-        background: color-mix(in srgb, #0b6b63 9%, transparent);
-        border-color: color-mix(in srgb, #0b6b63 26%, transparent);
+        color: var(--vscode-textLink-foreground, #0b5d56);
+        background: color-mix(in srgb, currentColor 12%, transparent);
+        border-color: color-mix(in srgb, currentColor 32%, transparent);
+      }
+
+      .banner-actions button.link {
+        text-decoration: none;
+      }
+
+      .banner-actions button.link[aria-label="Dismiss message"] {
+        min-width: 36px;
+        min-height: 36px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 1.15em;
+        border-radius: 999px;
       }
 
       .banner-actions {
@@ -544,9 +605,9 @@ export class EscurelInboxPanel extends LitElement {
       }
 
       .filter-chip[aria-pressed='true'] {
-        background: color-mix(in srgb, #0b6b63 12%, transparent);
-        border-color: color-mix(in srgb, #0b6b63 35%, transparent);
-        color: #084c46;
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 14%, transparent);
+        border-color: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 42%, transparent);
+        color: var(--vscode-textLink-foreground, #084c46);
         font-weight: 600;
       }
 
@@ -580,8 +641,12 @@ export class EscurelInboxPanel extends LitElement {
       }
 
       .inbox-row[aria-current='true'] {
-        background: color-mix(in srgb, #0b6b63 11%, #ffffff);
-        border-color: color-mix(in srgb, #0b6b63 26%, transparent);
+        background: color-mix(
+          in srgb,
+          var(--vscode-textLink-foreground, #0b6b63) 14%,
+          var(--vscode-editor-background, #ffffff)
+        );
+        border-color: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 38%, transparent);
       }
 
       .row-top {
@@ -638,7 +703,7 @@ export class EscurelInboxPanel extends LitElement {
       }
 
       .row-state.teal {
-        color: #0b6b63;
+        color: var(--vscode-textLink-foreground, #0b6b63);
       }
       .row-state.warn {
         color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #b45309));
@@ -739,7 +804,7 @@ export class EscurelInboxPanel extends LitElement {
       }
 
       .section-label {
-        font-size: 0.74em;
+        font-size: 0.75rem;
         font-weight: 700;
         letter-spacing: 0.04em;
         text-transform: uppercase;
@@ -807,10 +872,10 @@ export class EscurelInboxPanel extends LitElement {
 
       /* ── Top Candidate Card ── */
       .candidate-primary {
-        border: 1px solid color-mix(in srgb, #0b6b63 32%, var(--escurel-border));
+        border: 1px solid color-mix(in srgb, var(--vscode-textLink-foreground, #0b5d56) 32%, var(--escurel-border));
         border-radius: 12px;
         padding: 15px 16px;
-        background: color-mix(in srgb, #0b6b63 5%, var(--vscode-editor-background, #ffffff));
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b5d56) 6%, var(--vscode-editor-background, #ffffff));
         display: flex;
         flex-direction: column;
         gap: 10px;
@@ -1323,15 +1388,15 @@ export class EscurelInboxPanel extends LitElement {
       .stack-launch-btn {
         font-size: 0.84em;
         font-weight: 600;
-        padding: 4px 11px;
-        border-radius: 999px;
-        border-color: color-mix(in srgb, #0b6b63 38%, transparent);
-        color: #084c46;
-        background: color-mix(in srgb, #0b6b63 9%, transparent);
+        padding: 4px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--vscode-textLink-foreground, #0b5d56);
+        color: var(--vscode-textLink-foreground, #0b5d56);
+        background: transparent;
       }
 
       .stack-launch-btn:hover {
-        background: color-mix(in srgb, #0b6b63 16%, transparent);
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b5d56) 10%, transparent);
       }
 
       .outbox-banner {
@@ -1343,9 +1408,9 @@ export class EscurelInboxPanel extends LitElement {
         margin: 8px 14px 0;
         padding: 7px 11px;
         border-radius: 8px;
-        border: 1px solid color-mix(in srgb, #b45309 38%, transparent);
-        background: #fffbeb;
-        color: #92400e;
+        border: 1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 42%, transparent);
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 14%, var(--vscode-editor-background, #ffffff));
+        color: var(--vscode-editorWarning-foreground, #92400e);
         font-size: 0.86em;
         flex: none;
       }
@@ -1369,8 +1434,8 @@ export class EscurelInboxPanel extends LitElement {
         font-size: 0.72em;
         font-weight: 700;
         font-variant-numeric: tabular-nums;
-        background: color-mix(in srgb, #0b6b63 14%, transparent);
-        color: #084c46;
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 16%, transparent);
+        color: var(--vscode-textLink-foreground, #084c46);
         flex: none;
       }
 
@@ -1431,9 +1496,9 @@ export class EscurelInboxPanel extends LitElement {
         border-radius: 999px;
         font-size: 0.7em;
         font-weight: 700;
-        border: 1px solid color-mix(in srgb, #0b6b63 32%, transparent);
-        background: #e6f4f1;
-        color: #084c46;
+        border: 1px solid color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 36%, transparent);
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b6b63) 14%, transparent);
+        color: var(--vscode-textLink-foreground, #084c46);
         flex: none;
       }
 
@@ -1532,6 +1597,210 @@ export class EscurelInboxPanel extends LitElement {
         flex-direction: column;
         align-items: center;
         gap: 10px;
+      }
+
+      /* ── Material Design 3 mobile rules (48×48dp targets, 8dp gaps, rem scaling) ── */
+      :host([compact-mobile]) {
+        font-size: 1rem;
+      }
+      :host([compact-mobile]) .tabs {
+        gap: 8px;
+        padding: 8px 12px;
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .tabs-actions {
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .tabs button,
+      :host([compact-mobile]) .tabs-actions button,
+      :host([compact-mobile]) button {
+        min-height: 48px;
+        min-width: 48px;
+        padding: 10px 14px;
+        font-size: 0.875rem;
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .inbox-top-bar {
+        padding: 8px 12px;
+        gap: 8px;
+      }
+      :host([compact-mobile]) .inbox-filter-pills,
+      :host([compact-mobile]) .queue-filters,
+      :host([compact-mobile]) .pill-row,
+      :host([compact-mobile]) .segmented,
+      :host([compact-mobile]) .assist-tabs,
+      :host([compact-mobile]) .detail-header-actions,
+      :host([compact-mobile]) .banner-actions {
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .filter-chip,
+      :host([compact-mobile]) .stack-launch-btn {
+        min-height: 48px;
+        min-width: 48px;
+        padding: 10px 14px;
+        font-size: 0.875rem;
+        border-radius: 999px;
+      }
+      :host([compact-mobile]) .queue-list {
+        gap: 8px;
+        padding: 8px 12px;
+      }
+      :host([compact-mobile]) .inbox-row {
+        min-height: 64px;
+        padding: 12px 14px;
+        gap: 8px;
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .row-title {
+        font-size: 1rem;
+        line-height: 1.4;
+        white-space: normal;
+      }
+      :host([compact-mobile]) .row-meta,
+      :host([compact-mobile]) .detail-meta,
+      :host([compact-mobile]) .helper-note {
+        font-size: 0.875rem;
+        line-height: 1.4;
+      }
+      :host([compact-mobile]) .row-state,
+      :host([compact-mobile]) .row-date,
+      :host([compact-mobile]) .status-pill,
+      :host([compact-mobile]) .group-count-badge,
+      :host([compact-mobile]) .draft-row-tag,
+      :host([compact-mobile]) .chip,
+      :host([compact-mobile]) .badge {
+        font-size: 0.75rem;
+        line-height: 1.3;
+        min-height: 22px;
+      }
+      :host([compact-mobile]) .detail-title-row {
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      :host([compact-mobile]) .detail-title-row > * {
+        min-width: 0;
+        overflow-wrap: break-word;
+      }
+      :host([compact-mobile]) .segmented {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        border: none;
+        background: transparent;
+        padding: 0;
+      }
+      :host([compact-mobile]) .segmented .seg-btn {
+        border: 1px solid var(--vscode-input-border, var(--escurel-border));
+        color: var(--vscode-foreground, #0f172a);
+        background: var(--vscode-editor-background, #ffffff);
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .segmented .seg-btn[aria-pressed='true'] {
+        border-color: var(--vscode-focusBorder, #0b5d56);
+        background: color-mix(in srgb, var(--vscode-focusBorder, #0b5d56) 14%, transparent);
+        font-weight: 700;
+      }
+      :host([compact-mobile]) .triage-split:not(.mobile-detail-open) .inbox-row[aria-current='true'] {
+        border-color: var(--escurel-border);
+        background: var(--vscode-editor-background, #ffffff);
+      }
+      :host([compact-mobile]) .queue-list {
+        overflow: visible;
+        max-height: none;
+        flex: none;
+      }
+      :host([compact-mobile]) .inbox-row {
+        overflow: visible;
+        flex: none;
+      }
+      :host([compact-mobile]) .row-bottom {
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .spotlight-input,
+      :host([compact-mobile]) input[type='text'],
+      :host([compact-mobile]) input[type='search'],
+      :host([compact-mobile]) textarea,
+      :host([compact-mobile]) select {
+        min-height: 48px;
+        font-size: 1rem;
+        padding: 10px 12px;
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .detail-title {
+        font-size: 1.25rem;
+        line-height: 1.35;
+      }
+      :host([compact-mobile]) .detail-pane {
+        padding: 16px 14px 28px;
+      }
+      /* Phone-only master -> detail navigation (Desktop & Sparrow unchanged) */
+      :host([compact-mobile]) .triage-split {
+        display: flex !important;
+        flex-direction: column !important;
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow: hidden;
+      }
+      :host([compact-mobile]) .triage-split:not(.mobile-detail-open) .queue-pane {
+        display: flex !important;
+        flex: 1 1 auto !important;
+        min-height: 0;
+        overflow-y: auto !important;
+        border-right: 0;
+        border-bottom: 0;
+      }
+      :host([compact-mobile]) .triage-split:not(.mobile-detail-open) .detail-pane {
+        display: none !important;
+      }
+      :host([compact-mobile]) .triage-split.mobile-detail-open .queue-pane {
+        display: none !important;
+      }
+      :host([compact-mobile]) .triage-split.mobile-detail-open .detail-pane {
+        display: block !important;
+        flex: 1 1 auto !important;
+        min-height: 0;
+        overflow-y: auto !important;
+        padding: 12px 14px 28px;
+      }
+      :host([compact-mobile]) .mobile-detail-back-bar {
+        display: flex;
+        align-items: center;
+        margin-bottom: 10px;
+      }
+      :host([compact-mobile]) .mobile-detail-back-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-height: 48px;
+        padding: 8px 12px;
+        font-size: 0.9375rem;
+        font-weight: 600;
+        border-radius: 12px;
+        border: 1px solid var(--escurel-border);
+        background: transparent;
+        color: var(--vscode-foreground, #0f172a);
+      }
+      :host([compact-mobile]) .detail-title {
+        font-family: var(--font-display, Georgia, serif);
+      }
+      :host([compact-mobile]) .queue-list {
+        flex: 1 1 auto;
+        overflow-y: auto;
+        max-height: none;
+      }
+      :host([compact-mobile]) button.btn-delete {
+        color: var(--vscode-errorForeground, #b91c1c);
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 45%, transparent);
+      }
+      :host([compact-mobile]) .banner.error {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 0.875rem;
       }
     `,
   ];
@@ -1656,7 +1925,9 @@ export class EscurelInboxPanel extends LitElement {
         void this.pollHarnessStates();
       }
       if (this.tab === 'log') {
-        void this.loadEventLog(false);
+        void this.loadEventLog(false).catch((err) => {
+          this.errorMessage = err instanceof Error ? err.message : String(err);
+        });
       }
       return;
     }
@@ -1868,6 +2139,12 @@ export class EscurelInboxPanel extends LitElement {
     this.selectedDraftId = draftId;
     this.selectedEventId = undefined;
     this.confirmDismissId = undefined;
+    if (this.compactMobile) {
+      this.lastMobileRowKey = draftId;
+      this.mobileDetailOpen = true;
+      this.dispatchEvent(new CustomEvent('escurel-mobile-detail-open', { bubbles: true, composed: true }));
+      this.dispatchEvent(new CustomEvent('escurel-mobile-approval-open', { detail: { open: true }, bubbles: true, composed: true }));
+    }
     void this.ensureDraftDiff(draftId);
   }
 
@@ -1969,9 +2246,12 @@ export class EscurelInboxPanel extends LitElement {
         );
       }
       this.drafts = this.drafts.filter((d) => d.draft_id !== draft.draft_id);
-      this.statusMessage = `${decision === 'approve' ? 'Approved' : 'Discarded'}: ${title}`;
+      this.statusMessage = `${decision === 'approve' ? 'Approved' : 'Rejected'}: ${title}`;
       this.statusOpenPageId = undefined;
       this.syncSelection();
+      if (this.compactMobile && this.drafts.length === 0) {
+        this.emitMobileBack();
+      }
       this.emitCountsChanged();
     } catch (err) {
       this.errorMessage = errorText(err);
@@ -2317,7 +2597,13 @@ export class EscurelInboxPanel extends LitElement {
   }
 
   private selectEvent(eventId: string): void {
-    if (this.selectedEventId === eventId && !this.selectedDraftId) return;
+    if (this.selectedEventId === eventId && !this.selectedDraftId) {
+      if (this.compactMobile && !this.mobileDetailOpen) {
+        this.mobileDetailOpen = true;
+        this.dispatchEvent(new CustomEvent('escurel-mobile-detail-open', { bubbles: true, composed: true }));
+      }
+      return;
+    }
     this.selectedDraftId = undefined;
     this.selectedEventId = eventId;
     this.confirmDismissId = undefined;
@@ -2325,6 +2611,12 @@ export class EscurelInboxPanel extends LitElement {
     this.spotlightSkill = '';
     this.spotlightResults = [];
     this.spotlightTouched = false;
+    if (this.compactMobile) {
+      this.lastMobileRowKey = eventId;
+      this.mobileDetailOpen = true;
+      this.dispatchEvent(new CustomEvent('escurel-mobile-detail-open', { bubbles: true, composed: true }));
+      this.dispatchEvent(new CustomEvent('escurel-mobile-approval-open', { detail: { open: false }, bubbles: true, composed: true }));
+    }
     this.copiedForEvent = undefined;
     const ev = this.visibleInboxEvents.find((e) => e.event_id === eventId);
     if (ev) {
@@ -3060,7 +3352,7 @@ export class EscurelInboxPanel extends LitElement {
       if (opts?.hasSuggestedCandidate) {
         return { label: 'Match suggested', tone: 'teal' };
       }
-      return { label: 'Needs assignment', tone: 'warn' };
+      return { label: this.compactMobile ? 'Unsorted' : 'Needs assignment', tone: 'warn' };
     }
     if (state === 'eligible' || state === 'ready') {
       return { label: 'Ready', tone: 'ok' };
@@ -3125,7 +3417,7 @@ export class EscurelInboxPanel extends LitElement {
         <div class="candidate-head">
           <span class="section-label">
             ${isBusy
-              ? 'Harness triaging…'
+              ? this.compactMobile ? 'Assistant working…' : 'Harness triaging…'
               : isFailed
                 ? 'Harness triage failed'
                 : 'Harness recommendation'}
@@ -3228,7 +3520,9 @@ export class EscurelInboxPanel extends LitElement {
             this.assistExpandedByEvent = { ...this.assistExpandedByEvent, [ev.event_id]: true };
           }}
         >
-          Find another record, ask a harness, or create new
+          ${this.compactMobile
+            ? 'Find another note, ask the assistant, or create new'
+            : 'Find another record, ask a harness, or create new'}
         </button>
       `;
     }
@@ -3242,7 +3536,9 @@ export class EscurelInboxPanel extends LitElement {
       <section class="assist-box" data-assist-panel=${ev.event_id}>
         ${!hasCandidates
           ? html`<p class="empty-match-lead">
-              <strong>No strong match found yet</strong> — search your knowledge base, ask an agent harness, or create a new record.
+              ${this.compactMobile
+                ? html`<strong>No matching note yet</strong> — search your notes, ask an assistant, or create a new note.`
+                : html`<strong>No strong match found yet</strong> — search your knowledge base, ask an agent harness, or create a new record.`}
             </p>`
           : html`<div class="candidate-head">
               <span class="section-label">Assignment assistant</span>
@@ -3278,7 +3574,7 @@ export class EscurelInboxPanel extends LitElement {
               this.assistMode = 'harness';
             }}
           >
-            Ask Harness
+            ${this.compactMobile ? 'Ask assistant' : 'Ask Harness'}
           </button>
           <button
             type="button"
@@ -3290,7 +3586,7 @@ export class EscurelInboxPanel extends LitElement {
               this.syncCreateFormForEvent(ev);
             }}
           >
-            Create New
+            ${this.compactMobile ? 'New note' : 'Create New'}
           </button>
         </div>
 
@@ -3299,8 +3595,9 @@ export class EscurelInboxPanel extends LitElement {
               <input
                 type="text"
                 class="spotlight-input"
+                aria-label=${this.compactMobile ? 'Search notes' : 'Search records semantically or by keyword'}
                 data-spotlight-search=${ev.event_id}
-                placeholder="Search records semantically or by keyword…"
+                placeholder=${this.compactMobile ? 'Search notes…' : 'Search records semantically or by keyword…'}
                 .value=${this.spotlightQuery}
                 @input=${(e: Event) => {
                   this.spotlightQuery = (e.target as HTMLInputElement).value;
@@ -3401,7 +3698,9 @@ export class EscurelInboxPanel extends LitElement {
                       )}
                     </div>`
                   : this.spotlightTouched
-                    ? html`<p class="helper-note">No matching records found. Try another term, pick a skill above, or switch to Create New.</p>`
+                    ? html`<p class="helper-note">${this.compactMobile
+                      ? 'No matching notes found. Try another term, pick a skill above, or switch to New note.'
+                      : 'No matching records found. Try another term, pick a skill above, or switch to Create New.'}</p>`
                     : html`<p class="helper-note">Type a topic or click a skill pill to browse existing records.</p>`}
             `
           : nothing}
@@ -3416,7 +3715,9 @@ export class EscurelInboxPanel extends LitElement {
               const route = evaluateRunRoute(triageSkillObj, this.triageTargetSelection, this.runtimes);
               return html`
                 <p class="helper-note">
-                  Ask a runner harness to search your knowledge base and suggest or assign the best record.
+                  ${this.compactMobile
+                    ? 'Ask the assistant to search your notes and suggest the best match.'
+                    : 'Ask a runner harness to search your knowledge base and suggest or assign the best record.'}
                 </p>
                 <div class="segmented" role="group" aria-label="Triage mode">
                   <button
@@ -3446,6 +3747,7 @@ export class EscurelInboxPanel extends LitElement {
                   .skill=${triageSkillObj}
                   .runtimes=${this.runtimes}
                   .selection=${this.triageTargetSelection}
+                  .hideStartRunner=${this.compactMobile}
                   @escurel-target-change=${(e: CustomEvent<RunTargetChangeDetail>) => {
                     this.triageTargetSelection = e.detail.selection;
                   }}
@@ -3461,8 +3763,10 @@ export class EscurelInboxPanel extends LitElement {
                     ${this.harnessStartingFor === ev.event_id
                       ? html`<span class="escurel-spinner" aria-hidden="true"></span>Starting…`
                       : route.ctaMode === 'queue'
-                        ? 'Queue Triage'
-                        : 'Ask Harness'}
+                        ? this.compactMobile ? 'Queue task' : 'Queue Triage'
+                        : this.compactMobile
+                          ? 'Ask assistant'
+                          : 'Ask Harness'}
                   </button>
                   <button
                     type="button"
@@ -3763,6 +4067,7 @@ export class EscurelInboxPanel extends LitElement {
                           .skill=${skillObj}
                           .runtimes=${this.runtimes}
                           .selection=${this.assignedTargetSelection}
+                          .hideStartRunner=${this.compactMobile}
                           @escurel-target-change=${(e: CustomEvent<RunTargetChangeDetail>) => {
                             this.assignedTargetSelection = e.detail.selection;
                           }}
@@ -4028,7 +4333,7 @@ export class EscurelInboxPanel extends LitElement {
       <div class="stack-shell" data-stack-mode>
         <div class="stack-header">
           <div>
-            <strong>Review stack</strong>
+            <strong>${this.compactMobile ? 'Review queue' : 'Review stack'}</strong>
             <span class="muted"> · ${current ? `${step} of ${total}` : `${total} of ${total} complete`}</span>
           </div>
           <button
@@ -4121,7 +4426,7 @@ export class EscurelInboxPanel extends LitElement {
       assignedCount > 0
         ? `All (${actionableCount} open · ${assignedCount} assigned)`
         : `All (${actionableCount})`;
-    const showTopPills = true;
+    const showTopPills = !(this.compactMobile && this.errorMessage);
 
     const topBar = showTopPills
       ? html`
@@ -4152,10 +4457,10 @@ export class EscurelInboxPanel extends LitElement {
                 aria-pressed=${this.inboxFilter === 'captures' ? 'true' : 'false'}
                 @click=${() => this.setInboxFilter('captures')}
               >
-                Captures (${allGroups.length})
+                ${this.compactMobile ? `Incoming (${allGroups.length})` : `Captures (${allGroups.length})`}
               </button>
             </div>
-            ${drafts.length > 0
+            ${drafts.length > 0 && !this.compactMobile
               ? html`<button
                   type="button"
                   class="stack-launch-btn"
@@ -4175,13 +4480,30 @@ export class EscurelInboxPanel extends LitElement {
     const filteredGroups = showCaptures ? this.filteredGroups : [];
 
     if (!visibleDraftList.length && !filteredGroups.length && !allGroups.length && !drafts.length) {
+      if (this.errorMessage) {
+        return html`
+          ${topBar}
+          ${this.renderOutboxBanner()}
+          ${this.renderUndoBar()}
+        `;
+      }
       return html`
         ${topBar}
         ${this.renderOutboxBanner()}
         ${this.renderUndoBar()}
-        <div class="empty-state empty-state-margin" role="status">
-          ${this.loading ? 'Loading inbox…' : 'Inbox is clear. Capture an event to trigger a run.'}
-        </div>
+        ${this.loading
+          ? html`<div style="padding: 8px 14px;">
+              <escurel-loading-state
+                variant="list"
+                label="Loading inbox…"
+                .rows=${3}
+                .active=${true}
+                @escurel-retry=${() => void this.refresh()}
+              ></escurel-loading-state>
+            </div>`
+          : html`<div class="empty-state empty-state-margin" role="status">
+              Inbox is clear. Capture an event to trigger a run.
+            </div>`}
       `;
     }
 
@@ -4190,11 +4512,15 @@ export class EscurelInboxPanel extends LitElement {
     const selectedGroup = !selectedDraft && showCaptures ? this.selectedGroup : undefined;
     const selected = selectedGroup?.events[0];
 
+    const hideDetailTop = this.compactMobile && this.mobileDetailOpen;
+    const isSplitDetail = this.compactMobile && this.mobileDetailOpen;
+    const backBar = nothing;
+
     return html`
-      ${topBar}
+      ${hideDetailTop ? nothing : topBar}
       ${this.renderOutboxBanner()}
       ${this.renderUndoBar()}
-      <div class="triage-split">
+      <div class=${isSplitDetail ? 'triage-split mobile-detail-open' : 'triage-split'}>
         <aside class="queue-pane" aria-label="Inbox queue">
           ${showSubFilters
             ? html`
@@ -4215,7 +4541,7 @@ export class EscurelInboxPanel extends LitElement {
                     aria-pressed=${this.queueFilter === 'unassigned' ? 'true' : 'false'}
                     @click=${() => this.setQueueFilter('unassigned')}
                   >
-                    Needs assignment (${unassignedCount})
+                    ${this.compactMobile ? `Unsorted (${unassignedCount})` : `Needs assignment (${unassignedCount})`}
                   </button>
                   <button
                     type="button"
@@ -4308,12 +4634,14 @@ export class EscurelInboxPanel extends LitElement {
           </div>
         </aside>
         <section class="detail-pane" aria-label="Selected inbox item">
+          ${backBar}
           ${selectedDraft
             ? html`<div class="detail-inner">
                 <escurel-draft-review
                   .draft=${selectedDraft}
                   .diff=${this.draftDiffsById[selectedDraft.draft_id]}
                   .diffError=${this.draftDiffErrorsById[selectedDraft.draft_id] ?? ''}
+                  .compactMobile=${this.compactMobile}
                   .busy=${this.decidingDraftId === selectedDraft.draft_id}
                   .busyAction=${this.decidingDraftId === selectedDraft.draft_id
                     ? this.decidingDraftAction
@@ -4368,13 +4696,13 @@ export class EscurelInboxPanel extends LitElement {
           </button>`}
       <button
         type="button"
-        class="primary"
+        class=${this.compactMobile ? 'secondary' : 'primary'}
         data-action="toggle-capture"
         @click=${() => {
           this.triggerOpen = true;
         }}
       >
-        + Run Skill
+        ${this.compactMobile ? 'Start task' : '+ Run Skill'}
       </button>
       ${this.hideHeader
         ? nothing
@@ -4412,7 +4740,9 @@ export class EscurelInboxPanel extends LitElement {
             ${statusAndActions}
           </header>`}
 
-      <nav class="tabs" role="tablist" aria-label="Inbox and Event Log tabs" @keydown=${this.onTabKey}>
+      ${this.compactMobile && this.mobileDetailOpen
+        ? nothing
+        : html`<nav class="tabs" role="tablist" aria-label=${this.compactMobile ? 'Inbox and History tabs' : 'Inbox and Event Log tabs'} @keydown=${this.onTabKey}>
         <button
           type="button"
           role="tab"
@@ -4424,7 +4754,9 @@ export class EscurelInboxPanel extends LitElement {
           aria-selected=${this.tab === 'inbox' ? 'true' : 'false'}
           @click=${() => void this.switchTab('inbox')}
         >
-          Inbox (${inboxCount})
+          ${(this.loading && !this.inbox.events.length && !this.drafts.length) || this.errorMessage
+            ? 'Inbox'
+            : `Inbox (${inboxCount})`}
         </button>
         <button
           type="button"
@@ -4437,18 +4769,23 @@ export class EscurelInboxPanel extends LitElement {
           aria-selected=${this.tab === 'log' ? 'true' : 'false'}
           @click=${() => void this.switchTab('log')}
         >
-          Event Log
+          ${this.compactMobile ? 'History' : 'Event Log'}
         </button>
         ${this.hideHeader
           ? html`<span class="tabs-spacer"></span><div class="tabs-actions">${statusAndActions}</div>`
           : nothing}
-      </nav>
+      </nav>`}
 
-      <main class=${this.tab === 'log' ? 'body log-view' : 'body'}>
+      <div class=${this.tab === 'log' ? 'body log-view' : 'body'}>
         ${this.errorMessage || this.statusMessage
           ? html`<div class="banner-wrap">
               ${this.errorMessage
-                ? html`<div class="banner error" role="alert">${this.errorMessage}</div>`
+                ? html`<div class="banner error" role="alert">
+                    <span>${this.compactMobile && /network|reset|fetch|timeout|ECONN/i.test(this.errorMessage)
+                      ? "Couldn't reach your computer right now. Check your connection and try again."
+                      : this.errorMessage}</span>
+                    <button type="button" @click=${() => void this.refresh()}>Try again</button>
+                  </div>`
                 : nothing}
               ${this.statusMessage
                 ? html`<div class="banner ok" role="status">
@@ -4542,15 +4879,18 @@ export class EscurelInboxPanel extends LitElement {
                     No events found for <code>${this.logLabelFilter || 'escurel:run'}</code>.
                   </div>`}
             </div>`}
-      </main>
+      </div>
       ${this.renderInlinePreview()}
       <escurel-trigger-dialog
         .open=${this.triggerOpen}
+        .skill=${this.triggerSkill}
+        .compactMobile=${this.compactMobile}
         .transport=${this.transport}
         .skills=${this.skills}
         .runtimes=${this.runtimes}
         @escurel-close=${() => {
           this.triggerOpen = false;
+          this.triggerSkill = '';
         }}
         @escurel-triggered=${(e: CustomEvent<{ eventId: string; runId?: string }>) => {
           this.lastCaptured = {
@@ -4566,7 +4906,7 @@ export class EscurelInboxPanel extends LitElement {
               detail: { source: 'inbox-dialog', eventId: e.detail.eventId, runId: e.detail.runId },
             }),
           );
-          void this.loadInbox(false);
+          void this.guard(() => this.loadInbox(false));
         }}
       ></escurel-trigger-dialog>
     `;

@@ -2,6 +2,7 @@ import { LitElement, css, html, nothing, type PropertyValues } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import { theme } from '../../theme/theme.css';
 import { markdownStyles, renderMarkdown } from './markdown-view';
+import { hasVizBlocks } from '../../shared/markdown';
 import { buildApprovalBrief, formatApprovalFieldValue } from '../../shared/draftSummary';
 import { formatDraftDiff } from '../../shared/draftDiff';
 import {
@@ -40,12 +41,14 @@ export class EscurelDraftReview extends LitElement {
   @property({ type: String }) diffError = '';
   @property({ type: Boolean }) busy = false;
   @property({ type: String }) busyAction?: 'approve' | 'discard';
+  @property({ type: Boolean, attribute: 'compact-mobile', reflect: true }) compactMobile = false;
 
   @state() private editOpen = false;
   @state() private fieldOrder: string[] = [];
   @state() private originalFields: Record<string, string> = {};
   @state() private fieldDrafts: Record<string, string> = {};
   @state() private activeTab: 'changes' | 'preview' = 'changes';
+  @state() private confirmingDiscard = false;
 
   private lastDraftKey = '';
   private cachedEditedKey = '';
@@ -70,7 +73,7 @@ export class EscurelDraftReview extends LitElement {
       .hero {
         padding: 15px 16px;
         border: 1px solid var(--escurel-border);
-        border-left: 4px solid #0b4f4a;
+        border-left: 4px solid var(--vscode-focusBorder, #0b5d56);
         border-radius: 10px;
         background: var(--vscode-sideBar-background, #f8fafc);
         display: flex;
@@ -119,21 +122,21 @@ export class EscurelDraftReview extends LitElement {
         letter-spacing: 0.04em;
         padding: 2px 8px;
         border-radius: 999px;
-        background: #e6f4f1;
-        color: #0b4f4a;
-        border: 1px solid #99d5ce;
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b4f4a) 14%, transparent);
+        color: var(--vscode-textLink-foreground, #0b4f4a);
+        border: 1px solid color-mix(in srgb, var(--vscode-textLink-foreground, #0b4f4a) 38%, transparent);
       }
 
       .verdict-pill.is-create {
-        background: #dcfce7;
-        color: #166534;
-        border-color: #86efac;
+        background: color-mix(in srgb, var(--vscode-charts-green, #166534) 16%, transparent);
+        color: var(--vscode-charts-green, #166534);
+        border-color: color-mix(in srgb, var(--vscode-charts-green, #166534) 40%, transparent);
       }
 
       .verdict-pill.is-conflict {
-        background: #fef3c7;
-        color: #92400e;
-        border-color: #fcd34d;
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 16%, transparent);
+        color: var(--vscode-editorWarning-foreground, #92400e);
+        border-color: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 42%, transparent);
       }
 
       .headline {
@@ -222,10 +225,20 @@ export class EscurelDraftReview extends LitElement {
       }
 
       .banner.warn {
-        color: #92400e;
-        background: #fffbeb;
-        border-color: #fcd34d;
+        color: var(--vscode-editorWarning-foreground, #92400e);
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 14%, var(--vscode-editor-background, #ffffff));
+        border-color: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 42%, transparent);
         font-weight: 600;
+      }
+
+      .draft-viz-notice {
+        padding: 7px 11px;
+        border-radius: 7px;
+        border: 1px solid var(--escurel-border);
+        border-left: 3px solid var(--vscode-editorInfo-foreground, #0b4f4a);
+        background: var(--vscode-editorWidget-background, #f8fafc);
+        color: var(--vscode-foreground, #0f172a);
+        font-size: 0.86em;
       }
 
       .fields-grid {
@@ -246,18 +259,18 @@ export class EscurelDraftReview extends LitElement {
       }
 
       .field-card.changed {
-        border-color: #fcd34d;
-        background: #fffbeb;
+        border-color: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 12%, var(--vscode-editor-background, #ffffff));
       }
 
       .field-card.added {
-        border-color: #86efac;
-        background: #f0fdf4;
+        border-color: color-mix(in srgb, var(--vscode-charts-green, #15803d) 42%, transparent);
+        background: color-mix(in srgb, var(--vscode-charts-green, #15803d) 12%, var(--vscode-editor-background, #ffffff));
       }
 
       .field-card.removed {
-        border-color: #fca5a5;
-        background: #fef2f2;
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 12%, var(--vscode-editor-background, #ffffff));
       }
 
       .field-label {
@@ -273,13 +286,13 @@ export class EscurelDraftReview extends LitElement {
 
       .field-from {
         text-decoration: line-through;
-        color: #991b1b;
+        color: var(--vscode-errorForeground, #991b1b);
         margin-right: 6px;
       }
 
       .field-to {
         font-weight: 600;
-        color: #166534;
+        color: var(--vscode-charts-green, #166534);
       }
 
       .edit-panel {
@@ -356,9 +369,9 @@ export class EscurelDraftReview extends LitElement {
       }
 
       .tab-btn.active {
-        background: #e6f4f1;
-        color: #0b4f4a;
-        border-color: #99d5ce;
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0b4f4a) 14%, var(--vscode-editor-background, #ffffff));
+        color: var(--vscode-textLink-foreground, #0b4f4a);
+        border-color: color-mix(in srgb, var(--vscode-textLink-foreground, #0b4f4a) 38%, transparent);
       }
 
       .block-card {
@@ -388,21 +401,21 @@ export class EscurelDraftReview extends LitElement {
       }
 
       .kind-pill.insert {
-        color: #166534;
-        border-color: #86efac;
-        background: #f0fdf4;
+        color: var(--vscode-charts-green, #166534);
+        border-color: color-mix(in srgb, var(--vscode-charts-green, #166534) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-charts-green, #166534) 12%, var(--vscode-editor-background, #ffffff));
       }
 
       .kind-pill.delete {
-        color: #991b1b;
-        border-color: #fca5a5;
-        background: #fef2f2;
+        color: var(--vscode-errorForeground, #991b1b);
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #991b1b) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-errorForeground, #991b1b) 12%, var(--vscode-editor-background, #ffffff));
       }
 
       .kind-pill.replace {
-        color: #92400e;
-        border-color: #fcd34d;
-        background: #fffbeb;
+        color: var(--vscode-editorWarning-foreground, #92400e);
+        border-color: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 14%, var(--vscode-editor-background, #ffffff));
       }
 
       .block-body {
@@ -410,6 +423,18 @@ export class EscurelDraftReview extends LitElement {
         overflow-wrap: anywhere;
         font-size: 0.9em;
         line-height: 1.45;
+      }
+
+      .block-body.md {
+        white-space: normal;
+      }
+
+      .block-body.md > :first-child {
+        margin-top: 0;
+      }
+
+      .block-body.md > :last-child {
+        margin-bottom: 0;
       }
 
       .preview-card {
@@ -471,6 +496,121 @@ export class EscurelDraftReview extends LitElement {
         font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, monospace);
         overflow-wrap: anywhere;
       }
+
+      /* ── Material Design 3 mobile rules (48×48dp targets, 8dp gaps, rem scaling) ── */
+      :host([compact-mobile]) {
+        font-size: 1rem;
+      }
+      :host([compact-mobile]) .headline {
+        font-family: var(--font-display, Georgia, serif);
+        font-size: 1.25rem;
+        line-height: 1.3;
+      }
+      :host([compact-mobile]) .verdict-pill,
+      :host([compact-mobile]) .reason-label,
+      :host([compact-mobile]) .field-label,
+      :host([compact-mobile]) .block-kind,
+      :host([compact-mobile]) .kind-pill,
+      :host([compact-mobile]) .tech-meta,
+      :host([compact-mobile]) .tech-meta dt,
+      :host([compact-mobile]) .tech-meta dd,
+      :host([compact-mobile]) .chip {
+        font-size: 0.75rem;
+        line-height: 1.3;
+      }
+      :host([compact-mobile]) .meta,
+      :host([compact-mobile]) .reason-callout,
+      :host([compact-mobile]) .block-title,
+      :host([compact-mobile]) .block-preview,
+      :host([compact-mobile]) .diff-content pre,
+      :host([compact-mobile]) details.diff-disclosure > summary {
+        font-size: 0.875rem;
+        line-height: 1.45;
+      }
+      :host([compact-mobile]) .summary,
+      :host([compact-mobile]) .field-val,
+      :host([compact-mobile]) .val-from,
+      :host([compact-mobile]) .val-to,
+      :host([compact-mobile]) .val-arrow,
+      :host([compact-mobile]) .preview-card {
+        font-size: 1rem;
+        line-height: 1.45;
+      }
+      :host([compact-mobile]) .field-label {
+        color: var(--vscode-foreground, #0f172a);
+        opacity: 0.85;
+      }
+      :host([compact-mobile]) button,
+      :host([compact-mobile]) details.diff-disclosure > summary {
+        min-height: 48px;
+        min-width: 48px;
+        padding: 10px 14px;
+        font-size: 0.9375rem;
+        border-radius: 12px;
+      }
+      :host([compact-mobile]) .hero-top {
+        flex-wrap: wrap;
+      }
+      :host([compact-mobile]) .actions,
+      :host([compact-mobile]) .tabs,
+      :host([compact-mobile]) .sub-tabs,
+      :host([compact-mobile]) .card-actions {
+        gap: 8px;
+        flex-wrap: wrap;
+        max-width: 100%;
+        width: 100%;
+        flex: 1 1 100%;
+      }
+      :host([compact-mobile]) .actions {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        width: 100%;
+        flex: 1 1 100%;
+      }
+      :host([compact-mobile]) button.draft-approve {
+        grid-column: 1 / -1;
+        grid-row: 1;
+        order: 0;
+        width: 100%;
+      }
+      :host([compact-mobile]) button.ghost {
+        color: var(--vscode-foreground, #0f172a);
+        border: 1px solid var(--vscode-input-border, var(--escurel-border));
+        background: var(--vscode-editor-background, #ffffff);
+        width: 100%;
+      }
+      :host([compact-mobile]) button.draft-discard {
+        margin-left: 0;
+        width: 100%;
+      }
+      :host([compact-mobile]) .reject-confirm-row {
+        grid-column: 1 / -1;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        width: 100%;
+      }
+      :host([compact-mobile]) .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+      }
+      .reject-confirm-row {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      button.danger-solid {
+        background: var(--vscode-errorForeground, #b91c1c);
+        color: #ffffff;
+        border-color: transparent;
+        font-weight: 600;
+      }
     `,
   ];
 
@@ -490,6 +630,7 @@ export class EscurelDraftReview extends LitElement {
 
   private resetEditState(): void {
     this.editOpen = false;
+    this.confirmingDiscard = false;
     const fields = this.draft ? extractEditableFrontmatterFields(this.draft.content ?? '') : [];
     const orig: Record<string, string> = {};
     const order: string[] = [];
@@ -553,13 +694,51 @@ export class EscurelDraftReview extends LitElement {
     );
   }
 
+  private onDraftTabKey(e: KeyboardEvent): void {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const next = this.activeTab === 'changes' ? 'preview' : 'changes';
+    this.activeTab = next;
+    void this.updateComplete.then(() => {
+      this.renderRoot.querySelector<HTMLElement>(`#draft-tab-${next}`)?.focus();
+    });
+  }
+
+  private formatAuthor(author: string | undefined): string {
+    const raw = (author ?? '').trim();
+    if (!raw || raw === 'anonymous') return 'Local agent';
+    if (raw === 'agent:assistant') return 'Assistant';
+    if (raw.startsWith('agent:')) {
+      const name = raw.slice('agent:'.length).replace(/[_-]+/g, ' ').trim();
+      return name ? name.charAt(0).toUpperCase() + name.slice(1) : 'Assistant';
+    }
+    return raw;
+  }
+
+  private formatDraftTime(iso: string | undefined): string {
+    if (!iso) return '';
+    if (this.compactMobile) {
+      const d = new Date(iso);
+      if (!Number.isNaN(d.getTime())) {
+        return d.toLocaleString(undefined, {
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        });
+      }
+    }
+    return formatDateTime(iso);
+  }
+
   override render() {
     const draft = this.draft;
     if (!draft) return nothing;
 
     const brief = buildApprovalBrief(draft, this.diff, this.targetTitle);
     const diffView = this.diff ? formatDraftDiff(this.diff) : undefined;
-    const displayAuthor = draft.author === 'anonymous' ? 'Local agent' : draft.author;
+    const displayAuthor = this.formatAuthor(draft.author);
     const dirty = this.dirtyEdits;
     const hasEdits = Object.keys(dirty).length > 0;
     const approveCta = hasEdits ? 'Approve with edit' : brief.approveLabel;
@@ -573,6 +752,7 @@ export class EscurelDraftReview extends LitElement {
     const diffSummaryLabel = `Diff (${fieldCount} field${fieldCount === 1 ? '' : 's'} · ${lineCount} line${lineCount === 1 ? '' : 's'})`;
 
     const hasBodyPreview = Boolean(brief.renderedBody);
+    const hasDraftViz = hasBodyPreview && hasVizBlocks(brief.renderedBody);
     const showBlockChanges = !brief.isNewPage && brief.blockChanges.length > 0;
     const resolvedTab =
       this.activeTab === 'changes' && !showBlockChanges && hasBodyPreview
@@ -587,7 +767,7 @@ export class EscurelDraftReview extends LitElement {
               <div class="verdict-row">
                 <span class=${`verdict-pill is-${brief.verdict}`}>${brief.verdictLabel}</span>
                 <span class="muted">
-                  Proposed by ${displayAuthor}${draft.created_at ? ` · ${formatDateTime(draft.created_at)}` : ''}
+                  Proposed by ${displayAuthor}${draft.created_at ? ` · ${this.formatDraftTime(draft.created_at)}` : ''}
                 </span>
               </div>
               <h2 class="headline">${brief.headline}</h2>
@@ -618,14 +798,45 @@ export class EscurelDraftReview extends LitElement {
                   ? html`<span class="escurel-spinner" aria-hidden="true"></span>Approving…`
                   : approveCta}
               </button>
-              <button
-                type="button"
-                class="draft-discard"
-                ?disabled=${this.busy}
-                @click=${() => this.emitDiscard()}
-              >
-                Discard
-              </button>
+              ${this.confirmingDiscard
+                ? html`<span class="reject-confirm-row" role="group" aria-label="Confirm reject">
+                    <button
+                      type="button"
+                      class="ghost"
+                      ?disabled=${this.busy}
+                      @click=${() => {
+                        this.confirmingDiscard = false;
+                      }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      class="danger-solid"
+                      ?disabled=${this.busy}
+                      @click=${() => {
+                        this.confirmingDiscard = false;
+                        this.emitDiscard();
+                      }}
+                    >
+                      Confirm reject
+                    </button>
+                  </span>`
+                : html`<button
+                    type="button"
+                    class="draft-discard"
+                    style="color: var(--vscode-errorForeground, #b91c1c); border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 55%, transparent);"
+                    ?disabled=${this.busy}
+                    @click=${() => {
+                      if (this.compactMobile) {
+                        this.confirmingDiscard = true;
+                      } else {
+                        this.emitDiscard();
+                      }
+                    }}
+                  >
+                    Reject
+                  </button>`}
             </div>
           </div>
           ${brief.reason
@@ -643,6 +854,11 @@ export class EscurelDraftReview extends LitElement {
           : nothing}
         ${brief.baseMoved
           ? html`<div class="banner warn">Target changed since draft — promotion may need a merge.</div>`
+          : nothing}
+        ${hasDraftViz
+          ? html`<div class="draft-viz-notice" role="note">
+              Live visualization preview is disabled for unapproved drafts.
+            </div>`
           : nothing}
 
         ${this.editOpen && this.fieldOrder.length > 0
@@ -694,11 +910,11 @@ export class EscurelDraftReview extends LitElement {
                     <span class="field-label" title=${f.key}>${f.label}</span>
                     <span class="field-value">
                       ${f.kind === 'changed'
-                        ? html`<span class="field-from">${formatApprovalFieldValue(f.key, f.fromText) || '—'}</span><span class="field-to">→ ${formatApprovalFieldValue(f.key, f.toText) || '—'}</span>`
+                        ? html`<span class="sr-only">changed from </span><del class="field-from">${formatApprovalFieldValue(f.key, f.fromText) || '—'}</del><span class="sr-only"> to </span><ins class="field-to" style="text-decoration: none;">→ ${formatApprovalFieldValue(f.key, f.toText) || '—'}</ins>`
                         : f.kind === 'removed'
-                          ? html`<span class="field-from">${formatApprovalFieldValue(f.key, f.fromText) || '—'}</span>`
+                          ? html`<span class="sr-only">removed </span><del class="field-from">${formatApprovalFieldValue(f.key, f.fromText) || '—'}</del>`
                           : f.kind === 'added'
-                            ? html`<span class="field-to">+ ${formatApprovalFieldValue(f.key, f.toText) || '—'}</span>`
+                            ? html`<span class="sr-only">added </span><ins class="field-to" style="text-decoration: none;">+ ${formatApprovalFieldValue(f.key, f.toText) || '—'}</ins>`
                             : html`${formatApprovalFieldValue(f.key, f.toText) || '—'}`}
                     </span>
                   </div>
@@ -710,10 +926,13 @@ export class EscurelDraftReview extends LitElement {
         ${showBlockChanges || hasBodyPreview
           ? html`
               ${showBlockChanges && hasBodyPreview
-                ? html`<div class="tabs" role="tablist" aria-label="Draft content view">
+                ? html`<div class="tabs" role="tablist" aria-label="Draft content view" @keydown=${this.onDraftTabKey}>
                     <button
                       type="button"
+                      id="draft-tab-changes"
                       role="tab"
+                      aria-controls="draft-panel-changes"
+                      tabindex=${resolvedTab === 'changes' ? '0' : '-1'}
                       aria-selected=${resolvedTab === 'changes' ? 'true' : 'false'}
                       class=${`tab-btn${resolvedTab === 'changes' ? ' active' : ''}`}
                       @click=${() => {
@@ -724,7 +943,10 @@ export class EscurelDraftReview extends LitElement {
                     </button>
                     <button
                       type="button"
+                      id="draft-tab-preview"
                       role="tab"
+                      aria-controls="draft-panel-preview"
+                      tabindex=${resolvedTab === 'preview' ? '0' : '-1'}
                       aria-selected=${resolvedTab === 'preview' ? 'true' : 'false'}
                       class=${`tab-btn${resolvedTab === 'preview' ? ' active' : ''}`}
                       @click=${() => {
@@ -736,19 +958,19 @@ export class EscurelDraftReview extends LitElement {
                   </div>`
                 : nothing}
               ${resolvedTab === 'changes' && showBlockChanges
-                ? html`${brief.blockChanges.map(
+                ? html`<div id="draft-panel-changes" role="tabpanel" aria-labelledby="draft-tab-changes">${brief.blockChanges.map(
                     (blk) => html`
                       <div class="block-card">
                         <div class="block-head">
                           <span class=${`kind-pill ${blk.kind}`}>${blk.kindLabel}</span>
                           <span>${blk.anchor}</span>
                         </div>
-                        <div class="block-body">${blk.preview}</div>
+                        <div class="block-body md">${renderMarkdown(blk.preview)}</div>
                       </div>
                     `,
-                  )}`
+                  )}</div>`
                 : hasBodyPreview
-                  ? html`<div class="preview-card md">${renderMarkdown(brief.renderedBody)}</div>`
+                  ? html`<div id="draft-panel-preview" role="tabpanel" aria-labelledby="draft-tab-preview" class="preview-card md">${renderMarkdown(brief.renderedBody)}</div>`
                   : nothing}
             `
           : nothing}

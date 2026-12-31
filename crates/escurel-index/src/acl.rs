@@ -1305,6 +1305,23 @@ impl Indexer {
         if self.may_read_event_by_grant(caller, event).await? {
             return Ok(true);
         }
+        // Narrow rule for `escurel:run` system events: never fall back to
+        // `event.provenance["captured_by"]`. Existing target pages use page ACL;
+        // dangling targets fail closed; unfiled rows require a server-anchored
+        // `run:<run_id>:started` record whose genuine `user` lineage root was
+        // captured by this exact authenticated subject in this same workspace.
+        if event.kind == crate::EventKind::System && event.label_skill == "escurel:run" {
+            return match event.instance_page_id.as_deref() {
+                None => self.may_read_own_run_event(caller, event).await,
+                Some(page_id) => match self.expand(page_id, None, None).await? {
+                    Some(expanded) => {
+                        self.may_read_instance(caller, &expanded.page.skill, &expanded.frontmatter)
+                            .await
+                    }
+                    None => Ok(false),
+                },
+            };
+        }
         // (2) Filed into an instance → that instance's ACL decides. A named
         // page that does not exist falls through rather than deciding on a
         // dangling pointer.
@@ -1332,6 +1349,49 @@ impl Indexer {
             return Ok(false);
         }
         self.captured_the_root_of(caller, event).await
+    }
+
+    /// Narrow check for unfiled `escurel:run` system events: ignores
+    /// `event.provenance["captured_by"]` and requires both a matching
+    /// server-stored `run:<run_id>:started` anchor and a genuine `user`
+    /// lineage root captured by `caller.subject` in this workspace/tenant.
+    async fn may_read_own_run_event(
+        &self,
+        caller: &AclCaller<'_>,
+        event: &crate::EventInfo,
+    ) -> Result<bool, IndexerError> {
+        let Some(run_id) = event.run_id.as_deref().filter(|r| !r.is_empty()) else {
+            return Ok(false);
+        };
+        let Some(root_id) = event.root_event_id.as_deref().filter(|r| !r.is_empty()) else {
+            return Ok(false);
+        };
+        if root_id == event.event_id {
+            return Ok(false);
+        }
+        let started_id = format!("run:{run_id}:started");
+        let Some(started) = self.get_event(&started_id).await? else {
+            return Ok(false);
+        };
+        if started.kind != crate::EventKind::System
+            || started.label_skill != "escurel:run"
+            || started.title != "run-started"
+            || started.instance_page_id.is_some()
+            || started.run_id.as_deref() != Some(run_id)
+            || started.root_event_id.as_deref() != Some(root_id)
+        {
+            return Ok(false);
+        }
+        let Some(root) = self.get_event(root_id).await? else {
+            return Ok(false);
+        };
+        let is_root = root
+            .root_event_id
+            .as_deref()
+            .is_none_or(|r| r == root.event_id);
+        Ok(is_root
+            && root.kind == crate::EventKind::User
+            && captured_by(&root.provenance) == Some(caller.subject))
     }
 
     /// Whether `caller` captured the root of the lineage `event` belongs to (`root_event_id`,

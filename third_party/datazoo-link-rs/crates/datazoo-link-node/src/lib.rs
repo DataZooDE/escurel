@@ -15,14 +15,21 @@ pub use enrollment::{
     InMemoryEnrollmentStore,
 };
 pub use http_client::{HttpClient, HttpRequest, HttpResponse, HyperlessHttpClient};
-pub use pairing_client::{
-    PairingClaimRequest, PairingClient, PairingClientConfig, PendingPairing,
-};
+pub use pairing_client::{PairingClaimRequest, PairingClient, PairingClientConfig, PendingPairing};
 pub use policy::{
     DispatchContext, FrameSender, LoopbackDispatcher, McpCallMeta, NodeTrustPolicy, OutboundItem,
     StreamCreditHandle, TrustDecision,
 };
-pub use proxy::{connect_tcp_with_proxy, ProxyConfig};
+pub use proxy::{
+    connect_tcp_with_proxy, decide_proxy, decide_proxy_async, detect_windows_service_account,
+    is_loopback_host_extended, make_basic_proxy_auth, make_env_proxy_resolver,
+    make_origin_guarded_sspi_auth, make_os_sspi_proxy_auth_factory, make_proxy_auths,
+    make_proxy_resolver, normalize_macos_exception, open_proxy_tunnel, parse_proxy_url,
+    parse_winhttp_proxy_list, proxy_bypass, proxy_source_id, proxy_source_label,
+    resolve_os_system_proxy, run_connect_handshake, ConnectStream, ParsedProxy, PasswordProvider,
+    ProxyAuthFactory, ProxyAuthenticator, ProxyConfig, ProxyDecision, ProxyEndpoint, ProxyMode,
+    ProxyOrigin, ProxyResolution, ProxyResolver, ProxyRoute, ProxySource, ProxyWarningCode,
+};
 pub use relay_client::{
     ApprovalContextProvider, ConfirmContextProvider, RelayEvent, RelayLinkClient, RelayLinkConfig,
     RelayLinkState, WakeHandle,
@@ -34,4 +41,4 @@ pub use replay_ledger::{
 pub use signer::{
     map_keychain_error, DeviceSigner, KeychainError, SoftwareDeviceSigner, ZeroizingPem,
 };
-pub use tls::{build_tls_client_config, server_name_for_host};
+pub use tls::{build_tls_client_config, server_name_for_host, validate_ca_bundle_file};

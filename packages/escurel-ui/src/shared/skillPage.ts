@@ -15,6 +15,7 @@ export const SKILL_PAGE_RUNS = 8;
 
 /** Internal built-in skills shipped with escurel-server (`escurel` or `escurel-*`). */
 export function isSystemSkillId(id: string): boolean {
+  if (typeof id !== 'string') return false;
   const clean = id.trim().toLowerCase();
   return clean === 'escurel' || clean.startsWith('escurel-');
 }

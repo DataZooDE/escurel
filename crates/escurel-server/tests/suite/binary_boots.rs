@@ -49,7 +49,7 @@ fn from_env_builds_fs_config_with_defaults() {
     assert_eq!(cfg.data_dir.to_str().unwrap(), "/data");
     assert_eq!(cfg.listen_http, "0.0.0.0:8080");
     assert_eq!(cfg.tenant, "default");
-    assert_eq!(cfg.version, "0.0.0-dev");
+    assert_eq!(cfg.version, env!("CARGO_PKG_VERSION"));
     // Default embedder is hosted Gemini (the binary ships the `gemini`
     // feature); with no key it falls back to zero at build time — see
     // `gemini_default_without_key_falls_back_to_zero`.

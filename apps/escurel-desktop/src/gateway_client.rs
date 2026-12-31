@@ -357,7 +357,11 @@ pub async fn await_loopback_oauth_callback(
         let (status, html) = match &code_res {
             Ok(_) => (
                 "200 OK",
-                "<!doctype html><meta charset=utf-8><title>Escurel</title><p style='font-family:system-ui;padding:24px'>Signed in to Escurel Cloud Gateway. You can close this tab and return to Escurel.</p>",
+                if cfg!(target_os = "android") {
+                    "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta http-equiv=refresh content='0;url=escurel://oauth-done'><title>Escurel</title><body style='margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#F0F4F8;color:#091D2E;font-family:system-ui,-apple-system,sans-serif'><div style='max-width:420px;width:100%;background:#FFFFFF;border:1px solid rgba(9,29,46,.12);border-radius:12px;padding:24px;box-sizing:border-box'><h1 style='margin:0 0 8px;font-size:18px'>Signed in to Escurel</h1><p style='margin:0 0 16px;color:#42586B;font-size:14px;line-height:1.45'>Returning to Escurel now. If nothing happens, tap below.</p><a href='escurel://oauth-done' style='display:inline-block;padding:10px 16px;border-radius:8px;background:#0B5D56;color:#FFFFFF;text-decoration:none;font-weight:600;font-size:14px'>Open Escurel</a></div></body>"
+                } else {
+                    "<!doctype html><meta charset=utf-8><title>Escurel</title><p style='font-family:system-ui;padding:24px'>Signed in to Escurel Cloud Gateway. You can close this tab and return to Escurel.</p>"
+                },
             ),
             Err(_) => (
                 "400 Bad Request",
@@ -560,36 +564,34 @@ pub fn resolve_profile_ca_bundle_path(data_dir: &Path, profile_name: &str) -> Op
     resolve_debug_ca_bundle_path(Some(data_dir))
 }
 
-/// Build a strict `reqwest::Client` (redirects disabled, TLS verification always enabled).
+/// Build a strict `reqwest::Client` (redirects disabled, TLS verification always enabled,
+/// honoring `[network.proxy]` and OS native roots + additive custom/debug CA).
 pub fn build_gateway_http_client(
     data_dir: Option<&Path>,
     ca_bundle_override: Option<&Path>,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60));
     let owned_ca = ca_bundle_override
         .map(PathBuf::from)
         .or_else(|| resolve_debug_ca_bundle_path(data_dir));
-    if let Some(ca_path) = owned_ca {
-        let pem = std::fs::read(&ca_path)
-            .map_err(|e| format!("failed to read CA bundle {}: {e}", ca_path.display()))?;
-        let certs = reqwest::Certificate::from_pem_bundle(&pem)
-            .map_err(|e| format!("failed to parse CA bundle {}: {e}", ca_path.display()))?;
-        if certs.is_empty() {
-            return Err(format!(
-                "CA bundle {} contains no certificates",
-                ca_path.display()
-            ));
-        }
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
+    let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, owned_ca.as_deref())
+        .map_err(|e| format!("invalid proxy configuration: {e}"))?;
+    escurel_net::build_multi_url_reqwest_client(
+        &proxy_cfg,
+        Some(Duration::from_secs(60)),
+        Duration::from_secs(10),
+        Policy::none(),
+    )
+    .map_err(|e| format!("failed to build gateway HTTP client: {e}"))
+}
+
+fn format_reqwest_error_chain(prefix: &str, err: &reqwest::Error) -> String {
+    let mut msg = format!("{prefix}: {err}");
+    let mut src = std::error::Error::source(err);
+    while let Some(cause) = src {
+        msg.push_str(&format!(": {cause}"));
+        src = cause.source();
     }
-    builder
-        .build()
-        .map_err(|e| format!("failed to build gateway HTTP client: {e}"))
+    msg
 }
 
 /// Dynamically register this client via `POST /oauth/register` (OAuth 2.1 DCR).
@@ -613,7 +615,7 @@ pub async fn register_dynamic_client(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("OAuth registration request failed: {e}"))?;
+        .map_err(|e| format_reqwest_error_chain("OAuth registration request failed", &e))?;
     let status = resp.status();
     let val: Value = resp
         .json()
@@ -648,16 +650,42 @@ pub async fn exchange_auth_code(
         pct_encode(&session.client_id),
         pct_encode(&session.code_verifier),
     );
-    let resp = client
-        .post(&url)
-        .header(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        )
-        .body(form)
-        .send()
-        .await
-        .map_err(|e| format!("OAuth token exchange failed: {e}"))?;
+    // Retry transport-only failures (no HTTP response received) with short backoff:
+    // on Android the browser briefly holds foreground when redirecting back to loopback,
+    // which can momentarily interrupt the backgrounded app's network socket/DNS lookup.
+    let retry_delays_ms = [400_u64, 800, 1500, 2500];
+    let mut last_err = None;
+    let mut resp_opt = None;
+    for attempt in 0..=retry_delays_ms.len() {
+        match client
+            .post(&url)
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/x-www-form-urlencoded"),
+            )
+            .body(form.clone())
+            .send()
+            .await
+        {
+            Ok(r) => {
+                resp_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < retry_delays_ms.len() {
+                    tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+                }
+            }
+        }
+    }
+    let resp = match resp_opt {
+        Some(r) => r,
+        None => {
+            let e = last_err.expect("at least one attempt ran");
+            return Err(format_reqwest_error_chain("OAuth token exchange failed", &e));
+        }
+    };
     let status = resp.status();
     let val: Value = resp
         .json()
@@ -697,7 +725,7 @@ pub async fn refresh_oauth_token(
         .body(form)
         .send()
         .await
-        .map_err(|e| format!("OAuth token refresh failed: {e}"))?;
+        .map_err(|e| format_reqwest_error_chain("OAuth token refresh failed", &e))?;
     let status = resp.status();
     let val: Value = resp
         .json()
@@ -723,13 +751,26 @@ pub async fn ensure_fresh_access_token(
     ensure_fresh_access_token_with_mirror(client, session_path, None).await
 }
 
-/// Extract the verified account `sub` from `GET /api/me`, falling back to JWT `sub` claim.
-/// Fails closed if neither yields a non-empty subject string.
+/// Extract the authenticated account `sub` from the JWT payload first (avoiding
+/// unnecessary `401 /api/me` requests on gateways where `/api/me` requires an SSO cookie),
+/// falling back to `GET /api/me` for opaque tokens. Fails closed if neither yields a subject.
 pub async fn fetch_account_sub(
     client: &reqwest::Client,
     gateway_url: &str,
     access_token: &str,
 ) -> Result<String, String> {
+    let parts: Vec<&str> = access_token.trim().split('.').collect();
+    if parts.len() == 3
+        && let Ok(raw) = URL_SAFE_NO_PAD.decode(parts[1])
+        && let Ok(claims) = serde_json::from_slice::<Value>(&raw)
+        && let Some(sub) = claims
+            .get("sub")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Ok(sub.to_owned());
+    }
     let clean_gw = validate_gateway_url(gateway_url)?;
     let url = format!("{clean_gw}/api/me");
     let bearer = HeaderValue::from_str(&format!("Bearer {}", access_token.trim()))
@@ -741,18 +782,6 @@ pub async fn fetch_account_sub(
             .get("sub")
             .or_else(|| val.get("user").and_then(|u| u.get("sub")))
             .or_else(|| val.get("email"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return Ok(sub.to_owned());
-    }
-    let parts: Vec<&str> = access_token.trim().split('.').collect();
-    if parts.len() == 3
-        && let Ok(raw) = URL_SAFE_NO_PAD.decode(parts[1])
-        && let Ok(claims) = serde_json::from_slice::<Value>(&raw)
-        && let Some(sub) = claims
-            .get("sub")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())

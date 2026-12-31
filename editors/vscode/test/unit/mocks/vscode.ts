@@ -32,9 +32,18 @@ export class FakeQuickPick {
     for (const h of this.handlers[name] ?? []) h(...args);
   }
 }
+export enum ColorThemeKind {
+  Light = 1,
+  Dark = 2,
+  HighContrast = 3,
+  HighContrastLight = 4,
+}
+
 export const quickPicks: FakeQuickPick[] = [];
 let windowStateListener: ((e: { focused: boolean }) => void) | undefined;
+const colorThemeListeners = new Set<(e: { kind: ColorThemeKind }) => void>();
 export const window = {
+  activeColorTheme: { kind: ColorThemeKind.Light },
   createOutputChannel: () => ({ info() {}, warn() {}, error() {}, debug() {}, trace() {} }),
   showInformationMessage: () => Promise.resolve(undefined),
   showWarningMessage: () => Promise.resolve(undefined),
@@ -46,6 +55,19 @@ export const window = {
     quickPicks.push(qp);
     return qp;
   },
+  onDidChangeActiveColorTheme: (listener: (e: { kind: ColorThemeKind }) => void) => {
+    colorThemeListeners.add(listener);
+    return {
+      dispose() {
+        colorThemeListeners.delete(listener);
+      },
+    };
+  },
+  _simulateColorThemeChange: (kind: ColorThemeKind) => {
+    window.activeColorTheme = { kind };
+    for (const listener of [...colorThemeListeners]) listener({ kind });
+  },
+  _colorThemeListenerCount: () => colorThemeListeners.size,
   onDidChangeWindowState: (listener: (e: { focused: boolean }) => void) => {
     windowStateListener = listener;
     return {

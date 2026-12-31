@@ -104,7 +104,7 @@ describe('draftSummary', () => {
     expect(brief.verdictLabel).toBe('Merge check needed');
     expect(brief.approveLabel).toBe('Approve & Apply');
     expect(brief.defaultTab).toBe('changes');
-    expect(brief.effectSummary).toBe('Changes status (proposed → active) and 1 section.');
+    expect(brief.effectSummary).toBe('Changes Status (proposed → active) and 1 section.');
     expect(brief.keyFields).toHaveLength(1);
     expect(brief.keyFields[0]).toMatchObject({
       key: 'status',

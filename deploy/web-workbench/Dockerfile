@@ -9,6 +9,11 @@
 
 # ---- the extension, as a .vsix --------------------------------------------------------------------
 FROM node:22-bookworm-slim AS vsix
+WORKDIR /src/packages/escurel-ui
+COPY packages/escurel-ui/package.json packages/escurel-ui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY packages/escurel-ui/ ./
+RUN npm run build
 WORKDIR /src/editors/vscode
 COPY editors/vscode/package.json editors/vscode/package-lock.json ./
 RUN npm ci --no-audit --no-fund

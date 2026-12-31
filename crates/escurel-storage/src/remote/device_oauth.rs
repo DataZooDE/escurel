@@ -403,15 +403,24 @@ impl DeviceOAuthTokenProvider {
             .map_err(|why| invalid_input(format!("device oauth authorization URL: {why}")))?;
         super::secure_url(&config.token_url)
             .map_err(|why| invalid_input(format!("device oauth token URL: {why}")))?;
-        let http = reqwest::Client::builder()
-            .timeout(config.request_timeout)
-            .connect_timeout(config.connect_timeout)
-            .build()
-            .map_err(|e| {
+        let proxy_cfg =
+            escurel_net::load_effective_proxy_config(None, None, None).map_err(|e| {
                 StoreError::Io(std::io::Error::other(format!(
-                    "device oauth HTTP client: {e}"
+                    "device oauth proxy config: {e}"
                 )))
             })?;
+        let http = escurel_net::build_reqwest_client_for_opts(
+            &config.token_url,
+            &proxy_cfg,
+            Some(config.request_timeout),
+            config.connect_timeout,
+            reqwest::redirect::Policy::default(),
+        )
+        .map_err(|e| {
+            StoreError::Io(std::io::Error::other(format!(
+                "device oauth HTTP client: {e}"
+            )))
+        })?;
         Ok(Self {
             config,
             http,

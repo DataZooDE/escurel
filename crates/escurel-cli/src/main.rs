@@ -31,6 +31,7 @@ mod agent;
 mod backup;
 mod connect;
 mod convert;
+mod export;
 mod gateway;
 mod json_file;
 mod kindfix;
@@ -38,6 +39,7 @@ mod local;
 mod mcp_stdio;
 mod mobile;
 mod output;
+mod proxy_cmd;
 mod skill_io;
 mod sync;
 mod workflow;
@@ -94,6 +96,9 @@ enum CliCommand {
     /// Pair and link this desktop node to an `escurel-gateway` (`pair | link | status | unpair`).
     #[command(subcommand)]
     Gateway(gateway::GatewayCmd),
+    /// Inspect, configure, clear, and test outbound proxy & custom CA settings.
+    #[command(subcommand)]
+    Proxy(proxy_cmd::ProxyCmd),
     /// Core CLI commands.
     #[command(flatten)]
     Core(Command),
@@ -180,6 +185,8 @@ enum Command {
     Session(agent::SessionCmd),
     /// Upload a document for ingestion into a `document`-backend skill.
     Ingest(agent::IngestArgs),
+    /// Export an ACL-readable page as standalone HTML or Markdown + SVG assets.
+    Export(export::ExportArgs),
     /// Operator surface (admin-role token required, except `health`).
     #[command(subcommand)]
     Admin(admin::AdminCmd),
@@ -192,7 +199,9 @@ enum Command {
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(export::normalize_export_format_args(
+        std::env::args_os().collect(),
+    ));
     let is_sync_cmd = matches!(&cli.cmd, CliCommand::Sync(_));
     let sync_streams_ndjson = matches!(
         &cli.cmd,
@@ -284,6 +293,11 @@ async fn run(cli: Cli) -> Result<()> {
                 json_explicit,
             )
             .await?;
+            return Ok(());
+        }
+        CliCommand::Proxy(cmd) => {
+            let value = proxy_cmd::cmd_proxy(cmd, config_path).await?;
+            output::emit(&value, fmt)?;
             return Ok(());
         }
         CliCommand::Core(cmd) => cmd,
@@ -400,6 +414,16 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Workflow(cmd) => {
             let client = Client::connect(&server, token).await?;
             workflow::run(&client, cmd).await?
+        }
+        Command::Export(args) => {
+            let allow_errors = args.allow_errors;
+            let client = Client::connect(&server, token).await?;
+            let value = export::cmd_export(&client, &args).await?;
+            output::emit(&value, fmt)?;
+            if !allow_errors && let Some(msg) = export::export_error_message(&value) {
+                anyhow::bail!("{msg}");
+            }
+            return Ok(());
         }
         other => {
             let fail_on_error = matches!(&other, Command::Ingest(a) if a.fail_on_error);

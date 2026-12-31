@@ -19,8 +19,10 @@ export const confirmStyles = css`
     flex-basis: 100%;
   }
   .confirm button.danger {
-    background: var(--vscode-button-background);
-    color: var(--vscode-button-foreground);
+    background: var(--vscode-errorForeground, #b91c1c);
+    color: var(--vscode-editor-background, #ffffff);
+    border-color: var(--vscode-errorForeground, #b91c1c);
+    font-weight: 600;
   }
 `;
 

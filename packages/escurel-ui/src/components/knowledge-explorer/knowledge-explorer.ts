@@ -1,6 +1,8 @@
 import { LitElement, css, html, nothing, svg } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import { buildPageModel } from '../../shared/page';
+import { bucketVizWidth, hasVizBlocks } from '../../shared/markdown';
+import { detectVizTheme } from '../../theme/detect-viz-theme';
 import { buildApprovalBrief, draftDecisionError } from '../../shared/draftSummary';
 import { buildSkillPageModel, isSystemSkillId } from '../../shared/skillPage';
 import { collectRecentRuns, type RecentRunEntry } from '../../shared/runModel';
@@ -11,7 +13,7 @@ import type {
   WebviewToHost,
 } from '../../shared/protocol';
 import type { DiffDraftResponse, Draft, ExpandResponse, Instance, Runtime, SearchHit, Skill } from '../../shared/types';
-import type { EscurelTransport, NeighboursResponse } from '../../transport/types';
+import type { EscurelTransport, ExpandVizOptions, NeighboursResponse } from '../../transport/types';
 import { errorText } from '../../transport/errors';
 import { hostCan, type HostCapabilities } from '../../shared/hostCapabilities';
 import { pageFile, pageSkill, pageSlug } from '../../shared/pageId';
@@ -25,6 +27,7 @@ import '../skill-page/skill-page';
 import '../review-preview/review-preview';
 import '../shared/run-rail';
 import '../shared/draft-review';
+import '../shared/loading-state';
 import type { DraftApproveEventDetail } from '../shared/draft-review';
 import type { EditorPageSummary } from '../shared/markdown-editor';
 import type { EscurelRunRail, RailFactRow, RailLinkItem } from '../shared/run-rail';
@@ -106,6 +109,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
   @state() private rawContent = '';
   @state() private saving = false;
   @state() private loadingPage = false;
+  @state() private loadingLink = false;
+  private searchDebounceTimer?: number;
+  private inFlightPageId = '';
   @state() private statusMessage = '';
   @state() private errorMessage = '';
   @state() private loaded = false;
@@ -641,15 +647,23 @@ export class EscurelKnowledgeExplorer extends LitElement {
         align-items: flex-start;
         gap: 2px;
         margin-bottom: 4px;
+        max-width: 100%;
+        width: 100%;
+        box-sizing: border-box;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        text-align: left;
         border: 1px solid var(--escurel-border);
         background: var(--vscode-editor-background, #FFFFFF);
       }
       .hit-title {
         font-weight: 600;
+        overflow-wrap: anywhere;
       }
       .hit-snippet {
         font-size: 0.85em;
         color: var(--escurel-muted);
+        overflow-wrap: anywhere;
       }
       .count-badge {
         flex-shrink: 0;
@@ -829,15 +843,15 @@ export class EscurelKnowledgeExplorer extends LitElement {
         margin: 8px 16px 0;
         padding: 7px 12px;
         border-radius: 7px;
-        border: 1px solid #fcd34d;
-        background: #fffbeb;
-        color: #92400e;
+        border: 1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 14%, var(--vscode-editor-background, #ffffff));
+        color: var(--vscode-editorWarning-foreground, #92400e);
         font-size: 0.88em;
       }
       .page-draft-banner button {
-        border: 1px solid #f59e0b;
-        background: #ffffff;
-        color: #92400e;
+        border: 1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 55%, transparent);
+        background: var(--vscode-editor-background, #ffffff);
+        color: var(--vscode-editorWarning-foreground, #92400e);
         font-weight: 600;
         font-size: 0.9em;
         padding: 3px 10px;
@@ -845,7 +859,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
         cursor: pointer;
       }
       .page-draft-banner button:hover {
-        background: #fef3c7;
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #b45309) 22%, var(--vscode-editor-background, #ffffff));
       }
       .connections-section {
         margin: 12px 16px 24px;
@@ -905,11 +919,90 @@ export class EscurelKnowledgeExplorer extends LitElement {
         color: var(--escurel-muted);
         flex-shrink: 0;
       }
+
+      /* ── Material Design 3 mobile rules (48×48dp targets, 8dp gaps, rem scaling) ── */
+      :host([compact-mobile]) {
+        font-size: 1rem;
+      }
+      .shell.compact-mobile button,
+      .shell.compact-mobile summary,
+      .shell.compact-mobile .home-btn,
+      .shell.compact-mobile .mobile-back-btn,
+      .shell.compact-mobile .connection-link {
+        min-height: 48px;
+        min-width: 48px;
+        font-size: 0.875rem;
+      }
+      .shell.compact-mobile .search input,
+      .shell.compact-mobile input[type='search'],
+      .shell.compact-mobile input[type='text'] {
+        min-height: 48px;
+        font-size: 1rem;
+        padding: 10px 12px;
+        border-radius: 12px;
+      }
+      .shell.compact-mobile .pane-catalogue {
+        font-size: 1rem;
+      }
+      .shell.compact-mobile .brand-row,
+      .shell.compact-mobile .doc-toolbar,
+      .shell.compact-mobile .toolbar-actions {
+        gap: 8px;
+      }
+      .shell.compact-mobile .pane-catalogue ul {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .shell.compact-mobile .pane-catalogue .home-btn {
+        font-family: var(--font-display, Georgia, serif);
+        font-size: 1.25rem;
+      }
+      .shell.compact-mobile .search-input,
+      .shell.compact-mobile .search-hit {
+        min-height: 48px;
+        font-size: 1rem;
+      }
+      .shell.compact-mobile .pane-catalogue .chip,
+      .shell.compact-mobile .pane-catalogue .section-heading span {
+        font-size: 0.75rem;
+      }
+      .shell.compact-mobile .cat-label,
+      .shell.compact-mobile .section-head,
+      .shell.compact-mobile .group-head,
+      .shell.compact-mobile .chip,
+      .shell.compact-mobile .count,
+      .shell.compact-mobile .connection-dir {
+        font-size: 0.75rem;
+      }
+      .shell.compact-mobile .row,
+      .shell.compact-mobile .group-toggle,
+      .shell.compact-mobile .skill-row,
+      .shell.compact-mobile .instance-row,
+      .shell.compact-mobile .tree-item {
+        min-height: 48px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        font-size: 1rem;
+      }
+      /* Hide desktop-only raw Markdown & ID-copy actions on phones */
+      .shell.compact-mobile .doc-segmented,
+      .shell.compact-mobile button.toggle-raw,
+      .shell.compact-mobile button[data-action='copy-page-id'] {
+        display: none;
+      }
     `,
   ];
 
   private lastTransport: EscurelTransport | undefined;
   private resizeObserver: ResizeObserver | undefined;
+  private themeObserver: MutationObserver | undefined;
+  private colorSchemeMedia: MediaQueryList | undefined;
+  private vizReloadTimer: number | undefined;
+  private lastVizTheme: 'light' | 'dark' | undefined;
+  private lastVizWidth: number | undefined;
+  private inFlightVizKey: string | undefined;
+  private vizRequestGeneration = 0;
   /** Raised by every navigation: an answer that belongs to an earlier one is dropped. */
   private loadGeneration = 0;
   private bootstrapGeneration = 0;
@@ -931,6 +1024,10 @@ export class EscurelKnowledgeExplorer extends LitElement {
     }
   };
 
+  private readonly onColorSchemeChange = (): void => {
+    this.scheduleVizRefreshIfChanged();
+  };
+
   override connectedCallback(): void {
     super.connectedCallback();
     window.addEventListener('keydown', this.onWindowKeydown);
@@ -939,8 +1036,25 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.resizeObserver = new ResizeObserver((entries) => {
         const w = entries[0]?.contentRect?.width ?? this.clientWidth;
         this.updateViewportWidth(w);
+        this.scheduleVizRefreshIfChanged(w);
       });
       this.resizeObserver.observe(this);
+    }
+    if (typeof MutationObserver !== 'undefined') {
+      this.themeObserver = new MutationObserver(() => {
+        this.scheduleVizRefreshIfChanged();
+      });
+      this.themeObserver.observe(this, { attributes: true, attributeFilter: ['data-theme'] });
+      if (typeof document !== 'undefined' && document.documentElement) {
+        this.themeObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-theme'],
+        });
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      this.colorSchemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+      this.colorSchemeMedia.addEventListener?.('change', this.onColorSchemeChange);
     }
   }
 
@@ -948,7 +1062,89 @@ export class EscurelKnowledgeExplorer extends LitElement {
     window.removeEventListener('keydown', this.onWindowKeydown);
     this.resizeObserver?.disconnect();
     this.resizeObserver = undefined;
+    this.themeObserver?.disconnect();
+    this.themeObserver = undefined;
+    this.colorSchemeMedia?.removeEventListener?.('change', this.onColorSchemeChange);
+    this.colorSchemeMedia = undefined;
+    if (this.vizReloadTimer !== undefined) {
+      window.clearTimeout(this.vizReloadTimer);
+      this.vizReloadTimer = undefined;
+    }
     super.disconnectedCallback();
+  }
+
+  private currentVizOptions(measuredWidth?: number): ExpandVizOptions {
+    const rawWidth = measuredWidth ?? this.clientWidth;
+    const vizTheme = detectVizTheme(this);
+    const vizWidth = bucketVizWidth(rawWidth, this.compactMobile);
+    return { renderViz: true, vizTheme, vizWidth };
+  }
+
+  private vizKey(opts: ExpandVizOptions): string {
+    return `${opts.vizTheme ?? ''}|${opts.vizWidth ?? ''}`;
+  }
+
+  private scheduleVizRefreshIfChanged(measuredWidth?: number): void {
+    if (this.activeView.kind !== 'page' || !this.activePage) return;
+    if (!hasVizBlocks(this.activePage.body)) return;
+    const next = this.currentVizOptions(measuredWidth);
+    const nextKey = this.vizKey(next);
+    const activeKey =
+      this.inFlightVizKey ??
+      (this.lastVizTheme !== undefined || this.lastVizWidth !== undefined
+        ? `${this.lastVizTheme ?? ''}|${this.lastVizWidth ?? ''}`
+        : undefined);
+    if (nextKey === activeKey) return;
+    if (this.vizReloadTimer !== undefined) {
+      window.clearTimeout(this.vizReloadTimer);
+    }
+    this.vizReloadTimer = window.setTimeout(() => {
+      this.vizReloadTimer = undefined;
+      void this.reloadActivePageViz();
+    }, 250);
+  }
+
+  private async reloadActivePageViz(): Promise<void> {
+    const t = this.transport;
+    const view = this.activeView;
+    if (
+      !t ||
+      view.kind !== 'page' ||
+      !this.activePage ||
+      !hasVizBlocks(this.activePage.body) ||
+      this.hasUnsavedRaw ||
+      this.saving ||
+      this.deciding
+    ) {
+      return;
+    }
+    const opts = this.currentVizOptions();
+    const nextKey = this.vizKey(opts);
+    const activeKey =
+      this.inFlightVizKey ??
+      (this.lastVizTheme !== undefined || this.lastVizWidth !== undefined
+        ? `${this.lastVizTheme ?? ''}|${this.lastVizWidth ?? ''}`
+        : undefined);
+    if (nextKey === activeKey) return;
+    this.inFlightVizKey = nextKey;
+    const gen = this.loadGeneration;
+    const vizGen = ++this.vizRequestGeneration;
+    const page = await t.expand(view.pageId, true, true, opts).catch(() => undefined);
+    if (vizGen === this.vizRequestGeneration) {
+      this.inFlightVizKey = undefined;
+    }
+    if (
+      !page ||
+      gen !== this.loadGeneration ||
+      vizGen !== this.vizRequestGeneration ||
+      this.hasUnsavedRaw ||
+      this.saving
+    ) {
+      return;
+    }
+    this.lastVizTheme = opts.vizTheme;
+    this.lastVizWidth = opts.vizWidth;
+    this.showPage(page, view.pageId);
   }
 
   private readRailPref(): boolean | undefined {
@@ -1066,6 +1262,14 @@ export class EscurelKnowledgeExplorer extends LitElement {
     this.confirmDiscard = false;
     this.errorMessage = '';
     this.statusMessage = '';
+    if (this.vizReloadTimer !== undefined) {
+      window.clearTimeout(this.vizReloadTimer);
+      this.vizReloadTimer = undefined;
+    }
+    this.inFlightVizKey = undefined;
+    this.lastVizTheme = undefined;
+    this.lastVizWidth = undefined;
+    this.vizRequestGeneration += 1;
     this.syncRailForView(view);
     return ++this.loadGeneration;
   }
@@ -1088,17 +1292,46 @@ export class EscurelKnowledgeExplorer extends LitElement {
   async refreshLive(): Promise<void> {
     if (!this.transport || this.hasUnsavedRaw || this.saving || this.deciding) return;
     await this.bootstrap({ preserveView: true });
+    // Re-check after awaiting bootstrap so an active save/edit/decision never loses its generation.
+    if (!this.transport || this.hasUnsavedRaw || this.saving || this.deciding) return;
     const view = this.activeView;
     if (view.kind !== 'page' || !this.activePage) return;
     const gen = this.loadGeneration;
-    const page = await this.transport.expand(view.pageId, true, true).catch(() => undefined);
-    if (!page || gen !== this.loadGeneration || this.hasUnsavedRaw || this.saving) return;
-    if (page.content_sha256 !== this.activePage?.content_sha256) this.showPage(page, view.pageId);
+    const vizGen = ++this.vizRequestGeneration;
+    const vizOpts = this.currentVizOptions();
+    this.inFlightVizKey = this.vizKey(vizOpts);
+    const page = await this.transport
+      .expand(view.pageId, true, true, vizOpts)
+      .catch(() => undefined);
+    if (vizGen === this.vizRequestGeneration) {
+      this.inFlightVizKey = undefined;
+    }
+    if (
+      !page ||
+      gen !== this.loadGeneration ||
+      vizGen !== this.vizRequestGeneration ||
+      this.hasUnsavedRaw ||
+      this.saving ||
+      this.deciding
+    ) {
+      return;
+    }
+    this.lastVizTheme = vizOpts.vizTheme;
+    this.lastVizWidth = vizOpts.vizWidth;
+    if (page.content_sha256 !== this.activePage?.content_sha256) {
+      this.showPage(page, view.pageId);
+    } else {
+      const skillId = page.page?.skill ?? view.pageId.split('/')[1] ?? '';
+      const skill = this.skills.find((s) => s.id === skillId) ?? fallbackSkill(skillId);
+      this.activePage = page;
+      this.activePageModel = buildPageModel(page, skill);
+    }
   }
 
   override updated(changed: Map<string | number | symbol, unknown>): void {
     if (changed.has('compactMobile') && (this.compactMobile || changed.get('compactMobile') === true)) {
       this.syncRailForView(this.activeView);
+      this.scheduleVizRefreshIfChanged();
     }
     if (changed.has('transport') && this.transport && this.transport !== this.lastTransport) {
       this.lastTransport = this.transport;
@@ -1134,28 +1367,38 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.canDeletePage = tools.length === 0 || tools.includes('delete_page');
 
       const failed = new Set<string>();
-      const eagerSkills = skills.filter((s) => !this.isDataFeedSkill(s));
-      const instanceEntries = await Promise.all(
-        eagerSkills.map(async (s) => {
-          try {
-            const res = await t.listInstances(s.id);
-            return [s.id, res.instances] as const;
-          } catch {
-            failed.add(s.id);
-            return [s.id, [] as Instance[]] as const;
-          }
-        }),
-      );
+      const eagerSkills = this.compactMobile
+        ? []
+        : skills.filter((s) => !this.isDataFeedSkill(s));
       let draftsFailed = false;
-      const drafts = this.canListDrafts
-        ? await t.listDrafts().catch(() => {
-            draftsFailed = true;
-            return [] as Draft[];
-          })
-        : [];
+      const [instanceEntries, drafts] = await Promise.all([
+        Promise.all(
+          eagerSkills.map(async (s) => {
+            try {
+              const res = await t.listInstances(s.id);
+              return [s.id, res.instances] as const;
+            } catch {
+              failed.add(s.id);
+              return [s.id, [] as Instance[]] as const;
+            }
+          }),
+        ),
+        this.canListDrafts
+          ? t.listDrafts().catch(() => {
+              draftsFailed = true;
+              return [] as Draft[];
+            })
+          : Promise.resolve([] as Draft[]),
+      ]);
       if (gen !== this.bootstrapGeneration) return;
-      this.instancesBySkill = Object.fromEntries(instanceEntries);
-      this.loadedSkills = Object.fromEntries(eagerSkills.map((s) => [s.id, true]));
+      this.instancesBySkill = {
+        ...this.instancesBySkill,
+        ...Object.fromEntries(instanceEntries),
+      };
+      this.loadedSkills = {
+        ...this.loadedSkills,
+        ...Object.fromEntries(eagerSkills.map((s) => [s.id, true])),
+      };
       this.failedSkills = failed;
       this.drafts = drafts;
       this.draftsFailed = draftsFailed;
@@ -1276,10 +1519,14 @@ export class EscurelKnowledgeExplorer extends LitElement {
     return !d.base_sha256 && !this.findInstance(d.target_page_id);
   }
 
-  private async onSearchInput(e: Event): Promise<void> {
+  private onSearchInput(e: Event): void {
     const value = (e.target as HTMLInputElement).value;
     this.searchQuery = value;
     const gen = ++this.searchGeneration;
+    if (this.searchDebounceTimer !== undefined) {
+      window.clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = undefined;
+    }
     const q = value.trim();
     if (!q || !this.transport) {
       this.searchHits = [];
@@ -1287,14 +1534,21 @@ export class EscurelKnowledgeExplorer extends LitElement {
       return;
     }
     this.searching = true;
-    try {
-      const res = await this.transport.search(q);
-      if (gen === this.searchGeneration) this.searchHits = res.hits;
-    } catch (err) {
-      if (gen === this.searchGeneration) this.errorMessage = errorText(err);
-    } finally {
-      if (gen === this.searchGeneration) this.searching = false;
-    }
+    const transport = this.transport;
+    const run = async () => {
+      try {
+        const res = await transport.search(q);
+        if (gen === this.searchGeneration) this.searchHits = res.hits;
+      } catch (err) {
+        if (gen === this.searchGeneration) this.errorMessage = errorText(err);
+      } finally {
+        if (gen === this.searchGeneration) this.searching = false;
+      }
+    };
+    this.searchDebounceTimer = window.setTimeout(() => {
+      this.searchDebounceTimer = undefined;
+      void run();
+    }, 220);
   }
 
   private async refreshRecentRunsForPage(pageId: string, gen = this.loadGeneration): Promise<void> {
@@ -1316,11 +1570,17 @@ export class EscurelKnowledgeExplorer extends LitElement {
   async openPage(pageId: string): Promise<void> {
     const t = this.transport;
     if (!t) return;
+    if (this.loadingPage && this.inFlightPageId === pageId) return;
+    this.inFlightPageId = pageId;
     const gen = this.navigate({ kind: 'page', pageId });
+    const vizGen = this.vizRequestGeneration;
+    const vizOpts = this.currentVizOptions();
+    this.lastVizTheme = vizOpts.vizTheme;
+    this.lastVizWidth = vizOpts.vizWidth;
     this.loadingPage = true;
     try {
       const [page, neighbours, runsRes] = await Promise.all([
-        t.expand(pageId, true, true, true),
+        t.expand(pageId, true, true, vizOpts),
         t.neighbours(pageId, 'both').catch(() => ({ page_id: pageId, inbound: [], outbound: [] })),
         t.listEvents
           ? t
@@ -1334,14 +1594,17 @@ export class EscurelKnowledgeExplorer extends LitElement {
               .catch(() => ({ events: [] }))
           : Promise.resolve({ events: [] }),
       ]);
-      if (gen !== this.loadGeneration) return;
+      if (gen !== this.loadGeneration || vizGen !== this.vizRequestGeneration) return;
       this.neighbours = neighbours;
       this.recentRuns = collectRecentRuns(runsRes.events ?? []);
       this.showPage(page, pageId);
     } catch (err) {
       if (gen === this.loadGeneration) this.errorMessage = errorText(err);
     } finally {
-      if (gen === this.loadGeneration) this.loadingPage = false;
+      if (gen === this.loadGeneration) {
+        this.loadingPage = false;
+        this.inFlightPageId = '';
+      }
     }
   }
 
@@ -1375,8 +1638,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
   async openWikilink(wikilink: string): Promise<void> {
     const t = this.transport;
-    if (!t) return;
+    if (!t || this.loadingLink) return;
     const gen = this.loadGeneration;
+    this.loadingLink = true;
     try {
       const resolved = await t.resolve(wikilink);
       if (gen !== this.loadGeneration) return;
@@ -1387,6 +1651,8 @@ export class EscurelKnowledgeExplorer extends LitElement {
       }
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.loadingLink = false;
     }
   }
 
@@ -1396,6 +1662,8 @@ export class EscurelKnowledgeExplorer extends LitElement {
     if (!t || !page?.page?.page_id) return;
     const gen = this.loadGeneration;
     this.saving = true;
+    this.vizRequestGeneration += 1;
+    this.inFlightVizKey = undefined;
     this.errorMessage = '';
     this.statusMessage = '';
     try {
@@ -1411,12 +1679,21 @@ export class EscurelKnowledgeExplorer extends LitElement {
         this.rawBaseline = this.rawContent;
         this.statusMessage = 'Change held for review as a pending draft.';
       } else {
-        const refreshed = await t.expand(page.page.page_id, true, true, true);
-        if (gen !== this.loadGeneration) return;
+        const vizGen = ++this.vizRequestGeneration;
+        const vizOpts = this.currentVizOptions();
+        this.inFlightVizKey = this.vizKey(vizOpts);
+        const refreshed = await t.expand(page.page.page_id, true, true, vizOpts);
+        if (vizGen === this.vizRequestGeneration) {
+          this.inFlightVizKey = undefined;
+        }
+        if (gen !== this.loadGeneration || vizGen !== this.vizRequestGeneration) return;
+        this.lastVizTheme = vizOpts.vizTheme;
+        this.lastVizWidth = vizOpts.vizWidth;
         this.showPage(refreshed, page.page.page_id);
         this.statusMessage = `Saved${res.new_version ? ` (${res.new_version})` : ''}.`;
       }
     } catch (err) {
+      this.inFlightVizKey = undefined;
       if (gen === this.loadGeneration) this.errorMessage = errorText(err);
     } finally {
       this.saving = false;
@@ -1606,13 +1883,16 @@ export class EscurelKnowledgeExplorer extends LitElement {
         ? '…'
         : isLoaded
           ? String(items.length)
-          : 'feed';
+          : this.isDataFeedSkill(skill)
+            ? 'feed'
+            : '›';
     const skillLabel = skill.title ?? skill.id;
     return html`
       <li class="skill-group">
         <button
           class=${`skill-row ${isActive ? 'active' : ''}`}
           title=${skillLabel}
+          aria-expanded=${expanded ? 'true' : 'false'}
           @click=${() => {
             this.toggleSkillExpanded(skill.id);
             this.openSkill(skill.id);
@@ -1628,7 +1908,14 @@ export class EscurelKnowledgeExplorer extends LitElement {
           ? html`
               <ul class="list instance-list">
                 ${isLoading && !items.length
-                  ? html`<li class="muted loading-row">Loading…</li>`
+                  ? html`<li class="loading-row" style="list-style:none;">
+                      <escurel-loading-state
+                        variant="inline"
+                        label="Loading notes…"
+                        .active=${true}
+                        @escurel-retry=${() => void this.ensureSkillInstances(skill.id)}
+                      ></escurel-loading-state>
+                    </li>`
                   : items.map((inst) => {
                       const instActive =
                         this.activeView.kind === 'page' &&
@@ -1712,23 +1999,25 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.showDraftsInSidebar && this.canListDrafts && this.drafts.length > 0;
     return html`
       <aside class="pane-catalogue" aria-label="Knowledge catalogue">
-        <div class="brand-row">
-          <button
-            class="home-btn"
-            @click=${() => {
-              this.navigate({ kind: 'home' });
-            }}
-          >
-            Escurel Explorer
-          </button>
-          <span class="chip">${userSkills.length}</span>
-        </div>
+        ${this.compactMobile
+          ? nothing
+          : html`<div class="brand-row">
+              <button
+                class="home-btn"
+                @click=${() => {
+                  this.navigate({ kind: 'home' });
+                }}
+              >
+                Escurel Explorer
+              </button>
+              <span class="chip">${userSkills.length}</span>
+            </div>`}
 
         <input
           class="search-input"
           type="search"
-          placeholder="Search knowledge…"
-          aria-label="Search knowledge"
+          placeholder=${this.compactMobile ? 'Search notes…' : 'Search knowledge…'}
+          aria-label=${this.compactMobile ? 'Search notes' : 'Search knowledge'}
           .value=${this.searchQuery}
           @input=${this.onSearchInput}
         />
@@ -1738,21 +2027,48 @@ export class EscurelKnowledgeExplorer extends LitElement {
               <section>
                 <div class="section-heading">
                   <span>Search results</span>
-                  <span>${this.searching ? '…' : this.searchHits.length}</span>
+                  ${this.searching
+                    ? html`<escurel-loading-state variant="inline" label="Searching…" .active=${true}></escurel-loading-state>`
+                    : html`<span>${this.searchHits.length}</span>`}
                 </div>
-                ${this.searchHits.length
-                  ? this.searchHits.map(
-                      (hit) => html`
+                ${this.searching
+                  ? html`<escurel-loading-state
+                      variant="list"
+                      label="Searching notes…"
+                      .rows=${2}
+                      .active=${true}
+                    ></escurel-loading-state>`
+                  : this.searchHits.length
+                    ? this.searchHits.map(
+                      (hit) => {
+                        const fm = hit.frontmatter_excerpt as Record<string, unknown> | undefined;
+                        const fmTitle =
+                          typeof fm?.title === 'string' && fm.title.trim()
+                            ? fm.title.trim()
+                            : typeof fm?.name === 'string' && fm.name.trim()
+                              ? fm.name.trim()
+                              : '';
+                        const rawSlug = (hit.slug ?? hit.page_id ?? '').replace(/\\/g, '/').split('/').pop() ?? '';
+                        const cleanSlug = rawSlug
+                          .replace(/\.md$/i, '')
+                          .replace(/[_-]+/g, ' ')
+                          .replace(/\s+/g, ' ')
+                          .trim();
+                        const niceTitle =
+                          fmTitle ||
+                          (cleanSlug ? cleanSlug.charAt(0).toUpperCase() + cleanSlug.slice(1) : hit.page_id);
+                        return html`
                         <button
                           class="search-hit"
                           @click=${() => void this.openPage(hit.page_id)}
                         >
-                          <span class="hit-title">${hit.slug ?? hit.page_id}</span>
+                          <span class="hit-title">${niceTitle}</span>
                           <span class="hit-snippet">${hit.snippet}</span>
                         </button>
-                      `,
+                      `;
+                      },
                     )
-                  : html`<p class="muted">No matching pages.</p>`}
+                  : html`<p class="muted">${this.compactMobile ? 'No matching notes.' : 'No matching pages.'}</p>`}
               </section>
             `
           : nothing}
@@ -1760,10 +2076,18 @@ export class EscurelKnowledgeExplorer extends LitElement {
         ${hasPendingDrafts ? this.renderDraftsSection(true) : nothing}
 
         <section>
-          <div class="section-heading"><span>Skills</span></div>
-          <ul class="list">
-            ${userSkills.map((skill) => this.renderSkillItem(skill))}
-          </ul>
+          <div class="section-heading"><span>${this.compactMobile ? 'Collections' : 'Skills'}</span></div>
+          ${!this.loaded && !this.errorMessage
+            ? html`<escurel-loading-state
+                variant="list"
+                label="Loading notes…"
+                .rows=${3}
+                .active=${true}
+                @escurel-retry=${() => void this.bootstrap()}
+              ></escurel-loading-state>`
+            : html`<ul class="list">
+                ${userSkills.map((skill) => this.renderSkillItem(skill))}
+              </ul>`}
           ${dataFeedSkills.length
             ? html`
                 <details class="system-skills data-feeds" ?open=${activeIsFeed}>
@@ -2058,8 +2382,12 @@ export class EscurelKnowledgeExplorer extends LitElement {
     const deletable = this.isPageDeletable(view);
     return html`
       <main class="pane-document">
-        ${pageBusy
-          ? html`<div class="escurel-progress-bar" role="progressbar" aria-label=${pageBusyLabel}></div>`
+        ${this.loadingLink || pageBusy
+          ? html`<escurel-loading-state
+              variant="bar"
+              label=${this.loadingLink ? 'Opening link…' : pageBusyLabel}
+              .active=${true}
+            ></escurel-loading-state>`
           : nothing}
         <div class="doc-toolbar">
           ${this.renderMobileBackButton()}
@@ -2182,6 +2510,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                       .skillSchema=${pageSkillObj}
                       .skills=${this.skills}
                       .pages=${this.knownEditorPages()}
+                      .renderedViz=${this.activePage?.rendered_viz}
                       .dirty=${this.hasUnsavedRaw}
                       @escurel-change=${(e: CustomEvent<{ value: string }>) => {
                         this.rawContent = e.detail.value;
@@ -2556,6 +2885,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
           .technicalRows=${technical}
           .canShowRuns=${hostCan(this.hostCapabilities, 'show-runs')}
           .canOpenRun=${hostCan(this.hostCapabilities, 'open-run')}
+          .compactMobile=${this.compactMobile}
           @escurel-rail-close=${() => this.closeContextRail()}
           @escurel-rail-open-edge=${(e: CustomEvent<{ edge: NeighbourEdge }>) =>
             void this.openEdge(e.detail.edge)}

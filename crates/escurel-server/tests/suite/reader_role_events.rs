@@ -29,8 +29,8 @@ use escurel_server::EscurelConfig;
 use escurel_storage::{FsStore, LaneStore};
 use tempfile::TempDir;
 use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
 
 const TENANT: &str = "acme";
 
@@ -56,7 +56,11 @@ struct Harness {
 }
 
 async fn fresh_harness() -> Harness {
-    let pg = Postgres::default().start().await.expect("start postgres");
+    let pg = Postgres::default()
+        .with_tag("16-alpine")
+        .start()
+        .await
+        .expect("start postgres");
     let pg_port = pg.get_host_port_ipv4(5432).await.expect("pg port");
     let catalog_dsn =
         format!("host=127.0.0.1 port={pg_port} user=postgres password=postgres dbname=postgres");
