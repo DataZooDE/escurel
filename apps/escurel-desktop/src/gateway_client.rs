@@ -1358,6 +1358,25 @@ pub fn parse_and_validate_drop_key_descriptor(
         .filter(|&g| g > 0)
         .ok_or_else(|| "drop-key descriptor missing valid `enrollment_gen`".to_owned())?;
 
+    let hpke_alg_opt = match val.get("hpke_alg") {
+        Some(raw) => {
+            let alg = raw
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "drop-key descriptor `hpke_alg` must be a non-empty string".to_owned()
+                })?;
+            if alg != escurel_offline_drop::keypair::HPKE_ALG_LABEL {
+                return Err(format!(
+                    "drop-key descriptor uses unsupported `hpke_alg` `{alg}`"
+                ));
+            }
+            Some(alg.to_owned())
+        }
+        None => None,
+    };
+
     let sig_opt = val
         .get("descriptor_sig")
         .and_then(Value::as_str)
@@ -1367,7 +1386,8 @@ pub fn parse_and_validate_drop_key_descriptor(
         return Err("desktop security descriptor missing signature".to_owned());
     }
     if let Some(sig_b64) = sig_opt {
-        let hpke_alg = req_str("hpke_alg")?;
+        let hpke_alg =
+            hpke_alg_opt.ok_or_else(|| "drop-key descriptor missing `hpke_alg`".to_owned())?;
         let origin_for_sig = signed_origin_str.as_deref().unwrap_or(clean_gw.as_str());
         let msg = canonical_drop_key_descriptor_message(
             origin_for_sig,
@@ -1448,7 +1468,8 @@ pub async fn tofu_pin_drop_key(
         != normalize_gateway_url_key(&validated.drop_target.gateway_url)
     {
         return Err(
-            "Could not verify your computer's security key. Please sign in again.".to_owned(),
+            "Could not verify your computer's security key. Sign out in Settings and sign in again to reconnect."
+                .to_owned(),
         );
     }
 
@@ -1482,7 +1503,7 @@ pub async fn tofu_pin_drop_key(
         (Some(existing_dt), Some(existing_pk)) => {
             if !descriptors_match_pin(existing_dt, existing_pk, validated) {
                 return Err(
-                    "Your computer's security key changed. Please sign in again to reconnect."
+                    "Your computer's security key changed. Sign out in Settings and sign in again to reconnect."
                         .to_owned(),
                 );
             }
@@ -1495,20 +1516,22 @@ pub async fn tofu_pin_drop_key(
             Ok(())
         }
         _ => Err(
-            "Your computer's security key is incomplete. Please sign in again to reconnect."
+            "Your computer's security key is incomplete. Sign out in Settings and sign in again to reconnect."
                 .to_owned(),
         ),
     }
 }
 
-/// Call `escurel_gateway_bootstrap` over `POST {gateway_url}/w/{workspace}/mcp` with a signed
-/// sender proof-of-possession so the desktop auto-registers this device's sender key and returns
-/// its ES256-signed drop-key descriptor in a single round-trip (works on live `escurel-gateway`
-/// with zero gateway changes!).
+/// Call `escurel_gateway_bootstrap` over `POST {gateway_url}/w/{workspace}/mcp` (or
+/// `POST {gateway_url}/n/{node}/w/{workspace}/mcp` when `explicit_node_id` is pinned) with a
+/// signed sender proof-of-possession so the desktop auto-registers this device's sender key and
+/// returns its ES256-signed drop-key descriptor in a single round-trip (works on live
+/// `escurel-gateway` with zero gateway changes!).
 pub async fn bootstrap_drop_key_over_mcp(
     client: &reqwest::Client,
     gateway_url: &str,
     workspace: &str,
+    explicit_node_id: Option<&str>,
     access_token: &str,
     sender_signing_key: &SigningKey,
     sender_device_id: &str,
@@ -1537,7 +1560,14 @@ pub async fn bootstrap_drop_key_over_mcp(
     let pop_sig: Signature = sender_signing_key.sign(pop_msg.as_bytes());
     let pop_sig_b64 = URL_SAFE_NO_PAD.encode(pop_sig.to_bytes());
 
-    let url = format!("{clean_gw}/w/{}/mcp", pct_encode(workspace));
+    let url = match explicit_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(node_id) => format!(
+            "{clean_gw}/n/{}/w/{}/mcp",
+            pct_encode(node_id),
+            pct_encode(workspace)
+        ),
+        None => format!("{clean_gw}/w/{}/mcp", pct_encode(workspace)),
+    };
     let rpc = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -1620,7 +1650,8 @@ pub async fn bootstrap_drop_key_over_mcp(
             return Ok(BootstrapDropKeyOutcome::UnsupportedByDesktop);
         }
         return Err(BootstrapDropKeyError::InvalidDescriptor(
-            "Could not verify your computer's security key. Please sign in again.".to_owned(),
+            "Could not verify your computer's security key. Sign out in Settings and sign in again to reconnect."
+                .to_owned(),
         ));
     }
 
@@ -1637,16 +1668,18 @@ pub async fn bootstrap_drop_key_over_mcp(
         })
         .ok_or_else(|| {
             BootstrapDropKeyError::InvalidDescriptor(
-                "Could not verify your computer's security key. Please sign in again.".to_owned(),
+                "Could not verify your computer's security key. Sign out in Settings and sign in again to reconnect."
+                    .to_owned(),
             )
         })?;
 
     let validated = parse_and_validate_drop_key_descriptor(&desc_val, &clean_gw, workspace, true)
         .map_err(|_| {
-        BootstrapDropKeyError::InvalidDescriptor(
-            "Could not verify your computer's security key. Please sign in again.".to_owned(),
-        )
-    })?;
+            BootstrapDropKeyError::InvalidDescriptor(
+                "Could not verify your computer's security key. Sign out in Settings and sign in again to reconnect."
+                    .to_owned(),
+            )
+        })?;
     Ok(BootstrapDropKeyOutcome::Descriptor(validated))
 }
 
@@ -1697,10 +1730,13 @@ pub async fn bootstrap_and_pin_oauth_profile(
             }
         })?;
 
+    let explicit_node_id = stored.drop_target.as_ref().map(|t| t.node_id.clone());
+
     let outcome = match bootstrap_drop_key_over_mcp(
         &client,
         &stored.gateway_url,
         &workspace,
+        explicit_node_id.as_deref(),
         &access_token,
         &signing_key,
         &sender_device_id,
@@ -1721,6 +1757,7 @@ pub async fn bootstrap_and_pin_oauth_profile(
                 &client,
                 &stored.gateway_url,
                 &workspace,
+                explicit_node_id.as_deref(),
                 &refreshed,
                 &signing_key,
                 &sender_device_id,
@@ -2516,5 +2553,71 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("DROP_PART_FAILED"), "unexpected err: {err}");
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_drop_key_over_mcp_uses_node_scoped_path_when_pinned() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_paths.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_owned();
+                seen_clone.lock().unwrap().push(path);
+                let body = r#"{"error":"NODE_OFFLINE","message":"offline"}"#;
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let sk = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let client = build_gateway_http_client(None, None).unwrap();
+        let gw = format!("http://{addr}");
+
+        let out_ws =
+            bootstrap_drop_key_over_mcp(&client, &gw, "personal", None, "tok", &sk, "dev-1")
+                .await
+                .unwrap();
+        assert!(matches!(out_ws, BootstrapDropKeyOutcome::DesktopOffline));
+
+        let out_node = bootstrap_drop_key_over_mcp(
+            &client,
+            &gw,
+            "personal",
+            Some("node-pinned-1"),
+            "tok",
+            &sk,
+            "dev-1",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out_node, BootstrapDropKeyOutcome::DesktopOffline));
+
+        srv.await.unwrap();
+        let paths = seen_paths.lock().unwrap().clone();
+        assert_eq!(
+            paths,
+            vec![
+                "/w/personal/mcp".to_owned(),
+                "/n/node-pinned-1/w/personal/mcp".to_owned(),
+            ]
+        );
     }
 }

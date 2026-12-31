@@ -1775,6 +1775,22 @@ async fn clear_remote_gateway_cmd(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 cli_bridge::save_remote_gateways(&data_dir, &[])?;
+                if let Ok(entries) = std::fs::read_dir(&data_dir) {
+                    for entry in entries.flatten() {
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if !ft.is_file() {
+                            continue;
+                        }
+                        if let Some(fname) = entry.file_name().to_str()
+                            && ((fname.starts_with("oauth-") && fname.ends_with(".json"))
+                                || (fname.starts_with("token-") && fname.ends_with(".txt")))
+                        {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
                 if let Ok(cache) = read_cache::EncryptedReadCache::open(data_dir.clone()) {
                     let _ = cache.clear_all();
                 }
@@ -2285,12 +2301,20 @@ async fn outbox_flush_cmd(
     .await
     .map_err(|e| format!("background task failed: {e}"))??;
 
+    let humanized_errors: Vec<outbox::FlushItemError> = report
+        .errors
+        .into_iter()
+        .map(|e| outbox::FlushItemError {
+            event_id: e.event_id,
+            error: outbox::humanize_outbox_error(&e.error),
+        })
+        .collect();
     emit_outbox_changed(&app, &summaries);
     Ok(serde_json::json!({
         "delivered": report.sent,
         "failed": report.failed,
         "remaining": report.remaining,
-        "errors": report.errors,
+        "errors": humanized_errors,
         "delivered_items": report.delivered,
     }))
 }
@@ -4694,7 +4718,14 @@ async fn execute_send_to_cmd(
                         "summary": summary,
                         "details": {
                             "items": details,
-                            "errors": report.errors,
+                            "errors": report
+                                .errors
+                                .into_iter()
+                                .map(|e| outbox::FlushItemError {
+                                    event_id: e.event_id,
+                                    error: outbox::humanize_outbox_error(&e.error),
+                                })
+                                .collect::<Vec<_>>(),
                         },
                     }),
                     Some(summaries),
@@ -4780,7 +4811,14 @@ async fn execute_send_to_cmd(
                         "summary": summary,
                         "details": {
                             "items": details,
-                            "errors": report.errors,
+                            "errors": report
+                                .errors
+                                .into_iter()
+                                .map(|e| outbox::FlushItemError {
+                                    event_id: e.event_id,
+                                    error: outbox::humanize_outbox_error(&e.error),
+                                })
+                                .collect::<Vec<_>>(),
                         },
                     }),
                     Some(summaries),

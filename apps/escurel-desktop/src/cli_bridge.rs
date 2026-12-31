@@ -5470,7 +5470,7 @@ impl HttpCaptureSender {
                 }
                 (Some(_), None) | (None, Some(_)) => {
                     return Err(
-                        "Your computer's security key is incomplete. Please sign in again to reconnect."
+                        "Your computer's security key is incomplete. Sign out in Settings and sign in again to reconnect."
                             .to_owned(),
                     );
                 }
@@ -5733,7 +5733,7 @@ impl HttpCaptureSender {
                 (None, None) => (None, None),
                 _ => {
                     return Err(
-                        "Your computer's security key is incomplete. Please sign in again to reconnect."
+                        "Your computer's security key is incomplete. Sign out in Settings and sign in again to reconnect."
                             .to_owned(),
                     );
                 }
@@ -13393,6 +13393,43 @@ sleep 30\n",
         assert_eq!(
             reloaded.owner_signing_pubkey_b64.as_deref(),
             Some(pub_a.as_str())
+        );
+
+        // 4) Unsupported hpke_alg MUST fail closed even with a valid ES256 signature!
+        let bad_alg = "DHKEM(X25519,HKDF-SHA256)/HKDF-SHA256/ChaCha20Poly1305";
+        let bad_alg_msg = format!(
+            "escurel-drop-key-descriptor/1\n{gw_url}\nt_1\nnode-b\n1\n{}\n{}\n{bad_alg}\n{pub_b}",
+            desc_b.enc_kid, desc_b.public_key_b64url,
+        );
+        let bad_alg_sig: Signature = sk_b.sign(bad_alg_msg.as_bytes());
+        let bad_alg_json = serde_json::json!({
+            "gateway_origin": gw_url,
+            "tenant_id": "t_1",
+            "node_id": "node-b",
+            "enrollment_gen": 1,
+            "enc_kid": desc_b.enc_kid,
+            "hpke_public_key_b64url": desc_b.public_key_b64url,
+            "hpke_alg": bad_alg,
+            "owner_signing_pubkey_b64": pub_b,
+            "descriptor_sig": URL_SAFE_NO_PAD.encode(bad_alg_sig.to_bytes()),
+        });
+        assert!(
+            crate::gateway_client::parse_and_validate_drop_key_descriptor(
+                &bad_alg_json,
+                gw_url,
+                "personal",
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::gateway_client::parse_and_validate_drop_key_descriptor(
+                &bad_alg_json,
+                gw_url,
+                "personal",
+                false,
+            )
+            .is_err()
         );
     }
 

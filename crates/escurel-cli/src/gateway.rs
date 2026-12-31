@@ -1055,7 +1055,8 @@ impl GatewayBootstrapContext {
             return Err("sender proof-of-possession signature verification failed".to_owned());
         }
 
-        // Single-use nonce check (pruned by age & bounded).
+        // Single-use nonce check (pruned by age & fail-closed on saturation so unexpired
+        // nonces within the ±300s PoP window can never be flushed to allow replay).
         {
             let mut nonces = self
                 .seen_nonces
@@ -1067,7 +1068,7 @@ impl GatewayBootstrapContext {
                 return Err("replayed sender bootstrap nonce".to_owned());
             }
             if nonces.len() >= MAX_SEEN_BOOTSTRAP_NONCES {
-                nonces.clear();
+                return Err("too many bootstrap requests; retry shortly".to_owned());
             }
             nonces.insert(key, now_s);
         }
@@ -3638,6 +3639,154 @@ mod tests {
         assert_eq!(
             ival.pointer("/result/structuredContent/sender_registered"),
             Some(&serde_json::json!(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_bootstrap_nonce_cache_fails_closed_when_full_without_wiping_unexpired_nonces()
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = GatewayPaths::new(tmp.path());
+        create_dir_0700(&paths.root).unwrap();
+        let node_signer = Arc::new(LocalSigner::generate().unwrap());
+        let hpke = Arc::new(HpkeKeypair::generate("node-cap-1", 1).unwrap());
+        let seen_nonces = Arc::new(Mutex::new(BTreeMap::new()));
+        let ctx = Arc::new(GatewayBootstrapContext {
+            gateway_origin: "https://gateway.escurel.io".to_owned(),
+            tenant_id: "t_cap".to_owned(),
+            node_id: "node-cap-1".to_owned(),
+            enrollment_gen: 1,
+            signer: node_signer,
+            hpke,
+            sender_devices_path: paths.sender_devices(),
+            sender_lock: Arc::new(Mutex::new(())),
+            seen_nonces: seen_nonces.clone(),
+            drain_notify: None,
+        });
+
+        let phone_sk = p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let phone_sec1 = phone_sk
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec();
+        let phone_pub_std = base64::engine::general_purpose::STANDARD.encode(&phone_sec1);
+        let phone_dev_id = derive_sender_device_id_from_sec1(&phone_sec1);
+        let ts = now_unix_s();
+        let captured_nonce = "nonce-captured-00001";
+        let captured_msg = canonical_sender_bootstrap_pop_message(
+            "https://gateway.escurel.io",
+            "personal",
+            &phone_dev_id,
+            &phone_pub_std,
+            ts,
+            captured_nonce,
+        );
+        let captured_sig = b64url_encode(&es256_sign(&phone_sk, captured_msg.as_bytes()));
+        let authz = TrustDecision {
+            allowed: true,
+            effective_subject: "alice@example.com".to_owned(),
+            ..Default::default()
+        };
+
+        // 1) Record captured_nonce legitimately.
+        let r1 = ctx
+            .handle_tool_call(
+                "personal",
+                &authz,
+                serde_json::json!(1),
+                &serde_json::json!({
+                    "sender_device_id": phone_dev_id,
+                    "sender_pubkey_sec1_b64": phone_pub_std,
+                    "sender_pop_ts": ts,
+                    "sender_pop_nonce": captured_nonce,
+                    "sender_pop_sig": captured_sig,
+                }),
+            )
+            .unwrap();
+        let v1: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
+        assert_eq!(
+            v1.pointer("/result/structuredContent/sender_registered"),
+            Some(&serde_json::json!(true))
+        );
+
+        // 2) Saturate seen_nonces to MAX_SEEN_BOOTSTRAP_NONCES with unexpired entries.
+        {
+            let mut g = seen_nonces.lock().unwrap();
+            let mut i = 0usize;
+            while g.len() < MAX_SEEN_BOOTSTRAP_NONCES {
+                g.insert(format!("other-dev:filler-nonce-{i:06}"), ts);
+                i += 1;
+            }
+        }
+
+        // 3) New fresh nonce MUST fail closed (rate-limited) without clearing the cache!
+        let fresh_nonce = "nonce-fresh-overflow1";
+        let fresh_msg = canonical_sender_bootstrap_pop_message(
+            "https://gateway.escurel.io",
+            "personal",
+            &phone_dev_id,
+            &phone_pub_std,
+            ts,
+            fresh_nonce,
+        );
+        let fresh_sig = b64url_encode(&es256_sign(&phone_sk, fresh_msg.as_bytes()));
+        let r2 = ctx
+            .handle_tool_call(
+                "personal",
+                &authz,
+                serde_json::json!(2),
+                &serde_json::json!({
+                    "sender_device_id": phone_dev_id,
+                    "sender_pubkey_sec1_b64": phone_pub_std,
+                    "sender_pop_ts": ts,
+                    "sender_pop_nonce": fresh_nonce,
+                    "sender_pop_sig": fresh_sig,
+                }),
+            )
+            .unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!(
+            v2.pointer("/result/isError"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(
+            v2.pointer("/result/content/0/text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .contains("too many bootstrap requests")
+        );
+        assert_eq!(
+            seen_nonces.lock().unwrap().len(),
+            MAX_SEEN_BOOTSTRAP_NONCES,
+            "unexpired nonce cache must never be cleared on saturation"
+        );
+
+        // 4) Replaying captured_nonce MUST still be rejected as a replay!
+        let r3 = ctx
+            .handle_tool_call(
+                "personal",
+                &authz,
+                serde_json::json!(3),
+                &serde_json::json!({
+                    "sender_device_id": phone_dev_id,
+                    "sender_pubkey_sec1_b64": phone_pub_std,
+                    "sender_pop_ts": ts,
+                    "sender_pop_nonce": captured_nonce,
+                    "sender_pop_sig": captured_sig,
+                }),
+            )
+            .unwrap();
+        let v3: serde_json::Value = serde_json::from_slice(&r3.body).unwrap();
+        assert_eq!(
+            v3.pointer("/result/isError"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(
+            v3.pointer("/result/content/0/text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .contains("replayed")
         );
     }
 }
