@@ -18,6 +18,10 @@ const appJsSource = fs.readFileSync(
   path.join(repoRoot, "apps/escurel-desktop/ui/app.js"),
   "utf8"
 );
+const pairLinkJsSource = fs.readFileSync(
+  path.join(repoRoot, "apps/escurel-desktop/ui/pair-link.js"),
+  "utf8"
+);
 const indexHtmlSource = fs.readFileSync(
   path.join(repoRoot, "apps/escurel-desktop/ui/index.html"),
   "utf8"
@@ -159,7 +163,23 @@ class MockElement {
   getAttribute(k) {
     return this.attrs[k] ?? null;
   }
+  removeAttribute(k) {
+    delete this.attrs[k];
+    if (k.startsWith("data-")) {
+      const camel = k
+        .slice(5)
+        .replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      delete this.dataset[camel];
+    }
+  }
 
+  remove() {
+    if (this.parentNode && Array.isArray(this.parentNode.children)) {
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    }
+    this.parentNode = null;
+  }
   appendChild(child) {
     if (!child) return child;
     child.parentNode = this;
@@ -367,8 +387,17 @@ async function bootApp(mockInvoke, options = {}) {
     : Date;
   const context = vm.createContext({
     window: mockWindow,
+    globalThis: mockWindow,
     document: mockDocument,
     Date: FakeDate,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    URL,
+    URLSearchParams,
+    Map,
+    Set,
+    HTMLElement: MockElement,
     Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
     DOMParser: class {
       parseFromString(str) {
@@ -403,6 +432,7 @@ async function bootApp(mockInvoke, options = {}) {
     requestAnimationFrame: (fn) => fn(),
   });
 
+  vm.runInContext(pairLinkJsSource, context, { filename: "pair-link.js" });
   vm.runInContext(appJsSource, context, { filename: "app.js" });
 
   for (const fn of docListeners.get("DOMContentLoaded") || []) {
@@ -1020,6 +1050,7 @@ async function runTests() {
       "escurel://pair?url=https%3A%2F%2Fevil.example.com&ws=attacker&code=abc123&name=Evil%20Desktop&exp=4102444800";
     const { byId, listeners } = await bootApp(async (cmd, args) => {
       pairCalls.push({ cmd, args });
+      if (cmd === "platform_info_cmd") return { mobile: true };
       if (cmd === "get_desktop_status_cmd") {
         return {
           os: "linux",
@@ -1270,7 +1301,8 @@ async function runTests() {
       { id: "chat", titleId: "chat-unavailable-title", descId: "chat-unavailable-desc", btnId: "chat-start-daemon-btn" },
       { id: "inspector", titleId: "inspector-unavailable-title", descId: "inspector-unavailable-desc", btnId: "inspector-start-daemon-btn" },
     ];
-    for (const v of viewSpecs) {
+    const mobileViewSpecs = viewSpecs.filter((v) => v.id === "explore" || v.id === "inbox");
+    for (const v of mobileViewSpecs) {
       await mById.get(`nav-${v.id}`).click();
       await flushMicrotasks();
       assert.equal(
@@ -1292,8 +1324,8 @@ async function runTests() {
       );
       assert.equal(
         mById.get(v.btnId).textContent,
-        "Pair & Settings",
-        `mobile ${v.id} button must read 'Pair & Settings'`
+        "Connect",
+        `mobile ${v.id} button must read 'Connect'`
       );
       // Close modal via actual close button so state.mobilePairSheetOpen resets cleanly.
       await mById.get("mobile-pair-sheet-close-btn").click();
@@ -1663,6 +1695,171 @@ async function runTests() {
     assert.equal(savedInputs.length, 1);
     assert.equal(savedInputs[0].password, null);
     console.log("PASS 14: Settings → Network renders mode/keychain/CA picker, runs Test Connection, and never leaks password or skip-verify toggle");
+  }
+
+  // Test 15: Shared Pairing Link (v=3) Universal Handling Matrix + Share Sheet Interception (Mobile & Desktop)
+  {
+    const pinK = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ";
+    const pinOk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const nodeV3Puny = `https://xn--bcher-kva.example:8443/pair#v=3&purpose=escurel.node&id=p_node_1&c=TOPSECRET_NODE_C+1&k=${pinK}&exp=4102444800&ws=personal&name=Fake%20Bank`;
+    const compV3Puny = `https://xn--bcher-kva.example:9443/pair#v=3&purpose=escurel.companion&id=p_comp_1&c=TOPSECRET_COMP_C+2&ok=${pinOk}&exp=4102444800&ws=work&name=MacBook`;
+    const unknownV4 = `https://gateway.escurel.io/pair#v=4&purpose=escurel.node&id=p_v4&c=SECRET_V4&k=${pinK}&exp=4102444800`;
+
+    // (A) Mobile: Share Sheet intercepts v=3 escurel.node -> switches to Sign in with punycode host, NEVER opens Quick Capture or claims c/k!
+    const mobileCalls = [];
+    const mob = await bootApp(async (cmd, args) => {
+      mobileCalls.push({ cmd, args });
+      if (cmd === "platform_info_cmd") return { mobile: true, os: "android" };
+      if (cmd === "get_snapshot") {
+        return {
+          ...makeSnapshot(),
+          remote_gateways: [
+            { name: "existing-pc", url: "https://old-pc.ts.net", workspace: "personal" },
+          ],
+        };
+      }
+      if (cmd === "outbox_list_cmd") return [];
+      if (cmd === "preview_pair_uri_cmd") {
+        return {
+          preview_id: "prev_v3_comp",
+          url: "https://xn--bcher-kva.example:9443",
+          host: "xn--bcher-kva.example:9443",
+          workspace: "work",
+          label: "MacBook",
+          pairing_id: "p_comp_1",
+          owner_key_thumbprint: pinOk,
+          expires_at_unix: 4102444800,
+          is_expired: false,
+        };
+      }
+      return null;
+    });
+
+    mob.window.__ESCUREL_HANDLE_SHARE__({
+      title: "Pairing link",
+      text: `Pair here:\n${nodeV3Puny}\nThanks!`,
+    });
+    await flushMicrotasks();
+
+    // Quick capture modal MUST stay hidden and MUST NOT contain secret c!
+    assert.equal(
+      mob.byId.get("modal-quick-capture")?.classList.contains("hidden"),
+      true,
+      "Share Sheet pairing link must NEVER open Quick Capture or ingest c as a note"
+    );
+    assert.equal(mob.byId.get("qc-body")?.value || "", "");
+    assert.equal(
+      mobileCalls.filter((c) => c.cmd === "preview_pair_uri_cmd" || c.cmd === "pair_from_uri_cmd" || c.cmd === "open_external_url_cmd").length,
+      0,
+      "v=3 escurel.node on phone must NEVER claim c or auto-open browser"
+    );
+    assert.equal(mob.byId.get("mobile-pair-step-signin").classList.contains("hidden"), false);
+    assert.equal(
+      mob.byId.get("mobile-gw-hint").textContent,
+      "This link is for Escurel Desktop. Confirm the host below to sign in."
+    );
+    assert.match(
+      mob.byId.get("mobile-gw-host-preview").textContent,
+      /xn--bcher-kva\.example:8443/,
+      "punycode host+port must be shown prominently outside <details> before Sign in"
+    );
+    assert.equal(mob.byId.get("mobile-gw-host-preview").classList.contains("hidden"), false);
+    assert.equal(mob.byId.get("mobile-gw-url-input").value, "https://xn--bcher-kva.example:8443");
+    assert.equal(mob.byId.get("mobile-pair-uri-paste").value, "");
+
+    // (B) Mobile: v=3 escurel.companion via Share Sheet -> shows punycode host ABOVE name + warns about existing connection + requires explicit Connect tap!
+    mob.window.__ESCUREL_HANDLE_SHARE__({ url: compV3Puny });
+    await flushMicrotasks();
+    assert.equal(mob.byId.get("modal-quick-capture")?.classList.contains("hidden"), true);
+    assert.equal(mob.byId.get("mobile-pair-confirm-panel").classList.contains("hidden"), false);
+    assert.match(mob.byId.get("mobile-pair-confirm-host").textContent, /xn--bcher-kva\.example:9443/);
+    assert.match(mob.byId.get("mobile-pair-confirm-question").textContent, /Connect to MacBook, workspace work\?/);
+    assert.equal(mob.byId.get("mobile-pair-confirm-warning").classList.contains("hidden"), false);
+    assert.match(mob.byId.get("mobile-pair-confirm-warning").textContent, /existing connection/i);
+    assert.match(mob.byId.get("mobile-pair-confirm-meta").textContent, new RegExp(pinOk));
+    // Verify DOM ordering: host element appears strictly BEFORE question/name element.
+    const confirmPanel = mob.byId.get("mobile-pair-confirm-panel");
+    const hostIdx = confirmPanel.children.findIndex((c) => c.id === "mobile-pair-confirm-host");
+    const qIdx = confirmPanel.children.findIndex((c) => c.id === "mobile-pair-confirm-question");
+    assert.ok(hostIdx >= 0 && qIdx > hostIdx, "punycode host must appear ABOVE name in confirmation panel");
+
+    // Cancel confirmation and test unknown v=4 link -> clear update guidance.
+    await mob.byId.get("mobile-pair-confirm-cancel-btn").click();
+    await flushMicrotasks();
+    mob.byId.get("mobile-pair-uri-paste").value = unknownV4;
+    await mob.byId.get("mobile-pair-uri-submit-btn").click();
+    await flushMicrotasks();
+    assert.equal(mob.byId.get("mobile-pair-sheet-error").textContent, "This link needs a newer version of Escurel.");
+    assert.equal(mob.byId.get("mobile-pair-uri-paste").value, "");
+
+    // (C) Desktop: accepts v=3 escurel.node (punycode host + org + trust key), refuses escurel.companion without calling gateway_pair_start_cmd, and warns before replacing existing enrollment!
+    let gwPaired = false;
+    const deskGwCalls = [];
+    const desk = await bootApp(async (cmd, args) => {
+      deskGwCalls.push({ cmd, args });
+      if (cmd === "platform_info_cmd") return { mobile: false, os: "linux" };
+      if (cmd === "get_snapshot") return makeSnapshot();
+      if (cmd === "outbox_list_cmd") return [];
+      if (cmd === "gateway_status_cmd") {
+        return gwPaired
+          ? { paired: true, gateway_origin: "https://existing.escurel.io", link_running: true }
+          : { paired: false };
+      }
+      if (cmd === "gateway_pair_start_cmd") {
+        return {
+          event: "sas_ready",
+          pairing_id: "p_node_1",
+          gateway_origin: "https://xn--bcher-kva.example:8443",
+          display_host: "xn--bcher-kva.example:8443",
+          org_name: "Acme GmbH",
+          tenant_id: "t_1",
+          sas: "123456",
+          trust_root_thumbprint: pinK,
+        };
+      }
+      return null;
+    });
+
+    // Companion link on Desktop -> politely refused, NEVER invokes gateway_pair_start_cmd!
+    desk.byId.get("gw-pair-uri-input").value = compV3Puny;
+    await desk.byId.get("gw-pair-start-btn").click();
+    await flushMicrotasks();
+    assert.equal(
+      deskGwCalls.filter((c) => c.cmd === "gateway_pair_start_cmd").length,
+      0,
+      "Desktop must NEVER consume c on escurel.companion link"
+    );
+    assert.equal(
+      desk.byId.get("gw-feedback-text").textContent,
+      "This link is for pairing a phone. Scan it with the Escurel mobile app."
+    );
+    assert.equal(desk.byId.get("gw-pair-uri-input").value, "", "input must be cleared so c is not retained");
+
+    // Valid v=3 escurel.node via Share Sheet on Desktop -> intercepts (no Quick Capture!), invokes gateway_pair_start_cmd, shows punycode host + org + trust key!
+    desk.window.__ESCUREL_HANDLE_SHARE__({ text: `Link: ${nodeV3Puny}` });
+    await flushMicrotasks();
+    assert.equal(desk.byId.get("modal-quick-capture")?.classList.contains("hidden"), true);
+    assert.equal(deskGwCalls.filter((c) => c.cmd === "gateway_pair_start_cmd").length, 1);
+    assert.equal(desk.byId.get("gw-sas-box").classList.contains("hidden"), false);
+    assert.equal(desk.byId.get("gw-sas-code").textContent, "123 456");
+    const sasSub = desk.byId.get("gw-sas-subtitle").textContent;
+    assert.match(sasSub, /xn--bcher-kva\.example:8443/);
+    assert.match(sasSub, /Acme GmbH/);
+    assert.match(sasSub, new RegExp(pinK));
+
+    // When already paired, Desktop warns before replacing existing enrollment (zero second gateway_pair_start_cmd call)!
+    gwPaired = true;
+    await desk.byId.get("gw-refresh-btn").click();
+    await flushMicrotasks();
+    await desk.listeners.get("escurel://pair-uri")({ payload: nodeV3Puny });
+    await flushMicrotasks();
+    assert.equal(
+      deskGwCalls.filter((c) => c.cmd === "gateway_pair_start_cmd").length,
+      1,
+      "Desktop must warn instead of silently replacing an existing gateway enrollment"
+    );
+    assert.match(desk.byId.get("gw-feedback-text").textContent, /already paired/i);
+    console.log("PASS 15: v=3 Universal Handling Matrix (Desktop, Mobile, Share Sheet interception, punycode host above name, trust key, replace warning, zero secret retention)");
   }
 
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");

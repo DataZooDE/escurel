@@ -46,7 +46,7 @@ use escurel_link_adapter::{
     McpBackend, McpForwardRequest, McpForwardResponse, NackReason, OfflineDropDrainer,
     OwnerReceipt, PendingDropSummary, RevocationDelta, RevocationStore, SenderDeviceRecord,
     SenderKeyDirectory, SseHint, WorkspaceAclChecker, default_read_only_tools,
-    normalize_escurel_pairing_uri,
+    parse_node_pairing_input,
 };
 use escurel_local::{create_dir_0700, write_secret_0600};
 use escurel_offline_drop::{DropAad, DropInnerPayload, HpkeKeypair};
@@ -85,7 +85,7 @@ pub const GATEWAY_GROUPS_HEADER: &str = "x-escurel-gateway-groups";
 
 #[derive(Subcommand, Debug)]
 pub enum GatewayCmd {
-    /// Pair this desktop node with an `escurel-gateway` using an `escurel-pair://v2?...` URI.
+    /// Pair this desktop node with an `escurel-gateway` (use `--stdin` to keep the secret off argv).
     Pair(PairArgs),
     /// Maintain the outbound WSS relay link and drain offline HPKE drops into local `escurel-server`.
     Link(LinkArgs),
@@ -117,8 +117,17 @@ impl From<CliApprovalMode> for ApprovalMode {
 
 #[derive(Args, Debug)]
 pub struct PairArgs {
-    /// Pairing URI (`escurel-pair://v2?...` or `epl-pair://v2?...`) from the gateway Console.
-    pub uri: String,
+    /// Pairing URI (`https://<origin>/pair#v=3&...`, `escurel-pair://v2?...`, or `epl-pair://v2?...`).
+    /// Deprecated: prefer `--stdin` so the one-time pairing code stays off process argv.
+    #[arg(
+        value_name = "URI",
+        required_unless_present = "stdin",
+        conflicts_with = "stdin"
+    )]
+    pub uri: Option<String>,
+    /// Read the pairing URI from standard input (recommended; keeps the one-time code off argv).
+    #[arg(long)]
+    pub stdin: bool,
     /// Friendly hostname shown in the gateway Console.
     #[arg(long)]
     pub host: Option<String>,
@@ -1835,6 +1844,60 @@ fn cmd_add_sender(paths: &GatewayPaths, args: AddSenderArgs, json_output: bool) 
     Ok(())
 }
 
+const MAX_STDIN_PAIR_URI_BYTES: usize = 8192;
+
+fn read_pairing_uri_from_reader<R: io::BufRead>(mut reader: R) -> Result<String> {
+    use std::io::Read as _;
+    let mut line = String::new();
+    let mut bounded = (&mut reader).take((MAX_STDIN_PAIR_URI_BYTES + 1) as u64);
+    bounded
+        .read_line(&mut line)
+        .context("read pairing URI from stdin")?;
+    if line.len() > MAX_STDIN_PAIR_URI_BYTES {
+        bail!("pairing URI from stdin exceeds maximum allowed length");
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    if line.trim().is_empty() {
+        bail!(
+            "no pairing URI received on stdin; pipe a pairing link into `escurel gateway pair --stdin`"
+        );
+    }
+    Ok(line)
+}
+
+fn read_pairing_uri_from_args(args: &PairArgs) -> Result<String> {
+    if args.stdin {
+        read_pairing_uri_from_reader(io::stdin().lock())
+    } else if let Some(ref uri) = args.uri {
+        eprintln!(
+            "warning: passing the pairing URI as a positional argument is deprecated because it exposes the one-time code in process listings; use `escurel gateway pair --stdin` instead."
+        );
+        Ok(uri.clone())
+    } else {
+        bail!("provide a pairing URI via `--stdin` (recommended)");
+    }
+}
+
+fn format_pairing_claim_error(err: &dyn std::fmt::Display) -> anyhow::Error {
+    let msg = err.to_string();
+    if msg.contains("HTTP 409") {
+        anyhow::anyhow!("Already used — if you didn't do this, check and revoke devices. ({msg})")
+    } else if msg.contains("HTTP 410") {
+        anyhow::anyhow!("Expired — generate a new pairing link and try again. ({msg})")
+    } else if msg.contains("HTTP 403") {
+        anyhow::anyhow!(
+            "Pairing link revoked or burned — generate a new pairing link and check devices. ({msg})"
+        )
+    } else {
+        anyhow::anyhow!("pairing claim failed: {msg}")
+    }
+}
+
 async fn cmd_pair(
     args: PairArgs,
     cli_workspace: Option<&str>,
@@ -1842,8 +1905,12 @@ async fn cmd_pair(
     paths: &GatewayPaths,
     json_output: bool,
 ) -> Result<()> {
-    let normalized = normalize_escurel_pairing_uri(&args.uri)
-        .map_err(|e| anyhow::anyhow!("invalid pairing URI: {e}"))?;
+    let raw_uri = read_pairing_uri_from_args(&args)?;
+    let parsed_input = parse_node_pairing_input(&raw_uri, args.allow_insecure_loopback)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let normalized = parsed_input
+        .to_pairing_client_string()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let workspaces = resolve_workspaces(&args.allow_workspaces, cli_workspace, cfg)?;
     create_dir_0700(&paths.root)?;
     // Fail closed unconditionally (even when `--confirm-flag` is passed by Desktop UI)
@@ -1923,7 +1990,16 @@ async fn cmd_pair(
     let pending = client
         .claim(&req)
         .await
-        .map_err(|e| anyhow::anyhow!("pairing claim failed: {e}"))?;
+        .map_err(|e| format_pairing_claim_error(&e))?;
+
+    if let Some(ref expected_id) = parsed_input.expected_pairing_id
+        && pending.pairing_id != *expected_id
+    {
+        client.reject_local();
+        bail!(
+            "gateway returned a mismatched pairing ID; pairing was stopped to protect your connection"
+        );
+    }
 
     let sas_file = PendingSasFile {
         pairing_id: pending.pairing_id.clone(),
@@ -1945,6 +2021,7 @@ async fn cmd_pair(
                 "event": "sas_ready",
                 "pairing_id": pending.pairing_id,
                 "gateway_origin": pending.gateway_origin,
+                "display_host": parsed_input.display_host,
                 "tenant_id": pending.tenant_id,
                 "org_name": pending.org_name,
                 "admin_display": pending.admin_display,
@@ -1954,8 +2031,10 @@ async fn cmd_pair(
         );
         let _ = io::stdout().flush();
     } else {
-        println!("Gateway: {}", pending.gateway_origin);
+        println!("Gateway host: {}", parsed_input.display_host);
+        println!("Gateway URL:  {}", pending.gateway_origin);
         println!("Organization: {} ({})", pending.org_name, pending.tenant_id);
+        println!("Trust key:    {}", pending.trust_root_thumbprint);
         println!("SAS verification code: {}", pending.sas);
         println!("Confirm that this exact 6-digit code matches the gateway Console.");
     }
@@ -1974,7 +2053,13 @@ async fn cmd_pair(
         print!("Does the 6-digit code match your Console? [y/N]: ");
         io::stdout().flush()?;
         let mut line = String::new();
-        io::stdin().lock().read_line(&mut line)?;
+        let read_n = io::stdin().lock().read_line(&mut line)?;
+        if read_n == 0 {
+            let _ = std::fs::remove_file(paths.pending());
+            bail!(
+                "stdin reached EOF before SAS confirmation; re-run interactively or pass --yes after verifying the 6-digit code"
+            );
+        }
         if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
             let _ = std::fs::remove_file(paths.pending());
             bail!("pairing cancelled by user");
@@ -2708,6 +2793,7 @@ mod tests {
 
     #[test]
     fn pairing_uri_normalization_and_workspace_validation() {
+        use escurel_link_adapter::normalize_escurel_pairing_uri;
         let uri =
             "escurel-pair://v2?gw=https://gw.test&c=ABC123&k=0123456789abcdef0123456789abcdef";
         let norm = normalize_escurel_pairing_uri(uri).unwrap();
@@ -2717,6 +2803,21 @@ mod tests {
         let ws = resolve_workspaces(&["team-ops".to_owned()], None, None).unwrap();
         assert_eq!(ws, vec!["team-ops".to_owned()]);
         assert!(resolve_workspaces(&["../bad".to_owned()], None, None).is_err());
+    }
+
+    #[test]
+    fn read_pairing_uri_from_reader_handles_stdin_crlf_empty_and_oversized() {
+        let ok = read_pairing_uri_from_reader(std::io::Cursor::new(
+            b"https://gateway.escurel.io/pair#v=3&purpose=escurel.node\r\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            ok,
+            "https://gateway.escurel.io/pair#v=3&purpose=escurel.node"
+        );
+        assert!(read_pairing_uri_from_reader(std::io::Cursor::new(b"   \n")).is_err());
+        let huge = vec![b'a'; MAX_STDIN_PAIR_URI_BYTES + 16];
+        assert!(read_pairing_uri_from_reader(std::io::Cursor::new(huge)).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

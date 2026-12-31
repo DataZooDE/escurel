@@ -85,9 +85,7 @@ object ShareIntentHandler {
     when (action) {
       Intent.ACTION_VIEW -> {
         val data = intent.data ?: return
-        if (data.scheme.equals("escurel", ignoreCase = true) &&
-          data.host.equals("pair", ignoreCase = true)
-        ) {
+        if (isPairingUri(data)) {
           enqueueDispatch(PendingDispatch.PairUri(data.toString()))
           return
         }
@@ -105,6 +103,12 @@ object ShareIntentHandler {
         if (uris.isEmpty() && text.isNullOrBlank()) {
           text = extractClipDataText(appContext, intent)?.take(MAX_TEXT_CHARS)
         }
+        val pairingUri = extractPairingLinkFromText(text)
+        if (pairingUri != null) {
+          // Intercept pairing links before note ingestion so `c` is NEVER queued or synced as a note.
+          enqueueDispatch(PendingDispatch.PairUri(pairingUri))
+          return
+        }
         if (uris.isNotEmpty()) {
           stageBatchAsync(appContext, uris, intent.type, title, text)
         } else if (!text.isNullOrBlank()) {
@@ -118,6 +122,12 @@ object ShareIntentHandler {
         val uris = collectSharedUris(intent, multiple = true)
         if (uris.isEmpty() && text.isNullOrBlank()) {
           text = extractClipDataText(appContext, intent)?.take(MAX_TEXT_CHARS)
+        }
+        val pairingUri = extractPairingLinkFromText(text)
+        if (pairingUri != null) {
+          // Intercept pairing links before note ingestion so `c` is NEVER queued or synced as a note.
+          enqueueDispatch(PendingDispatch.PairUri(pairingUri))
+          return
         }
         if (uris.isNotEmpty()) {
           stageBatchAsync(appContext, uris, intent.type, title, text)
@@ -173,6 +183,171 @@ object ShareIntentHandler {
       if (!raw.isNullOrBlank()) parts.add(raw)
     }
     return parts.joinToString("\n").ifBlank { null }
+  }
+
+  internal fun isPairingUri(uri: Uri): Boolean {
+    val scheme = uri.scheme?.lowercase() ?: return false
+    if (scheme == "escurel" && uri.host.equals("pair", ignoreCase = true)) {
+      return true
+    }
+    if (scheme == "escurel-pair" || scheme == "epl-pair") {
+      return true
+    }
+    if ((scheme == "https" || scheme == "http") &&
+      !uri.host.isNullOrBlank() &&
+      uri.path == "/pair" &&
+      !uri.encodedFragment.isNullOrBlank()
+    ) {
+      return true
+    }
+    return false
+  }
+
+  private fun unwrapMatchedPair(s: String): String? {
+    if (s.length < 2) return null
+    val pairs = listOf(
+      Pair('"', '"'),
+      Pair('\'', '\''),
+      Pair('`', '`'),
+      Pair('<', '>'),
+      Pair('(', ')'),
+      Pair('[', ']'),
+      Pair('«', '»'),
+      Pair('\u201C', '\u201D'),
+      Pair('\u2018', '\u2019'),
+    )
+    for ((open, close) in pairs) {
+      if (s.first() == open && s.last() == close) {
+        return s.substring(1, s.length - 1)
+      }
+    }
+    return null
+  }
+
+  private fun trimWrappingPunctuation(raw: String): String {
+    var s = raw.trim(' ')
+    val closers = setOf('"', '\'', '`', '>', ')', ']', '»', '\u201D', '\u2019')
+    while (s.length >= 2) {
+      val inner = unwrapMatchedPair(s)
+      if (inner != null) {
+        s = inner.trim(' ')
+        continue
+      }
+      val last = s.last()
+      if (last == '.' || last == ',' || last == ';' || last == '!') {
+        val prefix = s.substring(0, s.length - 1)
+        if (last == '.' && prefix.endsWith(".")) break
+        if (prefix.isNotEmpty() && closers.contains(prefix.last()) && unwrapMatchedPair(prefix) != null) {
+          s = prefix.trim(' ')
+          continue
+        }
+        val sep = prefix.indexOf('#').let { if (it >= 0) it else prefix.indexOf('?') }
+        if (sep >= 0) {
+          val tail = prefix.substring(sep + 1)
+          val lastSeg = tail.substringAfterLast('&')
+          val key = lastSeg.substringBefore('=', "")
+          if (key.isNotEmpty() && key !in setOf("c", "k", "ok", "code", "secret", "root", "token")) {
+            s = prefix
+          }
+        }
+      }
+      break
+    }
+    return s
+  }
+
+  internal fun looksLikePairingLink(raw: String): Boolean {
+    val trimmed = trimWrappingPunctuation(raw)
+    if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() || it.isISOControl() }) {
+      return false
+    }
+    val lower = trimmed.lowercase()
+    if (lower.startsWith("escurel://pair?") ||
+      lower.startsWith("escurel://pair/?") ||
+      lower.startsWith("escurel-pair://") ||
+      lower.startsWith("epl-pair://")
+    ) {
+      return true
+    }
+    val rest = when {
+      lower.startsWith("https://") -> lower.removePrefix("https://")
+      lower.startsWith("http://") -> lower.removePrefix("http://")
+      else -> return false
+    }
+    val hashIdx = rest.indexOf('#')
+    if (hashIdx <= 0 || hashIdx >= rest.length - 1) return false
+    val beforeHash = rest.substring(0, hashIdx)
+    val beforeQuery = beforeHash.substringBefore('?')
+    val slashIdx = beforeQuery.indexOf('/')
+    if (slashIdx <= 0) return false
+    val path = beforeQuery.substring(slashIdx + 1)
+    return path == "pair" || path == "pair/"
+  }
+
+  internal fun extractPairingLinkFromText(text: String?): String? {
+    if (text.isNullOrBlank()) return null
+    if (looksLikePairingLink(text)) {
+      return trimWrappingPunctuation(text)
+    }
+    val prefixes = listOf(
+      "https://",
+      "http://",
+      "escurel://pair?",
+      "escurel://pair/?",
+      "escurel-pair://",
+      "epl-pair://",
+    )
+    val stopChars = setOf('"', '\'', '`', '<', '>', '\u201C', '\u201D', '\u2018', '\u2019', '«', '»')
+    val lower = text.lowercase()
+    val starts = mutableListOf<Int>()
+    for (prefix in prefixes) {
+      var from = 0
+      while (true) {
+        val pos = lower.indexOf(prefix, from)
+        if (pos < 0) break
+        starts.add(pos)
+        from = pos + prefix.length
+      }
+    }
+    starts.sort()
+    var lastStart = -1
+    for (start in starts) {
+      if (start == lastStart) continue
+      lastStart = start
+      var end = text.length
+      var bracketDepth = 0
+      var parenDepth = 0
+      for (i in start until text.length) {
+        val ch = text[i]
+        if (ch.isWhitespace() || ch.isISOControl() || stopChars.contains(ch)) {
+          end = i
+          break
+        }
+        when (ch) {
+          '[' -> bracketDepth++
+          ']' -> {
+            if (bracketDepth == 0) {
+              end = i
+              break
+            }
+            bracketDepth--
+          }
+          '(' -> parenDepth++
+          ')' -> {
+            if (parenDepth == 0) {
+              end = i
+              break
+            }
+            parenDepth--
+          }
+        }
+      }
+      val cleaned = trimWrappingPunctuation(text.substring(start, end))
+      if (looksLikePairingLink(cleaned)) {
+        return cleaned
+      }
+    }
+    return null
   }
 
   private fun enqueueTextShare(title: String?, text: String) {

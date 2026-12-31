@@ -1,0 +1,1045 @@
+{
+  "version": 1,
+  "description": "Normative shared pairing link v=3 test vectors executed identically by Rust, TypeScript, and C++ parsers.",
+  "cases": [
+    {
+      "id": "valid_node_canonical",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=EPL-ABCD-EFGH.AQIDBAUGBwgJCgsMDQ4PEA&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=personal&name=My%20Desktop",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "pair_1",
+        "c": "EPL-ABCD-EFGH.AQIDBAUGBwgJCgsMDQ4PEA",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": "My Desktop"
+      }
+    },
+    {
+      "id": "valid_node_minimal_no_ws_no_name",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_min&c=EPL-WXYZ-2345.AQIDBAUGBwgJCgsMDQ4PEA&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "pair_min",
+        "c": "EPL-WXYZ-2345.AQIDBAUGBwgJCgsMDQ4PEA",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": null,
+        "name": null
+      }
+    },
+    {
+      "id": "valid_node_default_port_normalized_and_case_preserved",
+      "input": "HTTPS://GATEWAY.ESCUREL.IO:443/pair#v=3&purpose=escurel.node&id=Pair_Case_1&c=AbCdEf+123456&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=Team_Ops",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "Pair_Case_1",
+        "c": "AbCdEf+123456",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "Team_Ops",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_node_custom_port",
+      "input": "https://gateway.escurel.io:8443/pair#v=3&purpose=escurel.node&id=pair_port&c=EPL-ABCD-EFGH.AQIDBAUGBwgJCgsMDQ4PEA&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=personal",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io:8443",
+        "host": "gateway.escurel.io",
+        "port": 8443,
+        "display_host": "gateway.escurel.io:8443",
+        "id": "pair_port",
+        "c": "EPL-ABCD-EFGH.AQIDBAUGBwgJCgsMDQ4PEA",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_companion_canonical",
+      "input": "https://macbook.tailnet.ts.net/pair#v=3&purpose=escurel.companion&id=comp_1&c=a1b2c3d4e5f6a1b2c3d4e5f6&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&exp=4102444800&ws=personal&name=Joachims%20MacBook",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.companion",
+        "origin": "https://macbook.tailnet.ts.net",
+        "host": "macbook.tailnet.ts.net",
+        "port": null,
+        "display_host": "macbook.tailnet.ts.net",
+        "id": "comp_1",
+        "c": "a1b2c3d4e5f6a1b2c3d4e5f6",
+        "k": null,
+        "ok_pin": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": "Joachims MacBook"
+      }
+    },
+    {
+      "id": "valid_companion_uppercase_ok_normalized",
+      "input": "https://macbook.tailnet.ts.net:8443/pair#v=3&purpose=escurel.companion&id=comp_2&c=secret_companion_code&ok=0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef&exp=4102444800&ws=work",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.companion",
+        "origin": "https://macbook.tailnet.ts.net:8443",
+        "host": "macbook.tailnet.ts.net",
+        "port": 8443,
+        "display_host": "macbook.tailnet.ts.net:8443",
+        "id": "comp_2",
+        "c": "secret_companion_code",
+        "k": null,
+        "ok_pin": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "exp": 4102444800,
+        "ws": "work",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_companion_bidi_label_sanitized",
+      "input": "https://macbook.tailnet.ts.net/pair#v=3&purpose=escurel.companion&id=comp_bidi&c=secret_bidi_1&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&exp=4102444800&ws=personal&name=My%E2%80%AEMac%E2%80%8BBook",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.companion",
+        "origin": "https://macbook.tailnet.ts.net",
+        "host": "macbook.tailnet.ts.net",
+        "port": null,
+        "display_host": "macbook.tailnet.ts.net",
+        "id": "comp_bidi",
+        "c": "secret_bidi_1",
+        "k": null,
+        "ok_pin": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": "MyMacBook"
+      }
+    },
+    {
+      "id": "valid_plus_stays_literal_in_code_and_name",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_plus&c=abc+def%2Bghi+123&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=personal&name=Team+Alpha%20HQ",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "pair_plus",
+        "c": "abc+def+ghi+123",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": "Team+Alpha HQ"
+      }
+    },
+    {
+      "id": "valid_ipv6_with_port",
+      "input": "https://[2001:db8::1]:8443/pair#v=3&purpose=escurel.companion&id=comp_v6&c=code_ipv6_1&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&exp=4102444800&ws=personal",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.companion",
+        "origin": "https://[2001:db8::1]:8443",
+        "host": "[2001:db8::1]",
+        "port": 8443,
+        "display_host": "[2001:db8::1]:8443",
+        "id": "comp_v6",
+        "c": "code_ipv6_1",
+        "k": null,
+        "ok_pin": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_ipv6_default_port_uppercase",
+      "input": "https://[2001:DB8::1]:443/pair#v=3&purpose=escurel.node&id=pair_v6&c=code_ipv6_2&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://[2001:db8::1]",
+        "host": "[2001:db8::1]",
+        "port": null,
+        "display_host": "[2001:db8::1]",
+        "id": "pair_v6",
+        "c": "code_ipv6_2",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": null,
+        "name": null
+      }
+    },
+    {
+      "id": "valid_punycode_host_preserved",
+      "input": "https://xn--mnchen-3ya.example/pair#v=3&purpose=escurel.node&id=pair_puny&c=code_puny_1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=personal&name=Fake%20Google",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://xn--mnchen-3ya.example",
+        "host": "xn--mnchen-3ya.example",
+        "port": null,
+        "display_host": "xn--mnchen-3ya.example",
+        "id": "pair_puny",
+        "c": "code_puny_1",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": "Fake Google"
+      }
+    },
+    {
+      "id": "valid_punycode_host_uppercase_with_port",
+      "input": "https://XN--BCHER-KVA.EXAMPLE:9443/pair#v=3&purpose=escurel.companion&id=comp_puny&c=code_puny_2&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&exp=4102444800&ws=personal",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.companion",
+        "origin": "https://xn--bcher-kva.example:9443",
+        "host": "xn--bcher-kva.example",
+        "port": 9443,
+        "display_host": "xn--bcher-kva.example:9443",
+        "id": "comp_puny",
+        "c": "code_puny_2",
+        "k": null,
+        "ok_pin": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_local_dev_http_127_0_0_1_opt_in",
+      "input": "http://127.0.0.1:8787/pair#v=3&purpose=escurel.node&id=pair_local&c=EPL-ABCD-EFGH.AQIDBAUGBwgJCgsMDQ4PEA&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=personal",
+      "allow_insecure_local_dev": true,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "http://127.0.0.1:8787",
+        "host": "127.0.0.1",
+        "port": 8787,
+        "display_host": "127.0.0.1:8787",
+        "id": "pair_local",
+        "c": "EPL-ABCD-EFGH.AQIDBAUGBwgJCgsMDQ4PEA",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_local_dev_http_127_0_0_1_default_port",
+      "input": "http://127.0.0.1:80/pair#v=3&purpose=escurel.companion&id=comp_local&c=local_code_1&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&exp=4102444800&ws=personal",
+      "allow_insecure_local_dev": true,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.companion",
+        "origin": "http://127.0.0.1",
+        "host": "127.0.0.1",
+        "port": null,
+        "display_host": "127.0.0.1",
+        "id": "comp_local",
+        "c": "local_code_1",
+        "k": null,
+        "ok_pin": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_wrapping_angle_brackets",
+      "input": "  <https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_ang&c=code+ang&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=personal>  ",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "pair_ang",
+        "c": "code+ang",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_wrapping_quotes_and_period",
+      "input": "\"https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_q&c=code+q&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=personal\".",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "pair_q",
+        "c": "code+q",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_wrapping_parens_and_comma",
+      "input": "(https://gateway.escurel.io/pair#v=3&purpose=escurel.companion&id=comp_p&c=code+p&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&exp=4102444800&ws=personal),",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.companion",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "comp_p",
+        "c": "code+p",
+        "k": null,
+        "ok_pin": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_wrapping_square_brackets",
+      "input": "[https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_br&c=code_br&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=personal]",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "pair_br",
+        "c": "code_br",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_wrapping_curly_quotes_and_inner_period",
+      "input": "\u201chttps://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_curly&c=EPL-ABCD-EFGH.AQIDBAUGBwgJCgsMDQ4PEA&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=personal.\u201d",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "pair_curly",
+        "c": "EPL-ABCD-EFGH.AQIDBAUGBwgJCgsMDQ4PEA",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_trailing_period_after_ws_preserves_dot_in_code",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_dot&c=EPL-ABCD-EFGH.AQIDBAUGBwgJCgsMDQ4PEA&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=personal.",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "pair_dot",
+        "c": "EPL-ABCD-EFGH.AQIDBAUGBwgJCgsMDQ4PEA",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_wrapping_angle_brackets_with_code_last",
+      "input": "<https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_wrap&ws=personal&exp=4102444800&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&c=abc+123>.",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "pair_wrap",
+        "c": "abc+123",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_bare_trailing_period_on_code_never_mutates_code",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_nodot&ws=personal&exp=4102444800&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&c=code123.",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "pair_nodot",
+        "c": "code123.",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_unmatched_closing_paren_with_period_on_c_never_mutates_c",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_unm&ws=personal&exp=4102444800&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&c=abc).",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.node",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "pair_unm",
+        "c": "abc).",
+        "k": "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+        "ok_pin": null,
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": null
+      }
+    },
+    {
+      "id": "valid_name_ideographic_space_trimmed",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.companion&id=comp_sp&c=code_sp_1&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&exp=4102444800&ws=personal&name=%E3%80%80Mac%E3%80%80",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": true,
+        "version": 3,
+        "purpose": "escurel.companion",
+        "origin": "https://gateway.escurel.io",
+        "host": "gateway.escurel.io",
+        "port": null,
+        "display_host": "gateway.escurel.io",
+        "id": "comp_sp",
+        "c": "code_sp_1",
+        "k": null,
+        "ok_pin": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "exp": 4102444800,
+        "ws": "personal",
+        "name": "Mac"
+      }
+    },
+    {
+      "id": "reject_bare_trailing_period_on_k_does_not_mutate_pin",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_kdot&ws=personal&exp=4102444800&c=code123&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI.",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_pin"
+      }
+    },
+    {
+      "id": "reject_bare_trailing_period_on_ok_does_not_mutate_pin",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.companion&id=comp_okdot&ws=personal&exp=4102444800&c=code123&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_pin"
+      }
+    },
+    {
+      "id": "reject_truncated_ellipsis_ascii",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_tr&c=code123&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=pers...",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_truncated_ellipsis_unicode",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_tru&c=code123&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=pers\u2026",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_duplicate_key_c",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_dup&c=one&c=two&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "duplicate_key"
+      }
+    },
+    {
+      "id": "reject_duplicate_key_percent_encoded",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_dupp&c=one&%63=two&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "duplicate_key"
+      }
+    },
+    {
+      "id": "reject_duplicate_key_v",
+      "input": "https://gateway.escurel.io/pair#v=3&v=3&purpose=escurel.node&id=pair_dupv&c=one&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "duplicate_key"
+      }
+    },
+    {
+      "id": "reject_unknown_extra_param",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_extra&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&foo=bar",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "unknown_parameter"
+      }
+    },
+    {
+      "id": "reject_node_with_companion_ok_param",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_mix1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "unknown_parameter"
+      }
+    },
+    {
+      "id": "reject_companion_with_node_k_param",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.companion&id=comp_mix2&c=code1&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "unknown_parameter"
+      }
+    },
+    {
+      "id": "reject_unknown_version_4_with_future_field",
+      "input": "https://gateway.escurel.io/pair#v=4&purpose=escurel.node&id=pair_v4&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&future_flag=1",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "unsupported_version",
+        "message_contains": "This link needs a newer version of Escurel."
+      }
+    },
+    {
+      "id": "reject_unknown_version_2",
+      "input": "https://gateway.escurel.io/pair#v=2&purpose=escurel.node&id=pair_v2&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "unsupported_version",
+        "message_contains": "This link needs a newer version of Escurel."
+      }
+    },
+    {
+      "id": "reject_unknown_purpose_outpost",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=erpl.outpost&id=pair_op&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&sid=S4H",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "unsupported_purpose",
+        "message_contains": "This link needs a newer version of Escurel."
+      }
+    },
+    {
+      "id": "reject_unknown_purpose_future",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.future&id=pair_fut&c=code1&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "unsupported_purpose",
+        "message_contains": "This link needs a newer version of Escurel."
+      }
+    },
+    {
+      "id": "reject_malformed_version_non_numeric",
+      "input": "https://gateway.escurel.io/pair#v=three&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_control_char_raw_newline",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code\n1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "control_character"
+      }
+    },
+    {
+      "id": "reject_control_char_raw_nul",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code\u00001&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "control_character"
+      }
+    },
+    {
+      "id": "reject_control_char_percent_encoded_lf",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code%0A1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "control_character"
+      }
+    },
+    {
+      "id": "reject_control_char_percent_encoded_del",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&name=Mac%7FBook",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "control_character"
+      }
+    },
+    {
+      "id": "reject_control_char_c1_utf8",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&name=Mac%C2%85Book",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "control_character"
+      }
+    },
+    {
+      "id": "reject_userinfo_user_only",
+      "input": "https://alice@gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_authority"
+      }
+    },
+    {
+      "id": "reject_userinfo_user_pass",
+      "input": "https://alice:secret@gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_authority"
+      }
+    },
+    {
+      "id": "reject_http_remote_default",
+      "input": "http://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "insecure_scheme"
+      }
+    },
+    {
+      "id": "reject_http_remote_even_with_local_dev_opt_in",
+      "input": "http://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": true,
+      "expect": {
+        "ok": false,
+        "error_kind": "insecure_scheme"
+      }
+    },
+    {
+      "id": "reject_http_127_0_0_1_without_opt_in",
+      "input": "http://127.0.0.1:8787/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "insecure_scheme"
+      }
+    },
+    {
+      "id": "reject_http_localhost_even_with_opt_in",
+      "input": "http://localhost:8787/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": true,
+      "expect": {
+        "ok": false,
+        "error_kind": "insecure_scheme"
+      }
+    },
+    {
+      "id": "reject_http_ipv6_loopback_even_with_opt_in",
+      "input": "http://[::1]:8787/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": true,
+      "expect": {
+        "ok": false,
+        "error_kind": "insecure_scheme"
+      }
+    },
+    {
+      "id": "reject_c_unicode_whitespace_nbsp",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code%C2%A01&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_c_truncated_unicode_ellipsis",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=abc%E2%80%A6&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_token_param_instead_of_c",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.companion&id=comp_tok&token=perm_bearer_secret&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&exp=4102444800&ws=personal",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "legacy_bearer_token"
+      }
+    },
+    {
+      "id": "reject_token_param_alongside_c",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.companion&id=comp_tok2&c=one_time&token=perm_bearer_secret&ok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&exp=4102444800&ws=personal",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "legacy_bearer_token"
+      }
+    },
+    {
+      "id": "reject_query_string_present",
+      "input": "https://gateway.escurel.io/pair?foo=bar#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_empty_query_marker",
+      "input": "https://gateway.escurel.io/pair?#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_wrong_path_trailing_slash",
+      "input": "https://gateway.escurel.io/pair/#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_wrong_path_other",
+      "input": "https://gateway.escurel.io/login#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_missing_fragment",
+      "input": "https://gateway.escurel.io/pair",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_second_hash_in_fragment",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800#extra",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_raw_unicode_idn_host",
+      "input": "https://m\u00fcnchen.example/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_authority"
+      }
+    },
+    {
+      "id": "reject_invalid_ipv6_host",
+      "input": "https://[not-ipv6]:8443/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_authority"
+      }
+    },
+    {
+      "id": "reject_ipv6_zone_id",
+      "input": "https://[fe80::1%25eth0]:8443/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_authority"
+      }
+    },
+    {
+      "id": "reject_node_missing_k",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&exp=4102444800&ws=personal",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "missing_required"
+      }
+    },
+    {
+      "id": "reject_node_malformed_k_short",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=AAAA&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_pin"
+      }
+    },
+    {
+      "id": "reject_node_malformed_k_padded",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15Rk=&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_pin"
+      }
+    },
+    {
+      "id": "reject_companion_missing_ok",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.companion&id=comp_1&c=code1&exp=4102444800&ws=personal",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "missing_required"
+      }
+    },
+    {
+      "id": "reject_companion_malformed_ok_short",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.companion&id=comp_1&c=code1&ok=deadbeef&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_pin"
+      }
+    },
+    {
+      "id": "reject_companion_malformed_ok_nonhex",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.companion&id=comp_1&c=code1&ok=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_pin"
+      }
+    },
+    {
+      "id": "reject_missing_id",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "missing_required"
+      }
+    },
+    {
+      "id": "reject_missing_c",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "missing_required"
+      }
+    },
+    {
+      "id": "reject_missing_exp",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "missing_required"
+      }
+    },
+    {
+      "id": "reject_invalid_exp_zero",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=0",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_invalid_exp_non_numeric",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=tomorrow",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_invalid_ws_wildcard",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=*",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_invalid_ws_traversal",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&ws=../secret",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_invalid_percent_escape",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&name=bad%ZZname",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_invalid_utf8_percent",
+      "input": "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&name=%FF%FE",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_empty_fragment_segment",
+      "input": "https://gateway.escurel.io/pair#v=3&&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    },
+    {
+      "id": "reject_invalid_port_leading_zero",
+      "input": "https://gateway.escurel.io:0443/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_authority"
+      }
+    },
+    {
+      "id": "reject_invalid_port_out_of_range",
+      "input": "https://gateway.escurel.io:70000/pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_authority"
+      }
+    },
+    {
+      "id": "reject_backslash_in_url",
+      "input": "https://gateway.escurel.io\\pair#v=3&purpose=escurel.node&id=pair_1&c=code1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800",
+      "allow_insecure_local_dev": false,
+      "expect": {
+        "ok": false,
+        "error_kind": "invalid_format"
+      }
+    }
+  ]
+}

@@ -122,3 +122,4 @@ export * from './firstView';
 export * from './toolProfiles';
 export * from './transcript';
 export * from './routing';
+export * from './pairingLink';

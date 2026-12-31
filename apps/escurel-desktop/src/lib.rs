@@ -362,16 +362,13 @@ fn start_gateway_supervisor(app: &AppHandle, ca_bundle: Option<String>) -> Resul
                     }
                     break None;
                 }
-                let polled = child_slot
-                    .lock()
-                    .ok()
-                    .and_then(|mut guard| {
-                        let res = guard.as_mut()?.try_wait().ok()?;
-                        if res.is_some() {
-                            let _ = guard.take();
-                        }
-                        res
-                    });
+                let polled = child_slot.lock().ok().and_then(|mut guard| {
+                    let res = guard.as_mut()?.try_wait().ok()?;
+                    if res.is_some() {
+                        let _ = guard.take();
+                    }
+                    res
+                });
                 if let Some(st) = polled {
                     break Some(st);
                 }
@@ -455,6 +452,80 @@ async fn gateway_set_reachable_cmd(app: AppHandle, enabled: bool) -> Result<Valu
 }
 
 #[cfg(not(mobile))]
+fn validate_desktop_gateway_pair_uri(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("Invalid pairing link: control characters are forbidden".to_owned());
+    }
+    let trimmed = datazoo_link_core::trim_wrapping_chat_punctuation(raw).map_err(|e| e.message)?;
+    if trimmed.is_empty() {
+        return Err("Paste a pairing link from your gateway Console first.".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("escurel://pair?") || lower.starts_with("escurel://pair/?") {
+        return Err(datazoo_link_core::PAIRING_LINK_V3_COMPANION_REFUSAL_MESSAGE.to_owned());
+    }
+    if lower.starts_with("escurel-pair://v2?") || lower.starts_with("epl-pair://v2?") {
+        if let Some((_, query)) = trimmed.split_once('?') {
+            for seg in query.split('&') {
+                let key = seg.split_once('=').map_or(seg, |(k, _)| k);
+                if key.eq_ignore_ascii_case("token") {
+                    return Err(
+                        "Permanent bearer token pairing links are rejected; generate a fresh single-use pairing link."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        return Ok(trimmed.to_owned());
+    }
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        let parsed = datazoo_link_core::parse_pairing_link_v3(
+            trimmed,
+            datazoo_link_core::PairingLinkV3Options::default(),
+        )
+        .map_err(|e| e.message)?;
+        if parsed.purpose == datazoo_link_core::PairingPurpose::EscurelCompanion {
+            return Err(datazoo_link_core::PAIRING_LINK_V3_COMPANION_REFUSAL_MESSAGE.to_owned());
+        }
+        return Ok(trimmed.to_owned());
+    }
+    Err("That does not look like a valid Escurel Desktop pairing link.".to_owned())
+}
+
+#[cfg(not(mobile))]
+fn build_gateway_pair_cli_args(
+    flag_path: &Path,
+    workspace: Option<&str>,
+    approval_mode: Option<&str>,
+    ca_bundle: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "gateway".to_owned(),
+        "pair".to_owned(),
+        "--stdin".to_owned(),
+        "--json".to_owned(),
+        "--confirm-flag".to_owned(),
+        flag_path.display().to_string(),
+    ];
+    if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--workspace".to_owned());
+        args.push(ws.to_owned());
+    }
+    if let Some(mode) = approval_mode
+        .map(str::trim)
+        .filter(|s| matches!(*s, "solo-confirm" | "team-four-eyes"))
+    {
+        args.push("--approval-mode".to_owned());
+        args.push(mode.to_owned());
+    }
+    if let Some(ca) = ca_bundle.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--ca-bundle".to_owned());
+        args.push(ca.to_owned());
+    }
+    args
+}
+
+#[cfg(not(mobile))]
 #[tauri::command]
 async fn gateway_pair_start_cmd(
     app: AppHandle,
@@ -463,6 +534,7 @@ async fn gateway_pair_start_cmd(
     approval_mode: Option<String>,
     ca_bundle: Option<String>,
 ) -> Result<Value, String> {
+    let mut clean_uri = validate_desktop_gateway_pair_uri(&uri)?;
     let bin = gateway_cli_bin()?;
     let cached_dir = app
         .state::<LocalDataDirCache>()
@@ -497,32 +569,12 @@ async fn gateway_pair_start_cmd(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let mut args = vec![
-        "gateway".to_owned(),
-        "pair".to_owned(),
-        uri.trim().to_owned(),
-        "--json".to_owned(),
-        "--confirm-flag".to_owned(),
-        flag_path.display().to_string(),
-    ];
-    if let Some(ws) = workspace
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
-        args.push("--workspace".to_owned());
-        args.push(ws);
-    }
-    if let Some(mode) = approval_mode
-        .map(|s| s.trim().to_owned())
-        .filter(|s| matches!(s.as_str(), "solo-confirm" | "team-four-eyes"))
-    {
-        args.push("--approval-mode".to_owned());
-        args.push(mode);
-    }
-    if let Some(ref ca) = ca_bundle_for_link {
-        args.push("--ca-bundle".to_owned());
-        args.push(ca.clone());
-    }
+    let args = build_gateway_pair_cli_args(
+        &flag_path,
+        workspace.as_deref(),
+        approval_mode.as_deref(),
+        ca_bundle_for_link.as_deref(),
+    );
 
     let flag_for_state = flag_path.clone();
     let app_for_watcher = app.clone();
@@ -533,14 +585,30 @@ async fn gateway_pair_start_cmd(
     let child_for_state = Arc::clone(&child_slot);
 
     let sas_val = tauri::async_runtime::spawn_blocking(move || {
-        use std::io::{BufRead as _, BufReader};
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use zeroize::Zeroize as _;
         let mut child = new_hidden_cli_command(&bin)
             .args(&args)
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("failed to launch escurel gateway pair: {e}"))?;
+        if let Some(mut child_stdin) = child.stdin.take() {
+            let write_res = writeln!(child_stdin, "{clean_uri}").and_then(|()| child_stdin.flush());
+            clean_uri.zeroize();
+            drop(child_stdin);
+            if let Err(e) = write_res {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to pass pairing link via stdin: {e}"));
+            }
+        } else {
+            clean_uri.zeroize();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("missing stdin pipe for escurel gateway pair".to_owned());
+        }
         let stdout = child
             .stdout
             .take()
@@ -613,9 +681,7 @@ async fn gateway_pair_start_cmd(
             let _ = std::fs::remove_file(&flag_path);
 
             if let Ok(mut guard) = app_for_watcher.state::<PendingGatewaySasState>().0.lock()
-                && guard
-                    .as_ref()
-                    .is_some_and(|p| p.pairing_id == pairing_id)
+                && guard.as_ref().is_some_and(|p| p.pairing_id == pairing_id)
             {
                 *guard = None;
             }
@@ -1012,10 +1078,7 @@ async fn gateway_unpair_cmd(app: AppHandle) -> Result<Value, String> {
     })
     .await
     .map_err(|e| e.to_string())??;
-    emit_gateway_status_changed(
-        &app,
-        serde_json::json!({ "event": "unpaired", "ok": true }),
-    );
+    emit_gateway_status_changed(&app, serde_json::json!({ "event": "unpaired", "ok": true }));
     Ok(res)
 }
 
@@ -3621,7 +3684,8 @@ fn clear_proxy_password_cmd() -> Result<proxy_settings::ProxySettingsView, Strin
 async fn test_proxy_connection_cmd(
     input: Option<proxy_settings::ProxySettingsInput>,
 ) -> proxy_settings::ProxyTestResult {
-    if let Err(msg) = ensure_desktop_command_allowed("test_proxy_connection_cmd", IS_MOBILE_PLATFORM)
+    if let Err(msg) =
+        ensure_desktop_command_allowed("test_proxy_connection_cmd", IS_MOBILE_PLATFORM)
     {
         return proxy_settings::ProxyTestResult {
             ok: false,
@@ -5173,7 +5237,11 @@ pub fn run() {
                 tauri::RunEvent::Opened { urls } => {
                     let url_strings: Vec<String> =
                         urls.into_iter().map(|u| u.to_string()).collect();
-                    let paths = send_to::extract_file_paths_from_urls(&url_strings);
+                    let (pair_uris, paths) = extract_opened_pairing_and_file_urls(&url_strings);
+                    if let Some(first_pair) = pair_uris.into_iter().next() {
+                        tray::show_main_window(app_handle);
+                        let _ = app_handle.emit("escurel://pair-uri", first_pair);
+                    }
                     if !paths.is_empty() {
                         tray::show_main_window(app_handle);
                         let added = app_handle.state::<PendingSendToPaths>().push_all(paths);
@@ -5189,12 +5257,96 @@ pub fn run() {
         });
 }
 
+#[cfg(all(not(mobile), any(target_os = "macos", test)))]
+fn extract_opened_pairing_and_file_urls(urls: &[String]) -> (Vec<String>, Vec<PathBuf>) {
+    let mut pair_uris = Vec::new();
+    let mut other_urls = Vec::new();
+    for raw in urls {
+        if datazoo_link_core::looks_like_pairing_link(raw) {
+            pair_uris.push(raw.clone());
+        } else {
+            other_urls.push(raw.clone());
+        }
+    }
+    let paths = send_to::extract_file_paths_from_urls(&other_urls);
+    (pair_uris, paths)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         SHARE_STAGING_DIR_NAME, consume_staged_share_file, discard_staged_share_file,
         sanitize_notification_text, validate_staged_share_filename, with_staged_share_file,
     };
+
+    #[cfg(not(mobile))]
+    #[test]
+    fn desktop_gateway_pair_uses_stdin_never_argv_and_validates_purposes() {
+        let pin_k = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ";
+        let ok_pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let node_uri = format!(
+            "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=p1&c=SECRET_NEVER_ARGV&k={pin_k}&exp=4102444800"
+        );
+        let validated =
+            super::validate_desktop_gateway_pair_uri(&node_uri).expect("valid v3 node link");
+        assert_eq!(validated, node_uri);
+
+        let args = super::build_gateway_pair_cli_args(
+            std::path::Path::new("/var/tmp/confirm-1.flag"),
+            Some("personal"),
+            Some("solo-confirm"),
+            None,
+        );
+        assert!(args.iter().any(|a| a == "--stdin"), "must pass --stdin");
+        assert!(
+            args.iter()
+                .all(|a| !a.contains("SECRET_NEVER_ARGV") && !a.contains("#v=3")),
+            "pairing URI/secret must NEVER appear in CLI argv: {args:?}"
+        );
+
+        let comp_uri = format!(
+            "https://my-mac.ts.net/pair#v=3&purpose=escurel.companion&id=p2&c=COMP_SECRET&ok={ok_pin}&exp=4102444800"
+        );
+        let comp_err = super::validate_desktop_gateway_pair_uri(&comp_uri).unwrap_err();
+        assert_eq!(
+            comp_err,
+            datazoo_link_core::PAIRING_LINK_V3_COMPANION_REFUSAL_MESSAGE
+        );
+        assert!(!comp_err.contains("COMP_SECRET"));
+
+        let legacy_comp_err = super::validate_desktop_gateway_pair_uri(
+            "escurel://pair?url=https%3A%2F%2Fmy-mac.ts.net&ws=personal&code=LEGACY_COMP",
+        )
+        .unwrap_err();
+        assert_eq!(
+            legacy_comp_err,
+            datazoo_link_core::PAIRING_LINK_V3_COMPANION_REFUSAL_MESSAGE
+        );
+
+        let v4_err = super::validate_desktop_gateway_pair_uri(&format!(
+            "https://gateway.escurel.io/pair#v=4&purpose=escurel.node&id=p1&c=abc&k={pin_k}&exp=4102444800"
+        ))
+        .unwrap_err();
+        assert_eq!(v4_err, datazoo_link_core::PAIRING_LINK_V3_UPDATE_MESSAGE);
+
+        let bearer_err = super::validate_desktop_gateway_pair_uri(
+            "escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&token=perm_secret",
+        )
+        .unwrap_err();
+        assert!(bearer_err.contains("bearer token"));
+    }
+
+    #[cfg(not(mobile))]
+    #[test]
+    fn opened_urls_intercepts_v3_and_legacy_pairing_links_before_send_to() {
+        let v3 = "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=p1&c=SECRET_OPEN&k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ&exp=4102444800";
+        let (pairs, paths) = super::extract_opened_pairing_and_file_urls(&[
+            v3.to_owned(),
+            "https://gateway.escurel.io/docs".to_owned(),
+        ]);
+        assert_eq!(pairs, vec![v3.to_owned()]);
+        assert!(paths.is_empty());
+    }
 
     #[test]
     fn sanitize_notification_text_strips_controls_collapses_spaces_and_caps() {

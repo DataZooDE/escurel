@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod control;
 pub mod enrollment;
 pub mod http_client;
 pub mod pairing_client;
@@ -10,15 +11,23 @@ pub mod replay_ledger;
 pub mod signer;
 pub mod tls;
 
+pub use control::{
+    is_reserved_control_typ, peek_jws_typ, verify_signed_control_jws, ControlClaims,
+    NodeControlHandler, OutboundStreamResult, CONTROL_EXPIRY_LEEWAY_SEC,
+    CONTROL_FUTURE_LEEWAY_SEC, MAX_CONTROL_JWT_LIFETIME_SEC,
+};
 pub use enrollment::{
     validate_enrollment, CloudEnrollment, EnrollmentStore, FileEnrollmentStore,
-    InMemoryEnrollmentStore,
+    InMemoryEnrollmentStore, KeyProtector,
 };
 pub use http_client::{HttpClient, HttpRequest, HttpResponse, HyperlessHttpClient};
-pub use pairing_client::{PairingClaimRequest, PairingClient, PairingClientConfig, PendingPairing};
+pub use pairing_client::{
+    validate_pairing_tuple, CollectOutcome, EplPairV2Codec, PairingClaimRequest, PairingClient,
+    PairingClientConfig, PairingUriCodec, PendingPairing,
+};
 pub use policy::{
-    DispatchContext, FrameSender, LoopbackDispatcher, McpCallMeta, NodeTrustPolicy, OutboundItem,
-    StreamCreditHandle, TrustDecision,
+    resolve_consent_decision, ConsentDecision, DispatchContext, FrameSender, LoopbackDispatcher,
+    McpCallMeta, NodeTrustPolicy, OutboundItem, ResolvedConsent, StreamCreditHandle, TrustDecision,
 };
 pub use proxy::{
     connect_tcp_with_proxy, decide_proxy, decide_proxy_async, detect_windows_service_account,
@@ -32,7 +41,7 @@ pub use proxy::{
 };
 pub use relay_client::{
     ApprovalContextProvider, ConfirmContextProvider, RelayEvent, RelayLinkClient, RelayLinkConfig,
-    RelayLinkState, WakeHandle,
+    RelayLinkState, WakeHandle, DEFAULT_MAX_CONCURRENT_QUACK, DEFAULT_MAX_STREAMING_RESPONSE_BYTES,
 };
 pub use replay_ledger::{
     make_enrollment_scope, FileReplayLedger, InMemoryReplayLedger, ReplayLedger,
