@@ -20,6 +20,10 @@ const ALLOWED: &[(&str, &str)] = &[
         "the PRODUCER of the result: builds `structuredContent` and `isError`",
     ),
     (
+        "escurel-cli/src/gateway.rs",
+        "PRODUCER of the `escurel_gateway_bootstrap` MCP tools/call result: builds `structuredContent` and `isError`",
+    ),
+    (
         "escurel-server/src/remote_backend.rs",
         "reads an UPSTREAM MCP server's result and already refuses on its `isError` first",
     ),

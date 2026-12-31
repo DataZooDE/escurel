@@ -979,70 +979,32 @@ async fn gateway_import_drop_key_cmd(
     let data_dir = resolve_data_dir_from_cache(cached_dir)?;
     let val: Value = serde_json::from_str(descriptor_json.trim())
         .map_err(|e| format!("invalid drop-key JSON descriptor: {e}"))?;
-    let req_str = |k: &str| -> Result<String, String> {
-        val.get(k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| format!("drop-key descriptor missing `{k}`"))
-    };
     let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
     let _oauth_guard = gateway_client::lock_oauth_session().await;
     let mut stored = gateway_client::StoredOAuthSession::load(&oauth_path)?;
-    let node_id = req_str("node_id")?;
-    let tenant_id = req_str("tenant_id")?;
-    let enc_kid = req_str("enc_kid")?;
-    let hpke_pub_raw = req_str("hpke_public_key_b64url")?;
-    let owner_sig_pk = req_str("owner_signing_pubkey_b64")?;
-    let _ = device_keys::parse_p256_public_key_b64(&owner_sig_pk)
-        .map_err(|e| format!("invalid owner_signing_pubkey_b64: {e}"))?;
-    let hpke_vk = device_keys::parse_p256_public_key_b64(&hpke_pub_raw)
-        .map_err(|e| format!("invalid hpke_public_key_b64url: {e}"))?;
-    let hpke_pub = {
-        use base64::Engine as _;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(hpke_vk.to_encoded_point(false).as_bytes())
-    };
-    let expected_gw = gateway_client::normalize_gateway_url_key(&stored.gateway_url);
-    let mut saw_url_field = false;
-    for key in ["gateway_origin", "gateway_url"] {
-        if let Some(raw_val) = val.get(key) {
-            let Some(s) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(format!(
-                    "drop-key descriptor field `{key}` must be a non-empty URL string"
-                ));
-            };
-            if gateway_client::normalize_gateway_url_key(s) != expected_gw {
-                return Err(format!(
-                    "drop-key descriptor `{key}` does not match this profile's gateway URL"
-                ));
-            }
-            saw_url_field = true;
-        }
-    }
-    if !saw_url_field {
-        return Err(
-            "drop-key descriptor missing `gateway_url` / `gateway_origin` binding".to_owned(),
-        );
-    }
-    let enrollment_gen = val
-        .get("enrollment_gen")
-        .and_then(Value::as_u64)
-        .filter(|&g| g > 0)
-        .ok_or_else(|| "drop-key descriptor missing valid `enrollment_gen`".to_owned())?;
+    let validated = gateway_client::parse_and_validate_drop_key_descriptor(
+        &val,
+        &stored.gateway_url,
+        &stored.workspace,
+        false,
+    )?;
+    let node_id = validated.drop_target.node_id.clone();
+    let enc_kid = validated.drop_target.enc_kid.clone();
+    let hpke_pub = validated.drop_target.hpke_public_key_b64url.clone();
+    let owner_sig_pk = validated.owner_signing_pubkey_b64.clone();
     stored.drop_target = Some(gateway_client::OfflineDropTarget {
         gateway_url: stored.gateway_url.clone(),
-        tenant_id,
-        node_id: node_id.clone(),
-        enrollment_gen,
-        enc_kid: enc_kid.clone(),
-        hpke_public_key_b64url: hpke_pub.clone(),
         workspace: stored.workspace.clone(),
+        ..validated.drop_target
     });
     stored.owner_signing_pubkey_b64 = Some(owner_sig_pk.clone());
+    stored.sender_registered_for_gen = None;
     stored.save_0600(&oauth_path)?;
 
+    let store_lock = profiles::profile_store_lock(&data_dir);
+    let _sguard = store_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let pstore = profiles::ProfileStore::new(data_dir);
     let mut all = pstore.load()?;
     if let Some(rec) = all.iter_mut().find(|r| r.name == profile_name) {
@@ -1164,10 +1126,12 @@ async fn gateway_oauth_start_cmd(
             stored.owner_signing_pubkey_b64 = existing
                 .as_ref()
                 .and_then(|e| e.owner_signing_pubkey_b64.clone());
+            stored.sender_registered_for_gen =
+                existing.as_ref().and_then(|e| e.sender_registered_for_gen);
             stored.save_0600(&oauth_path)?;
             outbox::write_atomic_0600(&tok_path, tokens.access_token.as_bytes())?;
             drop(_oauth_guard);
-            let store = profiles::ProfileStore::new(dd);
+            let store = profiles::ProfileStore::new(dd.clone());
             let prev_rec = store
                 .load()
                 .ok()
@@ -1198,6 +1162,17 @@ async fn gateway_oauth_start_cmd(
             if let Ok(mut target_guard) = app_for_task.state::<ActiveTargetState>().0.lock() {
                 *target_guard = format!("remote:{profile_name}");
             }
+            // Best-effort zero-CLI drop-key & sender-key bootstrap right after OAuth sign-in
+            // (bounded to 5s so sign-in succeeds immediately even if the desktop is asleep).
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                gateway_client::bootstrap_and_pin_oauth_profile(
+                    &dd,
+                    &profile_name,
+                    Some(&session.workspace),
+                ),
+            )
+            .await;
             Ok::<String, String>(profile_name)
         }
         .await;
@@ -1800,6 +1775,22 @@ async fn clear_remote_gateway_cmd(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 cli_bridge::save_remote_gateways(&data_dir, &[])?;
+                if let Ok(entries) = std::fs::read_dir(&data_dir) {
+                    for entry in entries.flatten() {
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if !ft.is_file() {
+                            continue;
+                        }
+                        if let Some(fname) = entry.file_name().to_str()
+                            && ((fname.starts_with("oauth-") && fname.ends_with(".json"))
+                                || (fname.starts_with("token-") && fname.ends_with(".txt")))
+                        {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
                 if let Ok(cache) = read_cache::EncryptedReadCache::open(data_dir.clone()) {
                     let _ = cache.clear_all();
                 }
@@ -2310,12 +2301,20 @@ async fn outbox_flush_cmd(
     .await
     .map_err(|e| format!("background task failed: {e}"))??;
 
+    let humanized_errors: Vec<outbox::FlushItemError> = report
+        .errors
+        .into_iter()
+        .map(|e| outbox::FlushItemError {
+            event_id: e.event_id,
+            error: outbox::humanize_outbox_error(&e.error),
+        })
+        .collect();
     emit_outbox_changed(&app, &summaries);
     Ok(serde_json::json!({
         "delivered": report.sent,
         "failed": report.failed,
         "remaining": report.remaining,
-        "errors": report.errors,
+        "errors": humanized_errors,
         "delivered_items": report.delivered,
     }))
 }
@@ -4719,7 +4718,14 @@ async fn execute_send_to_cmd(
                         "summary": summary,
                         "details": {
                             "items": details,
-                            "errors": report.errors,
+                            "errors": report
+                                .errors
+                                .into_iter()
+                                .map(|e| outbox::FlushItemError {
+                                    event_id: e.event_id,
+                                    error: outbox::humanize_outbox_error(&e.error),
+                                })
+                                .collect::<Vec<_>>(),
                         },
                     }),
                     Some(summaries),
@@ -4805,7 +4811,14 @@ async fn execute_send_to_cmd(
                         "summary": summary,
                         "details": {
                             "items": details,
-                            "errors": report.errors,
+                            "errors": report
+                                .errors
+                                .into_iter()
+                                .map(|e| outbox::FlushItemError {
+                                    event_id: e.event_id,
+                                    error: outbox::humanize_outbox_error(&e.error),
+                                })
+                                .collect::<Vec<_>>(),
                         },
                     }),
                     Some(summaries),

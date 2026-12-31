@@ -17,12 +17,13 @@ use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use escurel_offline_drop::{
     DEFAULT_DROP_TTL_SEC, DropAad, DropEnvelope, DropPart, seal_drop, sign_inner_capture_request,
 };
 use p256::PublicKey;
-use p256::ecdsa::SigningKey;
+use p256::ecdsa::signature::{Signer as _, Verifier as _};
+use p256::ecdsa::{Signature, SigningKey};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,7 @@ use crate::http_client::{validate_gateway_url, validate_workspace_segment};
 use crate::outbox::write_atomic_0600;
 
 pub const DEFAULT_OAUTH_SCOPE: &str = "mcp ingest drop";
+pub const GATEWAY_BOOTSTRAP_TOOL: &str = "escurel_gateway_bootstrap";
 const MAX_OAUTH_HEADER_BYTES: usize = 16 * 1024;
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
 
@@ -166,6 +168,8 @@ pub struct StoredOAuthSession {
     pub owner_signing_pubkey_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_sub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_registered_for_gen: Option<u64>,
 }
 
 impl StoredOAuthSession {
@@ -185,6 +189,7 @@ impl StoredOAuthSession {
             drop_target: None,
             owner_signing_pubkey_b64: None,
             account_sub: None,
+            sender_registered_for_gen: None,
         }
     }
 
@@ -683,7 +688,10 @@ pub async fn exchange_auth_code(
         Some(r) => r,
         None => {
             let e = last_err.expect("at least one attempt ran");
-            return Err(format_reqwest_error_chain("OAuth token exchange failed", &e));
+            return Err(format_reqwest_error_chain(
+                "OAuth token exchange failed",
+                &e,
+            ));
         }
     };
     let status = resp.status();
@@ -1162,6 +1170,797 @@ pub async fn seal_and_upload_offline_drop_cached(
             .unwrap_or("on_its_way")
             .to_owned(),
         already_committed: false,
+    })
+}
+
+/// Validated desktop drop-key descriptor returned by `escurel_gateway_bootstrap` or
+/// `escurel gateway export-drop-key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedDropKeyDescriptor {
+    pub drop_target: OfflineDropTarget,
+    pub owner_signing_pubkey_b64: String,
+    pub sender_registered: bool,
+}
+
+/// Outcome of attempting automatic zero-CLI drop-key & sender-key bootstrap over `/w/{ws}/mcp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapDropKeyOutcome {
+    /// Desktop returned a valid signed descriptor; caller may TOFU-pin (if empty) or verify match.
+    Descriptor(ValidatedDropKeyDescriptor),
+    /// Desktop is online, but does not yet implement `escurel_gateway_bootstrap` (older desktop).
+    UnsupportedByDesktop,
+    /// Desktop is offline (`503 NODE_OFFLINE`) or unreachable right now.
+    DesktopOffline,
+}
+
+/// Structured failure from automatic drop-key bootstrap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapDropKeyError {
+    AuthRejected(u16, String),
+    AmbiguousNode,
+    InvalidDescriptor(String),
+    Other(String),
+}
+
+impl std::fmt::Display for BootstrapDropKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AuthRejected(401, _) => {
+                f.write_str("Your sign-in expired. Please sign in again.")
+            }
+            Self::AuthRejected(403, _) => {
+                f.write_str("This account doesn't have permission to post to this workspace.")
+            }
+            Self::AuthRejected(_, msg) => f.write_str(msg),
+            Self::AmbiguousNode => f.write_str(
+                "Multiple computers are connected to this workspace. Reconnect in Settings.",
+            ),
+            Self::InvalidDescriptor(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Structured failure from online workspace-routed capture (when no drop-key is pinned yet).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnlineWorkspaceSendError {
+    DesktopOffline,
+    AuthRejected(u16, String),
+    PayloadTooLarge,
+    AmbiguousNode,
+    Other(String),
+}
+
+impl std::fmt::Display for OnlineWorkspaceSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DesktopOffline => f.write_str("Waiting for your computer to reconnect"),
+            Self::AuthRejected(401, _) => {
+                f.write_str("Your sign-in expired. Please sign in again.")
+            }
+            Self::AuthRejected(403, _) => {
+                f.write_str("This account doesn't have permission to post to this workspace.")
+            }
+            Self::AuthRejected(_, msg) => f.write_str(msg),
+            Self::PayloadTooLarge => f.write_str("This file is too large to send."),
+            Self::AmbiguousNode => f.write_str(
+                "Multiple computers are connected to this workspace. Reconnect in Settings.",
+            ),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn canonical_p256_b64url(raw_b64: &str) -> Result<(p256::ecdsa::VerifyingKey, String), String> {
+    let vk = crate::device_keys::parse_p256_public_key_b64(raw_b64)?;
+    let canon = URL_SAFE_NO_PAD.encode(vk.to_encoded_point(false).as_bytes());
+    Ok((vk, canon))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canonical_drop_key_descriptor_message(
+    gateway_origin: &str,
+    tenant_id: &str,
+    node_id: &str,
+    enrollment_gen: u64,
+    enc_kid: &str,
+    hpke_public_key_b64url: &str,
+    hpke_alg: &str,
+    owner_signing_pubkey_b64: &str,
+) -> String {
+    format!(
+        "escurel-drop-key-descriptor/1\n{gateway_origin}\n{tenant_id}\n{node_id}\n{enrollment_gen}\n{enc_kid}\n{hpke_public_key_b64url}\n{hpke_alg}\n{owner_signing_pubkey_b64}"
+    )
+}
+
+fn canonical_sender_bootstrap_pop_message(
+    gateway_origin: &str,
+    workspace: &str,
+    device_id: &str,
+    pubkey_sec1_b64: &str,
+    ts: i64,
+    nonce: &str,
+) -> String {
+    let norm_origin = normalize_gateway_url_key(gateway_origin);
+    format!(
+        "escurel-sender-bootstrap/1\n{norm_origin}\n{workspace}\n{device_id}\n{pubkey_sec1_b64}\n{ts}\n{nonce}"
+    )
+}
+
+/// Strictly validate a desktop drop-key descriptor JSON object (`gateway_origin` binding,
+/// positive `enrollment_gen`, valid uncompressed P-256 keys, and optional/required ES256
+/// proof-of-possession signature `descriptor_sig`).
+pub fn parse_and_validate_drop_key_descriptor(
+    val: &Value,
+    expected_gateway_url: &str,
+    workspace: &str,
+    require_signature: bool,
+) -> Result<ValidatedDropKeyDescriptor, String> {
+    let clean_gw = validate_gateway_url(expected_gateway_url)?;
+    validate_workspace_segment(workspace)?;
+    let req_str = |k: &str| -> Result<String, String> {
+        let s = val
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("drop-key descriptor missing `{k}`"))?;
+        if s.chars().any(char::is_control) {
+            return Err(format!(
+                "drop-key descriptor field `{k}` contains control characters"
+            ));
+        }
+        Ok(s.to_owned())
+    };
+    let node_id = req_str("node_id")?;
+    let tenant_id = req_str("tenant_id")?;
+    let enc_kid = req_str("enc_kid")?;
+    let hpke_pub_raw = req_str("hpke_public_key_b64url")?;
+    let owner_sig_raw = req_str("owner_signing_pubkey_b64")?;
+    let (owner_vk, owner_sig_canon) = canonical_p256_b64url(&owner_sig_raw)
+        .map_err(|e| format!("invalid owner_signing_pubkey_b64: {e}"))?;
+    let (_, hpke_pub_canon) = canonical_p256_b64url(&hpke_pub_raw)
+        .map_err(|e| format!("invalid hpke_public_key_b64url: {e}"))?;
+
+    let expected_gw_key = normalize_gateway_url_key(&clean_gw);
+    let mut saw_url_field = false;
+    let mut signed_origin_str: Option<String> = None;
+    for key in ["gateway_origin", "gateway_url"] {
+        if let Some(raw_val) = val.get(key) {
+            let Some(s) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(format!(
+                    "drop-key descriptor field `{key}` must be a non-empty URL string"
+                ));
+            };
+            if s.chars().any(char::is_control) {
+                return Err(format!(
+                    "drop-key descriptor field `{key}` contains control characters"
+                ));
+            }
+            if normalize_gateway_url_key(s) != expected_gw_key {
+                return Err(format!(
+                    "drop-key descriptor `{key}` does not match this profile's gateway URL"
+                ));
+            }
+            if signed_origin_str.is_none() {
+                signed_origin_str = Some(s.trim_end_matches('/').to_owned());
+            }
+            saw_url_field = true;
+        }
+    }
+    if !saw_url_field {
+        return Err(
+            "drop-key descriptor missing `gateway_url` / `gateway_origin` binding".to_owned(),
+        );
+    }
+    let enrollment_gen = val
+        .get("enrollment_gen")
+        .and_then(Value::as_u64)
+        .filter(|&g| g > 0)
+        .ok_or_else(|| "drop-key descriptor missing valid `enrollment_gen`".to_owned())?;
+
+    let hpke_alg_opt = match val.get("hpke_alg") {
+        Some(raw) => {
+            let alg = raw
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "drop-key descriptor `hpke_alg` must be a non-empty string".to_owned()
+                })?;
+            if alg != escurel_offline_drop::keypair::HPKE_ALG_LABEL {
+                return Err(format!(
+                    "drop-key descriptor uses unsupported `hpke_alg` `{alg}`"
+                ));
+            }
+            Some(alg.to_owned())
+        }
+        None => None,
+    };
+
+    let sig_opt = val
+        .get("descriptor_sig")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if require_signature && sig_opt.is_none() {
+        return Err("desktop security descriptor missing signature".to_owned());
+    }
+    if let Some(sig_b64) = sig_opt {
+        let hpke_alg =
+            hpke_alg_opt.ok_or_else(|| "drop-key descriptor missing `hpke_alg`".to_owned())?;
+        let origin_for_sig = signed_origin_str.as_deref().unwrap_or(clean_gw.as_str());
+        let msg = canonical_drop_key_descriptor_message(
+            origin_for_sig,
+            &tenant_id,
+            &node_id,
+            enrollment_gen,
+            &enc_kid,
+            &hpke_pub_raw,
+            &hpke_alg,
+            &owner_sig_raw,
+        );
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(sig_b64)
+            .map_err(|_| "desktop security descriptor signature encoding invalid".to_owned())?;
+        if sig_bytes.len() != 64 {
+            return Err("desktop security descriptor signature length invalid".to_owned());
+        }
+        let sig = Signature::from_slice(&sig_bytes)
+            .map_err(|_| "desktop security descriptor signature invalid".to_owned())?;
+        owner_vk
+            .verify(msg.as_bytes(), &sig)
+            .map_err(|_| "desktop security descriptor signature verification failed".to_owned())?;
+    }
+
+    let sender_registered = val
+        .get("sender_registered")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Ok(ValidatedDropKeyDescriptor {
+        drop_target: OfflineDropTarget {
+            gateway_url: clean_gw,
+            tenant_id,
+            node_id,
+            enrollment_gen,
+            enc_kid,
+            hpke_public_key_b64url: hpke_pub_canon,
+            workspace: workspace.to_owned(),
+        },
+        owner_signing_pubkey_b64: owner_sig_canon,
+        sender_registered,
+    })
+}
+
+fn descriptors_match_pin(
+    existing_target: &OfflineDropTarget,
+    existing_owner_pk: &str,
+    candidate: &ValidatedDropKeyDescriptor,
+) -> bool {
+    let existing_pk_canon = canonical_p256_b64url(existing_owner_pk)
+        .map(|(_, c)| c)
+        .unwrap_or_else(|_| existing_owner_pk.trim().to_owned());
+    let existing_hpke_canon = canonical_p256_b64url(&existing_target.hpke_public_key_b64url)
+        .map(|(_, c)| c)
+        .unwrap_or_else(|_| existing_target.hpke_public_key_b64url.trim().to_owned());
+    existing_target.tenant_id == candidate.drop_target.tenant_id
+        && existing_target.node_id == candidate.drop_target.node_id
+        && existing_target.enrollment_gen == candidate.drop_target.enrollment_gen
+        && existing_target.enc_kid == candidate.drop_target.enc_kid
+        && existing_hpke_canon == candidate.drop_target.hpke_public_key_b64url
+        && existing_pk_canon == candidate.owner_signing_pubkey_b64
+}
+
+/// Strictly enforce TOFU pinning for a gateway OAuth profile:
+/// - Pins ONLY when both `drop_target` and `owner_signing_pubkey_b64` are currently empty.
+/// - Succeeds idempotently if already pinned to the EXACT same desktop identity/keys (updating
+///   `sender_registered_for_gen` when newly registered).
+/// - Fails closed without modifying disk if pinned to any DIFFERENT key or in a partial pin state!
+pub async fn tofu_pin_drop_key(
+    data_dir: &Path,
+    profile_name: &str,
+    validated: &ValidatedDropKeyDescriptor,
+) -> Result<(), String> {
+    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+    let _oauth_guard = lock_oauth_session().await;
+    let mut stored = StoredOAuthSession::load(&oauth_path)?;
+    if normalize_gateway_url_key(&stored.gateway_url)
+        != normalize_gateway_url_key(&validated.drop_target.gateway_url)
+    {
+        return Err(
+            "Could not verify your computer's security key. Sign out in Settings and sign in again to reconnect."
+                .to_owned(),
+        );
+    }
+
+    match (&stored.drop_target, &stored.owner_signing_pubkey_b64) {
+        (None, None) => {
+            let mut pinned_target = validated.drop_target.clone();
+            pinned_target.gateway_url = stored.gateway_url.clone();
+            pinned_target.workspace = stored.workspace.clone();
+            stored.drop_target = Some(pinned_target.clone());
+            stored.owner_signing_pubkey_b64 = Some(validated.owner_signing_pubkey_b64.clone());
+            if validated.sender_registered {
+                stored.sender_registered_for_gen = Some(pinned_target.enrollment_gen);
+            }
+            stored.save_0600(&oauth_path)?;
+
+            let store_lock = crate::profiles::profile_store_lock(data_dir);
+            let _sguard = store_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pstore = crate::profiles::ProfileStore::new(data_dir.to_path_buf());
+            let mut all = pstore.load()?;
+            if let Some(rec) = all.iter_mut().find(|r| r.name == profile_name) {
+                rec.owner_node = Some(pinned_target.node_id.clone());
+                rec.owner_signing_pubkey_b64 = Some(validated.owner_signing_pubkey_b64.clone());
+                rec.hpke_public_key_b64 = Some(pinned_target.hpke_public_key_b64url.clone());
+                rec.hpke_thumbprint = Some(pinned_target.enc_kid.clone());
+                pstore.save(&all)?;
+            }
+            Ok(())
+        }
+        (Some(existing_dt), Some(existing_pk)) => {
+            if !descriptors_match_pin(existing_dt, existing_pk, validated) {
+                return Err(
+                    "Your computer's security key changed. Sign out in Settings and sign in again to reconnect."
+                        .to_owned(),
+                );
+            }
+            if validated.sender_registered
+                && stored.sender_registered_for_gen != Some(existing_dt.enrollment_gen)
+            {
+                stored.sender_registered_for_gen = Some(existing_dt.enrollment_gen);
+                stored.save_0600(&oauth_path)?;
+            }
+            Ok(())
+        }
+        _ => Err(
+            "Your computer's security key is incomplete. Sign out in Settings and sign in again to reconnect."
+                .to_owned(),
+        ),
+    }
+}
+
+/// Call `escurel_gateway_bootstrap` over `POST {gateway_url}/w/{workspace}/mcp` (or
+/// `POST {gateway_url}/n/{node}/w/{workspace}/mcp` when `explicit_node_id` is pinned) with a
+/// signed sender proof-of-possession so the desktop auto-registers this device's sender key and
+/// returns its ES256-signed drop-key descriptor in a single round-trip (works on live
+/// `escurel-gateway` with zero gateway changes!).
+pub async fn bootstrap_drop_key_over_mcp(
+    client: &reqwest::Client,
+    gateway_url: &str,
+    workspace: &str,
+    explicit_node_id: Option<&str>,
+    access_token: &str,
+    sender_signing_key: &SigningKey,
+    sender_device_id: &str,
+) -> Result<BootstrapDropKeyOutcome, BootstrapDropKeyError> {
+    let clean_gw = validate_gateway_url(gateway_url).map_err(BootstrapDropKeyError::Other)?;
+    validate_workspace_segment(workspace).map_err(BootstrapDropKeyError::Other)?;
+    let bearer = HeaderValue::from_str(&format!("Bearer {}", access_token.trim()))
+        .map_err(|_| BootstrapDropKeyError::Other("invalid access token header".to_owned()))?;
+
+    let pub_sec1 = sender_signing_key
+        .verifying_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec();
+    let pub_std_b64 = BASE64_STANDARD.encode(&pub_sec1);
+    let ts = now_unix_s();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let pop_msg = canonical_sender_bootstrap_pop_message(
+        &clean_gw,
+        workspace,
+        sender_device_id,
+        &pub_std_b64,
+        ts,
+        &nonce,
+    );
+    let pop_sig: Signature = sender_signing_key.sign(pop_msg.as_bytes());
+    let pop_sig_b64 = URL_SAFE_NO_PAD.encode(pop_sig.to_bytes());
+
+    let url = match explicit_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(node_id) => format!(
+            "{clean_gw}/n/{}/w/{}/mcp",
+            pct_encode(node_id),
+            pct_encode(workspace)
+        ),
+        None => format!("{clean_gw}/w/{}/mcp", pct_encode(workspace)),
+    };
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": GATEWAY_BOOTSTRAP_TOOL,
+            "arguments": {
+                "sender_device_id": sender_device_id,
+                "sender_pubkey_sec1_b64": pub_std_b64,
+                "sender_pop_ts": ts,
+                "sender_pop_nonce": nonce,
+                "sender_pop_sig": pop_sig_b64,
+            }
+        }
+    });
+    let resp = match client
+        .post(&url)
+        .header(AUTHORIZATION, bearer)
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .json(&rpc)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(BootstrapDropKeyOutcome::DesktopOffline),
+    };
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    let err_code = parsed.get("error").and_then(Value::as_str);
+
+    if is_node_offline_error(Some(status), err_code, &text) || status == 502 || status == 504 {
+        return Ok(BootstrapDropKeyOutcome::DesktopOffline);
+    }
+    if status == 401 || status == 403 {
+        return Err(BootstrapDropKeyError::AuthRejected(status, text));
+    }
+    if status == 400 && (err_code == Some("AMBIGUOUS_NODE") || text.contains("AMBIGUOUS_NODE")) {
+        return Err(BootstrapDropKeyError::AmbiguousNode);
+    }
+    if matches!(status, 404 | 405 | 501) {
+        return Ok(BootstrapDropKeyOutcome::UnsupportedByDesktop);
+    }
+    if !(200..300).contains(&status) {
+        return Err(BootstrapDropKeyError::Other(format!(
+            "Could not reach your computer (HTTP {status})."
+        )));
+    }
+
+    if let Some(err_obj) = parsed.get("error").filter(|v| v.is_object()) {
+        let code_num = err_obj.get("code").and_then(Value::as_i64);
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(code_num, Some(-32601) | Some(-32602))
+            || msg.contains("unknown tool")
+            || msg.contains("not found")
+            || msg.contains("not enabled")
+            || msg.contains("unknown method")
+        {
+            return Ok(BootstrapDropKeyOutcome::UnsupportedByDesktop);
+        }
+        return Err(BootstrapDropKeyError::Other(
+            "Could not sync with your computer right now.".to_owned(),
+        ));
+    }
+
+    if parsed.pointer("/result/isError").and_then(Value::as_bool) == Some(true) {
+        let err_txt = parsed
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if err_txt.contains("unknown tool")
+            || err_txt.contains("not found")
+            || err_txt.contains("not enabled")
+        {
+            return Ok(BootstrapDropKeyOutcome::UnsupportedByDesktop);
+        }
+        return Err(BootstrapDropKeyError::InvalidDescriptor(
+            "Could not verify your computer's security key. Sign out in Settings and sign in again to reconnect."
+                .to_owned(),
+        ));
+    }
+
+    let desc_val = parsed
+        .pointer("/result/structuredContent")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| {
+            parsed
+                .pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .filter(|v| v.is_object())
+        })
+        .ok_or_else(|| {
+            BootstrapDropKeyError::InvalidDescriptor(
+                "Could not verify your computer's security key. Sign out in Settings and sign in again to reconnect."
+                    .to_owned(),
+            )
+        })?;
+
+    let validated = parse_and_validate_drop_key_descriptor(&desc_val, &clean_gw, workspace, true)
+        .map_err(|_| {
+            BootstrapDropKeyError::InvalidDescriptor(
+                "Could not verify your computer's security key. Sign out in Settings and sign in again to reconnect."
+                    .to_owned(),
+            )
+        })?;
+    Ok(BootstrapDropKeyOutcome::Descriptor(validated))
+}
+
+/// High-level helper to bootstrap & TOFU-pin (or verify existing pin + register sender key)
+/// for an OAuth gateway profile, retrying once on HTTP 401 with a forced OAuth refresh.
+pub async fn bootstrap_and_pin_oauth_profile(
+    data_dir: &Path,
+    profile_name: &str,
+    workspace_hint: Option<&str>,
+) -> Result<BootstrapDropKeyOutcome, BootstrapDropKeyError> {
+    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+    let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
+    let stored = StoredOAuthSession::load(&oauth_path).map_err(BootstrapDropKeyError::Other)?;
+    let workspace = workspace_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stored.workspace.as_str())
+        .to_owned();
+    let ca_path = stored.ca_bundle_path.as_deref().map(Path::new);
+    let client =
+        build_gateway_http_client(Some(data_dir), ca_path).map_err(BootstrapDropKeyError::Other)?;
+    let key_store = crate::device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
+    let kp = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store)
+        .map_err(BootstrapDropKeyError::Other)?;
+    let sk_bytes = crate::device_keys::DeviceKeyStore::load(&key_store)
+        .map_err(BootstrapDropKeyError::Other)?
+        .ok_or_else(|| BootstrapDropKeyError::Other("device signing key missing".to_owned()))?;
+    let signing_key = SigningKey::from_slice(&sk_bytes)
+        .map_err(|e| BootstrapDropKeyError::Other(format!("invalid device signing key: {e}")))?;
+    let pk_b64 = kp.public_key_b64();
+    let sender_device_id = format!(
+        "device-{}",
+        &crate::device_keys::sha256_hex(pk_b64.as_bytes())[..16]
+    );
+
+    let access_token = ensure_fresh_access_token_with_mirror(&client, &oauth_path, Some(&tok_path))
+        .await
+        .map_err(|msg| {
+            let low = msg.to_ascii_lowercase();
+            if low.contains("invalid_grant")
+                || low.contains("refresh rejected")
+                || low.contains("http 401")
+                || low.contains("expired")
+            {
+                BootstrapDropKeyError::AuthRejected(401, msg)
+            } else {
+                BootstrapDropKeyError::Other(msg)
+            }
+        })?;
+
+    let explicit_node_id = stored.drop_target.as_ref().map(|t| t.node_id.clone());
+
+    let outcome = match bootstrap_drop_key_over_mcp(
+        &client,
+        &stored.gateway_url,
+        &workspace,
+        explicit_node_id.as_deref(),
+        &access_token,
+        &signing_key,
+        &sender_device_id,
+    )
+    .await
+    {
+        Err(BootstrapDropKeyError::AuthRejected(401, _)) => {
+            let refreshed = ensure_fresh_access_token_with_mirror_opts(
+                &client,
+                &oauth_path,
+                Some(&tok_path),
+                true,
+                Some(&access_token),
+            )
+            .await
+            .map_err(|msg| BootstrapDropKeyError::AuthRejected(401, msg))?;
+            bootstrap_drop_key_over_mcp(
+                &client,
+                &stored.gateway_url,
+                &workspace,
+                explicit_node_id.as_deref(),
+                &refreshed,
+                &signing_key,
+                &sender_device_id,
+            )
+            .await?
+        }
+        other => other?,
+    };
+
+    if let BootstrapDropKeyOutcome::Descriptor(ref validated) = outcome {
+        tofu_pin_drop_key(data_dir, profile_name, validated)
+            .await
+            .map_err(BootstrapDropKeyError::InvalidDescriptor)?;
+    }
+    Ok(outcome)
+}
+
+/// Online-only capture via workspace-routed gateway endpoints (`/w/{ws}/ingest/{begin,part,commit}`
+/// for files/screenshots/non-empty text, and `/w/{ws}/mcp` `capture_event` for empty text).
+/// Works against live `escurel-gateway` even before a desktop drop-key has been pinned.
+/// NEVER attempts an unencrypted offline drop when the desktop is offline!
+pub async fn send_capture_online_workspace(
+    client: &reqwest::Client,
+    gateway_url: &str,
+    workspace: &str,
+    access_token: &str,
+    req: &OfflineDropRequest,
+) -> Result<GatewayCaptureOutcome, OnlineWorkspaceSendError> {
+    let clean_gw = validate_gateway_url(gateway_url).map_err(OnlineWorkspaceSendError::Other)?;
+    validate_workspace_segment(workspace).map_err(OnlineWorkspaceSendError::Other)?;
+    let bearer = HeaderValue::from_str(&format!("Bearer {}", access_token.trim()))
+        .map_err(|_| OnlineWorkspaceSendError::Other("invalid access token header".to_owned()))?;
+    let ws_enc = pct_encode(workspace);
+
+    let map_status_err = |status: u16, body: &str| -> OnlineWorkspaceSendError {
+        let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+        let code = parsed.get("error").and_then(Value::as_str);
+        if is_node_offline_error(Some(status), code, body) || status == 502 || status == 504 {
+            return OnlineWorkspaceSendError::DesktopOffline;
+        }
+        if status == 401 || status == 403 {
+            return OnlineWorkspaceSendError::AuthRejected(status, body.to_owned());
+        }
+        if status == 413 {
+            return OnlineWorkspaceSendError::PayloadTooLarge;
+        }
+        if status == 400 && (code == Some("AMBIGUOUS_NODE") || body.contains("AMBIGUOUS_NODE")) {
+            return OnlineWorkspaceSendError::AmbiguousNode;
+        }
+        OnlineWorkspaceSendError::Other(format!("Could not deliver capture (HTTP {status})."))
+    };
+
+    let is_empty_text = req.bytes.is_empty() && req.mime.starts_with("text/");
+    if !is_empty_text {
+        let begin_url = format!("{clean_gw}/w/{ws_enc}/ingest/begin");
+        let sha_hex = hex::encode(Sha256::digest(&req.bytes));
+        let mut begin_body = json!({
+            "workspace": workspace,
+            "event_id": req.event_id,
+            "filename": req.filename,
+            "mime": req.mime,
+            "total_size_bytes": req.bytes.len() as u64,
+            "content_sha256": sha_hex,
+        });
+        if let Some(ref sk) = req.label_skill {
+            begin_body["label_skill"] = Value::String(sk.clone());
+        }
+        let resp = client
+            .post(&begin_url)
+            .header(AUTHORIZATION, bearer.clone())
+            .json(&begin_body)
+            .send()
+            .await
+            .map_err(|_| OnlineWorkspaceSendError::DesktopOffline)?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(map_status_err(status, &text));
+        }
+        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        if parsed.get("already_committed").and_then(Value::as_bool) == Some(true) {
+            return Ok(GatewayCaptureOutcome::Online {
+                status,
+                body: parsed,
+            });
+        }
+        let upload_id = parsed
+            .get("upload_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                OnlineWorkspaceSendError::Other(
+                    "Unexpected response from your computer.".to_owned(),
+                )
+            })?;
+        let chunk_size = parsed
+            .get("chunk_size_bytes")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0 && v <= 2 << 20)
+            .unwrap_or(2 << 20);
+        let next_part = parsed
+            .get("next_part")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let total_parts = req.bytes.len().div_ceil(chunk_size).max(1);
+        for part_idx in next_part..total_parts {
+            let start = part_idx * chunk_size;
+            let end = (start + chunk_size).min(req.bytes.len());
+            let slice = &req.bytes[start..end];
+            let part_sha = hex::encode(Sha256::digest(slice));
+            let part_url = format!(
+                "{clean_gw}/w/{ws_enc}/ingest/{}/part/{part_idx}",
+                pct_encode(upload_id),
+            );
+            let p_resp = client
+                .put(&part_url)
+                .header(AUTHORIZATION, bearer.clone())
+                .header(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                )
+                .header("x-content-sha256", &part_sha)
+                .body(slice.to_vec())
+                .send()
+                .await
+                .map_err(|_| OnlineWorkspaceSendError::DesktopOffline)?;
+            if !p_resp.status().is_success() {
+                let st = p_resp.status().as_u16();
+                let pt = p_resp.text().await.unwrap_or_default();
+                return Err(map_status_err(st, &pt));
+            }
+        }
+        let commit_url = format!(
+            "{clean_gw}/w/{ws_enc}/ingest/{}/commit",
+            pct_encode(upload_id),
+        );
+        let c_resp = client
+            .post(&commit_url)
+            .header(AUTHORIZATION, bearer)
+            .json(&json!({
+                "workspace": workspace,
+                "event_id": req.event_id,
+                "upload_id": upload_id,
+                "total_parts": total_parts as u32,
+                "content_sha256": sha_hex,
+            }))
+            .send()
+            .await
+            .map_err(|_| OnlineWorkspaceSendError::DesktopOffline)?;
+        let cs = c_resp.status().as_u16();
+        let ct = c_resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&cs) {
+            return Err(map_status_err(cs, &ct));
+        }
+        let c_val: Value = serde_json::from_str(&ct).unwrap_or_else(|_| json!({ "raw": ct }));
+        return Ok(GatewayCaptureOutcome::Online {
+            status: cs,
+            body: c_val,
+        });
+    }
+
+    let url = format!("{clean_gw}/w/{ws_enc}/mcp");
+    let mut args = json!({
+        "event_id": req.event_id,
+        "body": String::from_utf8_lossy(&req.bytes),
+    });
+    if let Some(ref sk) = req.label_skill {
+        args["label_skill"] = Value::String(sk.clone());
+    }
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "capture_event",
+            "arguments": args,
+        }
+    });
+    let resp = client
+        .post(&url)
+        .header(AUTHORIZATION, bearer)
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .json(&rpc)
+        .send()
+        .await
+        .map_err(|_| OnlineWorkspaceSendError::DesktopOffline)?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(map_status_err(status, &text));
+    }
+    let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    if parsed.get("error").is_some_and(Value::is_object)
+        || parsed.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
+    {
+        return Err(OnlineWorkspaceSendError::Other(
+            "Your computer could not save this note right now.".to_owned(),
+        ));
+    }
+    Ok(GatewayCaptureOutcome::Online {
+        status,
+        body: parsed,
     })
 }
 
@@ -1754,5 +2553,71 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("DROP_PART_FAILED"), "unexpected err: {err}");
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_drop_key_over_mcp_uses_node_scoped_path_when_pinned() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_paths.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_owned();
+                seen_clone.lock().unwrap().push(path);
+                let body = r#"{"error":"NODE_OFFLINE","message":"offline"}"#;
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let sk = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let client = build_gateway_http_client(None, None).unwrap();
+        let gw = format!("http://{addr}");
+
+        let out_ws =
+            bootstrap_drop_key_over_mcp(&client, &gw, "personal", None, "tok", &sk, "dev-1")
+                .await
+                .unwrap();
+        assert!(matches!(out_ws, BootstrapDropKeyOutcome::DesktopOffline));
+
+        let out_node = bootstrap_drop_key_over_mcp(
+            &client,
+            &gw,
+            "personal",
+            Some("node-pinned-1"),
+            "tok",
+            &sk,
+            "dev-1",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out_node, BootstrapDropKeyOutcome::DesktopOffline));
+
+        srv.await.unwrap();
+        let paths = seen_paths.lock().unwrap().clone();
+        assert_eq!(
+            paths,
+            vec![
+                "/w/personal/mcp".to_owned(),
+                "/n/node-pinned-1/w/personal/mcp".to_owned(),
+            ]
+        );
     }
 }
