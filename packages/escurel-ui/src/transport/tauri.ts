@@ -102,9 +102,9 @@ const READ_CACHE_TTL_MS: Record<string, number> = {
   list_instances: 10_000,
 };
 const MUTATION_INVALIDATES: Record<string, string[]> = {
-  update_page: ['list_instances'],
-  delete_page: ['list_instances'],
-  promote_draft: ['list_drafts', 'list_inbox', 'list_instances'],
+  update_page: ['list_instances', 'list_skills', 'list_drafts'],
+  delete_page: ['list_instances', 'list_skills'],
+  promote_draft: ['list_drafts', 'list_inbox', 'list_instances', 'list_skills'],
   discard_draft: ['list_drafts', 'list_inbox'],
   capture_event: ['list_inbox'],
   assign_event: ['list_inbox', 'list_instances'],
@@ -123,6 +123,7 @@ const sharedInFlight = new Map<string, InFlightEntry>();
 const sharedToolsCache = new Map<string, ToolDescriptor[]>();
 const sharedReadCache = new Map<string, ReadCacheEntry>();
 let readCacheGeneration = 0;
+let toolsCacheGeneration = 0;
 
 function canonicalArgsKey(value: unknown): string {
   if (value === null || typeof value !== 'object') {
@@ -162,6 +163,7 @@ export function clearTauriReadCache(keyPrefix?: string, toolNames?: string[]): v
 
 /** Clear cached `tools/list` descriptors and read caches (e.g. after switching/unpairing or in tests). */
 export function clearTauriToolsCache(keyPrefix?: string): void {
+  toolsCacheGeneration += 1;
   clearTauriReadCache(keyPrefix);
   if (!keyPrefix) {
     sharedToolsCache.clear();
@@ -289,6 +291,7 @@ export class TauriTransport implements EscurelTransport {
     if (existing) {
       return [...((await existing.promise) as ToolDescriptor[])];
     }
+    const startGen = toolsCacheGeneration;
     const pending = this.rpc({
       workspace: this.workspace,
       method: 'tools/list',
@@ -296,7 +299,7 @@ export class TauriTransport implements EscurelTransport {
     })
       .then((raw) => {
         const descriptors = normalizeToolDescriptors(raw);
-        if (descriptors.length > 0) {
+        if (descriptors.length > 0 && toolsCacheGeneration === startGen) {
           sharedToolsCache.set(key, descriptors);
         }
         return descriptors;

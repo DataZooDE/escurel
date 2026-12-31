@@ -269,6 +269,89 @@ describe('TauriTransport shared in-flight and short-TTL read deduplication', () 
     expect(calls).toBe(3);
   });
 
+  it('invalidates list_skills and list_drafts on page/draft mutations that can alter skills or held drafts', async () => {
+    let skillCalls = 0;
+    let draftCalls = 0;
+    let instanceCalls = 0;
+    const invoke = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => {
+      const tool = (args?.params as { name?: string })?.name;
+      if (tool === 'list_skills') {
+        skillCalls += 1;
+        return mcpText({ skills: [{ id: `skill-${skillCalls}`, title: 'Skill' }] });
+      }
+      if (tool === 'list_drafts') {
+        draftCalls += 1;
+        return mcpText({ drafts: [{ draft_id: `d-${draftCalls}` }] });
+      }
+      if (tool === 'list_instances') {
+        instanceCalls += 1;
+        return mcpText({ instances: [] });
+      }
+      return mcpText({ ok: true });
+    });
+
+    const t = new TauriTransport({ workspace: 'ws-skill-mut', targetId: 'local', invoke });
+    await t.listSkills();
+    await t.listDrafts();
+    await t.listInstances('note');
+    expect([skillCalls, draftCalls, instanceCalls]).toEqual([1, 1, 1]);
+
+    // update_page can touch a skill page or create a held draft under autonomy: review.
+    await t.updatePage('markdown/skills/note.md', '# Note', 'sha0');
+    await t.listSkills();
+    await t.listDrafts();
+    await t.listInstances('note');
+    expect([skillCalls, draftCalls, instanceCalls]).toEqual([2, 2, 2]);
+
+    // delete_page can delete a skill page or instance.
+    await t.deletePage('markdown/skills/note.md');
+    await t.listSkills();
+    await t.listInstances('note');
+    expect([skillCalls, draftCalls, instanceCalls]).toEqual([3, 2, 3]);
+
+    // promote_draft can promote a skill page draft.
+    await t.promoteDraft('d-2');
+    await t.listSkills();
+    await t.listDrafts();
+    await t.listInstances('note');
+    expect([skillCalls, draftCalls, instanceCalls]).toEqual([4, 3, 4]);
+  });
+
+  it('prevents an evicted in-flight tools/list from repopulating after clearTauriToolsCache', async () => {
+    let calls = 0;
+    let resolveStale!: (v: unknown) => void;
+    let resolveFresh!: (v: unknown) => void;
+    const invoke = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise((r) => {
+          resolveStale = r;
+        });
+      }
+      return new Promise((r) => {
+        resolveFresh = r;
+      });
+    });
+
+    const t = new TauriTransport({ workspace: 'ws-tools-gen', targetId: 'local', invoke });
+    const staleReq = t.listToolDescriptors();
+    clearTauriToolsCache('local|ws-tools-gen|');
+
+    // A post-clear call must launch a fresh tools/list instead of joining the stale one.
+    const freshReq = t.listToolDescriptors();
+    expect(calls).toBe(2);
+
+    resolveStale({ tools: [{ name: 'stale_tool' }] });
+    expect((await staleReq).map((d) => d.name)).toEqual(['stale_tool']);
+
+    resolveFresh({ tools: [{ name: 'fresh_tool' }] });
+    expect((await freshReq).map((d) => d.name)).toEqual(['fresh_tool']);
+
+    const cached = await t.listToolDescriptors();
+    expect(calls).toBe(2);
+    expect(cached.map((d) => d.name)).toEqual(['fresh_tool']);
+  });
+
   it('does not cache empty or rejected tools/list responses', async () => {
     clearTauriToolsCache();
     let calls = 0;
