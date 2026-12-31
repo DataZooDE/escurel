@@ -2310,6 +2310,106 @@ fn normalize_escurel_pairing_uri_translates_scheme_and_fails_closed() {
 }
 
 #[test]
+fn parse_node_pairing_input_accepts_v3_and_legacy_and_refuses_companion() {
+    let root_tp = "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI";
+    let secret = "AQIDBAUGBwgJCgsMDQ4PEA";
+    let ok_pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // v=3 escurel.node wrapped in chat punctuation with punycode host + port
+    let v3_node = format!(
+        "\"https://xn--mnchen-3ya.example:8443/pair#v=3&purpose=escurel.node&id=pair_99&c=EPL-ABCD-EFGH.{secret}&k={root_tp}&exp=4102444800&ws=personal&name=Office\"."
+    );
+    let parsed = escurel_link_adapter::parse_node_pairing_input(&v3_node, false)
+        .expect("v=3 escurel.node must parse");
+    assert_eq!(parsed.format_version, 3);
+    assert_eq!(
+        parsed.pairing.gateway_origin,
+        "https://xn--mnchen-3ya.example:8443"
+    );
+    assert_eq!(parsed.display_host, "xn--mnchen-3ya.example:8443");
+    assert_eq!(parsed.pairing.code, "EPL-ABCD-EFGH");
+    assert_eq!(parsed.pairing.trust_root_thumbprint, root_tp);
+    assert_eq!(parsed.expected_pairing_id.as_deref(), Some("pair_99"));
+    assert_eq!(parsed.workspace_hint.as_deref(), Some("personal"));
+    assert_eq!(parsed.name_hint.as_deref(), Some("Office"));
+    let dbg = format!("{parsed:?}");
+    assert!(
+        !dbg.contains("EPL-ABCD-EFGH"),
+        "code leaked in Debug: {dbg}"
+    );
+    assert!(!dbg.contains(secret), "secret leaked in Debug: {dbg}");
+
+    // v=3 escurel.companion MUST be politely refused without consuming c
+    let v3_comp = format!(
+        "https://mac.ts.net/pair#v=3&purpose=escurel.companion&id=comp_1&c=COMP_SECRET_1&ok={ok_pin}&exp=4102444800&ws=personal"
+    );
+    let err = escurel_link_adapter::parse_node_pairing_input(&v3_comp, false).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("This link is for pairing a phone. Scan it with the Escurel mobile app."),
+        "unexpected companion error: {err}"
+    );
+    assert!(!err.to_string().contains("COMP_SECRET_1"));
+
+    // legacy escurel://pair MUST also be politely refused
+    let legacy_comp = "escurel://pair?url=https%3A%2F%2Fmac.ts.net&ws=personal&code=LEG_COMP_1";
+    let err2 = escurel_link_adapter::parse_node_pairing_input(legacy_comp, false).unwrap_err();
+    assert!(
+        err2.to_string()
+            .contains("This link is for pairing a phone. Scan it with the Escurel mobile app."),
+        "unexpected legacy companion error: {err2}"
+    );
+
+    // unknown v=4 MUST emit exact update message
+    let future_v4 = format!(
+        "https://gateway.escurel.io/pair#v=4&purpose=escurel.node&id=p1&c=EPL-ABCD-EFGH.{secret}&k={root_tp}&exp=4102444800"
+    );
+    let err3 = escurel_link_adapter::parse_node_pairing_input(&future_v4, false).unwrap_err();
+    assert!(
+        err3.to_string()
+            .contains("This link needs a newer version of Escurel.")
+    );
+
+    // legacy escurel-pair://v2 continues working alongside v=3
+    let legacy_v2 = format!(
+        "<escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&code=EPL-1234-5678&secret={secret}&root={root_tp}>."
+    );
+    let parsed_v2 = escurel_link_adapter::parse_node_pairing_input(&legacy_v2, false)
+        .expect("legacy escurel-pair://v2 must continue working in N+1");
+    assert_eq!(parsed_v2.format_version, 2);
+    assert_eq!(parsed_v2.display_host, "gateway.escurel.io");
+    assert_eq!(parsed_v2.pairing.code, "EPL-1234-5678");
+
+    // percent-encoded and uppercase legacy token= MUST be rejected
+    for bad_token in [
+        format!(
+            "escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&code=EPL-1234-5678&secret={secret}&root={root_tp}&token=perm"
+        ),
+        format!(
+            "escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&code=EPL-1234-5678&secret={secret}&root={root_tp}&%74oken=perm"
+        ),
+        format!(
+            "escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&code=EPL-1234-5678&secret={secret}&root={root_tp}&TOKEN=perm"
+        ),
+    ] {
+        let err = escurel_link_adapter::parse_node_pairing_input(&bad_token, false).unwrap_err();
+        assert!(
+            err.to_string().contains("bearer token"),
+            "expected bearer token rejection for {bad_token}, got: {err}"
+        );
+    }
+
+    // http://127.0.0.1 requires explicit allow_insecure_loopback opt-in
+    let local_v3 = format!(
+        "http://127.0.0.1:8787/pair#v=3&purpose=escurel.node&id=pair_local&c=EPL-ABCD-EFGH.{secret}&k={root_tp}&exp=4102444800&ws=personal"
+    );
+    assert!(escurel_link_adapter::parse_node_pairing_input(&local_v3, false).is_err());
+    let parsed_local = escurel_link_adapter::parse_node_pairing_input(&local_v3, true)
+        .expect("local dev opt-in allows http://127.0.0.1");
+    assert_eq!(parsed_local.pairing.gateway_origin, "http://127.0.0.1:8787");
+}
+
+#[test]
 fn vendored_file_enrollment_and_replay_ledger_roundtrip() {
     use datazoo_link_node::{
         DEFAULT_MAX_REPLAY_ENTRIES, EnrollmentStore as _, FileEnrollmentStore, FileReplayLedger,

@@ -6191,6 +6191,19 @@ code {
   color: var(--ink);
 }
 
+.mobile-confirm-host {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle, rgba(15, 23, 42, 0.04));
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+  word-break: break-all;
+}
+
 .mobile-confirm-question {
   margin: 0;
   font-size: 16px;

@@ -55,6 +55,25 @@
                 <data android:scheme="escurel" android:host="pair" />
             </intent-filter>
 
+            <!-- Deep link: escurel-pair://v2?... (legacy desktop link; phone switches to Sign in without claiming c/k) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="escurel-pair" />
+            </intent-filter>
+
+            <!-- Verified App Link: https://gateway.escurel.io/pair#v=3&... (shared pairing link format) -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="gateway.escurel.io"
+                    android:path="/pair" />
+            </intent-filter>
+
             <!-- Deep link: escurel://oauth-done (auto-return to Escurel after browser OAuth) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />

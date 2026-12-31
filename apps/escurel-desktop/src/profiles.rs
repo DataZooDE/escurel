@@ -8,7 +8,12 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use datazoo_link_core::{
+    PAIRING_LINK_V3_NODE_ON_PHONE_MESSAGE, PairingLinkV3Options, PairingPurpose,
+    parse_pairing_link_v3, trim_wrapping_chat_punctuation,
+};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize as _;
 
 use crate::http_client::{validate_gateway_url, validate_workspace_segment};
 use crate::outbox::{path_lock, write_atomic_0600};
@@ -18,7 +23,8 @@ pub(crate) fn profile_store_lock(data_dir: &Path) -> Arc<Mutex<()>> {
     path_lock(data_dir)
 }
 
-/// Parsed `escurel://pair?...` deep link payload (pairing code redacted in [`fmt::Debug`]).
+/// Parsed companion pairing deep link payload (`v=3` `escurel.companion` or legacy `escurel://pair?...`).
+/// The single-use pairing code is redacted in [`fmt::Debug`] and zeroized on [`Drop`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairUri {
     pub url: String,
@@ -29,6 +35,12 @@ pub struct PairUri {
     pub pairing_id: Option<String>,
     /// Optional SHA-256 hex thumbprint of the owner's Ed25519 receipt-signing key (`ok=`).
     pub owner_key_thumbprint: Option<String>,
+}
+
+impl Drop for PairUri {
+    fn drop(&mut self) {
+        self.code.zeroize();
+    }
 }
 
 impl fmt::Debug for PairUri {
@@ -185,24 +197,79 @@ fn percent_decode_strict(raw: &str) -> Result<String, String> {
     Ok(decoded)
 }
 
-/// Parse and strictly validate an `escurel://pair?url=...&ws=...&code=...&name=...(&id=...&exp=...)` URI.
+/// Parse and strictly validate a companion pairing link:
+/// - `https://<origin>/pair#v=3&purpose=escurel.companion&...` (strict `v=3`, `https://` only)
+/// - `escurel://pair?url=...&ws=...&code=...&name=...(&id=...&exp=...&ok=...)` (legacy N+1 reader)
+///
 /// Legacy permanent bearer `token=` parameters are unconditionally rejected.
+/// `escurel.node` (`v=3`) and `escurel-pair://v2` desktop links are refused without claiming `c`/`k`.
 pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
+    parse_pair_uri_with_options(raw, false)
+}
+
+/// Same as [`parse_pair_uri`], with explicit local dev / E2E opt-in allowing `http://127.0.0.1`
+/// for `v=3` links. Must remain `false` in production builds.
+pub fn parse_pair_uri_with_options(
+    raw: &str,
+    allow_insecure_local_dev: bool,
+) -> Result<PairUri, String> {
     if raw.chars().any(char::is_control) {
         return Err("pair URI must not contain control characters".to_owned());
     }
-    let trimmed = raw.trim();
+    let trimmed = trim_wrapping_chat_punctuation(raw).map_err(|e| e.message)?;
     if trimmed.is_empty() {
         return Err("pair URI must not be empty".to_owned());
     }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("escurel-pair://") || lower.starts_with("epl-pair://") {
+        return Err(PAIRING_LINK_V3_NODE_ON_PHONE_MESSAGE.to_owned());
+    }
+
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        let v3 = parse_pairing_link_v3(
+            trimmed,
+            PairingLinkV3Options {
+                allow_insecure_local_dev,
+            },
+        )
+        .map_err(|e| e.message)?;
+        if v3.purpose == PairingPurpose::EscurelNode {
+            return Err(PAIRING_LINK_V3_NODE_ON_PHONE_MESSAGE.to_owned());
+        }
+        let workspace = v3
+            .workspace
+            .clone()
+            .unwrap_or_else(|| "personal".to_owned());
+        validate_workspace_segment(&workspace)?;
+        let label = v3
+            .name
+            .clone()
+            .unwrap_or_else(|| sanitize_pair_label(&workspace));
+        return Ok(PairUri {
+            url: v3.origin.clone(),
+            workspace,
+            code: v3.code.clone(),
+            expires_at_unix: Some(v3.exp),
+            label,
+            pairing_id: Some(v3.id.clone()),
+            owner_key_thumbprint: v3.owner_key_pin.clone(),
+        });
+    }
+
     if trimmed.contains('#') {
         return Err("pair URI must not contain a fragment".to_owned());
     }
 
-    let query = trimmed
-        .strip_prefix("escurel://pair?")
-        .or_else(|| trimmed.strip_prefix("escurel://pair/?"))
-        .ok_or_else(|| "pair URI must start with escurel://pair?".to_owned())?;
+    let query = if lower.starts_with("escurel://pair?") {
+        &trimmed["escurel://pair?".len()..]
+    } else if lower.starts_with("escurel://pair/?") {
+        &trimmed["escurel://pair/?".len()..]
+    } else {
+        return Err(
+            "pair URI must start with escurel://pair? or https://<origin>/pair#v=3&".to_owned(),
+        );
+    };
 
     let mut params: HashMap<String, String> = HashMap::new();
     for pair in query.split('&') {
@@ -219,7 +286,7 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
         }
     }
 
-    if params.contains_key("token") {
+    if params.keys().any(|k| k.eq_ignore_ascii_case("token")) {
         return Err(
             "permanent bearer token pairing links are rejected; generate a fresh single-use QR code on your desktop"
                 .to_owned(),
@@ -476,6 +543,81 @@ mod tests {
     }
 
     #[test]
+    fn parse_pair_uri_v3_companion_punycode_literal_plus_and_refusals() {
+        let ok_pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let v3_uri = format!(
+            "https://xn--bcher-kva.example:9443/pair#v=3&purpose=escurel.companion&id=pair_v3_1&c=COMP+SECRET+1&ok={ok_pin}&exp=4102444800&ws=work&name=Joachims%20Mac"
+        );
+        let parsed = parse_pair_uri(&v3_uri).expect("valid v3 companion URI");
+        assert_eq!(parsed.url, "https://xn--bcher-kva.example:9443");
+        assert_eq!(parsed.workspace, "work");
+        assert_eq!(parsed.code, "COMP+SECRET+1");
+        assert_eq!(parsed.label, "Joachims Mac");
+        assert_eq!(parsed.pairing_id.as_deref(), Some("pair_v3_1"));
+        assert_eq!(parsed.expires_at_unix, Some(4_102_444_800));
+        assert_eq!(parsed.owner_key_thumbprint.as_deref(), Some(ok_pin));
+
+        let preview = parsed.preview(1_700_000_000);
+        assert_eq!(preview.host, "xn--bcher-kva.example:9443");
+        assert_eq!(preview.owner_key_thumbprint.as_deref(), Some(ok_pin));
+        assert!(!format!("{parsed:?}").contains("COMP+SECRET+1"));
+
+        // escurel.node link on phone must be refused cleanly without leaking c or k.
+        let k_pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ";
+        let node_uri = format!(
+            "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=p1&c=NODE_SECRET_42&k={k_pin}&exp=4102444800"
+        );
+        let node_err = parse_pair_uri(&node_uri).unwrap_err();
+        assert_eq!(node_err, PAIRING_LINK_V3_NODE_ON_PHONE_MESSAGE);
+        assert!(!node_err.contains("NODE_SECRET_42"));
+        assert!(!node_err.contains(k_pin));
+
+        // Unknown version and unknown purpose yield clear update guidance.
+        let v4_err = parse_pair_uri(&format!(
+            "https://gateway.escurel.io/pair#v=4&purpose=escurel.companion&id=p1&c=abc&ok={ok_pin}&exp=4102444800"
+        ))
+        .unwrap_err();
+        assert!(v4_err.contains("newer version of Escurel"), "got: {v4_err}");
+
+        let unknown_purpose_err = parse_pair_uri(&format!(
+            "https://gateway.escurel.io/pair#v=3&purpose=erpl.outpost&id=p1&c=abc&ok={ok_pin}&exp=4102444800"
+        ))
+        .unwrap_err();
+        assert!(
+            unknown_purpose_err.contains("newer version of Escurel"),
+            "got: {unknown_purpose_err}"
+        );
+
+        // Plain http:// rejected by default, allowed ONLY for 127.0.0.1 under explicit local dev opt-in.
+        let local_http = format!(
+            "http://127.0.0.1:8787/pair#v=3&purpose=escurel.companion&id=p2&c=dev+code&ok={ok_pin}&exp=4102444800&ws=personal"
+        );
+        assert!(parse_pair_uri(&local_http).is_err());
+        let local_parsed =
+            parse_pair_uri_with_options(&local_http, true).expect("local dev loopback opt-in");
+        assert_eq!(local_parsed.url, "http://127.0.0.1:8787");
+        assert_eq!(local_parsed.code, "dev+code");
+
+        // Legacy bearer token= rejected even inside v=3 fragment and with percent-encoding / uppercase in legacy URI.
+        let bearer_v3 = format!(
+            "https://gateway.escurel.io/pair#v=3&purpose=escurel.companion&id=p3&c=abc&ok={ok_pin}&exp=4102444800&token=perm_secret"
+        );
+        assert!(parse_pair_uri(&bearer_v3).is_err());
+        assert!(
+            parse_pair_uri(
+                "escurel://pair?url=https%3A%2F%2Fgw.example.com&ws=personal&%74oken=perm"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_pair_uri(
+                "escurel://pair?url=https%3A%2F%2Fgw.example.com&ws=personal&TOKEN=perm"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn sanitize_pair_label_strips_bidi_and_caps_length() {
         let evil = "My\u{202E}Laptop\u{200B} ".to_owned() + &"X".repeat(100);
         let parsed = parse_pair_uri(&format!(
@@ -572,5 +714,45 @@ mod tests {
 
         let empty_ok = "escurel://pair?url=https%3A%2F%2Fmac.ts.net&ws=personal&code=c1&ok=";
         assert!(parse_pair_uri(empty_ok).is_err());
+    }
+
+    #[test]
+    fn parse_pair_uri_supports_v3_companion_preserves_punycode_and_refuses_node() {
+        let valid_ok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let valid_k = "XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI";
+        let v3_comp = format!(
+            "\"https://XN--BCHER-KVA.EXAMPLE:9443/pair#v=3&purpose=escurel.companion&id=comp_v3_1&c=secret+with+plus&ok={valid_ok}&exp=4102444800&ws=personal&name=My%20Mac\"."
+        );
+        let parsed = parse_pair_uri(&v3_comp).expect("valid v=3 companion link");
+        assert_eq!(parsed.url, "https://xn--bcher-kva.example:9443");
+        assert_eq!(parsed.workspace, "personal");
+        assert_eq!(parsed.code, "secret+with+plus");
+        assert_eq!(parsed.label, "My Mac");
+        assert_eq!(parsed.pairing_id.as_deref(), Some("comp_v3_1"));
+        assert_eq!(parsed.expires_at_unix, Some(4_102_444_800));
+        assert_eq!(parsed.owner_key_thumbprint.as_deref(), Some(valid_ok));
+        assert_eq!(
+            parsed.preview(1_700_000_000).host,
+            "xn--bcher-kva.example:9443"
+        );
+        assert!(!format!("{parsed:?}").contains("secret+with+plus"));
+
+        // v=3 escurel.node MUST be refused on companion path with plain sign-in message (no c/k leak)
+        let v3_node = format!(
+            "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=p1&c=NODE_SECRET&k={valid_k}&exp=4102444800"
+        );
+        let node_err = parse_pair_uri(&v3_node).unwrap_err();
+        assert!(node_err.contains("Escurel Desktop"));
+        assert!(!node_err.contains("NODE_SECRET"));
+        assert!(!node_err.contains(valid_k));
+
+        // http://127.0.0.1 rejected by default, accepted ONLY with explicit local dev opt-in
+        let local_v3 = format!(
+            "http://127.0.0.1:8787/pair#v=3&purpose=escurel.companion&id=comp_loc&c=loc_secret&ok={valid_ok}&exp=4102444800&ws=personal"
+        );
+        assert!(parse_pair_uri(&local_v3).is_err());
+        let parsed_loc = parse_pair_uri_with_options(&local_v3, true)
+            .expect("explicit local dev opt-in accepts http://127.0.0.1");
+        assert_eq!(parsed_loc.url, "http://127.0.0.1:8787");
     }
 }

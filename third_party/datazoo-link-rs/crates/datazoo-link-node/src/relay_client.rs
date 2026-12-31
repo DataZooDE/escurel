@@ -5,14 +5,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use datazoo_link_core::{
-    b64std_decode, b64url_decode, b64url_encode, build_link_proof_message, compute_mcp_args_sha256,
+    b64std_decode, b64std_encode, b64url_encode, build_link_proof_message, compute_mcp_args_sha256,
     ct_equals_str, ec_private_from_pem, es256_sign, is_loopback_host, parse_strict_json,
     parse_url, rand_hex, verify_rotation, ApprovalV2Verifier, ApprovalV2VerifyContext,
     AssertionVerifier, AssertionVerifyContext, Clock, ConfirmVerifier, ConfirmVerifyContext,
     ErrorCode, Frame, FrameCodec, FrameType, JsonValue, LinkError, OutOfBandFrameQueue, Result,
     StreamFlowWindow, StreamSequenceTracker, SystemClock, ASSERTION_EXPIRY_LEEWAY_SEC,
     ASSERTION_SEEN_KEEP_SEC, CONFIRM_TYP, DEFAULT_INITIAL_WINDOW_BYTES, DEFAULT_MAX_WINDOW_BYTES,
-    MAX_FRAME_RAW_BYTES, MAX_REQUEST_TOTAL_BYTES, PROTO_VERSION, SUBPROTOCOL,
+    MAX_FRAME_RAW_BYTES, MAX_REQUEST_TOTAL_BYTES, MAX_RESPONSE_TOTAL_BYTES, PROTO_VERSION,
+    SUBPROTOCOL,
 };
 use futures_util::{SinkExt, StreamExt};
 use http::HeaderValue;
@@ -24,10 +25,14 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 
+use crate::control::{
+    is_reserved_control_typ, peek_jws_typ, verify_signed_control_jws, NodeControlHandler,
+    OpStreamRequest, OutboundStreamResult, CONTROL_EXPIRY_LEEWAY_SEC,
+};
 use crate::enrollment::{validate_enrollment, CloudEnrollment, EnrollmentStore};
 use crate::policy::{
-    DispatchContext, FrameSender, LoopbackDispatcher, McpCallMeta, NodeTrustPolicy, OutboundItem,
-    StreamCreditHandle,
+    resolve_consent_decision, DispatchContext, FrameSender, LoopbackDispatcher, McpCallMeta,
+    NodeTrustPolicy, OutboundItem, StreamCreditHandle,
 };
 use crate::proxy::{
     decide_proxy_async, make_proxy_auths, make_proxy_resolver, open_proxy_tunnel, ProxyAuthFactory,
@@ -39,6 +44,8 @@ use crate::tls::{build_tls_client_config, server_name_for_host};
 
 pub const MAX_HEARTBEAT_LEASE_MS: u64 = 30_000;
 pub const DEFAULT_MAX_ACTIVE_STREAMS: usize = 64;
+pub const DEFAULT_MAX_CONCURRENT_QUACK: usize = 8;
+pub const DEFAULT_MAX_STREAMING_RESPONSE_BYTES: usize = 512 << 20; // 512 MiB streaming cap
 pub const DEFAULT_MAX_TOTAL_BUFFERED_BYTES: usize = 16 << 20;
 pub const DEFAULT_MAX_WRITE_QUEUE_DATA_FRAMES: usize = 256;
 pub const DEFAULT_MAX_WRITE_QUEUE_OOB_FRAMES: usize = 1024;
@@ -145,6 +152,12 @@ pub struct RelayLinkConfig {
     pub proxy_auths: Vec<ProxyAuthFactory>,
     pub initial_window_bytes: usize,
     pub max_active_streams: usize,
+    /// Fallback per-channel concurrency cap for `"quack"` when absent from `max_concurrent_per_channel`.
+    pub max_concurrent_quack: usize,
+    /// Per-channel concurrency caps (e.g. `{"quack": 32, "quack-mesh": 16, "mcp": 64}`).
+    pub max_concurrent_per_channel: BTreeMap<String, usize>,
+    /// Max cumulative raw bytes emitted on a single streaming response (0 falls back to 64 MiB).
+    pub max_streaming_response_bytes: usize,
     pub max_total_buffered_bytes: usize,
     pub expected_res: String,
     /// Optional explicit allowlist of workspace/resource IDs for multi-workspace nodes.
@@ -159,6 +172,13 @@ pub struct RelayLinkConfig {
     pub on_event: Option<Arc<dyn Fn(RelayEvent) + Send + Sync>>,
     /// Optional OS keychain / hardware-backed ES256 signer.
     pub device_signer: Option<Arc<dyn DeviceSigner>>,
+    /// Optional E2 local consent flags (strictly opt-in, default false).
+    pub emit_approval_event: bool,
+    pub enforce_interactive_consent: bool,
+    /// Optional E3a handler for verified, replay-protected gateway-signed control JWS frames.
+    pub control_handler: Option<Arc<dyn NodeControlHandler>>,
+    /// Optional E3b cap for node-initiated (OP-opened) outbound stream uploads.
+    pub max_outbound_stream_bytes: usize,
 }
 
 impl std::fmt::Debug for RelayLinkConfig {
@@ -201,6 +221,9 @@ impl Default for RelayLinkConfig {
             proxy_auths: Vec::new(),
             initial_window_bytes: DEFAULT_INITIAL_WINDOW_BYTES,
             max_active_streams: DEFAULT_MAX_ACTIVE_STREAMS,
+            max_concurrent_quack: DEFAULT_MAX_CONCURRENT_QUACK,
+            max_concurrent_per_channel: BTreeMap::new(),
+            max_streaming_response_bytes: DEFAULT_MAX_STREAMING_RESPONSE_BYTES,
             max_total_buffered_bytes: DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
             expected_res: String::new(),
             allowed_res: Vec::new(),
@@ -209,6 +232,10 @@ impl Default for RelayLinkConfig {
             confirm_context_provider: None,
             on_event: None,
             device_signer: None,
+            emit_approval_event: false,
+            enforce_interactive_consent: false,
+            control_handler: None,
+            max_outbound_stream_bytes: MAX_REQUEST_TOTAL_BYTES,
         }
     }
 }
@@ -220,6 +247,7 @@ enum StreamPhase {
 }
 
 struct ActiveStream {
+    stream_gen: u64,
     phase: StreamPhase,
     req_frame: Frame,
     body_accum: Vec<u8>,
@@ -234,6 +262,8 @@ struct ActiveStream {
     headers_sent: bool,
     terminal_sent: bool,
     completed_cleanly: bool,
+    bytes_sent: usize,
+    channel_cap_tracked: bool,
 }
 
 impl Drop for ActiveStream {
@@ -327,6 +357,7 @@ pub struct RelayLinkClient {
     reconnect_count: Arc<AtomicU64>,
     state: Arc<Mutex<(RelayLinkState, String, u64)>>,
     last_resolution: Arc<Mutex<Option<ProxyResolution>>>,
+    op_stream_tx: Arc<Mutex<Option<mpsc::Sender<OpStreamRequest>>>>,
 }
 
 impl std::fmt::Debug for RelayLinkClient {
@@ -375,6 +406,7 @@ impl RelayLinkClient {
                 0,
             ))),
             last_resolution: Arc::new(Mutex::new(None)),
+            op_stream_tx: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -410,6 +442,70 @@ impl RelayLinkClient {
     /// Returns the most recent proxy resolution computed on connect/reconnect.
     pub fn last_resolution(&self) -> Option<ProxyResolution> {
         self.last_resolution.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Opens a node-initiated (OP-opened) even-numbered stream (`stream_id = 2, 4, ...`)
+    /// with `MAX_FRAME_RAW_BYTES` (256 KiB) slicing and `StreamFlowWindow` credit accounting.
+    pub async fn open_outbound_stream(
+        &self,
+        channel: &str,
+        meta: Option<serde_json::Value>,
+        chunks: Vec<Vec<u8>>,
+        timeout_ms: u64,
+    ) -> OutboundStreamResult {
+        if channel.is_empty() {
+            return OutboundStreamResult {
+                error_code: "EPL-INVALID-ARGUMENT".to_owned(),
+                ..Default::default()
+            };
+        }
+        let max_bytes = if self.cfg.max_outbound_stream_bytes > 0 {
+            self.cfg.max_outbound_stream_bytes
+        } else {
+            MAX_REQUEST_TOTAL_BYTES
+        };
+        let mut total: usize = 0;
+        for c in &chunks {
+            if c.len() > max_bytes || total > max_bytes - c.len() {
+                return OutboundStreamResult {
+                    error_code: "EPL-PAYLOAD-TOO-LARGE".to_owned(),
+                    ..Default::default()
+                };
+            }
+            total += c.len();
+        }
+        let tx = self.op_stream_tx.lock().ok().and_then(|g| g.clone());
+        let Some(tx) = tx else {
+            return OutboundStreamResult {
+                error_code: "EPL-LINK-OFFLINE".to_owned(),
+                ..Default::default()
+            };
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let req = OpStreamRequest {
+            channel: channel.to_owned(),
+            meta,
+            chunks,
+            timeout_ms: timeout_ms.max(1),
+            reply_tx,
+        };
+        if tx.send(req).await.is_err() {
+            return OutboundStreamResult {
+                error_code: "EPL-LINK-OFFLINE".to_owned(),
+                ..Default::default()
+            };
+        }
+        match tokio::time::timeout(Duration::from_millis(timeout_ms.max(1) + 500), reply_rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => OutboundStreamResult {
+                error_code: "EPL-LINK-OFFLINE".to_owned(),
+                ..Default::default()
+            },
+            Err(_) => OutboundStreamResult {
+                error_code: "EPL-LINK-TIMEOUT".to_owned(),
+                ..Default::default()
+            },
+        }
     }
 
     fn emit(&self, ev: RelayEvent) {
@@ -728,8 +824,46 @@ impl RelayLinkClient {
 
         let mut seq_tracker = StreamSequenceTracker::default();
         let mut streams: BTreeMap<u64, ActiveStream> = BTreeMap::new();
+        struct AbortOnDrop(Option<JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(t) = self.0.take() {
+                    t.abort();
+                }
+            }
+        }
+        struct PendingOpOutbound {
+            window: Arc<tokio::sync::Mutex<StreamFlowWindow>>,
+            notify: Arc<Notify>,
+            deadline: tokio::time::Instant,
+            resp: OutboundStreamResult,
+            reply_tx: Option<tokio::sync::oneshot::Sender<OutboundStreamResult>>,
+            _upload_task: AbortOnDrop,
+            seq_tracker: StreamSequenceTracker,
+        }
+        let mut op_outbound: BTreeMap<u64, PendingOpOutbound> = BTreeMap::new();
+        let (op_tx, mut op_rx) = mpsc::channel::<OpStreamRequest>(32);
+        if let Ok(mut g) = self.op_stream_tx.lock() {
+            *g = Some(op_tx);
+        }
+        struct OpTxGuard(Arc<Mutex<Option<mpsc::Sender<OpStreamRequest>>>>);
+        impl Drop for OpTxGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.0.lock() {
+                    *g = None;
+                }
+            }
+        }
+        let _op_tx_guard = OpTxGuard(self.op_stream_tx.clone());
+        let mut active_channel_counts: BTreeMap<String, usize> = BTreeMap::new();
         let total_buffered_bytes = Arc::new(AtomicUsize::new(0));
+        let effective_resp_cap = if self.cfg.max_streaming_response_bytes > 0 {
+            self.cfg.max_streaming_response_bytes
+        } else {
+            MAX_RESPONSE_TOTAL_BYTES
+        };
         let mut next_op_stream_id: u64 = 2;
+        let mut next_stream_gen: u64 = 1;
         let mut goaway_retry_ms: u64 = 0;
         let mut prefer_inbound = true;
 
@@ -923,9 +1057,156 @@ impl RelayLinkClient {
                     }
                 }
 
+                Some(op_req) = op_rx.recv(), if !draining => {
+                    if op_outbound.len() >= self.cfg.max_active_streams {
+                        let _ = op_req.reply_tx.send(OutboundStreamResult {
+                            error_code: "EPL-QUACK-CAP-EXCEEDED".to_owned(),
+                            ..Default::default()
+                        });
+                        continue;
+                    }
+                    let op_sid = next_op_stream_id;
+                    next_op_stream_id = next_op_stream_id.saturating_add(2);
+                    let mut req_frame = Frame::new(FrameType::Req);
+                    req_frame.stream_id = op_sid;
+                    req_frame.seq = 0;
+                    req_frame.channel = op_req.channel;
+                    req_frame.meta = op_req.meta;
+                    req_frame.credit_bytes = self.cfg.initial_window_bytes as u32;
+                    req_frame.deadline_ms = self.clock.now_ms().saturating_add(op_req.timeout_ms as i64);
+                    req_frame.eof = op_req.chunks.is_empty();
+                    let wire = match FrameCodec::encode_with_options(&req_frame, true) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            let _ = op_req.reply_tx.send(OutboundStreamResult {
+                                stream_id: op_sid,
+                                error_code: e.code_str().to_owned(),
+                                ..Default::default()
+                            });
+                            continue;
+                        }
+                    };
+                    if let Err(e) = send_sink_bounded(&mut ws_sink, Message::Text(wire), write_timeout).await {
+                        let _ = op_req.reply_tx.send(OutboundStreamResult {
+                            stream_id: op_sid,
+                            error_code: "EPL-LINK-OFFLINE".to_owned(),
+                            ..Default::default()
+                        });
+                        break Err(e);
+                    }
+                    let win = Arc::new(tokio::sync::Mutex::new(StreamFlowWindow::new(
+                        self.cfg.initial_window_bytes,
+                        DEFAULT_MAX_WINDOW_BYTES,
+                    )));
+                    let notify = Arc::new(Notify::new());
+                    let op_deadline = tokio::time::Instant::now() + Duration::from_millis(op_req.timeout_ms);
+                    let upload_task = if !op_req.chunks.is_empty() {
+                        let out_tx_c = out_tx.clone();
+                        let dp_c = data_permits.clone();
+                        let chunks = op_req.chunks;
+                        let dl_ms = req_frame.deadline_ms;
+                        let win_c = win.clone();
+                        let notify_c = notify.clone();
+                        Some(tokio::spawn(async move {
+                            let mut all_bytes = Vec::new();
+                            for c in chunks {
+                                all_bytes.extend_from_slice(&c);
+                            }
+                            let mut offset = 0usize;
+                            let mut seq: u32 = 1;
+                            if all_bytes.is_empty() {
+                                if let Ok(permit) = dp_c.acquire_owned().await {
+                                    let mut ch = Frame::new(FrameType::Chunk);
+                                    ch.stream_id = op_sid;
+                                    ch.seq = seq;
+                                    ch.deadline_ms = dl_ms;
+                                    ch.eof = true;
+                                    let _ = out_tx_c.send(OutboundItem::Frame(Box::new(ch), permit));
+                                }
+                                return;
+                            }
+                            while offset < all_bytes.len() {
+                                let rem = all_bytes.len() - offset;
+                                let wait_res = tokio::time::timeout_at(op_deadline, async {
+                                    loop {
+                                        let notified = notify_c.notified();
+                                        tokio::pin!(notified);
+                                        notified.as_mut().enable();
+                                        {
+                                            let mut w = win_c.lock().await;
+                                            let avail = w.remaining();
+                                            if avail > 0 {
+                                                let take = avail.min(MAX_FRAME_RAW_BYTES).min(rem);
+                                                if w.consume(take) {
+                                                    return take;
+                                                }
+                                            }
+                                        }
+                                        notified.await;
+                                    }
+                                })
+                                .await;
+                                let Ok(take) = wait_res else {
+                                    return;
+                                };
+                                let Ok(permit) = dp_c.clone().acquire_owned().await else {
+                                    return;
+                                };
+                                let mut ch = Frame::new(FrameType::Chunk);
+                                ch.stream_id = op_sid;
+                                ch.seq = seq;
+                                seq = seq.saturating_add(1);
+                                ch.deadline_ms = dl_ms;
+                                ch.eof = offset + take >= all_bytes.len();
+                                ch.payload_b64 = b64std_encode(&all_bytes[offset..offset + take]);
+                                offset += take;
+                                if out_tx_c.send(OutboundItem::Frame(Box::new(ch), permit)).is_err() {
+                                    return;
+                                }
+                            }
+                        }))
+                    } else {
+                        None
+                    };
+                    op_outbound.insert(
+                        op_sid,
+                        PendingOpOutbound {
+                            window: win,
+                            notify,
+                            deadline: op_deadline,
+                            resp: OutboundStreamResult {
+                                stream_id: op_sid,
+                                ..Default::default()
+                            },
+                            reply_tx: Some(op_req.reply_tx),
+                            _upload_task: AbortOnDrop(upload_task),
+                            seq_tracker: StreamSequenceTracker::default(),
+                        },
+                    );
+                }
+
                 _ = hb_tick.tick() => {
                     if last_rx.elapsed() > hb_lease {
                         break Err(LinkError::new(ErrorCode::WsClosed, "heartbeat lease expired"));
+                    }
+                    let now_ti = tokio::time::Instant::now();
+                    let expired_ops: Vec<u64> = op_outbound
+                        .iter()
+                        .filter(|(_, op)| now_ti >= op.deadline)
+                        .map(|(&sid, _)| sid)
+                        .collect();
+                    for sid in expired_ops {
+                        if let Some(mut op) = op_outbound.remove(&sid) {
+                            op.resp.ok = false;
+                            op.resp.error_code = "EPL-LINK-TIMEOUT".to_owned();
+                            if let Some(tx) = op.reply_tx.take() {
+                                let _ = tx.send(op.resp);
+                            }
+                            let mut cancel = Frame::new(FrameType::Cancel);
+                            cancel.stream_id = sid;
+                            cancel.reason = "timeout".to_owned();
+                            let _ = oob_queue.push(cancel);
+                        }
                     }
                     let mut ping = Frame::new(FrameType::Ping);
                     ping.ts_ms = self.clock.now_ms();
@@ -1002,12 +1283,101 @@ impl RelayLinkClient {
                                 win.grant(frame.credit_bytes as usize);
                                 drop(win);
                                 st.window_notify.notify_waiters();
+                            } else if let Some(op) = op_outbound.get(&frame.stream_id) {
+                                let mut win = op.window.lock().await;
+                                win.grant(frame.credit_bytes as usize);
+                                drop(win);
+                                op.notify.notify_waiters();
+                            }
+                        }
+                        FrameType::Res => {
+                            if let Some(op) = op_outbound.get_mut(&frame.stream_id) {
+                                if !op.seq_tracker.accept(frame.stream_id, frame.seq) {
+                                    if let Some(mut finished) = op_outbound.remove(&frame.stream_id) {
+                                        finished.resp.ok = false;
+                                        finished.resp.error_code = "EPL-PROTOCOL-VIOLATION".to_owned();
+                                        if let Some(tx) = finished.reply_tx.take() {
+                                            let _ = tx.send(finished.resp);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if frame.http_status != 0 {
+                                    op.resp.http_status = frame.http_status;
+                                }
+                                if let Some(ref mt) = frame.meta {
+                                    op.resp.meta = Some(mt.clone());
+                                    if let Some(code) = mt.get("error_code").and_then(|v| v.as_str()) {
+                                        op.resp.error_code = code.to_owned();
+                                    }
+                                }
+                                if !frame.payload_b64.is_empty() {
+                                    match b64std_decode(&frame.payload_b64) {
+                                        Ok(raw) => {
+                                            if raw.len() > MAX_RESPONSE_TOTAL_BYTES
+                                                || op.resp.body.len()
+                                                    > MAX_RESPONSE_TOTAL_BYTES - raw.len()
+                                            {
+                                                if let Some(mut finished) =
+                                                    op_outbound.remove(&frame.stream_id)
+                                                {
+                                                    finished.resp.ok = false;
+                                                    finished.resp.error_code =
+                                                        "EPL-PAYLOAD-TOO-LARGE".to_owned();
+                                                    if let Some(tx) = finished.reply_tx.take() {
+                                                        let _ = tx.send(finished.resp);
+                                                    }
+                                                }
+                                                let mut cancel = Frame::new(FrameType::Cancel);
+                                                cancel.stream_id = frame.stream_id;
+                                                cancel.reason = "response_too_large".to_owned();
+                                                let _ = oob_queue.push(cancel);
+                                                continue;
+                                            }
+                                            op.resp.body.extend_from_slice(&raw);
+                                        }
+                                        Err(_) => {
+                                            if let Some(mut finished) =
+                                                op_outbound.remove(&frame.stream_id)
+                                            {
+                                                finished.resp.ok = false;
+                                                finished.resp.error_code =
+                                                    "EPL-MALFORMED-INPUT".to_owned();
+                                                if let Some(tx) = finished.reply_tx.take() {
+                                                    let _ = tx.send(finished.resp);
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if frame.eof {
+                                    if let Some(mut finished) = op_outbound.remove(&frame.stream_id) {
+                                        finished.resp.ok = (200..300).contains(&finished.resp.http_status)
+                                            && finished.resp.error_code.is_empty();
+                                        if let Some(tx) = finished.reply_tx.take() {
+                                            let _ = tx.send(finished.resp);
+                                        }
+                                    }
+                                }
                             }
                         }
                         FrameType::Cancel => {
                             let sid = frame.stream_id;
                             let reason = frame.reason.clone();
-                            let had_stream = streams.remove(&sid).is_some();
+                            if let Some(mut op) = op_outbound.remove(&sid) {
+                                op.resp.ok = false;
+                                op.resp.error_code = "EPL-STREAM-CANCELLED".to_owned();
+                                if let Some(tx) = op.reply_tx.take() {
+                                    let _ = tx.send(op.resp);
+                                }
+                                let mut ack = Frame::new(FrameType::CancelAck);
+                                ack.stream_id = sid;
+                                ack.cancel_state = "cancelled".to_owned();
+                                let _ = oob_queue.push(ack);
+                                continue;
+                            }
+                            let had_stream = remove_active_stream(&mut streams, &mut active_channel_counts, sid).is_some();
                             seq_tracker.erase(sid);
                             if had_stream {
                                 if let Ok(sem_permit) = ctrl_sem.clone().try_acquire_owned() {
@@ -1070,23 +1440,44 @@ impl RelayLinkClient {
                             let disp_c = self.dispatcher.clone();
                             let provider_c = self.cfg.approval_context_provider.clone();
                             let confirm_provider_c = self.cfg.confirm_context_provider.clone();
+                            let control_handler_c = self.cfg.control_handler.clone();
+                            let clock_c = self.clock.clone();
+                            let pinned_bundle_c = pinned_bundle.clone();
                             let ctx_tx = ctrl_tx.clone();
                             ctrl_tasks.spawn(async move {
                                 let _permit = sem_permit;
-                                let mut res_frame = if peek_jws_typ(&frame_c.token).as_deref()
-                                    == Some(CONFIRM_TYP)
-                                {
-                                    handle_confirm_task(
-                                        enr_c,
-                                        cv_c,
-                                        replay_c,
-                                        policy_c,
-                                        disp_c,
-                                        confirm_provider_c,
-                                        frame_c,
-                                        op_sid,
-                                    )
-                                    .await
+                                let typ = peek_jws_typ(&frame_c.token);
+                                let mut res_frame = if let Some(ref t) = typ {
+                                    if t == CONFIRM_TYP {
+                                        handle_confirm_task(
+                                            enr_c,
+                                            cv_c,
+                                            replay_c,
+                                            policy_c,
+                                            disp_c,
+                                            confirm_provider_c,
+                                            frame_c,
+                                            op_sid,
+                                        )
+                                        .await
+                                    } else if !is_reserved_control_typ(t) {
+                                        handle_signed_control_task(
+                                            enr_c,
+                                            pinned_bundle_c,
+                                            replay_c,
+                                            control_handler_c,
+                                            clock_c,
+                                            frame_c,
+                                            op_sid,
+                                        )
+                                        .await
+                                    } else {
+                                        handle_approval_task(
+                                            enr_c, apv_c, replay_c, policy_c, disp_c, provider_c,
+                                            frame_c, op_sid,
+                                        )
+                                        .await
+                                    }
                                 } else {
                                     handle_approval_task(
                                         enr_c, apv_c, replay_c, policy_c, disp_c, provider_c,
@@ -1125,6 +1516,27 @@ impl RelayLinkClient {
                                 ))?;
                                 let _ = send_sink_bounded(&mut ws_sink, Message::Text(err_w), write_timeout).await;
                                 continue;
+                            }
+                            let ch_limit = self
+                                .cfg
+                                .max_concurrent_per_channel
+                                .get(&frame.channel)
+                                .copied()
+                                .or_else(|| {
+                                    (frame.channel == "quack")
+                                        .then_some(self.cfg.max_concurrent_quack)
+                                });
+                            if let Some(limit) = ch_limit {
+                                let cur = active_channel_counts.get(&frame.channel).copied().unwrap_or(0);
+                                if cur >= limit {
+                                    let err_w = FrameCodec::encode(&make_error_res(
+                                        frame.stream_id,
+                                        503,
+                                        "EPL-QUACK-CAP-EXCEEDED",
+                                    ))?;
+                                    let _ = send_sink_bounded(&mut ws_sink, Message::Text(err_w), write_timeout).await;
+                                    continue;
+                                }
                             }
                             if !seq_tracker.accept(frame.stream_id, frame.seq) {
                                 break Err(LinkError::new(
@@ -1180,9 +1592,18 @@ impl RelayLinkClient {
                                 DEFAULT_MAX_WINDOW_BYTES,
                             );
                             let window_notify = Arc::new(Notify::new());
+                            let channel_cap_tracked = if ch_limit.is_some() {
+                                *active_channel_counts.entry(frame.channel.clone()).or_insert(0) += 1;
+                                true
+                            } else {
+                                false
+                            };
+                            let stream_gen = next_stream_gen;
+                            next_stream_gen = next_stream_gen.wrapping_add(1).max(1);
                             streams.insert(
                                 sid,
                                 ActiveStream {
+                                    stream_gen,
                                     phase: StreamPhase::Receiving,
                                     req_frame: frame,
                                     body_accum: body,
@@ -1197,6 +1618,8 @@ impl RelayLinkClient {
                                     headers_sent: false,
                                     terminal_sent: false,
                                     completed_cleanly: false,
+                                    bytes_sent: 0,
+                                    channel_cap_tracked,
                                 },
                             );
                             if is_eof {
@@ -1215,6 +1638,7 @@ impl RelayLinkClient {
                                         session_enrollment.clone(),
                                         assertion_verifier.clone(),
                                         req_copy,
+                                        st.stream_gen,
                                         body_taken,
                                         permit,
                                         out_tx.clone(),
@@ -1241,6 +1665,67 @@ impl RelayLinkClient {
                         }
                         FrameType::Chunk => {
                             let sid = frame.stream_id;
+                            if let Some(op) = op_outbound.get_mut(&sid) {
+                                if !op.seq_tracker.accept(sid, frame.seq) {
+                                    if let Some(mut finished) = op_outbound.remove(&sid) {
+                                        finished.resp.ok = false;
+                                        finished.resp.error_code = "EPL-PROTOCOL-VIOLATION".to_owned();
+                                        if let Some(tx) = finished.reply_tx.take() {
+                                            let _ = tx.send(finished.resp);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                match b64std_decode(&frame.payload_b64) {
+                                    Ok(raw) => {
+                                        if raw.len() > MAX_RESPONSE_TOTAL_BYTES
+                                            || op.resp.body.len()
+                                                > MAX_RESPONSE_TOTAL_BYTES - raw.len()
+                                        {
+                                            if let Some(mut finished) = op_outbound.remove(&sid) {
+                                                finished.resp.ok = false;
+                                                finished.resp.error_code =
+                                                    "EPL-PAYLOAD-TOO-LARGE".to_owned();
+                                                if let Some(tx) = finished.reply_tx.take() {
+                                                    let _ = tx.send(finished.resp);
+                                                }
+                                            }
+                                            let mut cancel = Frame::new(FrameType::Cancel);
+                                            cancel.stream_id = sid;
+                                            cancel.reason = "response_too_large".to_owned();
+                                            let _ = oob_queue.push(cancel);
+                                            continue;
+                                        }
+                                        op.resp.body.extend_from_slice(&raw);
+                                    }
+                                    Err(_) => {
+                                        if let Some(mut finished) = op_outbound.remove(&sid) {
+                                            finished.resp.ok = false;
+                                            finished.resp.error_code = "EPL-MALFORMED-INPUT".to_owned();
+                                            if let Some(tx) = finished.reply_tx.take() {
+                                                let _ = tx.send(finished.resp);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if let Some(ref mt) = frame.meta {
+                                    op.resp.meta = Some(mt.clone());
+                                    if let Some(code) = mt.get("error_code").and_then(|v| v.as_str()) {
+                                        op.resp.error_code = code.to_owned();
+                                    }
+                                }
+                                if frame.eof {
+                                    if let Some(mut finished) = op_outbound.remove(&sid) {
+                                        finished.resp.ok = (200..300).contains(&finished.resp.http_status)
+                                            && finished.resp.error_code.is_empty();
+                                        if let Some(tx) = finished.reply_tx.take() {
+                                            let _ = tx.send(finished.resp);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             // Reject unopened stream chunks BEFORE touching StreamSequenceTracker!
                             let Some(st_phase) = streams.get(&sid).map(|s| s.phase) else {
                                 continue;
@@ -1261,7 +1746,7 @@ impl RelayLinkClient {
                             let chunk_bytes = match b64std_decode(&frame.payload_b64) {
                                 Ok(b) => b,
                                 Err(_) => {
-                                    streams.remove(&sid);
+                                    remove_active_stream(&mut streams, &mut active_channel_counts, sid);
                                     seq_tracker.erase(sid);
                                     let err_w = FrameCodec::encode(&make_error_res(
                                         sid,
@@ -1279,7 +1764,7 @@ impl RelayLinkClient {
                             if st.body_accum.len().saturating_add(chunk_bytes.len()) > MAX_REQUEST_TOTAL_BYTES
                                 || cur_buf.saturating_add(chunk_bytes.len()) > self.cfg.max_total_buffered_bytes
                             {
-                                streams.remove(&sid);
+                                remove_active_stream(&mut streams, &mut active_channel_counts, sid);
                                 seq_tracker.erase(sid);
                                 let err_w = FrameCodec::encode(&make_error_res(
                                     sid,
@@ -1307,6 +1792,7 @@ impl RelayLinkClient {
                                     session_enrollment.clone(),
                                     assertion_verifier.clone(),
                                     req_copy,
+                                    st.stream_gen,
                                     body_taken,
                                     permit,
                                     out_tx.clone(),
@@ -1332,8 +1818,13 @@ impl RelayLinkClient {
                     }
                 }
                         DataEvent::Outbound(Some(out_item)) => {
-                    match out_item {
-                        OutboundItem::Frame(out_frame, _data_permit) => {
+                    let (frame_opt, worker_done_opt) = match out_item {
+                        OutboundItem::Frame(f, permit) => (Some((f, 0u64, permit)), None),
+                        OutboundItem::FrameWithGen(f, g, permit) => (Some((f, g, permit)), None),
+                        OutboundItem::WorkerDone(sid) => (None, Some((sid, 0u64))),
+                        OutboundItem::WorkerDoneWithGen(sid, g) => (None, Some((sid, g))),
+                    };
+                    if let Some((out_frame, item_gen, _data_permit)) = frame_opt {
                             let mut to_send = *out_frame;
                             let stream_id = to_send.stream_id;
                             let is_stream_data = matches!(
@@ -1345,8 +1836,86 @@ impl RelayLinkClient {
                                     // Stream was cancelled or already terminated — drop stale frame!
                                     continue;
                                 };
+                                if item_gen != 0 && st.stream_gen != item_gen {
+                                    // Stale frame from a previous stream generation on the same ID!
+                                    continue;
+                                }
                                 if st.terminal_sent || st.out_seq_exhausted {
                                     continue;
+                                }
+                                let charged_bytes = match to_send.frame_type {
+                                    FrameType::Res | FrameType::Chunk => {
+                                        if to_send.payload_b64.is_empty() {
+                                            0
+                                        } else if let Ok(raw) = b64std_decode(&to_send.payload_b64) {
+                                            raw.len()
+                                        } else {
+                                            0
+                                        }
+                                    }
+                                    FrameType::Event => {
+                                        let data_len = if to_send.payload_b64.is_empty() {
+                                            0
+                                        } else if let Ok(raw) = b64std_decode(&to_send.payload_b64) {
+                                            raw.len()
+                                        } else {
+                                            0
+                                        };
+                                        to_send.event_kind.len().saturating_add(data_len)
+                                    }
+                                    _ => 0,
+                                };
+                                if charged_bytes > 0 {
+                                    if charged_bytes > effective_resp_cap
+                                        || st.bytes_sent > effective_resp_cap - charged_bytes
+                                    {
+                                        st.terminal_sent = true;
+                                        st.cancelled.store(true, Ordering::Release);
+                                        let mut term = if st.headers_sent {
+                                            let mut ch = Frame::new(FrameType::Chunk);
+                                            ch.stream_id = stream_id;
+                                            ch.eof = true;
+                                            ch.meta = Some(serde_json::json!({
+                                                "error_code": "EPL-RESPONSE-TOO-LARGE"
+                                            }));
+                                            ch
+                                        } else {
+                                            make_error_res(
+                                                stream_id,
+                                                413,
+                                                "EPL-RESPONSE-TOO-LARGE",
+                                            )
+                                        };
+                                        term.seq = st.out_seq;
+                                        remove_active_stream(
+                                            &mut streams,
+                                            &mut active_channel_counts,
+                                            stream_id,
+                                        );
+                                        seq_tracker.erase(stream_id);
+                                        if let Ok(sem_permit) = ctrl_sem.clone().try_acquire_owned() {
+                                            let disp = self.dispatcher.clone();
+                                            ctrl_tasks.spawn(async move {
+                                                let _permit = sem_permit;
+                                                let _ = disp
+                                                    .cancel_stream(stream_id, "response_too_large")
+                                                    .await;
+                                            });
+                                        }
+                                        if let Ok(w) = FrameCodec::encode(&term) {
+                                            if let Err(e) = send_sink_bounded(
+                                                &mut ws_sink,
+                                                Message::Text(w),
+                                                write_timeout,
+                                            )
+                                            .await
+                                            {
+                                                break Err(e);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    st.bytes_sent += charged_bytes;
                                 }
                                 // Convert post-headers Res (e.g. mid-stream error) to Chunk so C++ gateway marks ok=false.
                                 if to_send.frame_type == FrameType::Res && st.headers_sent {
@@ -1383,18 +1952,23 @@ impl RelayLinkClient {
                                 break Err(e);
                             }
                             if is_terminal {
-                                if let Some(mut st) = streams.remove(&stream_id) {
+                                if let Some(mut st) = remove_active_stream(&mut streams, &mut active_channel_counts, stream_id) {
                                     // Detach healthy worker without marking cancelled or aborting post-EOF cleanup!
                                     st.completed_cleanly = true;
                                     let _ = st.task.take();
                                 }
                                 seq_tracker.erase(stream_id);
                             }
-                        }
-                        OutboundItem::WorkerDone(done_sid) => {
+                    } else if let Some((done_sid, done_gen)) = worker_done_opt {
+                            let gen_matches = streams
+                                .get(&done_sid)
+                                .is_some_and(|st| done_gen == 0 || st.stream_gen == done_gen);
+                            if !gen_matches {
+                                continue;
+                            }
                             // Unified FIFO channel guarantees every Frame sent by done_sid was
                             // already popped and written above.
-                            if let Some(mut st) = streams.remove(&done_sid) {
+                            if let Some(mut st) = remove_active_stream(&mut streams, &mut active_channel_counts, done_sid) {
                                 st.completed_cleanly = true;
                                 let _ = st.task.take();
                                 if !st.terminal_sent {
@@ -1414,7 +1988,6 @@ impl RelayLinkClient {
                                 }
                                 seq_tracker.erase(done_sid);
                             }
-                        }
                     }
                         }
                         DataEvent::Outbound(None) => {}
@@ -1469,7 +2042,14 @@ impl RelayLinkClient {
             }
         }
 
-        // Drop owned control tasks and active streams on session exit so nothing outlives the session.
+        // Drop owned control tasks, active streams, and pending outbound streams on session exit.
+        for (_, mut op) in op_outbound {
+            op.resp.ok = false;
+            op.resp.error_code = "EPL-LINK-OFFLINE".to_owned();
+            if let Some(tx) = op.reply_tx.take() {
+                let _ = tx.send(op.resp);
+            }
+        }
         drop(ctrl_tasks);
         drop(streams);
         if let Err(e) = close_result {
@@ -1558,6 +2138,7 @@ impl RelayLinkClient {
         enrollment: CloudEnrollment,
         verifier: Arc<AssertionVerifier>,
         req_frame: Frame,
+        stream_gen: u64,
         body: Vec<u8>,
         buffer_permit: BufferPermit,
         out_tx: mpsc::UnboundedSender<OutboundItem>,
@@ -1571,23 +2152,33 @@ impl RelayLinkClient {
         let expected_res = self.cfg.expected_res.clone();
         let allowed_res = self.cfg.allowed_res.clone();
         let on_event = self.cfg.on_event.clone();
+        let emit_approval_event = self.cfg.emit_approval_event;
+        let enforce_interactive_consent = self.cfg.enforce_interactive_consent;
+        let clock = self.clock.clone();
 
         tokio::spawn(async move {
             // Keep the buffered-byte permit alive until the worker exits so backpressure
             // accounts for in-flight request bodies rather than freeing on dispatch return.
             let _buffer_permit = buffer_permit;
             let sid = req_frame.stream_id;
-            let sender = FrameSender::new(out_tx.clone(), data_permits);
+            let sender = FrameSender::new_with_gen(out_tx.clone(), data_permits, stream_gen);
             struct DoneGuard {
                 sid: u64,
+                stream_gen: u64,
                 tx: mpsc::UnboundedSender<OutboundItem>,
             }
             impl Drop for DoneGuard {
                 fn drop(&mut self) {
-                    let _ = self.tx.send(OutboundItem::WorkerDone(self.sid));
+                    let _ = self
+                        .tx
+                        .send(OutboundItem::WorkerDoneWithGen(self.sid, self.stream_gen));
                 }
             }
-            let _done_guard = DoneGuard { sid, tx: out_tx };
+            let _done_guard = DoneGuard {
+                sid,
+                stream_gen,
+                tx: out_tx,
+            };
 
             if !enrollment.active
                 || enrollment.outpost_id.is_empty()
@@ -1711,11 +2302,59 @@ impl RelayLinkClient {
             let dctx = DispatchContext {
                 cloud_exp_s: claims.exp,
                 deadline_ms: req_frame.deadline_ms,
-                cancelled,
+                cancelled: cancelled.clone(),
                 verified_res: claims.res.clone(),
                 credit: Some(credit),
             };
             if is_mcp {
+                let consent_res = policy
+                    .authorize_local_consent(&enrollment, &claims, mcp_meta.as_ref().unwrap(), &dctx)
+                    .await;
+                let consent = match consent_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = sender.send_error(sid, 403, e.code_str()).await;
+                        return;
+                    }
+                };
+                let is_cancelled = cancelled.load(Ordering::Acquire);
+                let resolved = resolve_consent_decision(
+                    &consent,
+                    enforce_interactive_consent,
+                    emit_approval_event,
+                    is_cancelled,
+                );
+                if resolved.emit_event {
+                    let mut ev = Frame::new(FrameType::Event);
+                    ev.stream_id = sid;
+                    ev.event_kind = "approval".to_owned();
+                    ev.payload_b64 = b64std_encode(resolved.reason.as_bytes());
+                    ev.deadline_ms = req_frame.deadline_ms;
+                    let _ = sender.send(ev).await;
+                }
+                if !resolved.dispatch {
+                    if !is_cancelled && !resolved.error_code.is_empty() {
+                        let _ = sender
+                            .send_error(sid, resolved.http_status, &resolved.error_code)
+                            .await;
+                    }
+                    return;
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                if !enrollment.active {
+                    let _ = sender.send_error(sid, 403, "EPL-AUTH-INVALID").await;
+                    return;
+                }
+                if claims.exp <= clock.now_s() - ASSERTION_EXPIRY_LEEWAY_SEC {
+                    let _ = sender.send_error(sid, 403, "EPL-AUTH-EXPIRED").await;
+                    return;
+                }
+                if req_frame.deadline_ms > 0 && clock.now_ms() >= req_frame.deadline_ms {
+                    let _ = sender.send_error(sid, 504, "EPL-HTTP-TRANSPORT").await;
+                    return;
+                }
                 dispatcher
                     .dispatch_mcp(sid, decision, req_frame, body, sender, dctx)
                     .await;
@@ -1790,13 +2429,56 @@ async fn handle_approval_task(
     dispatcher.apply_approval_v2(claims).await
 }
 
-fn peek_jws_typ(token: &str) -> Option<String> {
-    let hdr_b64 = token.split('.').next()?;
-    let hdr_bytes = b64url_decode(hdr_b64).ok()?;
-    let JsonValue::Object(obj) = parse_strict_json(&hdr_bytes).ok()? else {
-        return None;
+async fn handle_signed_control_task(
+    enrollment: CloudEnrollment,
+    pinned_bundle: datazoo_link_core::TrustBundle,
+    ledger: Arc<dyn ReplayLedger>,
+    handler: Option<Arc<dyn NodeControlHandler>>,
+    clock: Arc<dyn Clock>,
+    frame: Frame,
+    op_stream_id: u64,
+) -> Frame {
+    let Some(handler) = handler else {
+        return make_error_res(op_stream_id, 400, "EPL-UNSUPPORTED-CONTROL");
     };
-    obj.get("typ").and_then(|v| v.as_str()).map(ToOwned::to_owned)
+    if !enrollment.active
+        || enrollment.enrollment_gen == 0
+        || enrollment.outpost_id.is_empty()
+        || enrollment.tenant_id.is_empty()
+        || pinned_bundle.issuer.is_empty()
+    {
+        return make_error_res(op_stream_id, 403, "EPL-AUTH-INVALID");
+    }
+    let claims = match verify_signed_control_jws(
+        &frame.token,
+        &pinned_bundle,
+        &pinned_bundle.issuer,
+        &enrollment.tenant_id,
+        &enrollment.outpost_id,
+        enrollment.enrollment_gen,
+        clock.now_s(),
+    ) {
+        Ok(c) => c,
+        Err(e) => return make_error_res(op_stream_id, 403, e.code_str()),
+    };
+    let scope = make_enrollment_scope(&enrollment.tenant_id, &enrollment.outpost_id);
+    let ns_issuer = format!("control:{}:{}", claims.typ, claims.iss);
+    let exp_ms = claims
+        .exp
+        .saturating_add(CONTROL_EXPIRY_LEEWAY_SEC)
+        .saturating_mul(1000);
+    if !ledger.reserve_for_scope(
+        &scope,
+        &ns_issuer,
+        enrollment.enrollment_gen,
+        &claims.jti,
+        exp_ms,
+    ) {
+        return make_error_res(op_stream_id, 409, "GW-R002");
+    }
+    let mut res = handler.handle_control(&enrollment, &claims, &frame).await;
+    res.frame_type = FrameType::Res;
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1995,6 +2677,24 @@ where
             "WS EOF during handshake",
         )),
     }
+}
+
+fn remove_active_stream(
+    streams: &mut BTreeMap<u64, ActiveStream>,
+    active_channel_counts: &mut BTreeMap<String, usize>,
+    stream_id: u64,
+) -> Option<ActiveStream> {
+    let st = streams.remove(&stream_id)?;
+    if st.channel_cap_tracked {
+        if let Some(cnt) = active_channel_counts.get_mut(&st.req_frame.channel) {
+            if *cnt <= 1 {
+                active_channel_counts.remove(&st.req_frame.channel);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+    Some(st)
 }
 
 fn make_error_res(stream_id: u64, status: u16, code: &str) -> Frame {

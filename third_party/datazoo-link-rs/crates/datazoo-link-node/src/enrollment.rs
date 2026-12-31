@@ -1,11 +1,11 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use datazoo_link_core::{
-    ct_equals_str, is_loopback_host, parse_strict_json, parse_url, validate_pinned_trust_bundle,
-    ErrorCode, LinkError, Result, TrustBundle,
+    b64std_decode, b64std_encode, ct_equals_str, is_loopback_host, parse_strict_json, parse_url,
+    validate_pinned_trust_bundle, ErrorCode, JsonValue, LinkError, Result, TrustBundle,
 };
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -178,16 +178,36 @@ impl EnrollmentStore for InMemoryEnrollmentStore {
     }
 }
 
+/// Optional pluggable secret key protector for wrapping `outpost_privkey_pem` at rest
+/// (e.g., OS keychain, DPAPI, or KMS envelope) while reusing `FileEnrollmentStore`'s atomic
+/// temp-file + `0600` + `sync_all` + `rename` persistence.
+pub trait KeyProtector: Send + Sync {
+    fn scheme(&self) -> &str;
+    fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>>;
+    fn unprotect(&self, protected: &[u8]) -> Result<Vec<u8>>;
+}
+
 /// Crash-safe, inter-process-locked file-backed enrollment store using atomic temp-file write +
 /// `sync_all` + `rename` (with `0600` mode, `O_NOFOLLOW`, and parent-directory `sync_all` on Unix).
 /// Non-Unix callers must store this file inside a private user-profile directory.
-#[derive(Debug)]
 pub struct FileEnrollmentStore {
     path: PathBuf,
     lock_path: PathBuf,
     allow_insecure: bool,
     require_private_key: bool,
+    key_protector: Option<Arc<dyn KeyProtector>>,
     mu: Mutex<()>,
+}
+
+impl std::fmt::Debug for FileEnrollmentStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileEnrollmentStore")
+            .field("path", &self.path)
+            .field("allow_insecure", &self.allow_insecure)
+            .field("require_private_key", &self.require_private_key)
+            .field("has_key_protector", &self.key_protector.is_some())
+            .finish()
+    }
 }
 
 impl FileEnrollmentStore {
@@ -199,12 +219,18 @@ impl FileEnrollmentStore {
             lock_path,
             allow_insecure: allow_insecure_transport,
             require_private_key: true,
+            key_protector: None,
             mu: Mutex::new(()),
         }
     }
 
     pub fn with_keychain_mode(mut self, allow_empty_key: bool) -> Self {
         self.require_private_key = !allow_empty_key;
+        self
+    }
+
+    pub fn with_key_protector(mut self, protector: Arc<dyn KeyProtector>) -> Self {
+        self.key_protector = Some(protector);
         self
     }
 
@@ -226,10 +252,197 @@ impl FileEnrollmentStore {
         res
     }
 
-    fn write_atomic_locked(&self, enrollment: &CloudEnrollment) -> Result<()> {
-        let mut bytes = serde_json::to_vec_pretty(enrollment).map_err(|_| {
-            LinkError::new(ErrorCode::InternalError, "enrollment serialize failed")
+    fn load_locked(&self) -> Result<Option<CloudEnrollment>> {
+        let mut raw = {
+            let Some(mut file) = open_private_file_nofollow(&self.path)? else {
+                return Ok(None);
+            };
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut raw).map_err(|e| {
+                LinkError::new(ErrorCode::IoError, format!("enrollment read failed: {e}"))
+            })?;
+            raw
+        };
+        let res = self.decode_enrollment_bytes(&raw);
+        raw.zeroize();
+        res.map(Some)
+    }
+
+    fn decode_enrollment_bytes(&self, raw: &[u8]) -> Result<CloudEnrollment> {
+        let parsed = parse_strict_json(raw)?;
+        let JsonValue::Object(ref obj) = parsed else {
+            return Err(LinkError::new(
+                ErrorCode::MalformedInput,
+                "enrollment JSON must be an object",
+            ));
+        };
+        let has_plain = obj.contains_key("outpost_privkey_pem");
+        let has_wrapped = obj.contains_key("outpost_privkey_wrapped");
+        if has_plain && has_wrapped {
+            return Err(LinkError::new(
+                ErrorCode::MalformedInput,
+                "enrollment envelope must not contain both plaintext and wrapped keys",
+            ));
+        }
+        let mut value: serde_json::Value = serde_json::from_slice(raw).map_err(|_| {
+            LinkError::new(
+                ErrorCode::MalformedInput,
+                "enrollment JSON deserialization failed",
+            )
         })?;
+        if has_wrapped {
+            let Some(ref protector) = self.key_protector else {
+                return Err(LinkError::new(
+                    ErrorCode::IoError,
+                    "enrollment: wrapped private key requires a key protector",
+                ));
+            };
+            let env = value
+                .get("outpost_privkey_wrapped")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| {
+                    LinkError::new(
+                        ErrorCode::MalformedInput,
+                        "enrollment: outpost_privkey_wrapped must be an object",
+                    )
+                })?;
+            let scheme = env.get("scheme").and_then(|v| v.as_str()).unwrap_or("");
+            if scheme.is_empty() {
+                return Err(LinkError::new(
+                    ErrorCode::MalformedInput,
+                    "enrollment: missing key protector scheme",
+                ));
+            }
+            if scheme != protector.scheme() {
+                return Err(LinkError::new(
+                    ErrorCode::IoError,
+                    "enrollment: key protector scheme mismatch",
+                ));
+            }
+            let ct_b64 = env
+                .get("ciphertext_b64")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    LinkError::new(
+                        ErrorCode::MalformedInput,
+                        "enrollment: missing wrapped ciphertext_b64",
+                    )
+                })?;
+            let mut ct = b64std_decode(ct_b64).map_err(|_| {
+                LinkError::new(
+                    ErrorCode::MalformedInput,
+                    "enrollment: corrupt wrapped key base64",
+                )
+            })?;
+            if ct.is_empty() {
+                return Err(LinkError::new(
+                    ErrorCode::MalformedInput,
+                    "enrollment: wrapped ciphertext must not be empty",
+                ));
+            }
+            let plain = match protector.unprotect(&ct) {
+                Ok(p) => {
+                    ct.zeroize();
+                    p
+                }
+                Err(e) => {
+                    ct.zeroize();
+                    return Err(e);
+                }
+            };
+            let plain_str = String::from_utf8(plain).map_err(|e| {
+                let mut bad = e.into_bytes();
+                bad.zeroize();
+                LinkError::new(
+                    ErrorCode::MalformedInput,
+                    "enrollment: unwrapped private key is not valid UTF-8",
+                )
+            })?;
+            if let Some(map) = value.as_object_mut() {
+                map.remove("outpost_privkey_wrapped");
+                map.insert(
+                    "outpost_privkey_pem".to_owned(),
+                    serde_json::Value::String(plain_str),
+                );
+            }
+        } else if self.key_protector.is_some() {
+            return Err(LinkError::new(
+                ErrorCode::IoError,
+                "enrollment: plaintext private key rejected when key protector is configured",
+            ));
+        }
+
+        let enrollment: CloudEnrollment = serde_json::from_value(value).map_err(|_| {
+            LinkError::new(
+                ErrorCode::MalformedInput,
+                "enrollment JSON deserialization failed",
+            )
+        })?;
+        validate_enrollment(&enrollment, self.require_private_key, self.allow_insecure)?;
+        Ok(enrollment)
+    }
+
+    fn write_atomic_locked(&self, enrollment: &CloudEnrollment) -> Result<()> {
+        let mut bytes = if let Some(ref protector) = self.key_protector {
+            let scheme = protector.scheme();
+            if scheme.is_empty() {
+                return Err(LinkError::new(
+                    ErrorCode::InvalidArgument,
+                    "enrollment: key protector scheme must not be empty",
+                ));
+            }
+            let mut value = serde_json::to_value(enrollment).map_err(|_| {
+                LinkError::new(ErrorCode::InternalError, "enrollment serialize failed")
+            })?;
+            let mut plain_pem = value
+                .get("outpost_privkey_pem")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if let Some(serde_json::Value::String(ref mut s)) =
+                value.get_mut("outpost_privkey_pem")
+            {
+                s.zeroize();
+            }
+            if !plain_pem.is_empty() {
+                let mut wrapped = match protector.protect(plain_pem.as_bytes()) {
+                    Ok(w) => {
+                        plain_pem.zeroize();
+                        w
+                    }
+                    Err(e) => {
+                        plain_pem.zeroize();
+                        return Err(e);
+                    }
+                };
+                if wrapped.is_empty() {
+                    return Err(LinkError::new(
+                        ErrorCode::IoError,
+                        "enrollment: key protector returned empty ciphertext",
+                    ));
+                }
+                let ct_b64 = b64std_encode(&wrapped);
+                wrapped.zeroize();
+                if let Some(map) = value.as_object_mut() {
+                    map.remove("outpost_privkey_pem");
+                    map.insert(
+                        "outpost_privkey_wrapped".to_owned(),
+                        serde_json::json!({
+                            "scheme": scheme,
+                            "ciphertext_b64": ct_b64,
+                        }),
+                    );
+                }
+            }
+            serde_json::to_vec_pretty(&value).map_err(|_| {
+                LinkError::new(ErrorCode::InternalError, "enrollment serialize failed")
+            })?
+        } else {
+            serde_json::to_vec_pretty(enrollment).map_err(|_| {
+                LinkError::new(ErrorCode::InternalError, "enrollment serialize failed")
+            })?
+        };
         let res = atomic_write_0600(&self.path, &bytes);
         bytes.zeroize();
         res
@@ -238,25 +451,7 @@ impl FileEnrollmentStore {
 
 impl EnrollmentStore for FileEnrollmentStore {
     fn load(&self) -> Result<Option<CloudEnrollment>> {
-        self.with_file_lock(|| {
-            let Some(mut file) = open_private_file_nofollow(&self.path)? else {
-                return Ok(None);
-            };
-            let mut raw = Vec::new();
-            std::io::Read::read_to_end(&mut file, &mut raw).map_err(|e| {
-                LinkError::new(ErrorCode::IoError, format!("enrollment read failed: {e}"))
-            })?;
-            // Enforce strict duplicate-key rejection before deserializing enrollment state!
-            let _ = parse_strict_json(&raw)?;
-            let enrollment: CloudEnrollment = serde_json::from_slice(&raw).map_err(|_| {
-                LinkError::new(
-                    ErrorCode::MalformedInput,
-                    "enrollment JSON deserialization failed",
-                )
-            })?;
-            validate_enrollment(&enrollment, self.require_private_key, self.allow_insecure)?;
-            Ok(Some(enrollment))
-        })
+        self.with_file_lock(|| self.load_locked())
     }
 
     fn save_atomic(&self, enrollment: &CloudEnrollment) -> Result<()> {
@@ -266,26 +461,10 @@ impl EnrollmentStore for FileEnrollmentStore {
 
     fn update_trust_bundle_atomic(&self, bundle: &TrustBundle) -> Result<()> {
         self.with_file_lock(|| {
-            let raw = {
-                let Some(mut file) = open_private_file_nofollow(&self.path)? else {
-                    return Err(LinkError::new(
-                        ErrorCode::IoError,
-                        "enrollment file not found for trust bundle update",
-                    ));
-                };
-                let mut raw = Vec::new();
-                std::io::Read::read_to_end(&mut file, &mut raw).map_err(|e| {
-                    LinkError::new(ErrorCode::IoError, format!("enrollment read failed: {e}"))
-                })?;
-                raw
-                // `file` is dropped here before atomic rename (required on Windows filesystems
-                // without POSIX rename semantics).
-            };
-            let _ = parse_strict_json(&raw)?;
-            let mut cur: CloudEnrollment = serde_json::from_slice(&raw).map_err(|_| {
+            let mut cur = self.load_locked()?.ok_or_else(|| {
                 LinkError::new(
-                    ErrorCode::MalformedInput,
-                    "enrollment JSON deserialization failed",
+                    ErrorCode::IoError,
+                    "enrollment file not found for trust bundle update",
                 )
             })?;
             cur.trust_bundle = validate_pinned_trust_bundle(bundle, Some(&cur.trust_bundle))?;

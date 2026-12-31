@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::assertion::is_valid_channel_name;
 use crate::encoding::b64std_decode;
 use crate::errors::{ErrorCode, LinkError, Result};
 use crate::strict_json::{
@@ -247,7 +248,12 @@ fn validate_meta_allowlist(meta: Option<&JsonValue>) -> bool {
     true
 }
 
-fn validate_invariants(f: &Frame, meta_json: Option<&JsonValue>, catalog_json: Option<&JsonValue>) -> Result<()> {
+fn validate_invariants(
+    f: &Frame,
+    meta_json: Option<&JsonValue>,
+    catalog_json: Option<&JsonValue>,
+    allow_even_req: bool,
+) -> Result<()> {
     if !f.payload_b64.is_empty() {
         if f.payload_b64.len() > MAX_FRAME_B64_LEN {
             return Err(LinkError::new(
@@ -287,6 +293,12 @@ fn validate_invariants(f: &Frame, meta_json: Option<&JsonValue>, catalog_json: O
             "http_status out of valid range 100..599",
         ));
     }
+    if !f.channel.is_empty() && !is_valid_channel_name(&f.channel) {
+        return Err(LinkError::new(
+            ErrorCode::ProtocolViolation,
+            "invalid channel name",
+        ));
+    }
     if f.frame_type.is_control() && f.stream_id != 0 {
         return Err(LinkError::new(
             ErrorCode::ProtocolViolation,
@@ -295,10 +307,14 @@ fn validate_invariants(f: &Frame, meta_json: Option<&JsonValue>, catalog_json: O
     }
     match f.frame_type {
         FrameType::Req => {
-            if f.stream_id == 0 || f.stream_id.is_multiple_of(2) {
+            if f.stream_id == 0 || (!allow_even_req && f.stream_id.is_multiple_of(2)) {
                 return Err(LinkError::new(
                     ErrorCode::ProtocolViolation,
-                    "req stream_id must be odd and non-zero",
+                    if allow_even_req {
+                        "req stream_id must be non-zero"
+                    } else {
+                        "req stream_id must be odd and non-zero"
+                    },
                 ));
             }
             if f.seq != 0 {
@@ -344,9 +360,14 @@ pub struct FrameCodec;
 
 impl FrameCodec {
     pub fn encode(f: &Frame) -> Result<String> {
+        Self::encode_with_options(f, false)
+    }
+
+    /// Encodes a Frame with optional `allow_even_req` for OP-initiated even-numbered streams.
+    pub fn encode_with_options(f: &Frame, allow_even_req: bool) -> Result<String> {
         let meta_j = f.meta.as_ref().map(JsonValue::from_serde_json);
         let cat_j = f.catalog.as_ref().map(JsonValue::from_serde_json);
-        validate_invariants(f, meta_j.as_ref(), cat_j.as_ref())?;
+        validate_invariants(f, meta_j.as_ref(), cat_j.as_ref(), allow_even_req)?;
 
         let mut m = serde_json::Map::new();
         m.insert(
@@ -473,6 +494,11 @@ impl FrameCodec {
     }
 
     pub fn decode(wire_text: &str) -> Result<Frame> {
+        Self::decode_with_options(wire_text, false)
+    }
+
+    /// Decodes a Frame with optional `allow_even_req` for OP-initiated even-numbered streams.
+    pub fn decode_with_options(wire_text: &str, allow_even_req: bool) -> Result<Frame> {
         if wire_text.len() > MAX_WIRE_FRAME_BYTES {
             return Err(LinkError::new(
                 ErrorCode::PayloadTooLarge,
@@ -676,7 +702,7 @@ impl FrameCodec {
 
         let meta_ref = j.get("meta");
         let cat_ref = j.get("catalog");
-        validate_invariants(&f, meta_ref, cat_ref)?;
+        validate_invariants(&f, meta_ref, cat_ref, allow_even_req)?;
 
         if let Some(mt) = meta_ref {
             f.meta = Some(mt.to_serde_json());

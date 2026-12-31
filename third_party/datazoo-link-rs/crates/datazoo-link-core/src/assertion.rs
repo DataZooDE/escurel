@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use p256::ecdsa::VerifyingKey;
 
 use crate::clock::{Clock, SystemClock};
-use crate::crypto::CoreSigner;
+use crate::crypto::{sha256_hex, CoreSigner};
 use crate::encoding::ct_equals_str;
 use crate::errors::{format_clock_skew_guidance, ErrorCode, LinkError, Result};
 use crate::jcs::jcs_sha256_hex;
@@ -99,6 +99,24 @@ pub fn compute_quack_args_sha256(op_type: &str, connection_id_or_digest: &str) -
         "target".to_owned(),
         JsonValue::String(connection_id_or_digest.to_owned()),
     );
+    jcs_sha256_hex(&JsonValue::Object(obj))
+}
+
+/// Lower-case hex SHA-256 of `JCS({"body_sha256": sha256_hex(raw_body), "channel": channel})`.
+/// Returns `ErrorCode::InvalidArgument` if `channel` fails `is_valid_channel_name`.
+pub fn compute_opaque_body_args_sha256(channel: &str, raw_body: &[u8]) -> Result<String> {
+    if !is_valid_channel_name(channel) {
+        return Err(LinkError::new(
+            ErrorCode::InvalidArgument,
+            "assertion: invalid channel name",
+        ));
+    }
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "body_sha256".to_owned(),
+        JsonValue::String(sha256_hex(raw_body)),
+    );
+    obj.insert("channel".to_owned(), JsonValue::String(channel.to_owned()));
     jcs_sha256_hex(&JsonValue::Object(obj))
 }
 

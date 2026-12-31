@@ -3,13 +3,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use datazoo_link_core::{
-    b64url_encode, build_collect_proof_message, compute_collect_response_mac,
+    b64url_decode, b64url_encode, build_collect_proof_message, compute_collect_response_mac,
     compute_pairing_sas_v2, compute_pairing_transcript_mac, ec_generate, ec_private_from_pem,
     ec_private_pem, es256_sign, find_online_key, format_clock_skew_guidance, is_loopback_host,
     is_security_relevant_unknown_field, jwk_from_ec, jwk_thumbprint, jws, parse_pairing_string,
     parse_strict_json, parse_url, pin_set_contains_ct, read_checked_i64, sha256_hex, verify_bootstrap,
     verify_pairing_sas, verify_pairing_transcript_mac, Clock, ErrorCode, JsonValue, LinkError,
-    Result, SystemClock, ENROLLMENT_EXPIRY_LEEWAY_SEC, ENROLLMENT_FUTURE_LEEWAY_SEC,
+    PairingString, Result, SystemClock, ENROLLMENT_EXPIRY_LEEWAY_SEC, ENROLLMENT_FUTURE_LEEWAY_SEC,
     ENROLLMENT_TYP, MAX_ENROLLMENT_JWT_LIFETIME_SEC, MIN_PAIRING_SECRET_BYTES,
     TRUST_BUNDLE_FUTURE_LEEWAY_SEC,
 };
@@ -52,6 +52,69 @@ impl std::fmt::Debug for PairingClaimRequest {
     }
 }
 
+/// Optional pluggable pairing URI codec (default: canonical `epl-pair://v2` parser).
+pub trait PairingUriCodec: Send + Sync {
+    fn parse(&self, uri: &str, allow_insecure_transport: bool) -> Result<PairingString>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EplPairV2Codec;
+
+impl PairingUriCodec for EplPairV2Codec {
+    fn parse(&self, uri: &str, allow_insecure_transport: bool) -> Result<PairingString> {
+        parse_pairing_string(uri, allow_insecure_transport)
+    }
+}
+
+/// Re-validates the security invariants of a decoded `PairingString` tuple from any codec.
+pub fn validate_pairing_tuple(
+    ps: &PairingString,
+    allow_insecure_transport: bool,
+) -> Result<PairingString> {
+    let gateway_origin = normalize_origin(&ps.gateway_origin, allow_insecure_transport)?;
+    if ps.code.is_empty() || ps.code.len() > 128 || ps.code.contains('|') {
+        return Err(LinkError::new(
+            ErrorCode::InvalidArgument,
+            "pairing: code must be non-empty, <=128 bytes, and contain no '|'",
+        ));
+    }
+    if ps.pair_secret_raw.len() < MIN_PAIRING_SECRET_BYTES {
+        return Err(LinkError::new(
+            ErrorCode::InvalidArgument,
+            "pairing: secret must be at least 128 bits",
+        ));
+    }
+    let tp_ok = ps.trust_root_thumbprint.len() == 43
+        && matches!(b64url_decode(&ps.trust_root_thumbprint), Ok(raw) if raw.len() == 32);
+    if !tp_ok {
+        return Err(LinkError::new(
+            ErrorCode::InvalidArgument,
+            "pairing: invalid trust root thumbprint",
+        ));
+    }
+    Ok(PairingString {
+        gateway_origin,
+        code: ps.code.clone(),
+        pair_secret_raw: ps.pair_secret_raw.clone(),
+        trust_root_thumbprint: ps.trust_root_thumbprint.clone(),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub enum CollectOutcome {
+    Confirmed(Box<CloudEnrollment>),
+    Pending { retry_after_ms: u64 },
+    Cancelled,
+}
+
+fn parse_retry_after_ms(val: &str) -> u64 {
+    let s = val.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    s.parse::<u64>().unwrap_or(0).min(3600).saturating_mul(1000)
+}
+
 #[derive(Default)]
 pub struct PairingClientConfig {
     pub allow_insecure_transport: bool,
@@ -61,6 +124,8 @@ pub struct PairingClientConfig {
     /// Optional OS keychain / hardware-backed ES256 signer.
     /// When provided, pairing signs proofs via this trait and stores empty `outpost_privkey_pem`.
     pub device_signer: Option<Arc<dyn DeviceSigner>>,
+    /// Optional pairing URI codec; `None` defaults to `EplPairV2Codec`.
+    pub uri_codec: Option<Arc<dyn PairingUriCodec>>,
 }
 
 impl std::fmt::Debug for PairingClientConfig {
@@ -213,7 +278,12 @@ impl PairingClient {
 
     pub async fn claim(&self, req: &PairingClaimRequest) -> Result<PendingPairing> {
         let (origin_raw, code, pair_secret, explicit_root_tp) = if !req.pairing_string.is_empty() {
-            let ps = parse_pairing_string(&req.pairing_string, self.cfg.allow_insecure_transport)?;
+            let raw_ps = if let Some(ref codec) = self.cfg.uri_codec {
+                codec.parse(&req.pairing_string, self.cfg.allow_insecure_transport)?
+            } else {
+                parse_pairing_string(&req.pairing_string, self.cfg.allow_insecure_transport)?
+            };
+            let ps = validate_pairing_tuple(&raw_ps, self.cfg.allow_insecure_transport)?;
             (
                 ps.gateway_origin.clone(),
                 ps.code.clone(),
@@ -482,6 +552,25 @@ impl PairingClient {
     }
 
     pub async fn collect(&self, timeout_ms: u64) -> Result<CloudEnrollment> {
+        match self.collect_once(timeout_ms, None).await? {
+            CollectOutcome::Confirmed(e) => Ok(*e),
+            CollectOutcome::Pending { .. } | CollectOutcome::Cancelled => Err(LinkError::new(
+                ErrorCode::ProtocolViolation,
+                "pairing: /pair/collect is still pending confirmation",
+            )),
+        }
+    }
+
+    pub async fn collect_once(
+        &self,
+        timeout_ms: u64,
+        cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<CollectOutcome> {
+        if let Some(rx) = cancel {
+            if *rx.borrow() {
+                return Ok(CollectOutcome::Cancelled);
+            }
+        }
         let st = {
             let inner = self
                 .inner
@@ -549,7 +638,29 @@ impl PairingClient {
             ca_bundle_path: st.ca_bundle_path.clone(),
         };
 
-        let resp = self.http.send(&http_req).await?;
+        let resp = if let Some(rx) = cancel {
+            let mut rx_c = rx.clone();
+            tokio::select! {
+                biased;
+                _ = async {
+                    if rx_c.wait_for(|v| *v).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                } => return Ok(CollectOutcome::Cancelled),
+                r = self.http.send(&http_req) => r?,
+            }
+        } else {
+            self.http.send(&http_req).await?
+        };
+        if resp.status == 202 || resp.status == 425 {
+            let retry_after_ms = resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                .map(|(_, v)| parse_retry_after_ms(v))
+                .unwrap_or(0);
+            return Ok(CollectOutcome::Pending { retry_after_ms });
+        }
         if !(200..300).contains(&resp.status) {
             return Err(LinkError::new(
                 ErrorCode::ProtocolViolation,
@@ -753,7 +864,7 @@ impl PairingClient {
             inner.epoch += 1;
             inner.pending = None;
         }
-        Ok(enrollment)
+        Ok(CollectOutcome::Confirmed(Box::new(enrollment)))
     }
 
     pub fn unpair(&self) -> Result<()> {

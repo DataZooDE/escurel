@@ -2821,6 +2821,7 @@
   }
 
   let refreshCloudGatewayStatusFn = null;
+  let handleDesktopPairUriFn = null;
 
   function isMobileShell() {
     return Boolean(
@@ -8495,26 +8496,49 @@
       }
     });
     void refreshNetworkProxySettings();
-    $("gw-pair-uri-input")?.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        $("gw-pair-start-btn")?.click();
-      }
-    });
-    $("gw-pair-start-btn")?.addEventListener("click", async () => {
+    async function startDesktopGatewayPairing(rawUri) {
       const input = $("gw-pair-uri-input");
       const btn = $("gw-pair-start-btn");
-      const uri = (input?.value || "").trim();
-      if (!uri) {
-        setGwFeedback("warning", "Paste an escurel-pair://v2?… link from your gateway Console first.");
+      const classifyDesktop = window.EscurelPairLink?.classifyDesktopPairInput;
+      const classified = classifyDesktop
+        ? classifyDesktop(rawUri)
+        : (() => {
+            const trimmed = String(rawUri || "").trim();
+            if (!trimmed) {
+              return { kind: "empty", error: "Paste a pairing link from your gateway Console first." };
+            }
+            if (/^escurel-pair:\/\/v2\?|^epl-pair:\/\/v2\?/i.test(trimmed)) {
+              return { kind: "node_legacy_v2", uri: trimmed, origin: null, displayHost: null };
+            }
+            return { kind: "invalid", error: "That does not look like a valid Escurel Desktop pairing link." };
+          })();
+
+      if (classified.kind === "empty") {
+        setGwFeedback("warning", classified.error);
         input?.focus();
         return;
       }
-      if (!/^escurel-pair:\/\/v2\?|^epl-pair:\/\/v2\?/i.test(uri)) {
-        setGwFeedback("warning", "That does not look like an escurel-pair://v2?… pairing link.");
-        input?.focus();
+
+      // Clear input immediately so one-time pairing codes never sit in <input> history.
+      if (input) input.value = "";
+
+      if (classified.kind === "companion_refusal" || classified.kind === "unsupported") {
+        setGwFeedback("warning", classified.message);
+        setToast("warning", classified.message);
         return;
       }
+      if (classified.kind === "invalid") {
+        setGwFeedback("warning", classified.error);
+        return;
+      }
+      if (gwState.paired) {
+        const existing = gwState.origin || DEFAULT_CLOUD_GATEWAY_URL;
+        const warnMsg = `This desktop is already paired with ${existing}. Remove the existing pairing first before connecting to a new gateway.`;
+        setGwFeedback("warning", warnMsg);
+        setToast("warning", warnMsg);
+        return;
+      }
+
       gwState.busy = true;
       if (btn) {
         btn.disabled = true;
@@ -8522,7 +8546,7 @@
       }
       setGwFeedback("running", "Contacting gateway to verify pairing link…");
       try {
-        const sas = await tauriInvoke("gateway_pair_start_cmd", { uri });
+        const sas = await tauriInvoke("gateway_pair_start_cmd", { uri: classified.uri });
         gwState.sasPending = true;
         gwState.sasWaitingApproval = false;
         const codeEl = $("gw-sas-code");
@@ -8533,9 +8557,12 @@
         if (titleEl) titleEl.textContent = "Verify this code matches the gateway Console";
         if (subEl) {
           const bits = [];
-          if (sas?.gateway_origin) bits.push(sas.gateway_origin);
+          const hostDisplay = sas?.display_host || classified.displayHost || sas?.gateway_origin;
+          if (hostDisplay) bits.push(`Host: ${hostDisplay}`);
           if (sas?.org_name) bits.push(sas.org_name);
           else if (sas?.tenant_id) bits.push(sas.tenant_id);
+          const trustKey = sas?.trust_root_thumbprint || classified.gatewayKeyPin;
+          if (trustKey) bits.push(`Trust key: ${trustKey}`);
           subEl.textContent = bits.join(" · ");
         }
         if (confirmBtn) {
@@ -8555,6 +8582,18 @@
           btn.textContent = "Pair";
         }
       }
+    }
+    handleDesktopPairUriFn = startDesktopGatewayPairing;
+
+    $("gw-pair-uri-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        $("gw-pair-start-btn")?.click();
+      }
+    });
+    $("gw-pair-start-btn")?.addEventListener("click", async () => {
+      const uri = $("gw-pair-uri-input")?.value || "";
+      await startDesktopGatewayPairing(uri);
     });
     $("gw-sas-confirm-btn")?.addEventListener("click", async () => {
       const btn = $("gw-sas-confirm-btn");
@@ -8585,6 +8624,8 @@
       }
       gwState.sasPending = false;
       gwState.sasWaitingApproval = false;
+      const input = $("gw-pair-uri-input");
+      if (input) input.value = "";
       setGwFeedback("", "");
       void refreshCloudGatewayStatus();
     });
@@ -10048,7 +10089,7 @@
     tauriListen("escurel://send-to-files", (event) => void handleSendToFilesEvent(event?.payload));
     tauriListen("escurel://share-received", (event) => handleIncomingShare(event?.payload));
     tauriListen("escurel://share-error", (event) => handleShareError(event?.payload));
-    tauriListen("escurel://pair-uri", (event) => void handleIncomingPairUri(event?.payload));
+    tauriListen("escurel://pair-uri", (event) => void handleIncomingDeepLinkPairUri(event?.payload));
     tauriListen("escurel://push-state", (event) => handlePushState(event?.payload));
     tauriListen("escurel://push-event", (event) => handlePushEvent(event?.payload));
     tauriListen("escurel://sync-updated", (event) =>
@@ -11706,6 +11747,7 @@
     state.mobilePairSheetError = "";
     state.mobileGwError = "";
     state.mobileGwHint = "";
+    state.mobileGwHostPreview = "";
     state.pendingPairUri = null;
     const input = $("mobile-pair-uri-paste");
     if (input) input.value = "";
@@ -11724,7 +11766,10 @@
     state.mobilePairSheetError = "";
     state.mobileGwError = "";
     state.mobileGwHint = "";
+    state.mobileGwHostPreview = "";
     state.pendingPairUri = null;
+    const input = $("mobile-pair-uri-paste");
+    if (input) input.value = "";
     if (hasIpc()) {
       void tauriInvoke("cancel_pending_pair_cmd").catch(() => {});
     }
@@ -11784,6 +11829,11 @@
       gwHintEl.textContent = state.mobileGwHint || "";
       gwHintEl.classList.toggle("hidden", !state.mobileGwHint);
     }
+    const gwHostEl = $("mobile-gw-host-preview");
+    if (gwHostEl) {
+      gwHostEl.textContent = state.mobileGwHostPreview ? `Host: ${state.mobileGwHostPreview}` : "";
+      gwHostEl.classList.toggle("hidden", !state.mobileGwHostPreview);
+    }
     const gwErrEl = $("mobile-gw-error");
     if (gwErrEl) {
       gwErrEl.textContent = state.mobileGwError || "";
@@ -11792,18 +11842,41 @@
 
     if (step === "confirm" && pending) {
       const preview = pending.preview || {};
+      const hostEl = $("mobile-pair-confirm-host");
+      if (hostEl) {
+        hostEl.textContent = `Host: ${preview.host || preview.url || ""}`;
+      }
       const q = $("mobile-pair-confirm-question");
       if (q) {
         q.textContent = `Connect to ${preview.label || preview.host || "desktop"}, workspace ${preview.workspace || "personal"}?`;
       }
-      const hostEl = $("mobile-pair-confirm-host");
-      if (hostEl) {
-        hostEl.textContent = `Server: ${preview.host || preview.url || ""}`;
+      const warnEl = $("mobile-pair-confirm-warning");
+      if (warnEl) {
+        const existingGws = Array.isArray(snap?.remote_gateways) ? snap.remote_gateways : [];
+        let warnText = "";
+        if (preview.is_expired) {
+          warnText = "This pairing link has expired — generate a fresh link on your desktop.";
+        } else if (existingGws.length > 0) {
+          const normUrl = String(preview.url || "").replace(/\/+$/, "").toLowerCase();
+          const matching = existingGws.find(
+            (gw) =>
+              String(gw?.url || "").replace(/\/+$/, "").toLowerCase() === normUrl ||
+              (preview.label && gw?.name && String(gw.name).toLowerCase() === String(preview.label).toLowerCase())
+          );
+          if (matching) {
+            warnText = `Warning: this will replace or update your existing connection (${matching.name || matching.url}).`;
+          } else {
+            warnText = `Note: this will add a new desktop connection alongside your ${existingGws.length} existing connection${existingGws.length === 1 ? "" : "s"}.`;
+          }
+        }
+        warnEl.textContent = warnText;
+        warnEl.classList.toggle("hidden", !warnText);
       }
       const meta = $("mobile-pair-confirm-meta");
       if (meta) {
         const lines = [`Host: ${preview.host || preview.url || ""}`, `URL: ${preview.url || ""}`];
         if (preview.pairing_id) lines.push(`Pairing ID: ${preview.pairing_id}`);
+        if (preview.owner_key_thumbprint) lines.push(`Owner key: ${preview.owner_key_thumbprint}`);
         meta.textContent = lines.join(" · ");
       }
       const connectBtn = $("mobile-pair-confirm-connect-btn");
@@ -11892,8 +11965,27 @@
     }
   }
 
+  function hostDisplayFromGatewayUrl(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) return "";
+    const infoFn = window.EscurelPairLink?.validateHttpsOriginInfo;
+    if (typeof infoFn === "function") {
+      const info = infoFn(trimmed);
+      if (info && info.displayHost) return info.displayHost;
+    }
+    return trimmed.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  }
+
   async function handleIncomingPairOrGatewayLink(rawInput) {
-    const classifier = window.EscurelPairLink?.classifyPairInput;
+    // Ignore incoming links while a confirmation is already open, previewing, or in flight
+    // so a second link cannot bait-and-switch the target at tap time.
+    if (state.pendingPairUri || state.mobilePairConfirmBusy || state.mobilePairPreviewInFlight) {
+      return;
+    }
+    const pasteInput = $("mobile-pair-uri-paste");
+    if (pasteInput) pasteInput.value = "";
+
+    const classifier = window.EscurelPairLink?.classifyMobilePairInput || window.EscurelPairLink?.classifyPairInput;
     const classified = classifier
       ? classifier(rawInput)
       : { kind: rawInput && String(rawInput).trim() ? "desktop_qr" : "empty", uri: String(rawInput || "").trim(), error: "Paste a pairing link first." };
@@ -11906,24 +11998,51 @@
       return;
     }
 
+    if (classified.kind === "unsupported") {
+      state.mobilePairStep = "scan";
+      state.mobilePairSheetOpen = true;
+      state.mobilePairSheetError = classified.message;
+      renderMobilePairSheet(state.snapshot);
+      return;
+    }
+
     if (classified.kind === "gateway_desktop_link") {
-      // Never use or log the pairing code inside escurel-pair://v2 on the phone.
+      // Never use, retain, or log the pairing code or trust key from escurel.node / escurel-pair://v2 on mobile.
       const gwInput = $("mobile-gw-url-input");
-      if (gwInput && classified.origin) {
-        gwInput.value = classified.origin;
-      } else if (gwInput && !gwInput.value.trim()) {
-        gwInput.value = "https://gateway.escurel.io";
+      let effectiveOrigin = "https://gateway.escurel.io";
+      if (classified.origin) {
+        effectiveOrigin = classified.origin;
+        if (gwInput) gwInput.value = effectiveOrigin;
+      } else if (gwInput && gwInput.value.trim()) {
+        effectiveOrigin = gwInput.value.trim();
+      } else if (gwInput) {
+        gwInput.value = effectiveOrigin;
       }
+      const previewHost = classified.origin
+        ? classified.displayHost || hostDisplayFromGatewayUrl(effectiveOrigin)
+        : hostDisplayFromGatewayUrl(effectiveOrigin);
       state.mobilePairSheetOpen = true;
       state.mobilePairSheetError = "";
       state.mobileGwError = "";
       state.mobileGwHint = classified.message;
+      state.mobileGwHostPreview = previewHost;
       state.mobilePairStep = "signin";
       renderMobilePairSheet(state.snapshot);
       return;
     }
 
     await handleIncomingPairUri(classified.uri);
+  }
+
+  async function handleIncomingDeepLinkPairUri(rawUri) {
+    if (state.platformMobile) {
+      await handleIncomingPairOrGatewayLink(rawUri);
+      return;
+    }
+    setView("settings");
+    if (typeof handleDesktopPairUriFn === "function") {
+      await handleDesktopPairUriFn(rawUri);
+    }
   }
 
   async function scanPairingQr() {
@@ -11962,12 +12081,7 @@
         renderMobilePairSheet(state.snapshot);
         return;
       }
-      // Show scanned link only when it is a phone pairing link (never retain desktop secrets).
-      const pasteInput = $("mobile-pair-uri-paste");
-      if (pasteInput && content.toLowerCase().startsWith("escurel://pair")) {
-        pasteInput.value = content;
-        pasteInput.dispatchEvent(new Event("input", { bubbles: true }));
-      }
+      // Never populate <input> history with one-time pairing codes.
       await handleIncomingPairOrGatewayLink(content);
     } catch (err) {
       state.mobilePairSheetError = errorText(err);
@@ -11990,6 +12104,22 @@
 
   function handleIncomingShare(payload) {
     if (!payload || typeof payload !== "object") return;
+    // Intercept v=3 and legacy pairing links BEFORE Quick Capture so one-time pairing
+    // codes are NEVER prefilled, ingested, queued, or synced as notes.
+    const extractor = window.EscurelPairLink?.extractPairingLinkFromSharedText;
+    if (typeof extractor === "function") {
+      const candidates = [];
+      if (typeof payload.url === "string" && payload.url.trim()) candidates.push(payload.url);
+      if (typeof payload.text === "string" && payload.text.trim()) candidates.push(payload.text);
+      if (typeof payload.title === "string" && payload.title.trim()) candidates.push(payload.title);
+      for (const candidate of candidates) {
+        const extracted = extractor(candidate);
+        if (extracted) {
+          void handleIncomingDeepLinkPairUri(extracted);
+          return;
+        }
+      }
+    }
     const prefill = {};
     if (typeof payload.title === "string") prefill.title = payload.title;
     if (typeof payload.text === "string" || typeof payload.url === "string") {
@@ -12274,12 +12404,14 @@
       state.mobilePairSheetError = "";
       state.mobileGwError = "";
       state.mobileGwHint = "";
+      state.mobileGwHostPreview = "";
       renderMobilePairSheet(state.snapshot);
     });
     $("mobile-choose-signin-btn")?.addEventListener("click", () => {
       state.mobilePairStep = "signin";
       state.mobileGwError = "";
       state.mobileGwHint = "";
+      state.mobileGwHostPreview = "";
       const gwInput = $("mobile-gw-url-input");
       if (gwInput && !gwInput.value.trim()) gwInput.value = "https://gateway.escurel.io";
       renderMobilePairSheet(state.snapshot);
@@ -12288,6 +12420,13 @@
       state.mobilePairStep = "scan";
       state.mobilePairSheetError = "";
       renderMobilePairSheet(state.snapshot);
+    });
+    $("mobile-gw-url-input")?.addEventListener("input", () => {
+      if (state.mobilePairStep === "signin" && state.mobileGwHostPreview) {
+        const currentUrl = ($("mobile-gw-url-input")?.value || "").trim() || "https://gateway.escurel.io";
+        state.mobileGwHostPreview = hostDisplayFromGatewayUrl(currentUrl);
+        renderMobilePairSheet(state.snapshot);
+      }
     });
     $("mobile-gw-oauth-btn")?.addEventListener("click", async () => {
       const gatewayUrl = ($("mobile-gw-url-input")?.value || "").trim() || "https://gateway.escurel.io";

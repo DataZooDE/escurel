@@ -1256,10 +1256,10 @@
                 <div id="gw-pair-row" class="pref-row gw-pair-row">
                   <div class="pref-row-text">
                     <div class="pref-row-title">Pairing link</div>
-                    <div class="pref-row-desc">In the gateway Console, choose <strong>Pair Desktop</strong> and paste the <code>escurel-pair://v2?…</code> link here.</div>
+                    <div class="pref-row-desc">In the gateway Console, choose <strong>Pair Desktop</strong> and paste the pairing link here.</div>
                   </div>
                   <div class="gw-pair-controls">
-                    <input id="gw-pair-uri-input" type="text" class="input gw-pair-input" placeholder="escurel-pair://v2?…" autocomplete="off" spellcheck="false" />
+                    <input id="gw-pair-uri-input" type="text" class="input gw-pair-input" placeholder="https://gateway.escurel.io/pair#v=3&amp;… or escurel-pair://v2?…" autocomplete="off" spellcheck="false" />
                     <button id="gw-pair-start-btn" type="button" class="btn btn-sm btn-primary gw-pair-btn">Pair</button>
                   </div>
                 </div>
@@ -2618,6 +2618,7 @@
               Sign in with Google or Microsoft. Notes reach your computer even when it sleeps.
             </p>
             <div id="mobile-gw-hint" class="mobile-inline-hint hidden" role="status"></div>
+            <p id="mobile-gw-host-preview" class="mobile-confirm-host hidden"></p>
             <div id="mobile-gw-error" class="field-error hidden" role="alert"></div>
             <button id="mobile-gw-oauth-btn" type="button" class="btn btn-primary mobile-touch-btn mobile-full-btn">
               Sign in
@@ -2683,8 +2684,9 @@
 
           <!-- Step 4: Confirm direct desktop connection -->
           <div id="mobile-pair-confirm-panel" class="mobile-connect-step hidden" role="region" aria-labelledby="mobile-pair-confirm-question">
+            <p id="mobile-pair-confirm-host" class="mobile-confirm-host"></p>
             <p id="mobile-pair-confirm-question" class="mobile-confirm-question"></p>
-            <p id="mobile-pair-confirm-host" class="gw-row-meta"></p>
+            <div id="mobile-pair-confirm-warning" class="mobile-inline-hint hidden" role="status"></div>
             <details id="mobile-pair-confirm-details" class="disclosure disclosure-compact">
               <summary>Details</summary>
               <div id="mobile-pair-confirm-meta" class="gw-row-meta"></div>
