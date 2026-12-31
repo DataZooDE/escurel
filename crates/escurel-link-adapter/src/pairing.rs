@@ -171,9 +171,11 @@ pub fn parse_node_pairing_input(
     // Legacy `escurel-pair://v2?...` or `epl-pair://v2?...` reader path.
     let normalized = normalize_escurel_pairing_uri(trimmed)?;
     if let Some((_, query)) = normalized.split_once('?')
-        && query
-            .split('&')
-            .any(|seg| seg.split('=').next() == Some("token"))
+        && query.split('&').any(|seg| {
+            seg.split('=')
+                .next()
+                .is_some_and(|k| datazoo_link_core::url_decode(k).eq_ignore_ascii_case("token"))
+        })
     {
         return Err(AdapterError::InvalidRequest(
             "permanent bearer token pairing links are rejected; generate a fresh single-use pairing link"

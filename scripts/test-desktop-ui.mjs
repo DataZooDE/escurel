@@ -1792,6 +1792,36 @@ async function runTests() {
     assert.equal(mob.byId.get("mobile-pair-sheet-error").textContent, "This link needs a newer version of Escurel.");
     assert.equal(mob.byId.get("mobile-pair-uri-paste").value, "");
 
+    // (B2) Mobile: Share Sheet payload.title (EXTRA_SUBJECT) with Turkish 'İ' prefix is also intercepted BEFORE Quick Capture!
+    mob.window.__ESCUREL_HANDLE_SHARE__({
+      title: `İstanbul ${nodeV3Puny}`,
+      text: "Check this out",
+    });
+    await flushMicrotasks();
+    assert.equal(
+      mob.byId.get("modal-quick-capture")?.classList.contains("hidden"),
+      true,
+      "Pairing link in payload.title must NEVER open Quick Capture or ingest c"
+    );
+    assert.equal(mob.byId.get("qc-title")?.value || "", "");
+    assert.match(mob.byId.get("mobile-gw-host-preview").textContent, /xn--bcher-kva\.example:8443/);
+
+    // (B3) Mobile: Anti-phishing host preview stays strictly synchronized with #mobile-gw-url-input on malformed legacy link & manual edits!
+    mob.byId.get("mobile-gw-url-input").value = "https://selfhosted.example:8443";
+    mob.byId.get("mobile-pair-uri-paste").value = "escurel-pair://v2?origin=http%3A%2F%2Fevil.test&code=NEVER_USE";
+    await mob.byId.get("mobile-pair-uri-submit-btn").click();
+    await flushMicrotasks();
+    assert.equal(mob.byId.get("mobile-gw-url-input").value, "https://selfhosted.example:8443");
+    assert.equal(
+      mob.byId.get("mobile-gw-host-preview").textContent,
+      "Host: selfhosted.example:8443",
+      "host preview must match actual #mobile-gw-url-input, never misleadingly display gateway.escurel.io"
+    );
+    mob.byId.get("mobile-gw-url-input").value = "https://edited.example:9443";
+    await mob.byId.get("mobile-gw-url-input").dispatch("input");
+    await flushMicrotasks();
+    assert.equal(mob.byId.get("mobile-gw-host-preview").textContent, "Host: edited.example:9443");
+
     // (C) Desktop: accepts v=3 escurel.node (punycode host + org + trust key), refuses escurel.companion without calling gateway_pair_start_cmd, and warns before replacing existing enrollment!
     let gwPaired = false;
     const deskGwCalls = [];

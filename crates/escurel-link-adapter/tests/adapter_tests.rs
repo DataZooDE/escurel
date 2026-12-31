@@ -2380,6 +2380,25 @@ fn parse_node_pairing_input_accepts_v3_and_legacy_and_refuses_companion() {
     assert_eq!(parsed_v2.display_host, "gateway.escurel.io");
     assert_eq!(parsed_v2.pairing.code, "EPL-1234-5678");
 
+    // percent-encoded and uppercase legacy token= MUST be rejected
+    for bad_token in [
+        format!(
+            "escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&code=EPL-1234-5678&secret={secret}&root={root_tp}&token=perm"
+        ),
+        format!(
+            "escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&code=EPL-1234-5678&secret={secret}&root={root_tp}&%74oken=perm"
+        ),
+        format!(
+            "escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&code=EPL-1234-5678&secret={secret}&root={root_tp}&TOKEN=perm"
+        ),
+    ] {
+        let err = escurel_link_adapter::parse_node_pairing_input(&bad_token, false).unwrap_err();
+        assert!(
+            err.to_string().contains("bearer token"),
+            "expected bearer token rejection for {bad_token}, got: {err}"
+        );
+    }
+
     // http://127.0.0.1 requires explicit allow_insecure_loopback opt-in
     let local_v3 = format!(
         "http://127.0.0.1:8787/pair#v=3&purpose=escurel.node&id=pair_local&c=EPL-ABCD-EFGH.{secret}&k={root_tp}&exp=4102444800&ws=personal"

@@ -76,6 +76,22 @@ test("escurel://pair?... routes to desktop_qr unchanged and rejects token=", () 
 
   const badBearer = "escurel://pair?url=https%3A%2F%2Fmy-pc.ts.net&ws=personal&token=perm_tok";
   assert.equal(classifyPairInput(badBearer).kind, "invalid");
+  assert.equal(
+    classifyPairInput("escurel://pair?url=https%3A%2F%2Fmy-pc.ts.net&ws=personal&%74oken=perm_tok").kind,
+    "invalid"
+  );
+  assert.equal(
+    classifyPairInput("escurel://pair?url=https%3A%2F%2Fmy-pc.ts.net&ws=personal&TOKEN=perm_tok").kind,
+    "invalid"
+  );
+  assert.equal(
+    classifyDesktopPairInput("escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&%74oken=perm_tok").kind,
+    "invalid"
+  );
+  assert.equal(
+    classifyDesktopPairInput("escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&TOKEN=perm_tok").kind,
+    "invalid"
+  );
 });
 
 test("escurel-pair://v2?... extracts validated https origin and strips pairing code", () => {
@@ -176,7 +192,23 @@ test("share-sheet extractor intercepts v=3 and legacy links inside multi-line pr
   assert.equal(extractPairingLinkFromSharedText(`Pair here:\n${link}\nThanks!`), link);
   assert.equal(extractPairingLinkFromSharedText(`Tap [Pair Desktop](${link}) now`), link);
   assert.equal(extractPairingLinkFromSharedText(`link:${link}`), link);
+  assert.equal(extractPairingLinkFromSharedText(`İstanbul ${link}`), link);
+  assert.equal(extractPairingLinkFromSharedText(`İSTANBUL\n${link}`), link);
   assert.equal(extractPairingLinkFromSharedText("Regular note with https://gateway.escurel.io/docs"), null);
+});
+
+test("preserves non-BMP UTF-16 surrogate pairs (emoji) in name identically to Rust/C++ and rejects lone surrogates", () => {
+  const emojiUri =
+    "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=p_emoji&c=CODE1&k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ&exp=4102444800&name=Mac💻";
+  const parsed = parsePairingLinkV3(emojiUri);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.value.name, "Mac💻");
+
+  const loneSurrogate =
+    "https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=p_bad&c=CODE1&k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ&exp=4102444800&name=Mac\uD83D";
+  const bad = parsePairingLinkV3(loneSurrogate);
+  assert.equal(bad.ok, false);
+  assert.equal(bad.error.kind, "invalid_format");
 });
 
 test("nonsense input returns plain invalid error without jargon", () => {

@@ -97,13 +97,14 @@ object ShareIntentHandler {
       }
 
       Intent.ACTION_SEND -> {
-        val title = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()?.take(240)
+        val rawSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.take(MAX_TEXT_CHARS)
+        val title = rawSubject?.trim()?.take(240)
         var text = intent.getStringExtra(Intent.EXTRA_TEXT)?.take(MAX_TEXT_CHARS)
         val uris = collectSharedUris(intent, multiple = false)
         if (uris.isEmpty() && text.isNullOrBlank()) {
           text = extractClipDataText(appContext, intent)?.take(MAX_TEXT_CHARS)
         }
-        val pairingUri = extractPairingLinkFromText(text)
+        val pairingUri = extractPairingLinkFromText(text) ?: extractPairingLinkFromText(rawSubject)
         if (pairingUri != null) {
           // Intercept pairing links before note ingestion so `c` is NEVER queued or synced as a note.
           enqueueDispatch(PendingDispatch.PairUri(pairingUri))
@@ -117,13 +118,14 @@ object ShareIntentHandler {
       }
 
       Intent.ACTION_SEND_MULTIPLE -> {
-        val title = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()?.take(240)
+        val rawSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.take(MAX_TEXT_CHARS)
+        val title = rawSubject?.trim()?.take(240)
         var text = intent.getStringExtra(Intent.EXTRA_TEXT)?.take(MAX_TEXT_CHARS)
         val uris = collectSharedUris(intent, multiple = true)
         if (uris.isEmpty() && text.isNullOrBlank()) {
           text = extractClipDataText(appContext, intent)?.take(MAX_TEXT_CHARS)
         }
-        val pairingUri = extractPairingLinkFromText(text)
+        val pairingUri = extractPairingLinkFromText(text) ?: extractPairingLinkFromText(rawSubject)
         if (pairingUri != null) {
           // Intercept pairing links before note ingestion so `c` is NEVER queued or synced as a note.
           enqueueDispatch(PendingDispatch.PairUri(pairingUri))
@@ -284,6 +286,14 @@ object ShareIntentHandler {
     return path == "pair" || path == "pair/"
   }
 
+  private fun asciiLower(s: String): String {
+    return buildString(s.length) {
+      for (ch in s) {
+        append(if (ch in 'A'..'Z') (ch.code + 32).toChar() else ch)
+      }
+    }
+  }
+
   internal fun extractPairingLinkFromText(text: String?): String? {
     if (text.isNullOrBlank()) return null
     if (looksLikePairingLink(text)) {
@@ -298,7 +308,7 @@ object ShareIntentHandler {
       "epl-pair://",
     )
     val stopChars = setOf('"', '\'', '`', '<', '>', '\u201C', '\u201D', '\u2018', '\u2019', '«', '»')
-    val lower = text.lowercase()
+    val lower = asciiLower(text)
     val starts = mutableListOf<Int>()
     for (prefix in prefixes) {
       var from = 0

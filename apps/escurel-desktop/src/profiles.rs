@@ -286,7 +286,7 @@ pub fn parse_pair_uri_with_options(
         }
     }
 
-    if params.contains_key("token") {
+    if params.keys().any(|k| k.eq_ignore_ascii_case("token")) {
         return Err(
             "permanent bearer token pairing links are rejected; generate a fresh single-use QR code on your desktop"
                 .to_owned(),
@@ -598,11 +598,23 @@ mod tests {
         assert_eq!(local_parsed.url, "http://127.0.0.1:8787");
         assert_eq!(local_parsed.code, "dev+code");
 
-        // Legacy bearer token= rejected even inside v=3 fragment.
+        // Legacy bearer token= rejected even inside v=3 fragment and with percent-encoding / uppercase in legacy URI.
         let bearer_v3 = format!(
             "https://gateway.escurel.io/pair#v=3&purpose=escurel.companion&id=p3&c=abc&ok={ok_pin}&exp=4102444800&token=perm_secret"
         );
         assert!(parse_pair_uri(&bearer_v3).is_err());
+        assert!(
+            parse_pair_uri(
+                "escurel://pair?url=https%3A%2F%2Fgw.example.com&ws=personal&%74oken=perm"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_pair_uri(
+                "escurel://pair?url=https%3A%2F%2Fgw.example.com&ws=personal&TOKEN=perm"
+            )
+            .is_err()
+        );
     }
 
     #[test]

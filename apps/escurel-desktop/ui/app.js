@@ -11965,6 +11965,17 @@
     }
   }
 
+  function hostDisplayFromGatewayUrl(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) return "";
+    const infoFn = window.EscurelPairLink?.validateHttpsOriginInfo;
+    if (typeof infoFn === "function") {
+      const info = infoFn(trimmed);
+      if (info && info.displayHost) return info.displayHost;
+    }
+    return trimmed.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  }
+
   async function handleIncomingPairOrGatewayLink(rawInput) {
     // Ignore incoming links while a confirmation is already open, previewing, or in flight
     // so a second link cannot bait-and-switch the target at tap time.
@@ -11998,14 +12009,18 @@
     if (classified.kind === "gateway_desktop_link") {
       // Never use, retain, or log the pairing code or trust key from escurel.node / escurel-pair://v2 on mobile.
       const gwInput = $("mobile-gw-url-input");
-      if (gwInput && classified.origin) {
-        gwInput.value = classified.origin;
-      } else if (gwInput && !gwInput.value.trim()) {
-        gwInput.value = "https://gateway.escurel.io";
+      let effectiveOrigin = "https://gateway.escurel.io";
+      if (classified.origin) {
+        effectiveOrigin = classified.origin;
+        if (gwInput) gwInput.value = effectiveOrigin;
+      } else if (gwInput && gwInput.value.trim()) {
+        effectiveOrigin = gwInput.value.trim();
+      } else if (gwInput) {
+        gwInput.value = effectiveOrigin;
       }
-      const previewHost =
-        classified.displayHost ||
-        (classified.origin ? classified.origin.replace(/^https:\/\//i, "") : "gateway.escurel.io");
+      const previewHost = classified.origin
+        ? classified.displayHost || hostDisplayFromGatewayUrl(effectiveOrigin)
+        : hostDisplayFromGatewayUrl(effectiveOrigin);
       state.mobilePairSheetOpen = true;
       state.mobilePairSheetError = "";
       state.mobileGwError = "";
@@ -12096,6 +12111,7 @@
       const candidates = [];
       if (typeof payload.url === "string" && payload.url.trim()) candidates.push(payload.url);
       if (typeof payload.text === "string" && payload.text.trim()) candidates.push(payload.text);
+      if (typeof payload.title === "string" && payload.title.trim()) candidates.push(payload.title);
       for (const candidate of candidates) {
         const extracted = extractor(candidate);
         if (extracted) {
@@ -12404,6 +12420,13 @@
       state.mobilePairStep = "scan";
       state.mobilePairSheetError = "";
       renderMobilePairSheet(state.snapshot);
+    });
+    $("mobile-gw-url-input")?.addEventListener("input", () => {
+      if (state.mobilePairStep === "signin" && state.mobileGwHostPreview) {
+        const currentUrl = ($("mobile-gw-url-input")?.value || "").trim() || "https://gateway.escurel.io";
+        state.mobileGwHostPreview = hostDisplayFromGatewayUrl(currentUrl);
+        renderMobilePairSheet(state.snapshot);
+      }
     });
     $("mobile-gw-oauth-btn")?.addEventListener("click", async () => {
       const gatewayUrl = ($("mobile-gw-url-input")?.value || "").trim() || "https://gateway.escurel.io";

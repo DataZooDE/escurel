@@ -173,6 +173,28 @@ function percentDecodeStrictLiteralPlus(
       }
       bytes.push((hi << 4) | lo);
       i += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= raw.length) {
+        return {
+          ok: false,
+          error: { kind: 'invalid_format', message: 'Invalid pairing link: lone UTF-16 surrogate' },
+        };
+      }
+      const next = raw.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) {
+        return {
+          ok: false,
+          error: { kind: 'invalid_format', message: 'Invalid pairing link: lone UTF-16 surrogate' },
+        };
+      }
+      const encoded = UTF8_ENCODER.encode(raw.slice(i, i + 2));
+      for (const b of encoded) bytes.push(b);
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return {
+        ok: false,
+        error: { kind: 'invalid_format', message: 'Invalid pairing link: lone UTF-16 surrogate' },
+      };
     } else if (code > 0x7f) {
       const encoded = UTF8_ENCODER.encode(raw[i] ?? '');
       for (const b of encoded) bytes.push(b);
@@ -846,6 +868,10 @@ export function validateHttpsOrigin(raw: string): { readonly origin: string; rea
   return { origin: `https://${displayHost}`, displayHost };
 }
 
+function asciiLower(s: string): string {
+  return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
 function parseLegacyQueryParam(query: string, targetKey: string): string | null {
   for (const seg of query.split('&')) {
     if (!seg) continue;
@@ -859,6 +885,19 @@ function parseLegacyQueryParam(query: string, targetKey: string): string | null 
     }
   }
   return null;
+}
+
+function hasLegacyQueryParamCaseInsensitive(query: string, targetKeyLower: string): boolean {
+  for (const seg of query.split('&')) {
+    if (!seg) continue;
+    const eq = seg.indexOf('=');
+    const kRaw = eq >= 0 ? seg.slice(0, eq) : seg;
+    const kDec = percentDecodeStrictLiteralPlus(kRaw);
+    if (kDec.ok && asciiLower(kDec.value) === targetKeyLower) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -922,7 +961,7 @@ export function extractPairingLinkFromSharedText(text: string): string | null {
     const trimRes = trimWrappingChatPunctuation(text);
     return trimRes.ok ? trimRes.value : null;
   }
-  const lower = text.toLowerCase();
+  const lower = asciiLower(text);
   const starts: number[] = [];
   for (const prefix of EMBEDDED_PAIR_PREFIXES) {
     let from = 0;
@@ -1007,7 +1046,7 @@ export function classifyMobilePairInput(
   if (lower.startsWith('escurel://pair?') || lower.startsWith('escurel://pair/?')) {
     const qIdx = trimmed.indexOf('?');
     const query = trimmed.slice(qIdx + 1);
-    if (parseLegacyQueryParam(query, 'token') !== null) {
+    if (hasLegacyQueryParamCaseInsensitive(query, 'token')) {
       return {
         kind: 'invalid',
         error:
@@ -1109,7 +1148,7 @@ export function classifyDesktopPairInput(
   if (lower.startsWith('escurel-pair://v2?') || lower.startsWith('epl-pair://v2?')) {
     const qIdx = trimmed.indexOf('?');
     const query = trimmed.slice(qIdx + 1);
-    if (parseLegacyQueryParam(query, 'token') !== null) {
+    if (hasLegacyQueryParamCaseInsensitive(query, 'token')) {
       return {
         kind: 'invalid',
         error: 'Permanent bearer token pairing links are rejected; generate a fresh single-use pairing link.',

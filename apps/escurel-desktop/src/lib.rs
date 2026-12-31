@@ -467,8 +467,8 @@ fn validate_desktop_gateway_pair_uri(raw: &str) -> Result<String, String> {
     if lower.starts_with("escurel-pair://v2?") || lower.starts_with("epl-pair://v2?") {
         if let Some((_, query)) = trimmed.split_once('?') {
             for seg in query.split('&') {
-                let key = seg.split_once('=').map_or(seg, |(k, _)| k);
-                if key.eq_ignore_ascii_case("token") {
+                let raw_key = seg.split_once('=').map_or(seg, |(k, _)| k);
+                if datazoo_link_core::url_decode(raw_key).eq_ignore_ascii_case("token") {
                     return Err(
                         "Permanent bearer token pairing links are rejected; generate a fresh single-use pairing link."
                             .to_owned(),
@@ -5334,6 +5334,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(bearer_err.contains("bearer token"));
+
+        for encoded_token in [
+            "escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&%74oken=perm_secret",
+            "escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&TOKEN=perm_secret",
+        ] {
+            let err = super::validate_desktop_gateway_pair_uri(encoded_token).unwrap_err();
+            assert!(err.contains("bearer token"), "expected bearer token error for {encoded_token}: {err}");
+        }
     }
 
     #[cfg(not(mobile))]

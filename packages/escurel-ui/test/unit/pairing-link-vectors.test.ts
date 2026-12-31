@@ -158,6 +158,42 @@ describe('universal handling matrix & share-sheet interception', () => {
         '[Phone](escurel://pair?url=https%3A%2F%2Fmac.ts.net&ws=personal&code=abc123)',
       ),
     ).toBe('escurel://pair?url=https%3A%2F%2Fmac.ts.net&ws=personal&code=abc123');
+    // Turkish dotted capital 'İ' (U+0130) expands to 2 code units under toLowerCase(); ASCII lowercasing preserves 1:1 indices!
+    expect(extractPairingLinkFromSharedText(`İstanbul ${validNodeV3}`)).toBe(validNodeV3);
+    expect(extractPairingLinkFromSharedText(`İSTANBUL\n${validCompV3}`)).toBe(validCompV3);
     expect(extractPairingLinkFromSharedText('Regular note about meeting at 3pm')).toBeNull();
+  });
+
+  it('preserves non-BMP UTF-16 surrogate pairs (emoji) in name identically to Rust/C++ and rejects lone surrogates', () => {
+    const emojiLink =
+      'https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=p_emoji&c=CODE1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&name=Mac💻';
+    const parsed = parsePairingLinkV3(emojiLink);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.name).toBe('Mac💻');
+    }
+
+    const loneSurrogateLink =
+      'https://gateway.escurel.io/pair#v=3&purpose=escurel.node&id=p_bad&c=CODE1&k=XhG4MOzi6RfAb7j-5iRiVNZd6NYP3ixn7W21NH15RkI&exp=4102444800&name=Mac\uD83D';
+    const bad = parsePairingLinkV3(loneSurrogateLink);
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) {
+      expect(bad.error.kind).toBe('invalid_format');
+    }
+  });
+
+  it('rejects percent-encoded and uppercase legacy token= parameters on both mobile and desktop', () => {
+    for (const badLegacyComp of [
+      'escurel://pair?url=https%3A%2F%2Fmac.ts.net&ws=personal&%74oken=perm_tok',
+      'escurel://pair?url=https%3A%2F%2Fmac.ts.net&ws=personal&TOKEN=perm_tok',
+    ]) {
+      expect(classifyMobilePairInput(badLegacyComp).kind).toBe('invalid');
+    }
+    for (const badLegacyNode of [
+      'escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&%74oken=perm_tok',
+      'escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&TOKEN=perm_tok',
+    ]) {
+      expect(classifyDesktopPairInput(badLegacyNode).kind).toBe('invalid');
+    }
   });
 });
