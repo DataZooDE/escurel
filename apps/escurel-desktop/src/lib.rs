@@ -1932,7 +1932,7 @@ async fn open_external_url_cmd(app: AppHandle, url: String) -> Result<(), String
 
 const IS_MOBILE_PLATFORM: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
-#[cfg(any(test, not(mobile)))]
+#[cfg(test)]
 const DESKTOP_ONLY_COMMANDS: &[&str] = &[
     "run_init_cmd",
     "run_up_cmd",

@@ -682,39 +682,40 @@ async fn log_mode_allows_unwritable_target() {
     );
 }
 
-/// Helper: capture an `escurel:run` lifecycle event as the runner/admin.
-async fn capture_run_event(
-    p: &EscurelProcess,
-    admin_tok: &str,
-    event_id: &str,
-    run_id: &str,
-    root_event_id: &str,
-    title: &str,
-    instance_page_id: Option<&str>,
+struct RunEventSpec<'a> {
+    event_id: &'a str,
+    run_id: &'a str,
+    root_event_id: &'a str,
+    title: &'a str,
+    instance_page_id: Option<&'a str>,
     body: Value,
-) {
+}
+
+/// Helper: capture an `escurel:run` lifecycle event as the runner/admin.
+async fn capture_run_event(p: &EscurelProcess, admin_tok: &str, spec: RunEventSpec<'_>) {
     let mut args = json!({
-        "event_id": event_id,
+        "event_id": spec.event_id,
         "source": "escurel-runner",
         "mime": "application/json",
         "label_skill": "escurel:run",
         "kind": "system",
-        "title": title,
-        "body": serde_json::to_string(&body).unwrap(),
+        "title": spec.title,
+        "body": serde_json::to_string(&spec.body).unwrap(),
         "provenance": {
             "runner": {
-                "run_id": run_id,
-                "root_event_id": root_event_id,
+                "run_id": spec.run_id,
+                "root_event_id": spec.root_event_id,
             }
         },
     });
-    if let Some(pid) = instance_page_id {
+    if let Some(pid) = spec.instance_page_id {
         args["instance_page_id"] = json!(pid);
     }
     let resp = call(p, admin_tok, "capture_event", args).await;
     assert!(
         resp.get("error").is_none() && resp["result"]["isError"] != true,
-        "runner capture_event failed for {event_id}: {resp}"
+        "runner capture_event failed for {}: {resp}",
+        spec.event_id
     );
 }
 
@@ -767,56 +768,66 @@ async fn own_run_events_visible_to_root_capturer_and_isolated_from_others() {
     capture_run_event(
         &p,
         &admin,
-        "run:R-ALICE:started",
-        "R-ALICE",
-        "EV-ROOT-ALICE",
-        "run-started",
-        None,
-        json!({"status": "running"}),
+        RunEventSpec {
+            event_id: "run:R-ALICE:started",
+            run_id: "R-ALICE",
+            root_event_id: "EV-ROOT-ALICE",
+            title: "run-started",
+            instance_page_id: None,
+            body: json!({"status": "running"}),
+        },
     )
     .await;
     capture_run_event(
         &p,
         &admin,
-        "run:R-ALICE:attempt:1",
-        "R-ALICE",
-        "EV-ROOT-ALICE",
-        "run-attempt",
-        None,
-        json!({"attempt": 1, "outcome": "failed", "error": "boom"}),
+        RunEventSpec {
+            event_id: "run:R-ALICE:attempt:1",
+            run_id: "R-ALICE",
+            root_event_id: "EV-ROOT-ALICE",
+            title: "run-attempt",
+            instance_page_id: None,
+            body: json!({"attempt": 1, "outcome": "failed", "error": "boom"}),
+        },
     )
     .await;
     capture_run_event(
         &p,
         &admin,
-        "run:R-ALICE:finished",
-        "R-ALICE",
-        "EV-ROOT-ALICE",
-        "run-finished",
-        None,
-        json!({"status": "dead_letter", "error": "boom"}),
+        RunEventSpec {
+            event_id: "run:R-ALICE:finished",
+            run_id: "R-ALICE",
+            root_event_id: "EV-ROOT-ALICE",
+            title: "run-finished",
+            instance_page_id: None,
+            body: json!({"status": "dead_letter", "error": "boom"}),
+        },
     )
     .await;
     capture_run_event(
         &p,
         &admin,
-        "run:R-BOB:started",
-        "R-BOB",
-        "EV-ROOT-BOB",
-        "run-started",
-        None,
-        json!({"status": "running"}),
+        RunEventSpec {
+            event_id: "run:R-BOB:started",
+            run_id: "R-BOB",
+            root_event_id: "EV-ROOT-BOB",
+            title: "run-started",
+            instance_page_id: None,
+            body: json!({"status": "running"}),
+        },
     )
     .await;
     capture_run_event(
         &p,
         &admin,
-        "run:R-BOB:finished",
-        "R-BOB",
-        "EV-ROOT-BOB",
-        "run-finished",
-        None,
-        json!({"status": "processed"}),
+        RunEventSpec {
+            event_id: "run:R-BOB:finished",
+            run_id: "R-BOB",
+            root_event_id: "EV-ROOT-BOB",
+            title: "run-finished",
+            instance_page_id: None,
+            body: json!({"status": "processed"}),
+        },
     )
     .await;
 
@@ -824,23 +835,27 @@ async fn own_run_events_visible_to_root_capturer_and_isolated_from_others() {
     capture_run_event(
         &p,
         &admin,
-        "run:R-MISMATCH:started",
-        "R-MISMATCH",
-        "EV-ROOT-BOB",
-        "run-started",
-        None,
-        json!({"status": "running"}),
+        RunEventSpec {
+            event_id: "run:R-MISMATCH:started",
+            run_id: "R-MISMATCH",
+            root_event_id: "EV-ROOT-BOB",
+            title: "run-started",
+            instance_page_id: None,
+            body: json!({"status": "running"}),
+        },
     )
     .await;
     capture_run_event(
         &p,
         &admin,
-        "run:R-MISMATCH:finished",
-        "R-MISMATCH",
-        "EV-ROOT-ALICE",
-        "run-finished",
-        None,
-        json!({"status": "processed"}),
+        RunEventSpec {
+            event_id: "run:R-MISMATCH:finished",
+            run_id: "R-MISMATCH",
+            root_event_id: "EV-ROOT-ALICE",
+            title: "run-finished",
+            instance_page_id: None,
+            body: json!({"status": "processed"}),
+        },
     )
     .await;
 
@@ -848,12 +863,14 @@ async fn own_run_events_visible_to_root_capturer_and_isolated_from_others() {
     capture_run_event(
         &p,
         &admin,
-        "run:R-RESTRICTED:started",
-        "R-RESTRICTED",
-        "EV-ROOT-ALICE",
-        "run-started",
-        Some("markdown/instances/community_member/bob.md"),
-        json!({"status": "running"}),
+        RunEventSpec {
+            event_id: "run:R-RESTRICTED:started",
+            run_id: "R-RESTRICTED",
+            root_event_id: "EV-ROOT-ALICE",
+            title: "run-started",
+            instance_page_id: Some("markdown/instances/community_member/bob.md"),
+            body: json!({"status": "running"}),
+        },
     )
     .await;
 
@@ -891,12 +908,14 @@ async fn own_run_events_visible_to_root_capturer_and_isolated_from_others() {
     capture_run_event(
         &p,
         &admin,
-        "run:R-OWNER:started",
-        "R-OWNER",
-        "EV-ROOT-OWNER",
-        "run-started",
-        None,
-        json!({"status": "running"}),
+        RunEventSpec {
+            event_id: "run:R-OWNER:started",
+            run_id: "R-OWNER",
+            root_event_id: "EV-ROOT-OWNER",
+            title: "run-started",
+            instance_page_id: None,
+            body: json!({"status": "running"}),
+        },
     )
     .await;
 
@@ -1004,23 +1023,27 @@ async fn own_run_events_visible_to_root_capturer_and_isolated_from_others() {
     capture_run_event(
         &p,
         &admin,
-        "run:R-MIXED:started",
-        "R-MIXED",
-        "EV-ROOT-ALICE",
-        "run-started",
-        None,
-        json!({"status": "running"}),
+        RunEventSpec {
+            event_id: "run:R-MIXED:started",
+            run_id: "R-MIXED",
+            root_event_id: "EV-ROOT-ALICE",
+            title: "run-started",
+            instance_page_id: None,
+            body: json!({"status": "running"}),
+        },
     )
     .await;
     capture_run_event(
         &p,
         &admin,
-        "run:R-MIXED:finished",
-        "R-MIXED",
-        "EV-ROOT-ALICE",
-        "run-finished",
-        Some("markdown/instances/community_member/bob.md"),
-        json!({"status": "processed", "summary": "TOP-SECRET-BOB-SUMMARY"}),
+        RunEventSpec {
+            event_id: "run:R-MIXED:finished",
+            run_id: "R-MIXED",
+            root_event_id: "EV-ROOT-ALICE",
+            title: "run-finished",
+            instance_page_id: Some("markdown/instances/community_member/bob.md"),
+            body: json!({"status": "processed", "summary": "TOP-SECRET-BOB-SUMMARY"}),
+        },
     )
     .await;
     let alice_lin_mixed = call(
@@ -1089,24 +1112,28 @@ async fn own_run_events_visible_to_root_capturer_and_isolated_from_others() {
     capture_run_event(
         &p,
         &admin,
-        "run:R-DANGLING:started",
-        "R-DANGLING",
-        "EV-ROOT-ALICE",
-        "run-started",
-        Some("markdown/instances/community_member/does-not-exist.md"),
-        json!({"status": "running"}),
+        RunEventSpec {
+            event_id: "run:R-DANGLING:started",
+            run_id: "R-DANGLING",
+            root_event_id: "EV-ROOT-ALICE",
+            title: "run-started",
+            instance_page_id: Some("markdown/instances/community_member/does-not-exist.md"),
+            body: json!({"status": "running"}),
+        },
     )
     .await;
     // Orphan `run-finished` with NO `run-started` anchor MUST fail closed!
     capture_run_event(
         &p,
         &admin,
-        "run:R-ORPHAN:finished",
-        "R-ORPHAN",
-        "EV-ROOT-ALICE",
-        "run-finished",
-        None,
-        json!({"status": "processed"}),
+        RunEventSpec {
+            event_id: "run:R-ORPHAN:finished",
+            run_id: "R-ORPHAN",
+            root_event_id: "EV-ROOT-ALICE",
+            title: "run-finished",
+            instance_page_id: None,
+            body: json!({"status": "processed"}),
+        },
     )
     .await;
     let alice_after = call(
