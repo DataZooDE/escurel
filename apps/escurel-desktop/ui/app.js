@@ -3619,13 +3619,10 @@
       return;
     }
     const ws = getEffectiveWorkspaceName(snap);
+    const activeTargetId = snap?.active_target || "local";
     try {
-      const raw = await tauriInvoke("mcp_call_cmd", {
-        workspace: ws,
-        method: "tools/call",
-        params: { name: "list_runtimes", arguments: {} },
-      });
-      const unwrapped = unwrapMcpResponse(raw);
+      const transport = await getHostTauriTransport(ws, activeTargetId);
+      const unwrapped = await transport.listRuntimes();
       const onlineCount = countOnlineRuntimes(unwrapped);
       const nextRuntimes = Array.isArray(unwrapped?.runtimes) ? unwrapped.runtimes : [];
       const prevIssuesJson = JSON.stringify(getHarnessProbeIssues());
@@ -4086,6 +4083,7 @@
   }
 
   function refreshMountedWorkbenchPanels() {
+    invalidateHostReadCache(state.snapshot);
     if (!isRemoteTargetActive(state.snapshot) && isTargetReachable(state.snapshot)) {
       void probeOnlineRuntimesForLocal(state.snapshot);
       void probeLiveCounts(state.snapshot, { force: true });
@@ -5110,11 +5108,10 @@
   }
 
   async function probeLiveCounts(snap, { force = false } = {}) {
+    if (isMobileShell()) return;
     if (!snap || !hasIpc() || !isTargetReachable(snap)) return;
-    if (state.platformMobile && !force && phoneOfflineBackoff && !phoneOfflineBackoff.canAttempt()) {
-      return;
-    }
     const ws = getEffectiveWorkspaceName(snap);
+    const activeTargetId = snap?.active_target || "local";
     const key = `${getTargetKey(snap)}::${ws}`;
     if (state.liveCountsProbing) {
       if (force) state.liveCountsPending = true;
@@ -5124,54 +5121,22 @@
     state.liveCountsProbing = true;
     state.liveCountsPending = false;
     try {
-      let sawOfflineErr = null;
-      let sawSuccess = false;
-      const call = (name, args = {}) =>
-        tauriInvoke("mcp_call_cmd", {
-          workspace: ws,
-          method: "tools/call",
-          params: { name, arguments: args },
-        })
-          .then((r) => {
-            sawSuccess = true;
-            return unwrapMcpResponse(r);
-          })
-          .catch((err) => {
-            if (state.platformMobile && isPhoneOfflineErr(err)) sawOfflineErr = err;
-            return null;
-          });
-      const isKnownOffline = Boolean(
-        state.platformMobile && phoneOfflineBackoff && phoneOfflineBackoff.state().offlineSinceMs !== null
-      );
-      if (isKnownOffline) {
-        // Send ONE lightweight probe instead of fanning out 4 parallel calls while offline.
-        const probeRes = await call("list_skills");
-        if (!probeRes) {
-          if (sawOfflineErr) markPhoneOffline(sawOfflineErr);
-          return;
-        }
-        clearPhoneOffline();
-      }
+      const transport = await getHostTauriTransport(ws, activeTargetId);
       const [skillsRes, draftsRes, inboxRes, docsRes] = await Promise.all([
-        call("list_skills"),
-        call("list_drafts"),
-        call("list_inbox", { limit: 50 }),
-        call("list_instances", { skill_id: "document", limit: 10 }),
+        transport.listSkills().catch(() => null),
+        transport.listDrafts().catch(() => null),
+        transport.listInbox({ include_diagnostics: true, limit: 50 }).catch(() => null),
+        transport.listInstances("document").catch(() => null),
       ]);
-      if (sawOfflineErr && !sawSuccess) {
-        markPhoneOffline(sawOfflineErr);
-        return;
-      }
-      if (sawSuccess) clearPhoneOffline();
       if (!state.snapshot || getEffectiveWorkspaceName(state.snapshot) !== ws) return;
-      const allSkills = Array.isArray(skillsRes?.skills) ? skillsRes.skills : Array.isArray(skillsRes) ? skillsRes : [];
+      const allSkills = Array.isArray(skillsRes) ? skillsRes : [];
       const userSkills = allSkills.filter((s) => s?.id && !String(s.id).startsWith("escurel:") && s.role !== "report");
-      const draftList = Array.isArray(draftsRes?.drafts) ? draftsRes.drafts : Array.isArray(draftsRes) ? draftsRes : [];
+      const draftList = Array.isArray(draftsRes) ? draftsRes : [];
       const rawInboxList = Array.isArray(inboxRes?.events) ? inboxRes.events : Array.isArray(inboxRes) ? inboxRes : [];
       const inboxList = rawInboxList.filter(
         (ev) => ev?.label_skill !== "escurel:triage-helper" && ev?.source !== "triage-helper"
       );
-      const docsList = Array.isArray(docsRes?.instances) ? docsRes.instances : [];
+      const docsList = Array.isArray(docsRes?.instances) ? docsRes.instances.slice(0, 10) : [];
       state.liveCounts = {
         skills: userSkills.length || null,
         drafts: draftList.length,
@@ -5416,16 +5381,44 @@
     renderStarterPrompts($("overview-starter-prompts"), activeWs?.name);
   }
 
+  let explorerModule = null;
   let explorerModulePromise = null;
 
   function loadExplorerModule() {
     if (!explorerModulePromise) {
-      explorerModulePromise = import("./vendor/escurel-explorer.js").catch((err) => {
-        explorerModulePromise = null;
-        throw err;
-      });
+      explorerModulePromise = import("./vendor/escurel-explorer.js")
+        .then((mod) => {
+          explorerModule = mod;
+          return mod;
+        })
+        .catch((err) => {
+          explorerModulePromise = null;
+          throw err;
+        });
     }
     return explorerModulePromise;
+  }
+
+  async function getHostTauriTransport(ws, targetId) {
+    const mod = await loadExplorerModule();
+    return window.__TAURI__?.core?.invoke && typeof mod.createTauriTransport === "function"
+      ? mod.createTauriTransport(ws, targetId)
+      : new mod.TauriTransport({
+          workspace: ws,
+          targetId,
+          invoke: (cmd, args) => tauriInvoke(cmd, args),
+        });
+  }
+
+  function invalidateHostReadCache(snap, toolNames) {
+    if (!explorerModule || typeof explorerModule.clearTauriReadCache !== "function") return;
+    if (!snap) {
+      explorerModule.clearTauriReadCache(undefined, toolNames);
+      return;
+    }
+    const ws = getEffectiveWorkspaceName(snap);
+    const targetId = snap.active_target || "local";
+    explorerModule.clearTauriReadCache(`${targetId}|${ws}|`, toolNames);
   }
 
   function renderExploreView(snap) {
@@ -5635,6 +5628,7 @@
         if (token !== state[tokenField]) return;
         let el;
         const hasRealTauri = Boolean(window.__TAURI__?.core?.invoke);
+        const activeTargetId = state.snapshot?.active_target || "local";
         if (viewId === "inbox") {
           let offlineStaleActive = false;
           const onOfflineStale = (stale, cachedAtMs) => {
@@ -5658,7 +5652,6 @@
               if (state.notifications.length !== before) renderToasts();
             }
           };
-          const activeTargetId = state.snapshot?.active_target || "local";
           if (hasRealTauri && typeof mod.mountEscurelInbox === "function") {
             el = mod.mountEscurelInbox(mountEl, {
               workspace: wsName,
@@ -5693,6 +5686,7 @@
           if (hasRealTauri && typeof mod.mountEscurelRuns === "function") {
             el = mod.mountEscurelRuns(mountEl, {
               workspace: wsName,
+              targetId: activeTargetId,
               pushActive: state.pushConnected,
               ...(runId ? { initialRunId: runId } : {}),
             });
@@ -5702,6 +5696,7 @@
             el.pushActive = state.pushConnected;
             el.transport = new mod.TauriTransport({
               workspace: wsName,
+              targetId: activeTargetId,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
             mountEl.replaceChildren(el);
@@ -5721,11 +5716,12 @@
           }
         } else if (viewId === "chat") {
           if (hasRealTauri && typeof mod.mountEscurelChat === "function") {
-            el = mod.mountEscurelChat(mountEl, { workspace: wsName });
+            el = mod.mountEscurelChat(mountEl, { workspace: wsName, targetId: activeTargetId });
           } else {
             el = document.createElement("escurel-chat-panel");
             el.transport = new mod.TauriTransport({
               workspace: wsName,
+              targetId: activeTargetId,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
             mountEl.replaceChildren(el);
@@ -5734,6 +5730,7 @@
           if (hasRealTauri && typeof mod.mountEscurelInspector === "function") {
             el = mod.mountEscurelInspector(mountEl, {
               workspace: wsName,
+              targetId: activeTargetId,
               defaultToolProfile,
             });
           } else {
@@ -5741,6 +5738,7 @@
             el.defaultToolProfile = defaultToolProfile;
             el.transport = new mod.TauriTransport({
               workspace: wsName,
+              targetId: activeTargetId,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
             mountEl.replaceChildren(el);
@@ -8791,6 +8789,7 @@
     // Topbar
     $("refresh-btn").addEventListener("click", () => {
       setToast(null, null);
+      invalidateHostReadCache(state.snapshot);
       refresh();
       refreshActiveLiveViews();
       if (state.activeView === "runtime") {
@@ -9721,6 +9720,7 @@
           setView("settings");
         } else if (e.key.toLowerCase() === "r") {
           e.preventDefault();
+          invalidateHostReadCache(state.snapshot);
           refresh();
           refreshActiveLiveViews();
         }
@@ -9768,6 +9768,7 @@
         pickAndIngestFiles(true);
       } else if (k === "r") {
         e.preventDefault();
+        invalidateHostReadCache(state.snapshot);
         refresh();
         refreshActiveLiveViews();
       }
@@ -9775,6 +9776,7 @@
 
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && !state.busy && !isWizardActive()) {
+        invalidateHostReadCache(state.snapshot);
         refresh();
         refreshActiveLiveViews();
       }
@@ -9855,6 +9857,7 @@
       void flushOutboxAndRefresh();
     }
     if (!wasConnected && connected && !document.hidden && !state.busy && !isWizardActive()) {
+      invalidateHostReadCache(state.snapshot);
       refreshActiveLiveViews();
     }
   }
@@ -9874,6 +9877,7 @@
     if (!state.snapshot || !isTargetReachable(state.snapshot)) return;
 
     if (pending.runs) {
+      invalidateHostReadCache(state.snapshot, ["list_runtimes", "list_inbox"]);
       void probeRunMonitor(state.snapshot, { force: true });
       const runsEl = $("runs-mount")?.querySelector("escurel-runs-panel");
       if (runsEl) {
@@ -9892,10 +9896,12 @@
     }
 
     if (pending.counts) {
+      invalidateHostReadCache(state.snapshot, ["list_skills", "list_drafts", "list_inbox", "list_instances"]);
       void probeLiveCounts(state.snapshot, { force: true });
     }
 
     if (pending.inbox && state.activeView === "inbox") {
+      invalidateHostReadCache(state.snapshot, ["list_drafts", "list_inbox"]);
       const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
       if (inboxEl) {
         if (typeof inboxEl.notifyPushEvent === "function") {
@@ -9907,6 +9913,7 @@
     }
 
     if (pending.explore && state.activeView === "explore") {
+      invalidateHostReadCache(state.snapshot, ["list_skills", "list_drafts", "list_instances"]);
       const explorer = $("explore-mount")?.querySelector("escurel-knowledge-explorer");
       if (explorer && typeof explorer.refreshLive === "function") {
         explorer.refreshLive();
@@ -10032,7 +10039,10 @@
         renderNotificationSettings(state.snapshot);
       }
     });
-    tauriListen("escurel://live-update", () => refreshActiveLiveViews());
+    tauriListen("escurel://live-update", () => {
+      invalidateHostReadCache(state.snapshot);
+      refreshActiveLiveViews();
+    });
     tauriListen("escurel://outbox-changed", (event) => applyOutboxChanged(event?.payload));
     tauriListen("escurel://open-quick-capture", () => openQuickCaptureModal());
     tauriListen("escurel://send-to-files", (event) => void handleSendToFilesEvent(event?.payload));
@@ -10499,14 +10509,11 @@
     const key = `${getTargetKey(snap)}::${ws}`;
     if (!force && state.mobileSkillsLoadedKey === key) return;
     try {
-      const res = await tauriInvoke("mcp_call_cmd", {
-        workspace: ws,
-        method: "tools/call",
-        params: { name: "list_skills", arguments: {} },
-      }).then(unwrapMcpResponse);
+      const activeTargetId = snap?.active_target || "local";
+      const transport = await getHostTauriTransport(ws, activeTargetId);
+      const all = await transport.listSkills();
       clearPhoneOffline();
-      const all = Array.isArray(res?.skills) ? res.skills : Array.isArray(res) ? res : [];
-      state.mobileSkills = all.filter(
+      state.mobileSkills = (Array.isArray(all) ? all : []).filter(
         (s) =>
           s?.id &&
           s.id !== "escurel" &&
@@ -12311,6 +12318,7 @@
       if (phoneOfflineBackoff) phoneOfflineBackoff.reset();
       phoneOfflineBypassOnce = true;
       renderPhoneOfflineBanners();
+      invalidateHostReadCache(state.snapshot);
       if (state.snapshot) {
         void loadMobileSkills(state.snapshot, { force: true }).finally(() => {
           phoneOfflineBypassOnce = false;
@@ -12336,6 +12344,7 @@
       const ws = val.slice(sep + 2);
       try {
         await tauriInvoke("set_active_target_cmd", { targetId });
+        invalidateHostReadCache();
         if (!state.platformMobile && targetId === "local" && ws) {
           await tauriInvoke("run_workspace_use_cmd", { name: ws });
         }
