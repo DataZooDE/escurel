@@ -5596,8 +5596,33 @@ mod tests {
 
     #[test]
     fn platform_info_includes_real_version_and_build_number() {
+        let mut expected_version = None;
+        let mut expected_build = None;
+        for raw in include_str!("../mobile-version.properties").lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "versionName" => expected_version = Some(v.trim()),
+                    "versionCode" => expected_build = Some(v.trim()),
+                    _ => {}
+                }
+            }
+        }
+        let expected_version = expected_version.expect("versionName in mobile-version.properties");
+        let expected_build = expected_build.expect("versionCode in mobile-version.properties");
+        let build_num: u64 = expected_build
+            .parse()
+            .expect("versionCode must be a positive integer");
+        assert!(
+            build_num > 1_000_000,
+            "Android versionCode ({build_num}) must stay > 1000000 so in-place upgrades over legacy 1.0.0 Tauri builds never hit INSTALL_FAILED_VERSION_DOWNGRADE"
+        );
+
         let info = super::platform_info_cmd();
-        assert_eq!(info["version"].as_str(), Some("2026.12.29"));
-        assert_eq!(info["build"].as_str(), Some("9"));
+        assert_eq!(info["version"].as_str(), Some(expected_version));
+        assert_eq!(info["build"].as_str(), Some(expected_build));
     }
 }

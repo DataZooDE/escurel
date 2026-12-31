@@ -30,6 +30,26 @@ import threading
 from playwright.sync_api import sync_playwright
 
 UI_DIR = pathlib.Path(__file__).resolve().parents[1] / "ui"
+MOBILE_VERSION_FILE = pathlib.Path(__file__).resolve().parents[1] / "mobile-version.properties"
+
+
+def _load_mobile_version() -> tuple[str, str]:
+    props: dict[str, str] = {}
+    for raw in MOBILE_VERSION_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("//") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        props[k.strip()] = v.strip()
+    version = props["versionName"]
+    build = props["versionCode"]
+    assert int(build) > 1_000_000, (
+        f"versionCode ({build}) must stay > 1000000 to avoid INSTALL_FAILED_VERSION_DOWNGRADE"
+    )
+    return version, build
+
+
+MOBILE_VERSION_NAME, MOBILE_VERSION_CODE = _load_mobile_version()
 
 REMOVED_VIEW_IDS = [
     "view-overview",
@@ -265,7 +285,7 @@ def make_mock(scenario: str) -> str:
               throw new Error(`Unavailable on mobile: ${{cmd}}`);
             }}
             if (cmd === "platform_info_cmd") {{
-              return {{ os: "android", mobile: true, version: "2026.12.29", build: "9" }};
+              return {{ os: "android", mobile: true, version: {json.dumps(MOBILE_VERSION_NAME)}, build: {json.dumps(MOBILE_VERSION_CODE)} }};
             }}
             if (cmd === "get_snapshot") return snap;
             if (cmd === "list_remote_gateways_cmd") return snap.remote_gateways;
@@ -687,7 +707,8 @@ def test_scenario(browser, port: int, scenario: str, shots_dir: pathlib.Path | N
                 page.evaluate("() => window.__emitTauri('escurel://navigate', { view: 'settings' })")
                 page.wait_for_timeout(250)
                 ver_text = page.locator("#mobile-settings-version").inner_text()
-                assert ver_text == "2026.12.29 · build 9", f"[{scenario}] Expected '2026.12.29 · build 9', got {ver_text!r}"
+                expected_ver = f"{MOBILE_VERSION_NAME} · build {MOBILE_VERSION_CODE}"
+                assert ver_text == expected_ver, f"[{scenario}] Expected {expected_ver!r}, got {ver_text!r}"
                 page.evaluate(
                     f"""() => {{
                       const btn = document.querySelector('#mobile-theme-group .mobile-theme-btn[data-theme-choice="{theme}"]');
