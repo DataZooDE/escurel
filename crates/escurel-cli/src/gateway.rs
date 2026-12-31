@@ -2059,7 +2059,12 @@ async fn cmd_pair(
 fn load_link_enrollment_and_config(
     paths: &GatewayPaths,
     allow_insecure: bool,
-) -> Result<(Arc<FileEnrollmentStore>, CloudEnrollment, GatewayConfigFile, bool)> {
+) -> Result<(
+    Arc<FileEnrollmentStore>,
+    CloudEnrollment,
+    GatewayConfigFile,
+    bool,
+)> {
     let gw_cfg =
         read_json_opt::<GatewayConfigFile>(&paths.config())?.unwrap_or(GatewayConfigFile {
             allowed_workspaces: vec!["personal".to_owned()],
@@ -2901,8 +2906,8 @@ mod tests {
         create_dir_0700(&paths.root).expect("create gateway dir");
         let root_signer = datazoo_link_core::LocalSigner::generate().expect("root signer");
         let online_signer = datazoo_link_core::LocalSigner::generate().expect("online signer");
-        let node_pem = datazoo_link_core::ec_private_pem(&datazoo_link_core::ec_generate())
-            .expect("node pem");
+        let node_pem =
+            datazoo_link_core::ec_private_pem(&datazoo_link_core::ec_generate()).expect("node pem");
         let enrollment = CloudEnrollment {
             gateway_origin: "http://127.0.0.1:8080".to_owned(),
             link_url: "ws://127.0.0.1:8080/datazoo-link/v1/link".to_owned(),
