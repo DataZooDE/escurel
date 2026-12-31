@@ -2056,22 +2056,10 @@ async fn cmd_pair(
     Ok(())
 }
 
-async fn cmd_link(
-    args: LinkArgs,
-    cli_server: Option<&str>,
-    cli_workspace: Option<&str>,
-    cli_config: Option<&Path>,
-    cfg: Option<&local::LocalConfig>,
+fn load_link_enrollment_and_config(
     paths: &GatewayPaths,
-) -> Result<()> {
-    let allow_insecure = args.allow_insecure_loopback;
-    let enr_store = Arc::new(FileEnrollmentStore::new(paths.enrollment(), allow_insecure));
-    let Some(enrollment): Option<CloudEnrollment> = enr_store
-        .load()
-        .map_err(|e| anyhow::anyhow!("load enrollment: {e}"))?
-    else {
-        bail!("not paired with any escurel-gateway; run `escurel gateway pair <uri>` first");
-    };
+    allow_insecure: bool,
+) -> Result<(Arc<FileEnrollmentStore>, CloudEnrollment, GatewayConfigFile, bool)> {
     let gw_cfg =
         read_json_opt::<GatewayConfigFile>(&paths.config())?.unwrap_or(GatewayConfigFile {
             allowed_workspaces: vec!["personal".to_owned()],
@@ -2086,6 +2074,29 @@ async fn cmd_link(
             last_drain_unix: None,
         });
     let effective_insecure = allow_insecure || gw_cfg.allow_insecure_loopback;
+    let enr_store = Arc::new(FileEnrollmentStore::new(
+        paths.enrollment(),
+        effective_insecure,
+    ));
+    let Some(enrollment): Option<CloudEnrollment> = enr_store
+        .load()
+        .map_err(|e| anyhow::anyhow!("load enrollment: {e}"))?
+    else {
+        bail!("not paired with any escurel-gateway; run `escurel gateway pair <uri>` first");
+    };
+    Ok((enr_store, enrollment, gw_cfg, effective_insecure))
+}
+
+async fn cmd_link(
+    args: LinkArgs,
+    cli_server: Option<&str>,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+    cfg: Option<&local::LocalConfig>,
+    paths: &GatewayPaths,
+) -> Result<()> {
+    let (enr_store, enrollment, gw_cfg, effective_insecure) =
+        load_link_enrollment_and_config(paths, args.allow_insecure_loopback)?;
     let ca_bundle = args
         .ca_bundle
         .or_else(|| gw_cfg.ca_bundle_path.as_deref().map(PathBuf::from));
@@ -2879,6 +2890,78 @@ mod tests {
         assert_eq!(
             sanitize_persistable_proxy(Some("http://proxy.corp:8080".to_owned())).unwrap(),
             Some("http://proxy.corp:8080".to_owned())
+        );
+    }
+
+    #[test]
+    fn load_link_enrollment_honors_persisted_allow_insecure_loopback_and_fails_closed() {
+        use datazoo_link_core::CoreSigner;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = GatewayPaths::new(tmp.path());
+        create_dir_0700(&paths.root).expect("create gateway dir");
+        let root_signer = datazoo_link_core::LocalSigner::generate().expect("root signer");
+        let online_signer = datazoo_link_core::LocalSigner::generate().expect("online signer");
+        let node_pem = datazoo_link_core::ec_private_pem(&datazoo_link_core::ec_generate())
+            .expect("node pem");
+        let enrollment = CloudEnrollment {
+            gateway_origin: "http://127.0.0.1:8080".to_owned(),
+            link_url: "ws://127.0.0.1:8080/datazoo-link/v1/link".to_owned(),
+            tenant_id: "t_loop".to_owned(),
+            org_name: "Loop".to_owned(),
+            outpost_id: "node_loop".to_owned(),
+            enrollment_gen: 1,
+            account_issuer: "http://127.0.0.1:8080".to_owned(),
+            owner_sub: "u_loop".to_owned(),
+            outpost_privkey_pem: node_pem,
+            trust_bundle: datazoo_link_core::TrustBundle {
+                issuer: "http://127.0.0.1:8080".to_owned(),
+                tenant_id: "t_loop".to_owned(),
+                bundle_version: 1,
+                issued_at: 1_700_000_000,
+                not_after: 1_900_000_000,
+                root_keys: root_signer.public_keys(),
+                keys: online_signer.public_keys(),
+                revoked_kids: vec![],
+            },
+            active: true,
+        };
+        // Persist using allow_insecure=true just like `escurel gateway pair --allow-insecure-loopback`.
+        FileEnrollmentStore::new(paths.enrollment(), true)
+            .save_atomic(&enrollment)
+            .expect("save loopback enrollment");
+
+        // Persisted config allows loopback -> bare `cmd_link` (`allow_insecure = false`) succeeds.
+        let cfg_allow = GatewayConfigFile {
+            allowed_workspaces: vec!["personal".to_owned()],
+            approval_mode: CliApprovalMode::SoloConfirm,
+            ca_bundle_path: None,
+            proxy_url: None,
+            hpke_enc_kid: None,
+            hpke_public_key_b64url: None,
+            hpke_alg: None,
+            allow_insecure_loopback: true,
+            last_connected_unix: None,
+            last_drain_unix: None,
+        };
+        write_json_0600(&paths.config(), &cfg_allow).expect("write cfg_allow");
+        let (_, loaded, _, effective) =
+            load_link_enrollment_and_config(&paths, false).expect("should honor persisted flag");
+        assert!(effective);
+        assert_eq!(loaded.gateway_origin, "http://127.0.0.1:8080");
+
+        // Persisted config disallows loopback -> bare `cmd_link` MUST fail closed.
+        let cfg_deny = GatewayConfigFile {
+            allow_insecure_loopback: false,
+            ..cfg_allow
+        };
+        write_json_0600(&paths.config(), &cfg_deny).expect("write cfg_deny");
+        let err = match load_link_enrollment_and_config(&paths, false) {
+            Ok(_) => panic!("must reject http:// when allow_insecure_loopback is false"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("https://"),
+            "unexpected error: {err}"
         );
     }
 }

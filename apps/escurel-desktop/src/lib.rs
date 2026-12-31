@@ -332,6 +332,7 @@ fn start_gateway_supervisor(app: &AppHandle, ca_bundle: Option<String>) -> Resul
                                 );
                             }
                             gateway_supervisor::LinkStderrEvent::FatalText(msg) => {
+                                eprintln!("[escurel-desktop] gateway link error: {msg}");
                                 if let Ok(mut g) = last_err_for_reader.lock() {
                                     *g = msg;
                                 }
