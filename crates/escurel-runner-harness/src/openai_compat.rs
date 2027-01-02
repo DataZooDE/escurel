@@ -74,6 +74,10 @@ const PROBE_TOOL: &str = "escurel_tool_probe";
 const MAX_TOOL_CALLS_PER_TURN: usize = 64;
 /// Bytes one turn may accumulate (content, reasoning, arguments, buffer).
 const MAX_TURN_BYTES: usize = 8 * 1024 * 1024;
+/// Largest upstream error body read for diagnostics (64 KiB).
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+/// Largest tool-probe response read into memory (1 MiB).
+const MAX_PROBE_BYTES: usize = 1024 * 1024;
 
 /// A provider preset of the OpenAI-compatible adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,7 +452,9 @@ impl OpenAiCompatHarness {
                     let retryable = status == reqwest::StatusCode::TOO_MANY_REQUESTS
                         || matches!(status.as_u16(), 500 | 502 | 503 | 504);
                     if !retryable || attempt >= self.max_retries {
-                        let text = resp.text().await.unwrap_or_default();
+                        let text = escurel_net::read_text_limited_lossy(resp, MAX_ERROR_BYTES)
+                            .await
+                            .unwrap_or_default();
                         return Err(SendError::Status(status, error_message(&text)));
                     }
                     retry_after.unwrap_or(backoff)
@@ -522,9 +528,10 @@ impl OpenAiCompatHarness {
                 body[self.preset.max_tokens_field()] = json!(1024);
                 let verdict = match self.send(client, &body, task.cancel.as_ref()).await {
                     Ok(resp) => {
-                        let parsed: Value = resp
-                            .json()
+                        let raw = escurel_net::read_body_limited(resp, MAX_PROBE_BYTES)
                             .await
+                            .map_err(|e| self.upstream(format!("tool probe read: {e}")))?;
+                        let parsed: Value = serde_json::from_slice(&raw)
                             .map_err(|e| self.upstream(format!("tool probe: not JSON: {e}")))?;
                         parsed["choices"][0]["message"]["tool_calls"]
                             .as_array()
@@ -604,15 +611,14 @@ impl OpenAiCompatHarness {
         let mut turn = if self.stream {
             self.read_stream(resp).await?
         } else {
-            let bytes = resp
-                .bytes()
+            let bytes = escurel_net::read_body_limited(resp, MAX_TURN_BYTES)
                 .await
-                .map_err(|e| self.upstream(format!("chat/completions: {e}")))?;
-            if bytes.len() > MAX_TURN_BYTES {
-                return Err(self.upstream(format!(
-                    "chat/completions response exceeded {MAX_TURN_BYTES} bytes"
-                )));
-            }
+                .map_err(|e| match e {
+                    escurel_net::BodyReadError::TooLarge { limit, .. } => {
+                        self.upstream(format!("chat/completions response exceeded {limit} bytes"))
+                    }
+                    other => self.upstream(format!("chat/completions: {other}")),
+                })?;
             let parsed: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| self.upstream(format!("chat/completions: not JSON: {e}")))?;
             parse_message(&parsed, &self.model)
@@ -691,9 +697,10 @@ impl OpenAiCompatHarness {
         isolated: bool,
     ) -> Result<HarnessOutcome, HarnessError> {
         let name = self.name_static();
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
+        let opts = escurel_net::OutboundClientOptions::from_effective_config(None)
+            .map_err(|e| self.upstream(format!("proxy config: {e}")))?
+            .with_timeout(Some(self.request_timeout));
+        let client = escurel_net::build_outbound_client(None, opts)
             .map_err(|e| self.upstream(format!("HTTP client: {e}")))?;
         let declared = if isolated {
             Vec::new()

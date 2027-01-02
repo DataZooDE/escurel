@@ -57,6 +57,10 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// kubelet killed it). Generous enough for a slow agent turn, finite so a dead
 /// endpoint fails instead of wedging the run.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Largest A2A JSON-RPC response body read into memory (4 MiB).
+const MAX_A2A_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Largest MCP `update_page` seal response body read into memory (1 MiB).
+const MAX_SEAL_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// A harness that delegates a step to the agent over A2A and waits for a result
 /// reference. See the module docs.
@@ -139,10 +143,12 @@ impl DelegateHarness {
                 }
             })?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| HarnessError::Upstream {
-            harness: NAME,
-            message: format!("A2A {method}: reading response body: {e}"),
-        })?;
+        let text = escurel_net::read_text_limited_lossy(resp, MAX_A2A_RESPONSE_BYTES)
+            .await
+            .map_err(|e| HarnessError::Upstream {
+                harness: NAME,
+                message: format!("A2A {method}: reading response body: {e}"),
+            })?;
         if !status.is_success() {
             return Err(HarnessError::Upstream {
                 harness: NAME,
@@ -294,7 +300,9 @@ impl DelegateHarness {
                 message: format!("seal update_page: transport error: {e}"),
             })?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = escurel_net::read_text_limited_lossy(resp, MAX_SEAL_RESPONSE_BYTES)
+            .await
+            .unwrap_or_default();
         if !status.is_success() {
             return Err(HarnessError::Upstream {
                 harness: NAME,
@@ -417,14 +425,21 @@ fn task_id(task: &Value) -> Option<String> {
     task.get("id").and_then(Value::as_str).map(str::to_owned)
 }
 
-/// Build the harness's HTTP client with a per-request timeout so a hung agent
-/// endpoint fails instead of blocking forever (#569 class). Falls back to a
-/// default client only if the builder somehow rejects the timeout.
+/// Build the harness's HTTP client with `Policy::none()`, `[network.proxy]` +
+/// additive CA settings, and explicit connect/request timeouts so a hung agent
+/// endpoint fails instead of blocking forever (#569 class) and redirects never
+/// leak delegation tokens.
 fn build_client(request_timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(request_timeout)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    let opts = escurel_net::OutboundClientOptions::from_effective_config_or_default(None)
+        .with_timeout(Some(request_timeout));
+    escurel_net::build_outbound_client(None, opts).unwrap_or_else(|_| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(escurel_net::DEFAULT_CONNECT_TIMEOUT)
+            .timeout(request_timeout)
+            .build()
+            .unwrap_or_default()
+    })
 }
 
 /// Truncate an upstream body for an error message so a large agent response
@@ -461,5 +476,64 @@ mod tests {
         assert!(out.len() <= 400 + '…'.len_utf8());
         // Every retained byte is still valid UTF-8 (implicit: it's a &str).
         assert!(out.chars().filter(|c| *c == '€').count() > 0);
+    }
+
+    #[tokio::test]
+    async fn delegate_refuses_302_redirect_without_hitting_spy_server() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let spy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spy_addr = spy.local_addr().unwrap();
+        let spy_hits = Arc::new(AtomicUsize::new(0));
+        let spy_hits_task = Arc::clone(&spy_hits);
+        let spy_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = spy.accept().await {
+                spy_hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary.local_addr().unwrap();
+        let primary_handle = tokio::spawn(async move {
+            let (mut sock, _) = primary.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{spy_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let delegation = Delegation::new(
+            format!("http://{primary_addr}/a2a"),
+            "forecast".to_owned(),
+            "SECRET_DELEGATION_TOKEN".into(),
+        );
+        let harness = DelegateHarness::new().with_request_timeout(Duration::from_secs(3));
+        let err = harness
+            .rpc(&delegation, "message/send", json!({}))
+            .await
+            .expect_err("302 redirect must be rejected");
+        primary_handle.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        spy_handle.abort();
+
+        assert!(
+            err.to_string().contains("302"),
+            "expected 302 refusal, got: {err}"
+        );
+        assert_eq!(
+            spy_hits.load(Ordering::SeqCst),
+            0,
+            "spy server must receive 0 hits on redirect"
+        );
     }
 }

@@ -29,8 +29,10 @@ pub use datazoo_link_node::{
     validate_ca_bundle_file,
 };
 pub use http::{
-    build_loopback_reqwest_client, build_multi_url_reqwest_client, build_reqwest_client_for,
-    build_reqwest_client_for_opts,
+    BodyReadError, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_REQUEST_TIMEOUT,
+    OutboundClientOptions, build_loopback_client, build_loopback_reqwest_client,
+    build_multi_url_reqwest_client, build_outbound_client, build_reqwest_client_for,
+    build_reqwest_client_for_opts, read_body_limited, read_text_limited, read_text_limited_lossy,
 };
 pub use keychain::{
     KEYRING_ACCOUNT, KEYRING_SERVICE, KeychainError, delete_proxy_password, has_proxy_password,

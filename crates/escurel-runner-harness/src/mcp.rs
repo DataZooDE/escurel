@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 
 use crate::harness::HarnessError;
 
+/// Largest MCP JSON-RPC response body read into memory by an in-process harness (16 MiB).
+const MAX_MCP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 /// One JSON-RPC call against the gateway, as the packaged agent.
 pub(crate) async fn call(
     client: &reqwest::Client,
@@ -19,7 +22,7 @@ pub(crate) async fn call(
     harness: &'static str,
 ) -> Result<Value, HarnessError> {
     let upstream = |message: String| HarnessError::Upstream { harness, message };
-    client
+    let resp = client
         .post(&task.mcp_endpoint)
         .header("authorization", format!("Bearer {}", task.token_str()))
         .json(&json!({
@@ -27,9 +30,11 @@ pub(crate) async fn call(
         }))
         .send()
         .await
-        .map_err(|e| upstream(format!("{method}: {e}")))?
-        .json::<Value>()
+        .map_err(|e| upstream(format!("{method}: {e}")))?;
+    let raw = escurel_net::read_body_limited(resp, MAX_MCP_RESPONSE_BYTES)
         .await
+        .map_err(|e| upstream(format!("{method}: reading response: {e}")))?;
+    serde_json::from_slice::<Value>(&raw)
         .map_err(|e| upstream(format!("{method}: response was not JSON: {e}")))
 }
 

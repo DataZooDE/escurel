@@ -876,7 +876,7 @@ pub(crate) async fn build_app_state(
         bridge_chat_skill: config.bridge_chat_skill.clone(),
         toolcall_detail: config.toolcall_detail,
         autonomy_lint: config.autonomy_lint,
-        egress,
+        egress: Arc::clone(&egress),
         version: config.version.clone(),
         readiness: Arc::clone(&config.readiness),
         served_tenant,
@@ -907,10 +907,9 @@ pub(crate) async fn build_app_state(
         sessions: Arc::new(SessionManager::new()),
         dispatcher: Arc::new(crate::live_dispatch::LiveSessionDispatcher::new()),
         metrics: metrics_registry,
-        webhook: config
-            .webhook_url
-            .clone()
-            .map(|url| crate::webhook::Webhook::new(url, config.webhook_secret.clone())),
+        webhook: config.webhook_url.clone().map(|url| {
+            crate::webhook::Webhook::new(url, config.webhook_secret.clone(), Arc::clone(&egress))
+        }),
         pack_secret: config.pack_secret.clone(),
         schedule_webhook_secret: config.schedule_webhook_secret.clone(),
         operation_slug_secret: config.operation_slug_secret.clone(),

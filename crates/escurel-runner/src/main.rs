@@ -406,7 +406,7 @@ async fn serve() -> anyhow::Result<()> {
     if let (Some(_), Some(source)) = (config.tenant.clone(), tokens.clone())
         && let Ok(token) = source.current()
     {
-        match Client::connect(&config.gateway_url, SecretString::from(token)).await {
+        match pooled_client_with_token(&config.gateway_url, SecretString::from(token)).await {
             Ok(client) => {
                 let report = recover_pending(&ledger, &client, config.emit_run_events).await;
                 if report.swept > 0 {
@@ -1363,7 +1363,7 @@ async fn store_transcript(
         }
     };
     if let Some(token) = preferred_token {
-        match escurel_client::Client::connect(gateway_url, token).await {
+        match pooled_client_with_token(gateway_url, token).await {
             Ok(run_client) => {
                 match run_client
                     .with_run_id(&run.run_id)
@@ -1559,6 +1559,49 @@ async fn drive_workflow_or_deadletter(
     }
 }
 
+/// Per-request deadline for best-effort outbound terminal deliveries to a
+/// channel courier (replaces an unbounded bare `reqwest::Client::new()`).
+const OUTBOUND_DELIVERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum response body read from a channel courier callback (64 KiB).
+const MAX_DELIVERY_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Process-wide pooled client map keyed by `(endpoint/origin, ESCUREL_CONFIG)`.
+type PooledClientMap<T> = std::sync::Mutex<std::collections::HashMap<(String, Option<String>), T>>;
+
+/// Process-wide pooled outbound HTTP clients for channel courier deliveries,
+/// keyed by `(origin, ESCUREL_CONFIG)` so proxy/CA settings are loaded once
+/// per origin and keep-alive sockets are reused across deliveries.
+static POOLED_OUTBOUND_CLIENTS: std::sync::OnceLock<PooledClientMap<reqwest::Client>> =
+    std::sync::OnceLock::new();
+
+fn outbound_delivery_client(outbound_url: &str) -> Result<reqwest::Client, String> {
+    let origin = reqwest::Url::parse(outbound_url)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|_| outbound_url.to_owned());
+    let key = (origin, std::env::var("ESCUREL_CONFIG").ok());
+    let cache = POOLED_OUTBOUND_CLIENTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(client) = cache
+        .lock()
+        .expect("pooled outbound clients mutex")
+        .get(&key)
+        .cloned()
+    {
+        return Ok(client);
+    }
+    let opts = escurel_net::OutboundClientOptions::from_effective_config(None)
+        .map_err(|e| format!("proxy config: {e}"))?
+        .with_timeout(Some(OUTBOUND_DELIVERY_TIMEOUT));
+    let client = escurel_net::build_outbound_client(Some(outbound_url), opts)
+        .map_err(|e| format!("build outbound HTTP client: {e}"))?;
+    cache
+        .lock()
+        .expect("pooled outbound clients mutex")
+        .insert(key, client.clone());
+    Ok(client)
+}
+
 /// Deliver a terminal operation result to the channel courier's proactive seam
 /// (async-ops Phase 3). Best-effort fire-and-forget: a `POST <outbound_url>`
 /// with `{operation_id, status, conversation_ref}`. A delivery failure is
@@ -1595,30 +1638,59 @@ async fn deliver_terminal(
     if let Some(result_ref) = &delivery.result_ref {
         body["result_ref"] = result_ref.clone();
     }
+    let client = match outbound_delivery_client(outbound_url) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                target: "escurel_runner",
+                operation = %delivery.operation_id,
+                error = %e,
+                "delivery: could not build outbound HTTP client (best-effort)"
+            );
+            return;
+        }
+    };
     // The agent's delivery receiver (`AGENT_ASYNC_CALLBACK_BEARER`) refuses a
     // callback with no/ wrong bearer (401). Attach it when configured; a sink
     // that requires none (a pull-only deploy, a test stub) leaves it unset.
-    let mut req = reqwest::Client::new().post(outbound_url).json(&body);
+    // `outbound_delivery_client` enforces `Policy::none()`, explicit timeouts,
+    // and `[network.proxy]` + additive CA settings.
+    let mut req = client.post(outbound_url).json(&body);
     if let Some(bearer) = outbound_bearer {
         req = req.bearer_auth(bearer);
     }
     match req.send().await {
-        Ok(resp) if resp.status().is_success() => tracing::info!(
-            target: "escurel_runner",
-            operation = %delivery.operation_id,
-            status = %delivery.status,
-            "delivery: terminal operation delivered to channel courier"
-        ),
-        Ok(resp) => tracing::warn!(
-            target: "escurel_runner",
-            operation = %delivery.operation_id,
-            http_status = resp.status().as_u16(),
-            "delivery: courier rejected the terminal delivery (best-effort; not retried here)"
-        ),
+        Ok(resp) => {
+            let status = resp.status();
+            let read_res = escurel_net::read_body_limited(resp, MAX_DELIVERY_RESPONSE_BYTES).await;
+            if let Err(e) = read_res {
+                tracing::warn!(
+                    target: "escurel_runner",
+                    operation = %delivery.operation_id,
+                    http_status = status.as_u16(),
+                    error = %e,
+                    "delivery: courier response body exceeded cap or failed to read (best-effort)"
+                );
+            } else if status.is_success() {
+                tracing::info!(
+                    target: "escurel_runner",
+                    operation = %delivery.operation_id,
+                    status = %delivery.status,
+                    "delivery: terminal operation delivered to channel courier"
+                );
+            } else {
+                tracing::warn!(
+                    target: "escurel_runner",
+                    operation = %delivery.operation_id,
+                    http_status = status.as_u16(),
+                    "delivery: courier rejected the terminal delivery (best-effort; not retried here)"
+                );
+            }
+        }
         Err(e) => tracing::warn!(
             target: "escurel_runner",
             operation = %delivery.operation_id,
-            error = %e,
+            error = %e.without_url(),
             "delivery: could not reach the channel courier (best-effort)"
         ),
     }
@@ -2757,12 +2829,50 @@ fn build_harness_named_with_thinking(
     Some(built)
 }
 
-/// A gateway client built with a CURRENT bearer.
+/// Process-wide pooled base gateway clients keyed by `(normalized_url, ESCUREL_CONFIG)`.
+///
+/// The cached entry holds an empty sentinel token (zero credential stored in
+/// the cache) and a single pooled `reqwest::Client` (shared TCP keep-alive pool,
+/// TLS roots, and resolved `[network.proxy]`). Every tick/run derives a client
+/// carrying its current or minted bearer via [`Client::with_bearer`], avoiding
+/// per-tick disk config reloads and `reqwest::Client` pool teardown.
+static POOLED_GATEWAY_CLIENTS: std::sync::OnceLock<PooledClientMap<Client>> =
+    std::sync::OnceLock::new();
+
+async fn pooled_client_with_token(
+    gateway_url: &str,
+    token: SecretString,
+) -> Result<Client, escurel_client::Error> {
+    let key = (
+        gateway_url.trim_end_matches('/').to_owned(),
+        std::env::var("ESCUREL_CONFIG").ok(),
+    );
+    let cache = POOLED_GATEWAY_CLIENTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cached = cache
+        .lock()
+        .expect("pooled gateway clients mutex")
+        .get(&key)
+        .cloned();
+    if let Some(base) = cached {
+        return base.with_bearer(token);
+    }
+    let base = Client::connect(gateway_url, SecretString::from(String::new())).await?;
+    let client = base.with_bearer(token)?;
+    cache
+        .lock()
+        .expect("pooled gateway clients mutex")
+        .insert(key, base);
+    Ok(client)
+}
+
+/// A gateway client carrying a CURRENT bearer on a pooled HTTP transport.
 ///
 /// Called wherever a loop is about to use its client, not once at boot: a
 /// minted token is re-minted before it lapses, and a client holding an
-/// expired one fails every call while the process stays healthy. Rebuilding
-/// is cheap — the client is an HTTP client and a string.
+/// expired one fails every call while the process stays healthy. Reusing the
+/// pooled base [`Client`] via [`Client::with_bearer`] keeps the TCP keep-alive
+/// pool and TLS roots warm with zero disk config reloads per tick.
 async fn connect_now(
     gateway_url: &str,
     tokens: &escurel_runner_core::TokenSource,
@@ -2774,7 +2884,7 @@ async fn connect_now(
             return None;
         }
     };
-    match Client::connect(gateway_url, SecretString::from(token)).await {
+    match pooled_client_with_token(gateway_url, SecretString::from(token)).await {
         Ok(client) => Some(client),
         Err(e) => {
             tracing::error!(target: "escurel_runner", error = %e, "could not build a gateway client");
@@ -3943,7 +4053,7 @@ async fn attempt_run(
     // (a runner credential may hold none of the skill's groups, so under an
     // enforced read ACL it would never see the page). The events are still
     // read with the runner's.
-    let run_client = Client::connect(
+    let run_client = pooled_client_with_token(
         &config.gateway_url,
         SecretString::from(task.token_str().to_owned()),
     )
@@ -6662,5 +6772,162 @@ mod tests {
         let spec_echo = harness_spec(&config, "echo".to_owned());
         assert_eq!(spec_echo.default_model, None);
         assert!(spec_echo.thinking_levels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn connect_now_reuses_pooled_keep_alive_socket_across_ticks_and_token_swaps() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn read_req(sock: &mut tokio::net::TcpStream) -> Option<String> {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).await.ok()?;
+                if n == 0 {
+                    return None;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let content_length: usize = header_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_length {
+                let n = sock.read(&mut tmp).await.ok()?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            Some(String::from_utf8_lossy(&buf[..header_end + content_length]).into_owned())
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let auths = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+
+        let conns_task = Arc::clone(&conns);
+        let auths_task = Arc::clone(&auths);
+        let srv = tokio::spawn(async move {
+            let mut served = 0usize;
+            while served < 2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                conns_task.fetch_add(1, Ordering::SeqCst);
+                while served < 2 {
+                    let Some(raw) = read_req(&mut sock).await else {
+                        break;
+                    };
+                    let auth = raw
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_owned())
+                        })
+                        .unwrap_or_default();
+                    auths_task.lock().await.push(auth);
+                    served += 1;
+                    let body = format!(
+                        r#"{{"jsonrpc":"2.0","id":{served},"result":{{"subject":"runner","tenant":"acme","is_admin":true,"roles":[]}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let ts1 = escurel_runner_core::TokenSource::Static("tick-token-1".to_owned());
+        let c1 = connect_now(&url, &ts1).await.expect("tick 1 client");
+        assert_eq!(c1.whoami().await.unwrap().subject, "runner");
+
+        let ts2 = escurel_runner_core::TokenSource::Static("tick-token-2".to_owned());
+        let c2 = connect_now(&url, &ts2).await.expect("tick 2 client");
+        assert_eq!(c2.whoami().await.unwrap().subject, "runner");
+
+        srv.await.unwrap();
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            1,
+            "connect_now must reuse the pooled keep-alive TCP connection across ticks/token swaps"
+        );
+        assert_eq!(
+            *auths.lock().await,
+            vec!["Bearer tick-token-1", "Bearer tick-token-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_terminal_refuses_302_redirect_without_leaking_bearer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let spy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spy_addr = spy.local_addr().unwrap();
+        let spy_hits = Arc::new(AtomicUsize::new(0));
+        let spy_hits_task = Arc::clone(&spy_hits);
+        let spy_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = spy.accept().await {
+                spy_hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary.local_addr().unwrap();
+        let primary_handle = tokio::spawn(async move {
+            let (mut sock, _) = primary.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{spy_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let delivery = escurel_runner_core::TerminalDelivery {
+            operation_id: "op-redir-1".to_owned(),
+            status: "succeeded".to_owned(),
+            conversation_ref: serde_json::json!({"chat": "c1"}),
+            channel_tenant: Some("acme".to_owned()),
+            result_ref: None,
+            note: None,
+        };
+        deliver_terminal(
+            &format!("http://{primary_addr}/deliver"),
+            Some("SECRET_COURIER_BEARER"),
+            &delivery,
+        )
+        .await;
+
+        primary_handle.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        spy_handle.abort();
+        assert_eq!(
+            spy_hits.load(Ordering::SeqCst),
+            0,
+            "deliver_terminal must never follow 302 redirects or leak outbound_bearer"
+        );
     }
 }

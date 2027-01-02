@@ -10,6 +10,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+escurel-net = { path = "../escurel-net" }
 escurel-types = { path = "../escurel-types", features = ["redact"] }
 async-trait = "0.1"
 escurel-runner-core = { path = "../escurel-runner-core" }
@@ -23,6 +24,7 @@ tokio = { version = "1", default-features = false, features = ["process", "io-ut
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["net", "rt-multi-thread", "io-util"] }
 
 [lints]
 workspace = true

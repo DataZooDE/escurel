@@ -105,6 +105,10 @@ const NATIVE_MIME_PREFIX: &str = "application/vnd.google-apps.";
 const FILE_MIME: &str = "text/markdown";
 const FILE_FIELDS: &str = "id,name,mimeType,parents,trashed,headRevisionId,sha256Checksum,size,createdTime,lastModifyingUser(permissionId,emailAddress)";
 const REVISION_FIELDS: &str = "id,size,lastModifyingUser(permissionId,emailAddress)";
+/// Maximum size of Drive JSON metadata/list API replies (16 MiB).
+const MAX_API_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size of Drive `?alt=media` file downloads (128 MiB).
+const MAX_MEDIA_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 /// The media type of `content_type` without parameters (`; charset=...`),
 /// lower case; `application/octet-stream` when it is empty or carries
@@ -527,18 +531,14 @@ impl DriveStore {
                 (DriveAuth::ServiceAccount(account), service_editor)
             }
         };
-        let proxy_cfg =
-            escurel_net::load_effective_proxy_config(None, None, None).map_err(|e| {
+        let opts = escurel_net::OutboundClientOptions::from_effective_config(None)
+            .map_err(|e| {
                 StoreError::Io(std::io::Error::other(format!("drive: proxy config: {e}")))
-            })?;
-        let http = escurel_net::build_reqwest_client_for_opts(
-            &cfg.api_base,
-            &proxy_cfg,
-            Some(cfg.request_timeout),
-            cfg.request_timeout.min(Duration::from_secs(10)),
-            reqwest::redirect::Policy::default(),
-        )
-        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            })?
+            .with_timeout(Some(cfg.request_timeout))
+            .with_connect_timeout(cfg.request_timeout.min(Duration::from_secs(10)));
+        let http = escurel_net::build_outbound_client(Some(&cfg.api_base), opts)
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         Ok(Self {
             http,
             cfg: DriveConfig {
@@ -674,6 +674,15 @@ impl DriveStore {
         repeat: Repeat,
         build: impl Fn(&reqwest::Client) -> RequestBuilder,
     ) -> Result<Reply> {
+        self.call_limited(repeat, MAX_API_JSON_BYTES, build).await
+    }
+
+    async fn call_limited(
+        &self,
+        repeat: Repeat,
+        max_bytes: usize,
+        build: impl Fn(&reqwest::Client) -> RequestBuilder,
+    ) -> Result<Reply> {
         let mut wait = self.cfg.retry_backoff;
         let mut attempt = 0u32;
         let mut signed_in_again = false;
@@ -689,19 +698,32 @@ impl DriveStore {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .map(|s| Duration::from_secs(s.min(30)));
-                    match r.bytes().await {
-                        Ok(body) => (status, retry_after, body),
-                        Err(e) if repeat == Repeat::Read && attempt < self.cfg.retries => {
+                    match escurel_net::read_body_limited(r, max_bytes).await {
+                        Ok(body) => (status, retry_after, Bytes::from(body)),
+                        Err(escurel_net::BodyReadError::TooLarge { limit, actual }) => {
+                            return Err(StoreError::BlobTooLarge {
+                                limit: limit as u64,
+                                actual,
+                            });
+                        }
+                        Err(escurel_net::BodyReadError::Transport(e))
+                            if repeat == Repeat::Read && attempt < self.cfg.retries =>
+                        {
                             tracing::debug!(error = %e.without_url(), "remote store: reply cut off; retrying the read");
                             attempt += 1;
                             tokio::time::sleep(wait).await;
                             wait = wait.saturating_mul(2);
                             continue;
                         }
-                        Err(e) => {
+                        Err(escurel_net::BodyReadError::Transport(e)) => {
                             return Err(StoreError::Unavailable(format!(
                                 "remote store: reply cut off ({})",
                                 e.without_url()
+                            )));
+                        }
+                        Err(e) => {
+                            return Err(StoreError::Unavailable(format!(
+                                "remote store: reply invalid ({e})"
                             )));
                         }
                     }
@@ -1165,8 +1187,13 @@ impl DriveStore {
     /// One revision's bytes.
     async fn revision_body(&self, file: &RemoteRef, rev: &str) -> Result<Bytes> {
         let url = self.v3(&format!("files/{}/revisions/{rev}", file.id));
+        let max_bytes = usize::try_from(self.cfg.max_hash_bytes)
+            .unwrap_or(MAX_MEDIA_DOWNLOAD_BYTES)
+            .max(MAX_MEDIA_DOWNLOAD_BYTES);
         let reply = self
-            .call(Repeat::Read, |c| c.get(&url).query(&[("alt", "media")]))
+            .call_limited(Repeat::Read, max_bytes, |c| {
+                c.get(&url).query(&[("alt", "media")])
+            })
             .await?;
         let body = self.ok_or_map(reply, Some(&file.key))?.body;
         self.remember_hash(&file.id, rev, &sha256_hex(&body));

@@ -29,6 +29,37 @@ use escurel_types::{LiveAck, LiveOp};
 /// which connects over raw `tokio_tungstenite`, not this `reqwest::Client`.
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Maximum response body size for MCP JSON-RPC and `/ingest/upload` calls
+/// (64 MiB — accommodates base64-encoded 25 MiB `fetch_blob` and `tenant_export`
+/// payloads while rejecting unbounded streams).
+const MAX_MCP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum response body size for plain-text control endpoints (`/version`, `/healthz`).
+const MAX_TEXT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn format_bearer(token: &SecretString) -> Result<String, Error> {
+    let secret = token.expose_secret();
+    if secret.is_empty() {
+        return Ok(String::new());
+    }
+    let value = format!("Bearer {secret}");
+    // Reject tokens that can't be a legal HTTP header value, to
+    // match the old client's `Error::InvalidToken` surface.
+    if reqwest::header::HeaderValue::from_str(&value).is_err() {
+        return Err(Error::InvalidToken);
+    }
+    Ok(value)
+}
+
+async fn read_text_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<String, Error> {
+    escurel_net::read_text_limited_lossy(resp, max_bytes)
+        .await
+        .map_err(|e| match e {
+            escurel_net::BodyReadError::Transport(err) => Error::Transport(err),
+            other => Error::Decode(other.to_string()),
+        })
+}
+
 /// How long [`McpTransport::call`] keeps re-dialling a gateway that is not
 /// listening.
 ///
@@ -130,19 +161,34 @@ impl McpTransport {
     #[allow(dead_code)]
     pub(crate) fn with_config_path(mut self, path: Option<std::path::PathBuf>) -> Self {
         self.config_path = path;
-        if let Ok(proxy_cfg) =
-            escurel_net::load_effective_proxy_config(self.config_path.as_deref(), None, None)
-            && let Ok(http) = escurel_net::build_reqwest_client_for_opts(
-                &self.base,
-                &proxy_cfg,
-                Some(REQUEST_TIMEOUT),
-                std::time::Duration::from_secs(10),
-                reqwest::redirect::Policy::default(),
+        if let Ok(opts) =
+            escurel_net::OutboundClientOptions::from_effective_config(self.config_path.as_deref())
+            && let Ok(http) = escurel_net::build_outbound_client(
+                Some(&self.base),
+                opts.with_timeout(Some(REQUEST_TIMEOUT)),
             )
         {
             self.http = http;
         }
         self
+    }
+
+    /// Derive a transport sharing this transport's pooled `reqwest::Client`
+    /// (TCP keep-alive pool, TLS roots, and resolved proxy config) while
+    /// replacing only the bearer token. Performs zero disk config reads and
+    /// zero `reqwest::Client` rebuilds.
+    pub(crate) fn with_bearer(&self, token: SecretString) -> Result<Self, Error> {
+        let bearer = format_bearer(&token)?;
+        Ok(Self {
+            http: self.http.clone(),
+            base: self.base.clone(),
+            mcp_url: self.mcp_url.clone(),
+            bearer,
+            _token: token,
+            next_id: Arc::clone(&self.next_id),
+            run_id: self.run_id.clone(),
+            config_path: self.config_path.clone(),
+        })
     }
 
     /// The correlation headers for one outbound request, if this client is
@@ -158,17 +204,13 @@ impl McpTransport {
     /// legitimately run for minutes (`migrate_kind` on a tenant with thousands of pages), where the
     /// default would cut the request while the server is still working.
     pub(crate) fn with_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
-        let proxy_cfg =
-            escurel_net::load_effective_proxy_config(self.config_path.as_deref(), None, None)
-                .unwrap_or_default();
-        self.http = escurel_net::build_reqwest_client_for_opts(
-            &self.base,
-            &proxy_cfg,
-            timeout,
-            std::time::Duration::from_secs(10),
-            reqwest::redirect::Policy::default(),
+        let opts = escurel_net::OutboundClientOptions::from_effective_config_or_default(
+            self.config_path.as_deref(),
         )
-        .unwrap_or_default();
+        .with_timeout(timeout);
+        if let Ok(http) = escurel_net::build_outbound_client(Some(&self.base), opts) {
+            self.http = http;
+        }
         self
     }
 
@@ -177,29 +219,13 @@ impl McpTransport {
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             return Err(Error::InvalidEndpoint(endpoint.to_owned()));
         }
-        let secret = token.expose_secret();
-        let bearer = if secret.is_empty() {
-            String::new()
-        } else {
-            let value = format!("Bearer {secret}");
-            // Reject tokens that can't be a legal HTTP header value, to
-            // match the old client's `Error::InvalidToken` surface.
-            if reqwest::header::HeaderValue::from_str(&value).is_err() {
-                return Err(Error::InvalidToken);
-            }
-            value
-        };
+        let bearer = format_bearer(&token)?;
         let mcp_url = format!("{base}/mcp");
-        let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, None)
-            .map_err(|e| Error::Decode(format!("proxy config: {e}")))?;
-        let http = escurel_net::build_reqwest_client_for_opts(
-            &base,
-            &proxy_cfg,
-            Some(REQUEST_TIMEOUT),
-            std::time::Duration::from_secs(10),
-            reqwest::redirect::Policy::default(),
-        )
-        .map_err(|e| Error::Decode(format!("build http client: {e}")))?;
+        let opts = escurel_net::OutboundClientOptions::from_effective_config(None)
+            .map_err(|e| Error::Decode(format!("proxy config: {e}")))?
+            .with_timeout(Some(REQUEST_TIMEOUT));
+        let http = escurel_net::build_outbound_client(Some(&base), opts)
+            .map_err(|e| Error::Decode(format!("build http client: {e}")))?;
         Ok(Self {
             http,
             base,
@@ -329,7 +355,7 @@ impl McpTransport {
             }
         };
         let status = resp.status();
-        let body_text = resp.text().await?;
+        let body_text = read_text_bounded(resp, MAX_MCP_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(Error::Http {
                 status: status.as_u16(),
@@ -387,7 +413,7 @@ impl McpTransport {
         }
         let resp = req.send().await?;
         let status = resp.status();
-        let body = resp.text().await?;
+        let body = read_text_bounded(resp, MAX_TEXT_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(Error::Http {
                 status: status.as_u16(),
@@ -414,7 +440,7 @@ impl McpTransport {
         }
         let resp = req.send().await?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let text = read_text_bounded(resp, MAX_MCP_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(Error::Http {
                 status: status.as_u16(),
@@ -577,4 +603,21 @@ fn http_header_value(
 /// `tokio-stream` for the one wrapper we need.
 fn tokio_stream_from<T>(mut rx: tokio::sync::mpsc::UnboundedReceiver<T>) -> impl Stream<Item = T> {
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+}
+
+impl crate::Client {
+    /// Derive a client sharing this client's pooled HTTP transport (TCP
+    /// keep-alive pool, TLS roots, and resolved proxy config) while
+    /// authenticating subsequent requests with `token`.
+    ///
+    /// Performs zero disk config reloads and zero `reqwest::Client` rebuilds.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidToken`] if `token` contains bytes that are not legal
+    ///   in an HTTP header value.
+    pub fn with_bearer(&self, token: SecretString) -> Result<Self, Error> {
+        Ok(Self {
+            transport: self.transport.with_bearer(token)?,
+        })
+    }
 }

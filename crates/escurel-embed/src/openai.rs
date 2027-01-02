@@ -330,16 +330,15 @@ impl OpenAiEmbedder {
             // failure the Gemini embedder's test caught.
             .map_err(|e| Retry::No(format!("{} embeddings send: {e}", self.provider)))?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
+        let bytes = escurel_net::read_body_limited(resp, MAX_RESPONSE_BYTES)
             .await
-            .map_err(|e| Retry::No(format!("{} embeddings read: {e}", self.provider)))?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(Retry::No(format!(
-                "{} embeddings response exceeded {MAX_RESPONSE_BYTES} bytes",
-                self.provider
-            )));
-        }
+            .map_err(|e| match e {
+                escurel_net::BodyReadError::TooLarge { limit, .. } => Retry::No(format!(
+                    "{} embeddings response exceeded {limit} bytes",
+                    self.provider
+                )),
+                other => Retry::No(format!("{} embeddings read: {other}", self.provider)),
+            })?;
         if !status.is_success() {
             let text = String::from_utf8_lossy(&bytes);
             let msg = format!(
@@ -417,13 +416,14 @@ fn parse_and_validate_base_url(base_url: &str) -> Result<String, EmbedError> {
     Ok(base_url)
 }
 
-/// The HTTP client: bounded, and never following a redirect — a redirect
-/// would carry the bearer to wherever it points.
+/// The HTTP client: bounded, honoring `[network.proxy]` + additive CA + loopback
+/// bypass, and never following a redirect — a redirect would carry the bearer to
+/// wherever it points.
 fn client(timeout: Duration) -> Result<reqwest::Client, EmbedError> {
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let opts = escurel_net::OutboundClientOptions::from_effective_config(None)
+        .map_err(|e| EmbedError::Backend(format!("embedding proxy config: {e}")))?
+        .with_timeout(Some(timeout));
+    escurel_net::build_outbound_client(None, opts)
         .map_err(|e| EmbedError::Backend(format!("embedding HTTP client: {e}")))
 }
 

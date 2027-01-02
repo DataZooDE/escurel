@@ -70,6 +70,12 @@ const DEFAULT_MAX_TURNS: u32 = 24;
 /// Cap reported token consumption across model turns in one invocation.
 const DEFAULT_MAX_TOTAL_TOKENS: u64 = 250_000;
 const MAX_OUTPUT_TOKENS_PER_TURN: u64 = 8_192;
+/// Per-HTTP-request timeout ceiling for individual Gemini/MCP turns.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// Largest Gemini JSON turn response read into memory (16 MiB).
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Largest GCE metadata token response read into memory (64 KiB).
+const MAX_METADATA_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// The JSON-Schema keys Gemini's `functionDeclarations` accepts.
 ///
@@ -193,9 +199,10 @@ impl GeminiHarness {
                 response.status()
             )));
         }
-        let body: Value = response
-            .json()
+        let raw = escurel_net::read_body_limited(response, MAX_METADATA_RESPONSE_BYTES)
             .await
+            .map_err(|e| Self::upstream(format!("workload token read failed: {e}")))?;
+        let body: Value = serde_json::from_slice(&raw)
             .map_err(|e| Self::upstream(format!("workload token was not JSON: {e}")))?;
         if body["token_type"] != "Bearer" {
             return Err(Self::upstream("workload token was not a Bearer token"));
@@ -409,9 +416,10 @@ impl GeminiHarness {
             (false, Some(level)) => Some(Self::thinking_config_for(&self.model, level)?),
             _ => None,
         };
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
+        let opts = escurel_net::OutboundClientOptions::from_effective_config(None)
+            .map_err(|e| Self::upstream(format!("proxy config: {e}")))?
+            .with_timeout(Some(self.timeout.min(DEFAULT_REQUEST_TIMEOUT)));
+        let client = escurel_net::build_outbound_client(None, opts)
             .map_err(|e| Self::upstream(format!("HTTP client: {e}")))?;
         let decls = if isolated {
             Vec::new()
@@ -489,9 +497,10 @@ impl GeminiHarness {
                 .await
                 .map_err(|e| Self::upstream(format!("generateContent: {e}")))?;
             let status = resp.status();
-            let body: Value = resp
-                .json()
+            let raw = escurel_net::read_body_limited(resp, MAX_RESPONSE_BYTES)
                 .await
+                .map_err(|e| Self::upstream(format!("generateContent read: {e}")))?;
+            let body: Value = serde_json::from_slice(&raw)
                 .map_err(|e| Self::upstream(format!("generateContent: not JSON: {e}")))?;
             if !status.is_success() {
                 // Carry the upstream's own message: "429" alone has cost real

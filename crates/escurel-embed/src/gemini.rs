@@ -27,6 +27,23 @@ const MAX_BATCH: usize = 100;
 /// `remote_backend.rs`'s 10s precedent for a simpler external call, because
 /// this one can legitimately carry more payload.
 const EMBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Largest embedding batch JSON response body read (16 MiB).
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Largest upstream error body read for diagnostics (64 KiB).
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+
+fn build_client(timeout: std::time::Duration) -> reqwest::Client {
+    let opts = escurel_net::OutboundClientOptions::from_effective_config_or_default(None)
+        .with_timeout(Some(timeout));
+    escurel_net::build_outbound_client(None, opts).unwrap_or_else(|_| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(escurel_net::DEFAULT_CONNECT_TIMEOUT)
+            .timeout(timeout)
+            .build()
+            .unwrap_or_default()
+    })
+}
 
 /// HTTP-backed embedder calling `models.batchEmbedContents` on the
 /// Gemini API.
@@ -67,10 +84,7 @@ impl GeminiEmbedder {
             base_url: "https://generativelanguage.googleapis.com".to_owned(),
             model: "gemini-embedding-001".to_owned(),
             dim: 768,
-            client: reqwest::Client::builder()
-                .timeout(EMBED_TIMEOUT)
-                .build()
-                .unwrap_or_default(),
+            client: build_client(EMBED_TIMEOUT),
         }
     }
 
@@ -97,10 +111,7 @@ impl GeminiEmbedder {
     /// of blocking forever, without a real 30s-long test.
     #[must_use]
     pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .unwrap_or_default();
+        self.client = build_client(timeout);
         self
     }
 }
@@ -231,17 +242,26 @@ impl GeminiEmbedder {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = escurel_net::read_text_limited_lossy(resp, MAX_ERROR_BYTES)
+                .await
+                .unwrap_or_default();
             let sanitized = body.replace(&self.api_key, "<redacted>");
             return Err(EmbedError::Backend(format!(
                 "gemini HTTP {status}: {sanitized}"
             )));
         }
 
-        let parsed: BatchResponse = resp
-            .json()
+        let raw = escurel_net::read_body_limited(resp, MAX_RESPONSE_BYTES)
             .await
-            .map_err(|e| EmbedError::Backend(format!("gemini JSON parse: {}", e.without_url())))?;
+            .map_err(|e| {
+                let msg = match e {
+                    escurel_net::BodyReadError::Transport(te) => te.without_url().to_string(),
+                    other => other.to_string(),
+                };
+                EmbedError::Backend(format!("gemini HTTP read: {msg}"))
+            })?;
+        let parsed: BatchResponse = serde_json::from_slice(&raw)
+            .map_err(|e| EmbedError::Backend(format!("gemini JSON parse: {e}")))?;
 
         if parsed.embeddings.len() != texts.len() {
             return Err(EmbedError::Backend(format!(

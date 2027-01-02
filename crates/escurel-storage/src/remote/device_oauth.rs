@@ -34,6 +34,9 @@ pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 /// Default Google Drive scope for personal My Drive file access.
 pub const GOOGLE_DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 
+/// Maximum OAuth JSON response size (1 MiB).
+const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for [`DeviceOAuthTokenProvider`].
@@ -389,6 +392,13 @@ fn invalid_input(msg: impl Into<String>) -> StoreError {
     ))
 }
 
+fn format_body_read_error(err: escurel_net::BodyReadError) -> String {
+    match err {
+        escurel_net::BodyReadError::Transport(e) => e.without_url().to_string(),
+        other => other.to_string(),
+    }
+}
+
 impl DeviceOAuthTokenProvider {
     /// Construct a provider for `config`. Validates endpoint URLs and builds
     /// the HTTP client without reading or modifying `token_path` yet.
@@ -403,24 +413,20 @@ impl DeviceOAuthTokenProvider {
             .map_err(|why| invalid_input(format!("device oauth authorization URL: {why}")))?;
         super::secure_url(&config.token_url)
             .map_err(|why| invalid_input(format!("device oauth token URL: {why}")))?;
-        let proxy_cfg =
-            escurel_net::load_effective_proxy_config(None, None, None).map_err(|e| {
+        let opts = escurel_net::OutboundClientOptions::from_effective_config(None)
+            .map_err(|e| {
                 StoreError::Io(std::io::Error::other(format!(
                     "device oauth proxy config: {e}"
                 )))
+            })?
+            .with_timeout(Some(config.request_timeout))
+            .with_connect_timeout(config.connect_timeout);
+        let http =
+            escurel_net::build_outbound_client(Some(&config.token_url), opts).map_err(|e| {
+                StoreError::Io(std::io::Error::other(format!(
+                    "device oauth HTTP client: {e}"
+                )))
             })?;
-        let http = escurel_net::build_reqwest_client_for_opts(
-            &config.token_url,
-            &proxy_cfg,
-            Some(config.request_timeout),
-            config.connect_timeout,
-            reqwest::redirect::Policy::default(),
-        )
-        .map_err(|e| {
-            StoreError::Io(std::io::Error::other(format!(
-                "device oauth HTTP client: {e}"
-            )))
-        })?;
         Ok(Self {
             config,
             http,
@@ -459,12 +465,14 @@ impl DeviceOAuthTokenProvider {
                 ))
             })?;
         let status = resp.status();
-        let body = resp.bytes().await.map_err(|e| {
-            StoreError::Unavailable(format!(
-                "device oauth authorization reply cut off ({})",
-                e.without_url()
-            ))
-        })?;
+        let body = escurel_net::read_body_limited(resp, MAX_OAUTH_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                StoreError::Unavailable(format!(
+                    "device oauth authorization reply invalid ({})",
+                    format_body_read_error(e)
+                ))
+            })?;
         if !status.is_success() {
             let err_body: OAuthErrorBody = serde_json::from_slice(&body).unwrap_or_default();
             let detail = err_body.detail();
@@ -523,12 +531,14 @@ impl DeviceOAuthTokenProvider {
                     ))
                 })?;
             let status = resp.status();
-            let body = resp.bytes().await.map_err(|e| {
-                StoreError::Unavailable(format!(
-                    "device oauth token reply cut off ({})",
-                    e.without_url()
-                ))
-            })?;
+            let body = escurel_net::read_body_limited(resp, MAX_OAUTH_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    StoreError::Unavailable(format!(
+                        "device oauth token reply invalid ({})",
+                        format_body_read_error(e)
+                    ))
+                })?;
 
             if status.is_success() {
                 let reply: TokenReply = serde_json::from_slice(&body).map_err(|e| {
@@ -671,12 +681,14 @@ impl DeviceOAuthTokenProvider {
                 ))
             })?;
         let status = resp.status();
-        let body = resp.bytes().await.map_err(|e| {
-            StoreError::Unavailable(format!(
-                "device oauth token refresh reply cut off ({})",
-                e.without_url()
-            ))
-        })?;
+        let body = escurel_net::read_body_limited(resp, MAX_OAUTH_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                StoreError::Unavailable(format!(
+                    "device oauth token refresh reply invalid ({})",
+                    format_body_read_error(e)
+                ))
+            })?;
 
         if status.is_success() {
             let reply: TokenReply = serde_json::from_slice(&body).map_err(|e| {
@@ -824,4 +836,91 @@ fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(StoreError::Io(e));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn device_oauth_refuses_302_redirect_and_oversized_response() {
+        let spy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spy_addr = spy.local_addr().unwrap();
+        let spy_hits = Arc::new(AtomicUsize::new(0));
+        let spy_hits_task = Arc::clone(&spy_hits);
+        let spy_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = spy.accept().await {
+                spy_hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary.local_addr().unwrap();
+        let primary_handle = tokio::spawn(async move {
+            // Request 1: 302 redirect on device authorization endpoint.
+            let (mut sock, _) = primary.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{spy_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+
+            // Request 2: oversized Content-Length (> 1 MiB) on device authorization endpoint.
+            let (mut sock2, _) = primary.accept().await.unwrap();
+            let _ = sock2.read(&mut buf).await;
+            let _ = sock2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = DeviceOAuthConfig::new(
+            format!("http://{primary_addr}/devicecode"),
+            format!("http://{primary_addr}/token"),
+            "client-id-test",
+            vec!["Files.ReadWrite".to_owned()],
+            dir.path().join("token.json"),
+        );
+        let provider = DeviceOAuthTokenProvider::new(cfg).unwrap();
+
+        let err_redir = provider
+            .start_device_flow()
+            .await
+            .expect_err("302 redirect must be rejected");
+        assert!(
+            err_redir.to_string().contains("302"),
+            "expected 302 refusal, got: {err_redir}"
+        );
+
+        let err_big = provider
+            .start_device_flow()
+            .await
+            .expect_err("oversized OAuth reply must be rejected");
+        assert!(
+            err_big.to_string().contains("exceeded limit"),
+            "expected size-cap error, got: {err_big}"
+        );
+
+        primary_handle.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        spy_handle.abort();
+        assert_eq!(
+            spy_hits.load(Ordering::SeqCst),
+            0,
+            "spy server must receive 0 hits on 302 redirect"
+        );
+    }
 }

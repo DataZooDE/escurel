@@ -562,7 +562,8 @@ impl EscurelProcess {
                 .egress
                 .unwrap_or_else(|| escurel_server::egress::EgressPolicy {
                     sql_file_dirs: vec![std::env::temp_dir()],
-                    allow_loopback: overrides.bridge_mint.is_some(),
+                    allow_loopback: overrides.bridge_mint.is_some()
+                        || overrides.webhook_url.is_some(),
                     ..Default::default()
                 }),
             bridge_mint: overrides.bridge_mint.clone(),

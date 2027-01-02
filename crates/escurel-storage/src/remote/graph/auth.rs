@@ -190,11 +190,15 @@ impl ClientCredentialsSource {
                 ))
             })?;
         let status = reply.status();
-        let body: TokenReply = reply.json().await.unwrap_or(TokenReply {
-            access_token: None,
-            expires_in: None,
-            error: None,
-        });
+        let body: TokenReply = escurel_net::read_body_limited(reply, 1024 * 1024)
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or(TokenReply {
+                access_token: None,
+                expires_in: None,
+                error: None,
+            });
         if status.is_success()
             && let Some(token) = body.access_token.filter(|t| !t.is_empty())
         {
