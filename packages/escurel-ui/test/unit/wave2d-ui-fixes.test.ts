@@ -200,8 +200,16 @@ describe('Wave 2D unit contracts (P2-6, P1-22, P2-19, P2-13)', () => {
         resolve(SRC_ROOT, 'components/knowledge-explorer/knowledge-explorer.ts'),
         'utf8',
       );
+      const explorerStyles = readFileSync(
+        resolve(SRC_ROOT, 'components/knowledge-explorer/knowledge-explorer.styles.ts'),
+        'utf8',
+      );
       for (const badHex of ['#E6F4F1', '#D1ECE7', '#99D5CE', '#FEF3C7', '#FCD34D', '#084C46']) {
         expect(explorer, `knowledge-explorer.ts must not hardcode ${badHex}`).not.toContain(badHex);
+        expect(
+          explorerStyles,
+          `knowledge-explorer.styles.ts must not hardcode ${badHex}`,
+        ).not.toContain(badHex);
       }
 
       const draftReview = readFileSync(

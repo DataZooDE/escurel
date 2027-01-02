@@ -3,10 +3,19 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 describe('knowledge-explorer responsive container layout', () => {
-  const source = readFileSync(
+  const componentSource = readFileSync(
     resolve('src/components/knowledge-explorer/knowledge-explorer.ts'),
     'utf8',
   );
+  const source = readFileSync(
+    resolve('src/components/knowledge-explorer/knowledge-explorer.styles.ts'),
+    'utf8',
+  );
+
+  it('attaches extracted knowledgeExplorerStyles to EscurelKnowledgeExplorer', () => {
+    expect(componentSource).toContain("from './knowledge-explorer.styles'");
+    expect(componentSource).toContain('static override styles: CSSResultGroup = knowledgeExplorerStyles;');
+  });
 
   it('uses container-type: inline-size on :host, 244px catalogue + 272px rail, and collapses .pane-context below 1040px', () => {
     const hostIdx = source.indexOf(':host {');
