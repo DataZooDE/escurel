@@ -8,7 +8,7 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -24,35 +24,179 @@ const STABLE_SESSION_THRESHOLD: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// Generation-tracked wake primitive for one push-driven loop.
+///
+/// Pairing monotonic `requested` / `completed` counters with
+/// `Notify::notify_waiters()` (which stores no permit) guarantees:
+/// - a wake arriving before a loop's first tick or while a tick is in flight
+///   is never lost (`requested > completed` triggers an immediate catch-up tick);
+/// - once a tick started at `begin_tick() == r` finishes via `finish_tick(r)`
+///   and no newer wake arrived (`completed == requested`), there is no stale
+///   stored permit that could cause an unexpected extra poll during idle time.
+pub(crate) struct WakeSlot {
+    requested: AtomicU64,
+    completed: AtomicU64,
+    notify: Notify,
+}
+
+impl WakeSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            requested: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        self.requested.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// Snapshot the current wake generation before executing a poll tick.
+    pub(crate) fn begin_tick(&self) -> u64 {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    /// Record that the poll tick covering `seq` has completed.
+    pub(crate) fn finish_tick(&self, seq: u64) {
+        self.completed.fetch_max(seq, Ordering::SeqCst);
+    }
+
+    /// Whether a wake arrived after the most recent completed tick began.
+    pub(crate) fn has_pending(&self) -> bool {
+        let completed = self.completed.load(Ordering::SeqCst);
+        let requested = self.requested.load(Ordering::SeqCst);
+        requested > completed
+    }
+
+    /// Read `(requested, completed)` loading `completed` before `requested` so
+    /// `completed >= requested` cannot observe a false-positive quiesced state
+    /// across a concurrent `wake()`.
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        let completed = self.completed.load(Ordering::SeqCst);
+        let requested = self.requested.load(Ordering::SeqCst);
+        (requested, completed)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_next(&self) {
+        loop {
+            let fut = self.notify.notified();
+            tokio::pin!(fut);
+            fut.as_mut().enable();
+            let seq = self.begin_tick();
+            if seq > self.completed.load(Ordering::SeqCst) {
+                self.finish_tick(seq);
+                return;
+            }
+            fut.await;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WakeSnapshot {
+    pub(crate) subscribed: bool,
+    pub(crate) ack_count: u64,
+    pub(crate) frames_received: u64,
+    pub(crate) inbox_requested: u64,
+    pub(crate) inbox_completed: u64,
+    pub(crate) review_requested: u64,
+    pub(crate) review_completed: u64,
+    pub(crate) control_requested: u64,
+    pub(crate) control_completed: u64,
+}
+
+impl WakeSnapshot {
+    /// True once an active WS session has received `event_subscribe_ack` AND
+    /// every push-driven loop has completed a tick covering all wakes issued
+    /// so far (including the post-ack catch-up wake).
+    pub(crate) fn quiesced(&self) -> bool {
+        self.subscribed
+            && self.ack_count > 0
+            && self.inbox_completed >= self.inbox_requested
+            && self.review_completed >= self.review_requested
+            && self.control_completed >= self.control_requested
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct WakeSignals {
-    pub(crate) inbox: Arc<Notify>,
-    pub(crate) review: Arc<Notify>,
-    pub(crate) control: Arc<Notify>,
+    pub(crate) inbox: Arc<WakeSlot>,
+    pub(crate) review: Arc<WakeSlot>,
+    pub(crate) control: Arc<WakeSlot>,
+    subscribed: Arc<AtomicBool>,
+    ack_count: Arc<AtomicU64>,
+    frames_received: Arc<AtomicU64>,
 }
 
 impl WakeSignals {
     pub(crate) fn new() -> Self {
         Self {
-            inbox: Arc::new(Notify::new()),
-            review: Arc::new(Notify::new()),
-            control: Arc::new(Notify::new()),
+            inbox: Arc::new(WakeSlot::new()),
+            review: Arc::new(WakeSlot::new()),
+            control: Arc::new(WakeSlot::new()),
+            subscribed: Arc::new(AtomicBool::new(false)),
+            ack_count: Arc::new(AtomicU64::new(0)),
+            frames_received: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub(crate) fn wake_all(&self) {
-        self.inbox.notify_one();
-        self.review.notify_one();
-        self.control.notify_one();
+        self.inbox.wake();
+        self.review.wake();
+        self.control.wake();
     }
 
     pub(crate) fn dispatch(&self, target: WakeTarget) {
         match target {
             WakeTarget::None => {}
-            WakeTarget::Inbox => self.inbox.notify_one(),
-            WakeTarget::Review => self.review.notify_one(),
-            WakeTarget::Control => self.control.notify_one(),
+            WakeTarget::Inbox => self.inbox.wake(),
+            WakeTarget::Review => self.review.wake(),
+            WakeTarget::Control => self.control.wake(),
             WakeTarget::All => self.wake_all(),
+        }
+    }
+
+    /// Mark an `event_subscribe_ack` processed. Must be called *after*
+    /// `dispatch(WakeTarget::All)` so any reader observing `subscribed == true`
+    /// and the incremented `ack_count` is guaranteed to see the incremented
+    /// `requested` counters across all three loops.
+    pub(crate) fn mark_subscribed(&self) {
+        self.ack_count.fetch_add(1, Ordering::SeqCst);
+        self.subscribed.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn mark_disconnected(&self) {
+        self.subscribed.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn note_frame_received(&self) {
+        self.frames_received.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn snapshot(&self) -> WakeSnapshot {
+        // Load `frames_received`, `subscribed`, and `ack_count` BEFORE slot
+        // counts (mirroring `handle_json_frame`'s dispatch -> mark_subscribed
+        // -> note_frame_received order) so observing a new frame or ack
+        // implies the matching `requested` increments are already visible.
+        let frames_received = self.frames_received.load(Ordering::SeqCst);
+        let subscribed = self.subscribed.load(Ordering::SeqCst);
+        let ack_count = self.ack_count.load(Ordering::SeqCst);
+        let (inbox_requested, inbox_completed) = self.inbox.counts();
+        let (review_requested, review_completed) = self.review.counts();
+        let (control_requested, control_completed) = self.control.counts();
+        WakeSnapshot {
+            subscribed,
+            ack_count,
+            frames_received,
+            inbox_requested,
+            inbox_completed,
+            review_requested,
+            review_completed,
+            control_requested,
+            control_completed,
         }
     }
 }
@@ -144,18 +288,21 @@ pub(crate) async fn wait_shutdown(draining: &AtomicBool, shutdown: &Notify) {
     notified.await;
 }
 
-/// Wait until `sleep_dur` elapses, `wake` is notified, or shutdown is signalled.
+/// Wait until `sleep_dur` elapses, `wake` is signalled, or shutdown is signalled.
 ///
 /// Returns `true` when the loop should execute its next tick, or `false` when
 /// `draining` is active and the loop must terminate cleanly.
 pub(crate) async fn wait_for_wake_or_shutdown(
     sleep_dur: Duration,
-    wake: &Notify,
+    wake: &WakeSlot,
     draining: &AtomicBool,
     shutdown: &Notify,
 ) -> bool {
     if draining.load(Ordering::Acquire) {
         return false;
+    }
+    if wake.has_pending() {
+        return !draining.load(Ordering::Acquire);
     }
     let shutdown_fut = shutdown.notified();
     tokio::pin!(shutdown_fut);
@@ -163,10 +310,16 @@ pub(crate) async fn wait_for_wake_or_shutdown(
     if draining.load(Ordering::Acquire) {
         return false;
     }
+    let wake_fut = wake.notify.notified();
+    tokio::pin!(wake_fut);
+    wake_fut.as_mut().enable();
+    if wake.has_pending() {
+        return !draining.load(Ordering::Acquire);
+    }
     tokio::select! {
         _ = &mut shutdown_fut => false,
         _ = tokio::time::sleep(sleep_dur) => !draining.load(Ordering::Acquire),
-        _ = wake.notified() => !draining.load(Ordering::Acquire),
+        _ = &mut wake_fut => !draining.load(Ordering::Acquire),
     }
 }
 
@@ -221,6 +374,7 @@ pub(crate) async fn ws_wake_loop(
             config_path.as_deref(),
         )
         .await;
+        wakes.mark_disconnected();
 
         if draining.load(Ordering::Acquire) {
             tracing::info!(target: "escurel_runner", "ws wake subscriber stopping (drain)");
@@ -432,7 +586,8 @@ fn handle_json_frame(
     wakes: &WakeSignals,
     acked_at: &mut Option<Instant>,
 ) -> ControlFlow<()> {
-    match frame.get("type").and_then(Value::as_str) {
+    let frame_type = frame.get("type").and_then(Value::as_str);
+    match frame_type {
         Some("event_subscribe_ack") => {
             *acked_at = Some(Instant::now());
             tracing::info!(
@@ -471,12 +626,18 @@ fn handle_json_frame(
                 // Force exponential backoff rather than treating a fatally rejected
                 // session as stable.
                 *acked_at = None;
+                wakes.mark_disconnected();
+                wakes.note_frame_received();
                 return ControlFlow::Break(());
             }
         }
         _ => {}
     }
     wakes.dispatch(classify_ws_frame(frame));
+    if frame_type == Some("event_subscribe_ack") {
+        wakes.mark_subscribed();
+    }
+    wakes.note_frame_received();
     ControlFlow::Continue(())
 }
 
@@ -755,9 +916,9 @@ mod tests {
 
         // 1. Initial subscribe ack wakes all 3 loops.
         tokio::time::timeout(Duration::from_secs(2), async {
-            wakes.inbox.notified().await;
-            wakes.review.notified().await;
-            wakes.control.notified().await;
+            wakes.inbox.wait_next().await;
+            wakes.review.wait_next().await;
+            wakes.control.wait_next().await;
         })
         .await
         .expect("initial subscribe ack must wake all 3 loops");
@@ -767,9 +928,9 @@ mod tests {
         let drop_at = Instant::now();
         state.drop_first.notify_waiters();
         tokio::time::timeout(Duration::from_secs(3), async {
-            wakes.inbox.notified().await;
-            wakes.review.notified().await;
-            wakes.control.notified().await;
+            wakes.inbox.wait_next().await;
+            wakes.review.wait_next().await;
+            wakes.control.wait_next().await;
         })
         .await
         .expect("reconnect subscribe ack must wake all 3 loops");
@@ -931,9 +1092,9 @@ mod tests {
         // Must detect the server error frame, break out of the open unsubscribed socket,
         // back off, reconnect (#2), and wake all 3 loops on event_subscribe_ack.
         tokio::time::timeout(Duration::from_secs(3), async {
-            wakes.inbox.notified().await;
-            wakes.review.notified().await;
-            wakes.control.notified().await;
+            wakes.inbox.wait_next().await;
+            wakes.review.wait_next().await;
+            wakes.control.wait_next().await;
         })
         .await
         .expect("ws_wake_loop must reconnect and re-subscribe after server error frame");
@@ -999,5 +1160,133 @@ mod tests {
         );
         assert!(flow.is_continue());
         assert!(acked.is_some());
+    }
+
+    #[tokio::test]
+    async fn wake_snapshot_tracks_ack_quiescence_without_stale_permits() {
+        let wakes = WakeSignals::new();
+        let draining = AtomicBool::new(false);
+        let shutdown = Notify::new();
+
+        // Initially unsubscribed and not quiesced.
+        let snap = wakes.snapshot();
+        assert!(!snap.subscribed);
+        assert_eq!(snap.ack_count, 0);
+        assert!(!snap.quiesced());
+
+        // Case A: inbox begins a boot tick BEFORE event_subscribe_ack arrives.
+        let inbox_boot = wakes.inbox.begin_tick();
+        assert_eq!(inbox_boot, 0);
+
+        // event_subscribe_ack arrives while inbox tick #1 is in flight, and
+        // BEFORE review/control start their first tick.
+        let mut acked = None;
+        assert!(
+            handle_json_frame(
+                &json!({"type": "event_subscribe_ack", "subscription_id": "sub-1"}),
+                "ws://127.0.0.1/ws",
+                "sub-1",
+                &wakes,
+                &mut acked,
+            )
+            .is_continue()
+        );
+        let snap = wakes.snapshot();
+        assert!(snap.subscribed);
+        assert_eq!(snap.ack_count, 1);
+        assert_eq!(snap.frames_received, 1);
+        assert!(
+            !snap.quiesced(),
+            "must not be quiesced before catch-up ticks"
+        );
+
+        // inbox finishes boot tick #1 (covering seq=0): still NOT quiesced, and
+        // wait_for_wake_or_shutdown returns immediately for the catch-up tick.
+        wakes.inbox.finish_tick(inbox_boot);
+        assert!(wakes.inbox.has_pending());
+        assert!(!wakes.snapshot().quiesced());
+        let woke = tokio::time::timeout(
+            Duration::from_millis(50),
+            wait_for_wake_or_shutdown(Duration::from_secs(30), &wakes.inbox, &draining, &shutdown),
+        )
+        .await
+        .expect("mid-tick ack must wake immediately for catch-up");
+        assert!(woke);
+
+        // inbox runs catch-up tick #2 covering seq=1; review & control run their
+        // first ticks after ack covering seq=1.
+        let inbox_catchup = wakes.inbox.begin_tick();
+        assert_eq!(inbox_catchup, 1);
+        wakes.inbox.finish_tick(inbox_catchup);
+
+        let review_tick = wakes.review.begin_tick();
+        assert_eq!(review_tick, 1);
+        wakes.review.finish_tick(review_tick);
+
+        let control_tick = wakes.control.begin_tick();
+        assert_eq!(control_tick, 1);
+        wakes.control.finish_tick(control_tick);
+
+        assert!(wakes.snapshot().quiesced());
+
+        // None of the loops may spuriously wake now (no stale stored permit).
+        for slot in [&wakes.inbox, &wakes.review, &wakes.control] {
+            let timed_out = tokio::time::timeout(
+                Duration::from_millis(80),
+                wait_for_wake_or_shutdown(Duration::from_secs(30), slot, &draining, &shutdown),
+            )
+            .await
+            .is_err();
+            assert!(
+                timed_out,
+                "quiesced loop must sleep without stale wake permit"
+            );
+        }
+
+        // Ignored bookkeeping frames increment frames_received without waking loops.
+        assert!(
+            handle_json_frame(
+                &json!({
+                    "type": "event",
+                    "event": {"event_id": "R1", "kind": "system", "label_skill": "escurel:run"}
+                }),
+                "ws://127.0.0.1/ws",
+                "sub-1",
+                &wakes,
+                &mut acked,
+            )
+            .is_continue()
+        );
+        let snap = wakes.snapshot();
+        assert_eq!(snap.frames_received, 2);
+        assert_eq!(snap.inbox_requested, 1);
+        assert!(snap.quiesced());
+
+        // Disconnect clears subscribed/quiesced; reconnect bumps ack_count to 2
+        // and requires all 3 loops to catch up again.
+        wakes.mark_disconnected();
+        assert!(!wakes.snapshot().subscribed);
+        assert!(!wakes.snapshot().quiesced());
+
+        assert!(
+            handle_json_frame(
+                &json!({"type": "event_subscribe_ack", "subscription_id": "sub-2"}),
+                "ws://127.0.0.1/ws",
+                "sub-2",
+                &wakes,
+                &mut acked,
+            )
+            .is_continue()
+        );
+        let snap = wakes.snapshot();
+        assert!(snap.subscribed);
+        assert_eq!(snap.ack_count, 2);
+        assert!(!snap.quiesced());
+        for slot in [&wakes.inbox, &wakes.review, &wakes.control] {
+            let seq = slot.begin_tick();
+            assert_eq!(seq, 2);
+            slot.finish_tick(seq);
+        }
+        assert!(wakes.snapshot().quiesced());
     }
 }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use escurel_test_support::{AuthMode, EscurelProcess, FixtureBuilder, Opts, Role};
 use serde_json::{Value, json};
 
-use crate::support::{RunnerProcess, call};
+use crate::support::{RunnerProcess, call, wait_for_run_finished, wait_for_run_started};
 
 const TENANT: &str = "acme";
 const SKILL_BODY: &str = "---\nkind: skill\nid: renewal\nautonomy: auto\n---\n# renewal\n\nFold the event into the instance.\n";
@@ -55,12 +55,15 @@ async fn a_cancelled_run_stops_its_harness_and_lands_nothing() {
     .await;
     let event_id = r["event_id"].as_str().unwrap().to_owned();
 
-    // The run is in flight: the ledger row is pending and the harness is asleep.
+    // The run is in flight: wait until it is registered and `run-started` has
+    // landed so `/debug/cancel` cannot race `runs.register`, then give the
+    // harness a brief beat to enter its sleep before cancelling.
     let run = runner
         .wait_for_status(&event_id, &["pending"], Duration::from_secs(30))
         .await;
     let run_id = run["run_id"].as_str().unwrap().to_owned();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_run_started(&gw, &admin, &run_id).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let started = Instant::now();
     let resp = reqwest::Client::new()
@@ -104,14 +107,10 @@ async fn a_cancelled_run_stops_its_harness_and_lands_nothing() {
         "{inbox}"
     );
 
-    // The run's record says cancelled, and why.
-    let own = call(&gw, &admin, "list_events", json!({ "run_id": run_id })).await;
-    let finished = own["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["title"] == "run-finished")
-        .unwrap_or_else(|| panic!("no run-finished: {own}"));
+    // The run's record says cancelled, and why. The runner commits the durable
+    // ledger terminal before storing any transcript and emitting `run-finished`,
+    // so poll for `run-finished` rather than racing `emit_finished`.
+    let finished = wait_for_run_finished(&gw, &admin, &run_id).await;
     let body: Value = serde_json::from_str(finished["body"].as_str().unwrap()).unwrap();
     assert_eq!(body["status"], "cancelled", "{body}");
     assert_eq!(body["reason"], "wrong document", "{body}");

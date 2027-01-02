@@ -13,7 +13,8 @@ use escurel_test_support::{AuthMode, EscurelProcess, FixtureBuilder, Opts, Role}
 use serde_json::json;
 
 use crate::support::{
-    RunnerProcess, RunningRunner, body_of, call, control, wait_for_result, wait_for_run_started,
+    RunnerProcess, RunningRunner, body_of, call, control, wait_for_result, wait_for_run_finished,
+    wait_for_run_started,
 };
 
 const TENANT: &str = "acme";
@@ -155,23 +156,8 @@ async fn the_runner_acts_on_control_events_and_answers_each_one() {
     );
     // The cancel reason reached the run's terminal (`run-finished` is emitted
     // after the ledger flips to `cancelled` and any transcript is stored, so
-    // poll briefly instead of racing the gateway write).
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let finished = loop {
-        let own = call(&gw, &admin, "list_events", json!({ "run_id": run1 })).await;
-        if let Some(ev) = own["events"]
-            .as_array()
-            .and_then(|arr| arr.iter().find(|e| e["title"] == "run-finished"))
-            .cloned()
-        {
-            break ev;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "run-finished did not arrive for {run1}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    // poll instead of racing the gateway write).
+    let finished = wait_for_run_finished(&gw, &admin, &run1).await;
     assert_eq!(body_of(&finished)["reason"], "wrong document");
 
     // --- cancel of a run that is not live: answered, not acted on.

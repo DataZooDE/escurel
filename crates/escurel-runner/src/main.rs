@@ -143,6 +143,9 @@ struct AppState {
     /// The built-in role the runner credential holds (`admin` | `runner`), set by the boot
     /// preflight; `role` on the status record.
     credential_role: Arc<std::sync::OnceLock<&'static str>>,
+    /// Push-first WebSocket wake subscriber state and per-loop catch-up
+    /// generations (`GET /debug/ws-state`).
+    wakes: ws_wake::WakeSignals,
 }
 
 /// The last [`ControlDecisions::KEEP`] run-control decisions, by request id.
@@ -646,6 +649,7 @@ async fn serve() -> anyhow::Result<()> {
         gate: gate.clone(),
         control_decisions: ControlDecisions::default(),
         credential_role,
+        wakes: wakes.clone(),
     };
     // The run-control subscriber (workbench backend P2-3b) and the status
     // reporter (P2-4). Same enablement as the poller and the promotion tail.
@@ -707,6 +711,7 @@ async fn serve() -> anyhow::Result<()> {
         .route("/debug/run", get(debug_run))
         .route("/debug/control", get(debug_control))
         .route("/debug/admission", get(debug_admission))
+        .route("/debug/ws-state", get(debug_ws_state))
         .route("/debug/cancel", post(debug_cancel))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -2064,6 +2069,32 @@ async fn debug_admission(
             axum::Json(serde_json::json!({ "error": "no decision for that event" })),
         ),
     }
+}
+
+/// Introspection endpoint over the push-first WebSocket wake subscriber and
+/// its three push-driven loops (`poll_loop`, `promotion_tail_loop`,
+/// `control_tail_loop`). Read-only; no secrets. Loopback/signed-only like the
+/// other `/debug/*` endpoints.
+async fn debug_ws_state(State(state): State<AppState>) -> impl IntoResponse {
+    let snap = state.wakes.snapshot();
+    axum::Json(serde_json::json!({
+        "subscribed": snap.subscribed,
+        "ack_count": snap.ack_count,
+        "frames_received": snap.frames_received,
+        "quiesced": snap.quiesced(),
+        "inbox": {
+            "requested": snap.inbox_requested,
+            "completed": snap.inbox_completed,
+        },
+        "review": {
+            "requested": snap.review_requested,
+            "completed": snap.review_completed,
+        },
+        "control": {
+            "requested": snap.control_requested,
+            "completed": snap.control_completed,
+        },
+    }))
 }
 
 async fn debug_run(
@@ -4264,7 +4295,7 @@ async fn poll_loop(
     last_poll_ms: Arc<std::sync::atomic::AtomicU64>,
     gate: Option<Arc<RuntimeGate>>,
     admit_concurrency: usize,
-    wake: Arc<Notify>,
+    wake: Arc<ws_wake::WakeSlot>,
     shutdown: Arc<Notify>,
     status_notify: Arc<Notify>,
 ) {
@@ -4304,6 +4335,7 @@ async fn poll_loop(
             );
             return;
         }
+        let tick_seq = wake.begin_tick();
         if let Some(client) = connect_now(&gateway_url, &tokens).await {
             last_poll_ms.store(
                 std::time::SystemTime::now()
@@ -4357,6 +4389,7 @@ async fn poll_loop(
                 ),
             }
         }
+        wake.finish_tick(tick_seq);
         if !ws_wake::wait_for_wake_or_shutdown(interval, &wake, &draining, &shutdown).await {
             tracing::info!(
                 target: "escurel_runner",
@@ -4644,7 +4677,7 @@ async fn promotion_tail_loop(
     ledger: Arc<Ledger>,
     tail_max_age: std::time::Duration,
     draining: Arc<std::sync::atomic::AtomicBool>,
-    wake: Arc<Notify>,
+    wake: Arc<ws_wake::WakeSlot>,
     shutdown: Arc<Notify>,
 ) {
     use escurel_runner_core::{
@@ -4667,6 +4700,7 @@ async fn promotion_tail_loop(
         if draining.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
+        let tick_seq = wake.begin_tick();
         if let Some(client) = connect_now(&gateway_url, &tokens).await {
             for event in tail.poll(&client).await {
                 let Some(promoted) = promoted_draft(&event) else {
@@ -4764,6 +4798,7 @@ async fn promotion_tail_loop(
                 }
             }
         }
+        wake.finish_tick(tick_seq);
         if !ws_wake::wait_for_wake_or_shutdown(interval, &wake, &draining, &shutdown).await {
             return;
         }
@@ -4988,7 +5023,7 @@ async fn control_tail_loop(
     tokens: Arc<escurel_runner_core::TokenSource>,
     interval: std::time::Duration,
     tail_max_age: std::time::Duration,
-    wake: Arc<Notify>,
+    wake: Arc<ws_wake::WakeSlot>,
     shutdown: Arc<Notify>,
 ) {
     let Some(client) = connect_now(&gateway_url, &tokens).await else {
@@ -5008,6 +5043,7 @@ async fn control_tail_loop(
         if state.draining.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
+        let tick_seq = wake.begin_tick();
         if let Some(client) = connect_now(&gateway_url, &tokens).await {
             let now = Instant::now();
             let (due, waiting): (Vec<_>, Vec<_>) =
@@ -5052,6 +5088,7 @@ async fn control_tail_loop(
                 answer_control(&state, &client, &tenant, &event).await;
             }
         }
+        wake.finish_tick(tick_seq);
         let sleep_dur = deferred
             .iter()
             .map(|(at, _)| at.saturating_duration_since(Instant::now()))
@@ -6177,6 +6214,7 @@ mod tests {
             gate: None,
             control_decisions: ControlDecisions::default(),
             credential_role: Arc::default(),
+            wakes: ws_wake::WakeSignals::new(),
         };
         let tokens = Arc::new(escurel_runner_core::TokenSource::Static(
             "unit-test-token".to_owned(),

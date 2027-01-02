@@ -95,13 +95,14 @@ fn status(request: RequestBuilder) -> u16 {
         .as_u16()
 }
 
-const READS: [&str; 7] = [
+const READS: [&str; 8] = [
     "/dlq",
     "/debug/seen",
     "/debug/ledger",
     "/debug/run?event_id=e",
     "/debug/control",
     "/debug/admission",
+    "/debug/ws-state",
     "/debug/ledger?tenant=acme",
 ];
 

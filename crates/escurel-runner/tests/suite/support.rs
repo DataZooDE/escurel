@@ -37,27 +37,76 @@ pub fn body_of(e: &Value) -> Value {
     serde_json::from_str(e["body"].as_str().unwrap()).unwrap()
 }
 
+/// Wait until the run's event with `title` lands and return it: the runner
+/// commits durable ledger transitions before emitting lifecycle events
+/// best-effort, so a single `list_events` read the instant `/debug/run` flips
+/// can precede `run-started` or `run-finished`.
+pub async fn wait_for_run_event(
+    gw: &EscurelProcess,
+    token: &str,
+    run_id: &str,
+    title: &str,
+    timeout: Duration,
+) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let own = call(gw, token, "list_events", json!({ "run_id": run_id })).await;
+        if let Some(ev) = own["events"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|e| e["title"] == title))
+            .cloned()
+        {
+            return ev;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {title} for {run_id} within {timeout:?}: {own}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Wait until the run's `run-started` exists: the gateway authorises a
 /// run-control request through it, and the runner writes it best-effort
 /// right after claiming the run, so a request sent the instant `/debug/run`
 /// flips to pending can precede it.
 pub async fn wait_for_run_started(gw: &EscurelProcess, token: &str, run_id: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_for_run_event(gw, token, run_id, "run-started", Duration::from_secs(10)).await;
+}
+
+/// Wait until the run's `run-finished` exists and return it: the runner commits
+/// the terminal ledger row before uploading any transcript and emitting
+/// `run-finished`, so polling avoids racing the gateway write.
+pub async fn wait_for_run_finished(gw: &EscurelProcess, token: &str, run_id: &str) -> Value {
+    wait_for_run_event(gw, token, run_id, "run-finished", Duration::from_secs(15)).await
+}
+
+/// Wait until the run lifecycle event with id `run:<run_id>:<suffix>` exists
+/// and return it.
+pub async fn wait_for_run_event_id(
+    gw: &EscurelProcess,
+    token: &str,
+    run_id: &str,
+    suffix: &str,
+    timeout: Duration,
+) -> Value {
+    let event_id = format!("run:{run_id}:{suffix}");
+    let deadline = Instant::now() + timeout;
     loop {
-        let own = call(gw, token, "list_events", json!({ "run_id": run_id })).await;
-        if own["events"]
+        let found = call(gw, token, "list_events", json!({ "event_id": event_id })).await;
+        if let Some(ev) = found["events"]
             .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["title"] == "run-started")
+            .and_then(|arr| arr.first())
+            .filter(|ev| ev.is_object())
+            .cloned()
         {
-            return;
+            return ev;
         }
         assert!(
             Instant::now() < deadline,
-            "no run-started for {run_id}: {own}"
+            "no {event_id} within {timeout:?}: {found}"
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -139,6 +188,13 @@ impl GatewayProxy {
             max_in_flight: Arc<AtomicUsize>,
         }
 
+        struct InFlightGuard(Arc<AtomicUsize>);
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
         async fn forward(
             State(s): State<Shared>,
             method: Method,
@@ -148,12 +204,16 @@ impl GatewayProxy {
         ) -> axum::response::Response {
             let needle = format!("\"{}\"", s.rule.tool);
             let ruled = body.windows(needle.len()).any(|w| w == needle.as_bytes());
-            if ruled {
+            let _guard = if ruled {
                 let now = s.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                let guard = InFlightGuard(Arc::clone(&s.in_flight));
                 s.max_in_flight.fetch_max(now, Ordering::SeqCst);
                 tokio::time::sleep(s.rule.delay).await;
-            }
-            let resp = match (ruled, s.rule.fail_with) {
+                Some(guard)
+            } else {
+                None
+            };
+            match (ruled, s.rule.fail_with) {
                 (true, Some(status)) => (
                     StatusCode::from_u16(status).unwrap(),
                     "the stand-in fails this call",
@@ -188,11 +248,7 @@ impl GatewayProxy {
                         Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
                     }
                 }
-            };
-            if ruled {
-                s.in_flight.fetch_sub(1, Ordering::SeqCst);
             }
-            resp
         }
 
         let max_in_flight = Arc::new(AtomicUsize::new(0));
