@@ -57,34 +57,15 @@
   const MAX_RUNNER_MODEL_LEN = 128;
   const NO_RUN_YET = "Waiting for a runner to pick up this event.";
 
-  const PERSONAL_PROFILE_TOOL_NAMES = Object.freeze([
-    "list_skills",
-    "list_instances",
-    "search",
-    "resolve",
-    "expand",
-    "neighbours",
-    "update_page",
-    "delete_page",
-    "ingest_upload",
-    "provenance_ancestry",
-  ]);
-  const KNOWLEDGE_PROFILE_TOOL_NAMES = Object.freeze([
-    ...PERSONAL_PROFILE_TOOL_NAMES,
-    "fetch_blob",
-    "validate",
-    "capture_event",
-    "list_events",
-    "list_inbox",
-    "assign_event",
-    "query_instance",
-    "list_drafts",
-    "diff_draft",
-    "promote_draft",
-    "discard_draft",
-  ]);
-  const PERSONAL_PROFILE_TOOL_SET = new Set(PERSONAL_PROFILE_TOOL_NAMES);
-  const KNOWLEDGE_PROFILE_TOOL_SET = new Set(KNOWLEDGE_PROFILE_TOOL_NAMES);
+  const PACK_LABELS = Object.freeze({
+    "personal-kb": "Personal Knowledge Base",
+    "project-memory": "Project Memory",
+  });
+
+  function formatPackLabel(slug) {
+    const key = String(slug || "").trim();
+    return PACK_LABELS[key] || key;
+  }
 
   const FULLBLEED_VIEWS = new Set(["explore", "inbox", "runs", "chat", "inspector", "runtime"]);
 
@@ -175,6 +156,55 @@
   /** Text of a rejected command: a string, an Error, or `{ message, code }`. */
   function errorText(err) {
     return stripAnsi(typeof err?.message === "string" ? err.message : err);
+  }
+
+  /** Plain-English humanizer for transport, TLS, auth, proxy, and OS errors shown in the UI. */
+  function humanizeDesktopError(err, fallback = "Something went wrong. Please try again.") {
+    const raw = sanitizeToastText(errorText(err), 280);
+    if (!raw) return fallback;
+    const stripped = raw
+      .replace(/^(?:Error|TypeError|RangeError|RuntimeError):\s*/i, "")
+      .replace(/^reqwest::Error(?:\s*\([^)]*\))?:\s*/i, "")
+      .replace(/^error sending request for url\s*\([^)]*\):\s*/i, "")
+      .trim();
+    const lower = stripped.toLowerCase();
+    if (/econnrefused|connection refused/.test(lower)) {
+      return "Could not connect to the server. Check the address and verify the service is running.";
+    }
+    if (/dns error|failed to lookup address|enotfound|name or service not known|no such host/.test(lower)) {
+      return "Could not find that server address. Check your internet connection and the address spelling.";
+    }
+    if (/timed out|etimedout|timeout/.test(lower)) {
+      return "The connection timed out. Check your internet or proxy settings and try again.";
+    }
+    if (/certificate|tls|ssl|x509|self[- ]signed|unknown issuer|pkcs/.test(lower)) {
+      return "Secure connection could not be verified. If your network inspects HTTPS traffic, add its root certificate in Network settings.";
+    }
+    if (/\b401\b|unauthorized|invalid[_ ]token|expired[_ ]token/.test(lower)) {
+      return "Sign-in expired or credentials were rejected. Please sign in again.";
+    }
+    if (/\b403\b|forbidden/.test(lower)) {
+      return "Access was denied by the server. Check your account permissions.";
+    }
+    if (/\b407\b|proxy authentication/.test(lower)) {
+      return "Your proxy requires a username and password. Enable sign-in in Network settings and try again.";
+    }
+    if (/\b503\b|node_offline/.test(lower)) {
+      return "Your computer is not reachable right now. It will reconnect automatically when online.";
+    }
+    if (/\b502\b|\b504\b|bad gateway|gateway timeout/.test(lower)) {
+      return "The gateway could not reach your computer right now. Try again in a moment.";
+    }
+    if (/no such file|enoent|not found on disk/.test(lower)) {
+      return "The selected file could not be found.";
+    }
+    if (/permission denied|eacces|eperm/.test(lower)) {
+      return "Permission was denied while accessing that file or setting.";
+    }
+    if (/revocation_seq|hpke|tofu|ciphertext/.test(lower)) {
+      return "Pairing security check failed. Try unpairing and pairing again.";
+    }
+    return stripped || fallback;
   }
 
   function tauriInvoke(cmd, args) {
@@ -331,6 +361,11 @@
     mobilePairSheetError: "",
     mobileSkills: [],
     mobileSkillsLoadedKey: "",
+    availableSkills: [],
+    availableSkillsKey: "",
+    pendingRemoveGatewayName: "",
+    pendingRevokeMobileDeviceId: "",
+    sidebarDrawerOpen: false,
     runsMountedKey: null,
     runsInitialRunId: "",
     runsOpenThreadTab: false,
@@ -1106,11 +1141,167 @@
     }
   }
 
-  function setShellInert(blocked) {
-    const shell = $("shell-app");
-    if (shell) {
-      shell.inert = Boolean(blocked);
+  // =========================================================
+  // Shared Accessible Modal Manager (inert + focus trap + Escape + opener restore)
+  // =========================================================
+  const MODAL_FOCUSABLE_SELECTOR = [
+    "a[href]",
+    "button:not([disabled])",
+    'input:not([disabled]):not([type="hidden"])',
+    "select:not([disabled])",
+    "textarea:not([disabled])",
+    "summary",
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(", ");
+
+  const activeModalStack = [];
+
+  function syncModalInertState() {
+    const anyBlocking = activeModalStack.length > 0 || Boolean(state.syncMigration?.active);
+    for (const shellId of ["shell-app", "shell-onboarding", "shell-missing"]) {
+      const shell = $(shellId);
+      if (!shell) continue;
+      shell.inert = anyBlocking;
+      if (anyBlocking) {
+        shell.setAttribute("inert", "");
+      } else {
+        shell.removeAttribute("inert");
+      }
     }
+    for (let i = 0; i < activeModalStack.length; i += 1) {
+      const entry = activeModalStack[i];
+      const isTop = i === activeModalStack.length - 1 && !state.syncMigration?.active;
+      if (!entry?.modalEl) continue;
+      entry.modalEl.inert = !isTop;
+      if (isTop) {
+        entry.modalEl.removeAttribute("inert");
+      } else {
+        entry.modalEl.setAttribute("inert", "");
+      }
+    }
+  }
+
+  function getModalFocusableElements(modalEl) {
+    if (!modalEl) return [];
+    return Array.from(modalEl.querySelectorAll(MODAL_FOCUSABLE_SELECTOR)).filter((node) => {
+      if (!(node instanceof HTMLElement)) return false;
+      if (node.closest(".hidden") || node.hasAttribute("hidden")) return false;
+      const closedDetails = node.closest("details:not([open])");
+      if (closedDetails && node.tagName !== "SUMMARY") return false;
+      const style = window.getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      return true;
+    });
+  }
+
+  function resolveInitialModalFocus(modalEl, initialFocus) {
+    if (typeof initialFocus === "function") {
+      const res = initialFocus(modalEl);
+      if (res instanceof HTMLElement) return res;
+    } else if (typeof initialFocus === "string") {
+      const res = $(initialFocus) || modalEl?.querySelector(initialFocus);
+      if (res instanceof HTMLElement) return res;
+    } else if (initialFocus instanceof HTMLElement) {
+      return initialFocus;
+    }
+    return getModalFocusableElements(modalEl)[0] || modalEl;
+  }
+
+  function openModal(modalId, { initialFocus = null, onClose = null, allowEscape = true } = {}) {
+    const modalEl = $(modalId);
+    if (!modalEl) return;
+    const existingIdx = activeModalStack.findIndex((m) => m.id === modalId);
+    let entry;
+    if (existingIdx >= 0) {
+      entry = activeModalStack.splice(existingIdx, 1)[0];
+      entry.onClose = onClose || entry.onClose;
+      entry.allowEscape = allowEscape;
+    } else {
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const opener = active && !modalEl.contains(active) ? active : null;
+      entry = { id: modalId, modalEl, opener, onClose, allowEscape };
+    }
+    activeModalStack.push(entry);
+    modalEl.classList.remove("hidden");
+    syncModalInertState();
+
+    const target = resolveInitialModalFocus(modalEl, initialFocus);
+    if (target instanceof HTMLElement) {
+      if (target === modalEl && !modalEl.hasAttribute("tabindex")) {
+        modalEl.setAttribute("tabindex", "-1");
+      }
+      setTimeout(() => {
+        if (activeModalStack[activeModalStack.length - 1]?.id !== modalId) return;
+        const focusEl = resolveInitialModalFocus(modalEl, initialFocus) || target;
+        if (focusEl instanceof HTMLElement && focusEl.isConnected && !focusEl.closest(".hidden")) {
+          focusEl.focus();
+        }
+      }, 0);
+    }
+  }
+
+  function closeModal(modalId, { restoreFocus = true } = {}) {
+    const modalEl = $(modalId);
+    const idx = activeModalStack.findIndex((m) => m.id === modalId);
+    const entry = idx >= 0 ? activeModalStack.splice(idx, 1)[0] : null;
+    if (modalEl) {
+      const active = document.activeElement;
+      if (active && modalEl.contains(active) && typeof active.blur === "function") {
+        active.blur();
+      }
+      modalEl.classList.add("hidden");
+      modalEl.inert = false;
+      modalEl.removeAttribute("inert");
+    }
+    syncModalInertState();
+    if (restoreFocus && entry?.opener && entry.opener.isConnected && typeof entry.opener.focus === "function") {
+      entry.opener.focus();
+    }
+  }
+
+  function handleModalKeydown(e) {
+    if (activeModalStack.length === 0) return false;
+    const top = activeModalStack[activeModalStack.length - 1];
+    if (!top?.modalEl) return false;
+
+    if (e.key === "Tab") {
+      const focusables = getModalFocusableElements(top.modalEl);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return true;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = document.activeElement;
+      if (e.shiftKey) {
+        if (current === first || !top.modalEl.contains(current)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (current === last || !top.modalEl.contains(current)) {
+        e.preventDefault();
+        first.focus();
+      }
+      return true;
+    }
+
+    if (e.key === "Escape") {
+      if (e.defaultPrevented || state.syncMigration?.active) return true;
+      if (top.allowEscape === false) return true;
+      e.preventDefault();
+      if (typeof top.onClose === "function") {
+        top.onClose();
+      } else {
+        closeModal(top.id);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  function setShellInert(_blocked) {
+    syncModalInertState();
   }
 
   function syncExternalMaintenanceLockState(snap) {
@@ -1242,7 +1433,7 @@
     $("sync-migration-subtitle").textContent = isExternal
       ? `Migration in progress from Escurel CLI${m.pid ? ` (PID ${m.pid})` : ""}. Escurel Desktop will resume automatically once finished.`
       : isRecovery
-        ? "Restoring workspace state under exclusive maintenance lock."
+        ? "Restoring your knowledge base safely."
         : "Services are paused while files are copied and verified safely.";
     $("sync-migration-spinner")?.classList.toggle("hidden", Boolean(m.error || m.finished));
 
@@ -1478,13 +1669,14 @@
     };
 
     renderSyncConfigModal(snap);
+    openModal("modal-sync-config", {
+      initialFocus: () => (focusAuth ? $("sync-oauth-start-btn") : $("sync-config-close-btn")),
+      onClose: () => closeSyncConfigModal(),
+    });
     void refreshSyncStatusForWorkspace(ws, { quiet: true });
-    if (focusAuth) {
-      setTimeout(() => $("sync-oauth-start-btn")?.focus(), 0);
-    }
   }
 
-  function closeSyncConfigModal() {
+  function closeSyncConfigModal({ restoreFocus = true } = {}) {
     if (!state.syncModalOpen) return;
     if (state.syncOauth.status === "starting" || state.syncOauth.status === "device_code") {
       void tauriInvoke("sync_login_cancel_cmd").catch(() => {});
@@ -1512,10 +1704,7 @@
       folderId: "",
       error: "",
     };
-    const active = document.activeElement;
-    if (active && $("modal-sync-config")?.contains(active) && typeof active.blur === "function") {
-      active.blur();
-    }
+    closeModal("modal-sync-config", { restoreFocus });
     renderSyncConfigModal(state.snapshot);
   }
 
@@ -1947,8 +2136,7 @@
   async function executeSyncMigration() {
     const args = buildSyncSetInvokeArgs();
     const ws = args.workspace;
-    state.syncModalOpen = false;
-    state.syncModalStage = "config";
+    closeSyncConfigModal({ restoreFocus: false });
     state.syncMigration = {
       active: true,
       source: "ui",
@@ -2285,18 +2473,22 @@
             clearUnseenFailedRuns();
             handleOpenRun({ runId: n.runId });
           },
-        }),
-        el("button", {
-          type: "button",
-          class: "toast-action",
-          text: "Log",
-          onClick: () => {
-            dismissRunNotificationsForRun(n.runId);
-            openRuntimeDetails("runner-log", { runId: n.runId });
-          },
         })
       );
-    } else if (failed && !isWizardActive()) {
+      if (!isMobileShell()) {
+        actions.push(
+          el("button", {
+            type: "button",
+            class: "toast-action",
+            text: "Log",
+            onClick: () => {
+              dismissRunNotificationsForRun(n.runId);
+              openRuntimeDetails("runner-log", { runId: n.runId });
+            },
+          })
+        );
+      }
+    } else if (failed && !isMobileShell() && !isWizardActive()) {
       actions.push(
         el("button", {
           type: "button",
@@ -2849,7 +3041,27 @@
     }
   }
 
+  function isNarrowDesktopViewport() {
+    return !isMobileShell() && typeof window !== "undefined" && window.innerWidth <= 767;
+  }
+
+  function setSidebarDrawerOpen(open) {
+    const next = Boolean(open && isNarrowDesktopViewport());
+    state.sidebarDrawerOpen = next;
+    const shell = $("shell-app");
+    if (shell) {
+      shell.classList.toggle("sidebar-drawer-open", next);
+    }
+    const expandBtn = $("topbar-sidebar-expand-btn");
+    if (expandBtn) {
+      expandBtn.setAttribute("aria-expanded", next ? "true" : "false");
+    }
+  }
+
   function setView(viewId) {
+    if (state.sidebarDrawerOpen) {
+      setSidebarDrawerOpen(false);
+    }
     if (isMobileShell()) {
       if (viewId === "settings") {
         closeOpenWorkbenchDialogs();
@@ -3166,9 +3378,15 @@
     if (state.activeView === "runtime") renderRuntimeView(state.snapshot);
     try {
       const ws = getActiveWorkspace(state.snapshot)?.name || null;
+      const explorerPromise = loadExplorerModule().catch(() => null);
       if (hasIpc()) {
-        state.runtimeDetails = await tauriInvoke("get_runtime_details_cmd", { workspace: ws });
+        const [details] = await Promise.all([
+          tauriInvoke("get_runtime_details_cmd", { workspace: ws }),
+          explorerPromise,
+        ]);
+        state.runtimeDetails = details;
       } else if (!window.__TAURI__) {
+        await explorerPromise;
         state.runtimeDetails = buildMockRuntimeDetails(state.snapshot);
       } else {
         throw new Error("Tauri IPC unavailable");
@@ -4729,7 +4947,7 @@
     const pathEl = $("wizard-summary-path");
     const selPathEl = $("wizard-selected-path");
     if (wsEl) wsEl.textContent = state.workspaceName || "personal";
-    if (packEl) packEl.textContent = state.packName;
+    if (packEl) packEl.textContent = formatPackLabel(state.packName);
     if (pathEl) pathEl.textContent = folder;
     if (selPathEl) selPathEl.textContent = folder;
   }
@@ -4995,7 +5213,15 @@
       if (labelEl) labelEl.textContent = backLabel;
       backBtn.setAttribute("aria-label", backLabel);
     }
-    $("topbar-sidebar-expand-btn")?.classList.toggle("hidden", !state.sidebarCollapsed);
+    const expandBtn = $("topbar-sidebar-expand-btn");
+    if (expandBtn) {
+      const showExpand = state.sidebarCollapsed || isNarrowDesktopViewport();
+      expandBtn.classList.toggle("hidden", !showExpand);
+      expandBtn.setAttribute(
+        "aria-expanded",
+        isNarrowDesktopViewport() ? String(Boolean(state.sidebarDrawerOpen)) : String(!state.sidebarCollapsed)
+      );
+    }
 
     const st = snap?.status;
     const badge = $("status-badge");
@@ -5145,17 +5371,32 @@
       if (!state.snapshot || getEffectiveWorkspaceName(state.snapshot) !== ws) return;
       const allSkills = Array.isArray(skillsRes) ? skillsRes : [];
       const userSkills = allSkills.filter((s) => s?.id && !String(s.id).startsWith("escurel:") && s.role !== "report");
+      state.availableSkills = userSkills;
+      state.availableSkillsKey = key;
       const draftList = Array.isArray(draftsRes) ? draftsRes : [];
       const rawInboxList = Array.isArray(inboxRes?.events) ? inboxRes.events : Array.isArray(inboxRes) ? inboxRes : [];
-      const inboxList = rawInboxList.filter(
-        (ev) => ev?.label_skill !== "escurel:triage-helper" && ev?.source !== "triage-helper"
+      const isTriageHelper = (ev) =>
+        ev?.label_skill === "escurel:triage-helper" ||
+        ev?.source === "triage-helper" ||
+        Boolean(
+          typeof explorerModule?.extractTriageParentId === "function"
+            ? explorerModule.extractTriageParentId(ev)
+            : typeof ev?.provenance?.triage_for_event_id === "string" &&
+                ev.provenance.triage_for_event_id.trim()
+        );
+      const unassignedEvents = rawInboxList.filter(
+        (ev) => ev && !ev.instance_page_id && !isTriageHelper(ev)
       );
+      const groupedUnassignedCount =
+        typeof explorerModule?.groupInboxEvents === "function"
+          ? explorerModule.groupInboxEvents(unassignedEvents).length
+          : unassignedEvents.length;
       const docsList = Array.isArray(docsRes?.instances) ? docsRes.instances.slice(0, 10) : [];
       state.liveCounts = {
         skills: userSkills.length || null,
         drafts: draftList.length,
-        captures: inboxList.length,
-        inbox: draftList.length + inboxList.length,
+        captures: groupedUnassignedCount,
+        inbox: draftList.length + groupedUnassignedCount,
       };
       state.persistedDocs = docsList;
       state.persistedDocsKey = key;
@@ -5189,7 +5430,7 @@
     const packPill = $("overview-pack-pill");
     if (packPill) {
       const packName = (activeWs?.pack || "").trim();
-      packPill.textContent = packName;
+      packPill.textContent = formatPackLabel(packName);
       packPill.classList.toggle("hidden", !packName);
     }
 
@@ -5255,7 +5496,7 @@
     const skillsLabelEl = $("metric-skills-label");
     if (skillsLabelEl) skillsLabelEl.textContent = isRunning && state.liveCounts?.skills != null ? "Skills" : "Skill Files";
     const pagesLabelEl = $("metric-pages-label");
-    if (pagesLabelEl) pagesLabelEl.textContent = isRunning ? "Markdown Files" : "Markdown Files";
+    if (pagesLabelEl) pagesLabelEl.textContent = "Markdown Files";
 
     $("metric-skills").textContent = String(skills);
     $("metric-pages").textContent = String(pages);
@@ -5461,7 +5702,7 @@
         }
         if (stoppedDesc) {
           stoppedDesc.textContent =
-            "Connect via direct pairing (escurel://pair) or sign in to a Cloud Gateway to browse skills, pages, links, and pending drafts.";
+            "Connect to your computer or sign in to a Cloud Gateway to browse skills, pages, links, and pending drafts.";
         }
         if (startBtn) {
           startBtn.disabled = state.busy;
@@ -5718,11 +5959,6 @@
           if (el) {
             el.hideHeader = true;
             el.pushActive = state.pushConnected;
-            el.outboxItems = state.outboxItems;
-            if (state.inboxInitialDraftId) {
-              el.initialDraftId = state.inboxInitialDraftId;
-              state.inboxInitialDraftId = "";
-            }
           }
           if (state.runsOpenThreadTab) {
             switchRunsToThreadTab(el);
@@ -6029,9 +6265,7 @@
         envBanner.className = "env-proposal";
         envTitle.textContent = `Proposed: use ${detectedEnv.env_var} from environment`;
         envNote.textContent =
-          snap.platform_os === "windows"
-            ? "Imported privately into OS app data on save. Paste a key or choose a file below to override."
-            : "Imported privately as a 0600 key file in OS app data on save. Paste a key or choose a file below to override.";
+          "Imported privately into your app settings folder on save. Paste a key or choose a file below to override.";
         envActionBtn.textContent = "Don't use";
         envActionBtn.className = "btn btn-sm btn-ghost";
         keyInput.placeholder = `Using ${detectedEnv.env_var} — paste a key here to override`;
@@ -6049,15 +6283,13 @@
     if (keyHintEl) {
       if (snap.platform_os === "windows") {
         keyHintEl.replaceChildren(
-          "Saved strictly inside user-private OS app data. Keys are never written into ",
+          "Saved privately in your app settings folder, readable only by your user account. Keys are never written into ",
           el("code", { text: "%USERPROFILE%\\Escurel\\" }),
           "."
         );
       } else {
         keyHintEl.replaceChildren(
-          "Saved strictly inside OS app data with owner-only permissions (",
-          el("code", { text: "0600" }),
-          "). Keys are never written into ",
+          "Saved privately in your app settings folder, readable only by your user account. Keys are never written into ",
           el("code", { text: "~/Escurel/" }),
           "."
         );
@@ -6554,7 +6786,7 @@
           if (runner.url) parts.push(runner.url);
           runnerDesc.textContent = parts.length
             ? parts.join(" · ")
-            : "Local runner active on loopback.";
+            : "Local runner is active on this computer.";
         }
       } else if (runner?.stale_lock) {
         runnerPill.className = "pill pill-warning";
@@ -6574,7 +6806,7 @@
         runnerToggle.disabled = state.busy || !daemonRunning;
         if (runnerDesc) {
           runnerDesc.textContent = daemonRunning
-            ? "Runs local agent CLIs against captured events in this knowledge base. Stays off by default and binds strictly to loopback."
+            ? "Runs local agent CLIs against captured events in this knowledge base. Stays off by default and stays private on this computer."
             : "Start the local daemon first before starting the opt-in Local Runner.";
         }
       }
@@ -6834,6 +7066,7 @@
       const gateways = Array.isArray(snap.remote_gateways) ? snap.remote_gateways : [];
       for (const gw of gateways) {
         const isCurrent = activeTarget === `remote:${gw.name}` || activeTarget === gw.name;
+        const confirmingRemove = state.pendingRemoveGatewayName === gw.name;
         const badges = [];
         if (gw.workspace) {
           badges.push(el("span", { class: "chip", text: gw.workspace }));
@@ -6844,7 +7077,7 @@
         if (isCurrent) {
           badges.push(el("span", { class: "chip chip-teal", text: "Active" }));
         }
-        gwList.appendChild(
+        const rowChildren = [
           el("div", { class: "gw-row" }, [
             el("div", { class: "gw-row-main" }, [
               el("div", { class: "gw-row-head" }, [
@@ -6877,24 +7110,66 @@
                 type: "button",
                 class: "btn btn-sm btn-ghost",
                 text: "Remove",
-                disabled: state.busy,
-                onClick: async () => {
-                  const res = await runAction(
-                    `Remove ${gw.name}`,
-                    () => tauriInvoke("clear_remote_gateway_cmd", { name: gw.name }),
-                    { refreshAfter: false }
-                  );
-                  if (res) {
-                    state.capabilitiesTargetKey = null;
-                    resetMountedViews();
-                    await refresh();
-                    setToast("success", `Removed gateway "${gw.name}".`);
-                  }
+                disabled: state.busy || confirmingRemove,
+                onClick: () => {
+                  state.pendingRemoveGatewayName = gw.name;
+                  renderSettingsView(state.snapshot);
                 },
               }),
             ]),
-          ])
-        );
+          ]),
+        ];
+        if (confirmingRemove) {
+          rowChildren.push(
+            el(
+              "div",
+              {
+                class: "gw-confirm-strip",
+                role: "alertdialog",
+                "aria-label": `Confirm removing gateway ${gw.name}`,
+              },
+              [
+                el("span", {
+                  class: "gw-confirm-text",
+                  text: `Remove gateway "${gw.name}"? Local knowledge bases stay intact.`,
+                }),
+                el("div", { class: "gw-confirm-actions" }, [
+                  el("button", {
+                    type: "button",
+                    class: "btn btn-sm",
+                    text: "Cancel",
+                    disabled: state.busy,
+                    onClick: () => {
+                      state.pendingRemoveGatewayName = "";
+                      renderSettingsView(state.snapshot);
+                    },
+                  }),
+                  el("button", {
+                    type: "button",
+                    class: "btn btn-sm btn-danger",
+                    text: "Remove Gateway",
+                    disabled: state.busy,
+                    onClick: async () => {
+                      state.pendingRemoveGatewayName = "";
+                      const res = await runAction(
+                        `Remove ${gw.name}`,
+                        () => tauriInvoke("clear_remote_gateway_cmd", { name: gw.name }),
+                        { refreshAfter: false }
+                      );
+                      if (res) {
+                        state.capabilitiesTargetKey = null;
+                        resetMountedViews();
+                        await refresh();
+                        setToast("success", `Removed gateway "${gw.name}".`);
+                      }
+                    },
+                  }),
+                ]),
+              ]
+            )
+          );
+        }
+        gwList.appendChild(el("div", { class: "gw-row-stack" }, rowChildren));
       }
     }
 
@@ -7480,14 +7755,29 @@
     });
   }
 
+  function getToolProfilesApi() {
+    if (explorerModule && typeof explorerModule.filterToolsByProfile === "function") {
+      return explorerModule;
+    }
+    void loadExplorerModule()
+      .then(() => {
+        if (state.activeView === "runtime") renderRuntimeView(state.snapshot);
+      })
+      .catch(() => {});
+    return null;
+  }
+
   function renderRuntimeToolsTable(details) {
     const tbody = $("rt-tools-tbody");
     const countEl = $("rt-tools-count");
     if (!tbody || !countEl) return;
     tbody.replaceChildren();
     const allTools = Array.isArray(details?.mcp_tools) ? details.mcp_tools : [];
-    const personalTools = allTools.filter((t) => PERSONAL_PROFILE_TOOL_SET.has(String(t?.name || "")));
-    const knowledgeTools = allTools.filter((t) => KNOWLEDGE_PROFILE_TOOL_SET.has(String(t?.name || "")));
+    const profilesApi = getToolProfilesApi();
+    const personalTools = profilesApi ? profilesApi.filterToolsByProfile(allTools, "personal") : allTools;
+    const knowledgeTools = profilesApi ? profilesApi.filterToolsByProfile(allTools, "knowledge") : allTools;
+    const personalFallbackCount = profilesApi?.PERSONAL_PROFILE_TOOL_NAMES?.length ?? 0;
+    const knowledgeFallbackCount = profilesApi?.KNOWLEDGE_PROFILE_TOOL_NAMES?.length ?? 0;
     const profile = state.runtimeToolsProfile || "personal";
 
     for (const btn of document.querySelectorAll("[data-rt-tool-profile]")) {
@@ -7496,20 +7786,18 @@
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-pressed", active ? "true" : "false");
       if (p === "personal") {
-        btn.textContent = `Personal (${allTools.length ? personalTools.length : PERSONAL_PROFILE_TOOL_NAMES.length})`;
+        btn.textContent = `Personal (${allTools.length ? personalTools.length : personalFallbackCount})`;
       } else if (p === "knowledge") {
-        btn.textContent = `Knowledge (${allTools.length ? knowledgeTools.length : KNOWLEDGE_PROFILE_TOOL_NAMES.length})`;
+        btn.textContent = `Knowledge (${allTools.length ? knowledgeTools.length : knowledgeFallbackCount})`;
       } else if (p === "all") {
         btn.textContent = `All (${allTools.length})`;
       }
     }
 
     const profiledTools =
-      profile === "personal"
-        ? personalTools
-        : profile === "knowledge"
-          ? knowledgeTools
-          : allTools;
+      profilesApi && (profile === "personal" || profile === "knowledge")
+        ? profilesApi.filterToolsByProfile(allTools, profile)
+        : allTools;
     const q = state.runtimeToolsFilter.trim().toLowerCase();
     const tools = q
       ? profiledTools.filter((t) => {
@@ -7621,12 +7909,11 @@
       const allTools = Array.isArray(details?.mcp_tools) ? details.mcp_tools : [];
       const isRemote = isRemoteTargetActive(snap);
       const profile = state.runtimeToolsProfile || "personal";
+      const profilesApi = getToolProfilesApi();
       const visibleTools =
-        isRemote || profile === "all"
+        isRemote || profile === "all" || !profilesApi
           ? allTools.length
-          : profile === "knowledge"
-            ? allTools.filter((t) => KNOWLEDGE_PROFILE_TOOL_SET.has(String(t?.name || ""))).length
-            : allTools.filter((t) => PERSONAL_PROFILE_TOOL_SET.has(String(t?.name || ""))).length;
+          : profilesApi.filterToolsByProfile(allTools, profile).length;
       mcpCountBadge.textContent = String(visibleTools);
     }
 
@@ -8079,16 +8366,16 @@
     state.addWsPickedDir = "";
     $("add-ws-custom-dir").value = "";
     renderAddWorkspaceModal(state.snapshot);
-    setTimeout(() => $("add-ws-name")?.focus(), 0);
+    openModal("modal-add-ws", {
+      initialFocus: () => $("add-ws-name"),
+      onClose: () => closeAddWorkspaceModal(),
+    });
   }
 
-  function closeAddWorkspaceModal() {
+  function closeAddWorkspaceModal({ restoreFocus = true } = {}) {
     if (!state.addWsOpen) return;
     state.addWsOpen = false;
-    const active = document.activeElement;
-    if (active && $("modal-add-ws")?.contains(active) && typeof active.blur === "function") {
-      active.blur();
-    }
+    closeModal("modal-add-ws", { restoreFocus });
     renderAddWorkspaceModal(state.snapshot);
   }
 
@@ -8126,6 +8413,10 @@
       }
     });
     $("sidebar-toggle-btn")?.addEventListener("click", () => {
+      if (isNarrowDesktopViewport()) {
+        setSidebarDrawerOpen(false);
+        return;
+      }
       state.sidebarCollapsed = !state.sidebarCollapsed;
       try {
         localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, state.sidebarCollapsed ? "1" : "0");
@@ -8135,6 +8426,10 @@
       render(state.snapshot);
     });
     $("topbar-sidebar-expand-btn")?.addEventListener("click", () => {
+      if (isNarrowDesktopViewport()) {
+        setSidebarDrawerOpen(!state.sidebarDrawerOpen);
+        return;
+      }
       state.sidebarCollapsed = false;
       try {
         localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, "0");
@@ -8142,6 +8437,17 @@
         // Optional storage
       }
       render(state.snapshot);
+    });
+    $("sidebar-drawer-backdrop")?.addEventListener("click", () => {
+      setSidebarDrawerOpen(false);
+    });
+    window.addEventListener("resize", () => {
+      if (!isNarrowDesktopViewport() && state.sidebarDrawerOpen) {
+        setSidebarDrawerOpen(false);
+      }
+      if (state.snapshot && !isMobileShell()) {
+        renderTopbar(state.snapshot);
+      }
     });
     $("rt-db-show-all")?.addEventListener("change", (e) => {
       state.runtimeShowAllStorage = Boolean(e.target.checked);
@@ -8184,7 +8490,7 @@
       msg.textContent = String(text);
     }
     function setGwError(err) {
-      setGwFeedback("error", String(err || "Cloud Gateway request failed."));
+      setGwFeedback("error", humanizeDesktopError(err, "Cloud Gateway request failed."));
     }
     function applyCloudGatewayUi(st) {
       const badge = $("gw-status-badge");
@@ -8245,18 +8551,16 @@
             statusEl.textContent = "Connecting automatically in the background…";
           } else if (rKind === "error") {
             statusEl.textContent = st?.reachability_error
-              ? `Connection interrupted (${st.reachability_error}). Retrying automatically.`
+              ? `Connection interrupted (${humanizeDesktopError(st.reachability_error, "network issue")}). Retrying automatically.`
               : "Connection interrupted. Retrying automatically.";
           } else {
             statusEl.textContent = "Turn on \"Reachable from my phone\" to connect this computer automatically.";
           }
         }
         if (metaEl) {
-          const parts = [];
-          if (st.node_id) parts.push(`Node ${st.node_id}`);
-          if (st.tenant_id) parts.push(`Tenant ${st.tenant_id}`);
-          metaEl.textContent = parts.join(" · ");
-          metaEl.classList.toggle("hidden", parts.length === 0);
+          const friendlyDevice = String(st.device_name || st.node_name || "").trim();
+          metaEl.textContent = friendlyDevice ? `Device: ${friendlyDevice}` : "";
+          metaEl.classList.toggle("hidden", !friendlyDevice);
         }
         if (reachableRow) reachableRow.classList.remove("hidden");
         if (reachableToggle) reachableToggle.setAttribute("aria-checked", reachable ? "true" : "false");
@@ -8344,6 +8648,7 @@
         const active = btn.getAttribute("data-proxy-mode") === netProxyState.mode;
         btn.classList.toggle("btn-primary", active);
         btn.setAttribute("aria-checked", active ? "true" : "false");
+        btn.setAttribute("tabindex", active ? "0" : "-1");
       });
       const descEl = $("net-proxy-mode-desc");
       if (descEl) descEl.textContent = PROXY_MODE_DESCS[netProxyState.mode] || "";
@@ -8441,9 +8746,19 @@
         // Optional on minimal builds without Tauri IPC
       }
     }
-    document.querySelectorAll("#net-proxy-mode-seg [data-proxy-mode]").forEach((btn) => {
+    const proxyModeBtns = Array.from(document.querySelectorAll("#net-proxy-mode-seg [data-proxy-mode]"));
+    proxyModeBtns.forEach((btn, idx) => {
       btn.addEventListener("click", () => {
         applyNetProxyModeUi(btn.getAttribute("data-proxy-mode") || "automatic");
+      });
+      btn.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+        e.preventDefault();
+        const dir = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1;
+        const nextBtn = proxyModeBtns[(idx + dir + proxyModeBtns.length) % proxyModeBtns.length];
+        if (!nextBtn) return;
+        applyNetProxyModeUi(nextBtn.getAttribute("data-proxy-mode") || "automatic");
+        nextBtn.focus();
       });
     });
     $("net-proxy-auth-toggle")?.addEventListener("change", (e) => {
@@ -8458,7 +8773,11 @@
           applyNetCaUi();
         }
       } catch (err) {
-        showNetProxyTestResult({ ok: false, headline: "Could not open file picker", detail: String(err) });
+        showNetProxyTestResult({
+          ok: false,
+          headline: "Could not open file picker",
+          detail: humanizeDesktopError(err, "Unable to choose a certificate file."),
+        });
       }
     });
     $("net-ca-clear-btn")?.addEventListener("click", () => {
@@ -8472,7 +8791,11 @@
         renderNetProxyView(view);
         showNetProxyTestResult({ ok: true, headline: `Removed password from ${netProxyState.keychainLabel}`, detail: "" });
       } catch (err) {
-        showNetProxyTestResult({ ok: false, headline: "Could not clear saved password", detail: String(err) });
+        showNetProxyTestResult({
+          ok: false,
+          headline: "Could not clear saved password",
+          detail: humanizeDesktopError(err, "Unable to remove the saved proxy password."),
+        });
       }
     });
     $("net-proxy-save-btn")?.addEventListener("click", async () => {
@@ -8481,7 +8804,11 @@
         renderNetProxyView(view);
         showNetProxyTestResult({ ok: true, headline: "Network settings saved", detail: "Changes apply immediately to new connections." });
       } catch (err) {
-        showNetProxyTestResult({ ok: false, headline: "Could not save settings", detail: String(err) });
+        showNetProxyTestResult({
+          ok: false,
+          headline: "Could not save settings",
+          detail: humanizeDesktopError(err, "Unable to save network settings."),
+        });
       }
     });
     $("net-proxy-test-btn")?.addEventListener("click", async () => {
@@ -8500,7 +8827,11 @@
         const res = await tauriInvoke("test_proxy_connection_cmd", { input: collectNetProxyInput() });
         showNetProxyTestResult(res);
       } catch (err) {
-        showNetProxyTestResult({ ok: false, headline: "Test failed", detail: String(err) });
+        showNetProxyTestResult({
+          ok: false,
+          headline: "Test failed",
+          detail: humanizeDesktopError(err, "Could not reach the internet with these settings."),
+        });
       } finally {
         if (btn) {
           btn.disabled = false;
@@ -9698,10 +10029,10 @@
         if ($("add-ws-configure-sync-checkbox")) {
           $("add-ws-configure-sync-checkbox").checked = false;
         }
-        state.addWsOpen = false;
         state.addWsPickedDir = "";
         $("add-ws-name").value = "";
         $("add-ws-custom-dir").value = "";
+        closeAddWorkspaceModal({ restoreFocus: !wantCloudSync });
         setToast("success", `Knowledge base "${name}" created.`);
         render();
         if (wantCloudSync) {
@@ -9710,22 +10041,43 @@
       }
     });
 
+    function isEditableElement(node) {
+      if (!node || typeof node !== "object" || node.nodeType !== 1) return false;
+      if (node.closest?.(".hidden")) return false;
+      const tag = node.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      if (node.isContentEditable) return true;
+      const role = node.getAttribute?.("role");
+      if (role === "textbox" || role === "combobox" || role === "searchbox") return true;
+      if (node.classList?.contains?.("cm-content") || node.classList?.contains?.("cm-editor")) return true;
+      return false;
+    }
+
+    function isEditableKeyboardEvent(e) {
+      if (typeof e.composedPath === "function") {
+        for (const node of e.composedPath()) {
+          if (isEditableElement(node)) return true;
+        }
+      }
+      let active = document.activeElement;
+      while (active) {
+        if (isEditableElement(active)) return true;
+        active = active.shadowRoot?.activeElement || null;
+      }
+      return false;
+    }
+
     // Global keyboard shortcuts
     document.addEventListener("keydown", (e) => {
+      if (handleModalKeydown(e)) return;
+      if (e.defaultPrevented) return;
+
       if (e.key === "Escape") {
         if (state.syncMigration.active) {
           return;
         }
-        if (state.qcOpen) {
-          closeQuickCaptureModal();
-        } else if (!$("modal-mobile-settings")?.classList.contains("hidden")) {
-          closeMobileSettingsSheet();
-        } else if (state.mobilePairSheetOpen) {
-          closeMobilePairSheet();
-        } else if (state.syncModalOpen) {
-          closeSyncConfigModal();
-        } else if (state.addWsOpen) {
-          closeAddWorkspaceModal();
+        if (state.sidebarDrawerOpen) {
+          setSidebarDrawerOpen(false);
         } else if (state.pendingRestorePath) {
           state.pendingRestorePath = null;
           renderHealthView(state.snapshot);
@@ -9746,6 +10098,8 @@
         return;
       }
 
+      if (isEditableKeyboardEvent(e)) return;
+
       if (
         state.activeView === "explore" &&
         state.exploreReturnView &&
@@ -9762,12 +10116,6 @@
       const mod = e.metaKey || e.ctrlKey;
       if (!mod || e.altKey || e.shiftKey) return;
 
-      const activeEl = document.activeElement;
-      const tag = activeEl?.tagName;
-      const isVisibleField =
-        (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") &&
-        !activeEl.closest(".hidden");
-      if (isVisibleField && e.key.toLowerCase() !== "r") return;
       if (isMobileShell()) {
         if (e.key === ",") {
           e.preventDefault();
@@ -9785,6 +10133,10 @@
       if (e.key === "\\") {
         if (isMobileShell()) return;
         e.preventDefault();
+        if (isNarrowDesktopViewport()) {
+          setSidebarDrawerOpen(!state.sidebarDrawerOpen);
+          return;
+        }
         state.sidebarCollapsed = !state.sidebarCollapsed;
         try {
           localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, state.sidebarCollapsed ? "1" : "0");
@@ -10093,10 +10445,6 @@
         renderNotificationSettings(state.snapshot);
       }
     });
-    tauriListen("escurel://live-update", () => {
-      invalidateHostReadCache(state.snapshot);
-      refreshActiveLiveViews();
-    });
     tauriListen("escurel://outbox-changed", (event) => applyOutboxChanged(event?.payload));
     tauriListen("escurel://open-quick-capture", () => openQuickCaptureModal());
     tauriListen("escurel://send-to-files", (event) => void handleSendToFilesEvent(event?.payload));
@@ -10382,7 +10730,6 @@
     });
   }
 
-  let mobileSettingsOpener = null;
   let mobileHistoryDepth = 0;
   function pushMobileHistory(marker) {
     try {
@@ -10402,15 +10749,6 @@
       }
     }
   }
-  function setBackgroundInert(inert) {
-    const shell = document.querySelector(".app-shell");
-    if (!shell) return;
-    if (inert) {
-      shell.setAttribute("inert", "");
-    } else {
-      shell.removeAttribute("inert");
-    }
-  }
 
   function initThemePreference() {
     let saved = "system";
@@ -10425,7 +10763,6 @@
   function openMobileSettingsSheet() {
     const modal = $("modal-mobile-settings");
     if (!modal) return;
-    mobileSettingsOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const snap = state.snapshot;
     const connName = $("mobile-settings-conn-name");
     const connDesc = $("mobile-settings-conn-desc");
@@ -10461,21 +10798,19 @@
       verRow.classList.toggle("hidden", !verEl.textContent);
     }
     initThemePreference();
-    setBackgroundInert(true);
-    modal.classList.remove("hidden");
-    $("mobile-settings-close-btn")?.focus();
+    openModal("modal-mobile-settings", {
+      initialFocus: () => $("mobile-settings-close-btn"),
+      onClose: () => closeMobileSettingsSheet(),
+    });
     pushMobileHistory({ escurelSheet: "settings" });
   }
 
   function closeMobileSettingsSheet(fromPopState = false) {
     const modal = $("modal-mobile-settings");
     if (!modal || modal.classList.contains("hidden")) return;
-    modal.classList.add("hidden");
     $("mobile-signout-confirm")?.classList.add("hidden");
-    setBackgroundInert(false);
+    closeModal("modal-mobile-settings");
     if (!fromPopState) popMobileHistoryIfPushed();
-    mobileSettingsOpener?.focus?.();
-    mobileSettingsOpener = null;
   }
 
   function syncMobileTopbarState() {
@@ -10500,6 +10835,7 @@
   }
 
   function renderMobileShell(snap) {
+    if (!isMobileShell()) return;
     const topTitle = $("mobile-topbar-title");
     if (topTitle) {
       topTitle.textContent =
@@ -10991,11 +11327,56 @@
     return "FILE";
   }
 
-  let qcOpener = null;
+  function populateQuickCaptureSkillOptions(skillsList) {
+    const dl = $("qc-skill-options");
+    if (!dl) return;
+    dl.replaceChildren();
+    const seen = new Set();
+    for (const s of Array.isArray(skillsList) ? skillsList : []) {
+      const id = String(s?.id || "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const opt = document.createElement("option");
+      opt.value = id;
+      if (s?.title && s.title !== id) {
+        opt.textContent = String(s.title);
+      }
+      dl.appendChild(opt);
+    }
+  }
+
+  async function ensureQuickCaptureSkillsLoaded(snap) {
+    if (!snap || !hasIpc() || !isTargetReachable(snap)) return;
+    const ws = getEffectiveWorkspaceName(snap);
+    const key = `${getTargetKey(snap)}::${ws}`;
+    if (state.availableSkillsKey === key && state.availableSkills.length > 0) {
+      populateQuickCaptureSkillOptions(state.availableSkills);
+      return;
+    }
+    try {
+      const activeTargetId = snap?.active_target || "local";
+      const transport = await getHostTauriTransport(ws, activeTargetId);
+      const all = await transport.listSkills();
+      const filtered = (Array.isArray(all) ? all : []).filter(
+        (s) =>
+          s?.id &&
+          s.id !== "escurel" &&
+          !String(s.id).startsWith("escurel:") &&
+          !String(s.id).startsWith("escurel-") &&
+          s.role !== "report"
+      );
+      state.availableSkills = filtered;
+      state.availableSkillsKey = key;
+      if (state.qcOpen) {
+        populateQuickCaptureSkillOptions(filtered);
+      }
+    } catch {
+      // Best-effort skill autocomplete.
+    }
+  }
+
   function openQuickCaptureModal(prefill = {}) {
-    qcOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     state.qcOpen = true;
-    setBackgroundInert(true);
     state.qcReceipt = null;
     state.qcSubmitting = false;
     const incomingStaged = Array.isArray(prefill.stagedFiles)
@@ -11031,28 +11412,24 @@
       errEl.classList.add("hidden");
     }
     populateWorkspaceSelect($("qc-workspace"), state.snapshot, prefill.workspace);
-    const dl = $("qc-skill-options");
-    if (dl) {
-      dl.replaceChildren();
-      for (const s of state.mobileSkills) {
-        const opt = document.createElement("option");
-        opt.value = s.id;
-        dl.appendChild(opt);
-      }
-    }
+    const cachedSkills = state.availableSkills.length > 0 ? state.availableSkills : state.mobileSkills;
+    populateQuickCaptureSkillOptions(cachedSkills);
+    void ensureQuickCaptureSkillsLoaded(state.snapshot);
     const recBtn = $("qc-record-btn");
     if (recBtn) {
       const canRecord = typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia) && typeof MediaRecorder !== "undefined";
       recBtn.classList.toggle("hidden", !canRecord);
     }
     renderQuickCaptureModal(state.snapshot);
-    setTimeout(() => {
-      if (state.qcSendToPaths.length > 0 || state.qcStagedFiles.length > 0) {
-        $("qc-submit-btn")?.focus();
-      } else {
-        (prefill.body ? $("qc-submit-btn") : $("qc-body"))?.focus();
-      }
-    }, 0);
+    openModal("modal-quick-capture", {
+      initialFocus: () =>
+        state.qcSendToPaths.length > 0 || state.qcStagedFiles.length > 0
+          ? $("qc-submit-btn")
+          : prefill.body
+            ? $("qc-submit-btn")
+            : $("qc-body"),
+      onClose: () => closeQuickCaptureModal(),
+    });
   }
 
   function closeQuickCaptureModal() {
@@ -11068,10 +11445,8 @@
     state.qcStagedFiles = [];
     state.qcReceipt = null;
     state.qcSubmitting = false;
-    setBackgroundInert(false);
+    closeModal("modal-quick-capture");
     renderQuickCaptureModal(state.snapshot);
-    qcOpener?.focus?.();
-    qcOpener = null;
   }
 
   function renderQuickCaptureModal(_snap) {
@@ -11421,7 +11796,7 @@
                 delivered: true,
                 workspace,
                 targetId: selectedTargetId || "",
-                title: "Captured — Open in Inbox",
+                title: "Captured",
                 desc: `Delivered to ${workspace}.`,
               }
             : {
@@ -11693,22 +12068,67 @@
       return;
     }
     for (const dev of devices) {
+      const friendlyName = String(dev.label || "").trim() || "Mobile device";
+      const confirmingRevoke = state.pendingRevokeMobileDeviceId === dev.id;
       const revokeBtn = el("button", {
         type: "button",
         class: "btn btn-sm btn-ghost",
         text: "Revoke",
-        onclick: () => void revokeMobileDevice(dev.id),
+        disabled: confirmingRevoke,
+        onClick: () => {
+          state.pendingRevokeMobileDeviceId = dev.id;
+          renderMobileCompanionCard(state.snapshot);
+        },
       });
-      const metaParts = [dev.workspace, dev.id].filter(Boolean).join(" · ");
-      list.appendChild(
+      const metaText = dev.workspace ? `Knowledge base: ${dev.workspace}` : "Paired mobile device";
+      const rowChildren = [
         el("div", { class: "gw-row" }, [
           el("div", { class: "gw-row-info" }, [
-            el("div", { class: "gw-row-name", text: dev.label || "Mobile device" }),
-            el("div", { class: "gw-row-meta", text: metaParts }),
+            el("div", { class: "gw-row-name", text: friendlyName }),
+            el("div", { class: "gw-row-meta", text: metaText }),
           ]),
           revokeBtn,
-        ])
-      );
+        ]),
+      ];
+      if (confirmingRevoke) {
+        rowChildren.push(
+          el(
+            "div",
+            {
+              class: "gw-confirm-strip",
+              role: "alertdialog",
+              "aria-label": `Confirm revoking ${friendlyName}`,
+            },
+            [
+              el("span", {
+                class: "gw-confirm-text",
+                text: `Revoke access for "${friendlyName}"? It will need to be paired again to reconnect.`,
+              }),
+              el("div", { class: "gw-confirm-actions" }, [
+                el("button", {
+                  type: "button",
+                  class: "btn btn-sm",
+                  text: "Cancel",
+                  onClick: () => {
+                    state.pendingRevokeMobileDeviceId = "";
+                    renderMobileCompanionCard(state.snapshot);
+                  },
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn btn-sm btn-danger",
+                  text: "Revoke Device",
+                  onClick: () => {
+                    state.pendingRevokeMobileDeviceId = "";
+                    void revokeMobileDevice(dev.id, friendlyName);
+                  },
+                }),
+              ]),
+            ]
+          )
+        );
+      }
+      list.appendChild(el("div", { class: "gw-row-stack" }, rowChildren));
     }
   }
 
@@ -11741,17 +12161,19 @@
     }
   }
 
-  async function revokeMobileDevice(id) {
+  async function revokeMobileDevice(id, label) {
     if (!id || !hasIpc()) return;
+    const friendlyName = String(label || "").trim() || "Mobile device";
     try {
       await tauriInvoke("mobile_unpair_cmd", { id, all: false });
       if (state.mobilePairResult?.id === id) clearMobileQrDisplay();
-      state.mobilePairFeedback = `Revoked device ${id}.`;
+      state.mobilePairFeedback = `Revoked access for "${friendlyName}".`;
       state.mobilePairFeedbackKind = "ok";
+      setToast("success", `Revoked access for "${friendlyName}".`);
       await loadMobileStatus({ quiet: true });
       renderMobileCompanionCard(state.snapshot);
     } catch (err) {
-      state.mobilePairFeedback = errorText(err);
+      state.mobilePairFeedback = humanizeDesktopError(err, `Could not revoke "${friendlyName}".`);
       state.mobilePairFeedbackKind = "err";
       renderMobileCompanionCard(state.snapshot);
     }
@@ -11772,6 +12194,10 @@
       gwInput.value = "https://gateway.escurel.io";
     }
     renderMobilePairSheet(state.snapshot);
+    openModal("modal-mobile-pair", {
+      initialFocus: () => $("mobile-pair-sheet-close-btn"),
+      onClose: () => closeMobilePairSheet(),
+    });
   }
 
   function closeMobilePairSheet() {
@@ -11789,6 +12215,7 @@
     if (hasIpc()) {
       void tauriInvoke("cancel_pending_pair_cmd").catch(() => {});
     }
+    closeModal("modal-mobile-pair");
     renderMobilePairSheet(state.snapshot);
   }
 
@@ -11941,12 +12368,14 @@
       state.mobilePairSheetOpen = true;
       state.mobilePairSheetError = "";
       renderMobilePairSheet(state.snapshot);
+      openModal("modal-mobile-pair", { onClose: () => closeMobilePairSheet() });
     } catch (err) {
       if (state.mobilePairPreviewSeq !== seq) return;
       state.pendingPairUri = null;
       state.mobilePairSheetOpen = true;
       state.mobilePairSheetError = errorText(err);
       renderMobilePairSheet(state.snapshot);
+      openModal("modal-mobile-pair", { onClose: () => closeMobilePairSheet() });
     } finally {
       if (state.mobilePairPreviewSeq === seq) {
         state.mobilePairPreviewInFlight = false;
@@ -11968,6 +12397,7 @@
       state.pendingPairUri = null;
       state.mobilePairSheetOpen = false;
       state.mobilePairSheetError = "";
+      closeModal("modal-mobile-pair");
       setToast("success", `Connected to ${res?.label || res?.workspace || "desktop"}.`);
       await refresh();
       if (state.platformMobile) setView("inbox");
@@ -11975,6 +12405,7 @@
       state.pendingPairUri = null;
       state.mobilePairSheetOpen = true;
       state.mobilePairSheetError = errorText(err);
+      openModal("modal-mobile-pair", { onClose: () => closeMobilePairSheet() });
     } finally {
       state.mobilePairConfirmBusy = false;
       renderMobilePairSheet(state.snapshot);
@@ -12011,6 +12442,7 @@
       state.mobilePairSheetOpen = true;
       state.mobilePairSheetError = classified.error;
       renderMobilePairSheet(state.snapshot);
+      openModal("modal-mobile-pair", { onClose: () => closeMobilePairSheet() });
       return;
     }
 
@@ -12019,6 +12451,7 @@
       state.mobilePairSheetOpen = true;
       state.mobilePairSheetError = classified.message;
       renderMobilePairSheet(state.snapshot);
+      openModal("modal-mobile-pair", { onClose: () => closeMobilePairSheet() });
       return;
     }
 
@@ -12044,6 +12477,7 @@
       state.mobileGwHostPreview = previewHost;
       state.mobilePairStep = "signin";
       renderMobilePairSheet(state.snapshot);
+      openModal("modal-mobile-pair", { onClose: () => closeMobilePairSheet() });
       return;
     }
 
