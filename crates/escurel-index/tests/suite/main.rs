@@ -79,6 +79,7 @@ mod system_skill_seeding;
 mod two_pass;
 mod utc_timestamps;
 mod validate;
+mod viz_export_e2e;
 mod write_acl;
 mod write_attribution;
 mod write_document_blocks;
