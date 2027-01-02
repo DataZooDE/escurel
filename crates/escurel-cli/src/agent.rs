@@ -104,10 +104,39 @@ pub struct InstanceListArgs {
     pub limit: u32,
 }
 
+#[derive(Args, Debug)]
+pub struct ExpandArgs {
+    pub page_id: String,
+    /// RFC 3339 time-travel cut; the page is null if born after it.
+    #[arg(long)]
+    pub as_of: Option<String>,
+    /// What-if overlay / branch scenario to read against.
+    #[arg(long)]
+    pub scenario: Option<String>,
+    /// Return ALL chunks of a document instance instead of the bounded lead.
+    #[arg(long)]
+    pub full: bool,
+    /// Also return the stored markdown verbatim as `content` (plain reads only).
+    #[arg(long)]
+    pub raw: bool,
+    /// Execute embedded visualization blocks and return SVG data URIs under `rendered_viz`.
+    #[arg(long, alias = "viz-render")]
+    pub render_viz: bool,
+    /// Evaluate embedded visualization blocks and return compact summaries under `visualizations`.
+    #[arg(long)]
+    pub viz_summary: bool,
+    /// Visualization theme variant (`light` or `dark`).
+    #[arg(long, value_enum)]
+    pub viz_theme: Option<crate::export::VizThemeArg>,
+    /// Target visualization pixel width (clamped 240..=1600 server-side).
+    #[arg(long)]
+    pub viz_width: Option<u32>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum PageCmd {
     /// Fetch a page's frontmatter + body + outbound wikilinks.
-    Expand { page_id: String },
+    Expand(ExpandArgs),
     /// Dry-run the indexer over a draft body (read from stdin) without
     /// committing.
     Validate { page_id: String },
@@ -218,6 +247,13 @@ pub struct NeighboursArgs {
     /// Filter to a specific link skill (e.g. "meeting").
     #[arg(long)]
     pub link_skill: Option<String>,
+    /// RFC 3339 time-travel cut; edges from sources born after it are hidden.
+    #[arg(long)]
+    pub as_of: Option<String>,
+    /// What-if overlay; edges are filtered by their source page's scenario.
+    #[arg(long)]
+    pub scenario: Option<String>,
+    /// Maximum number of edges to return (0 = all; applied to the returned edge list).
     #[arg(long, default_value_t = 0)]
     pub limit: u32,
 }
@@ -412,7 +448,7 @@ pub enum RunCmd {
         /// The root event id.
         #[arg(long)]
         root_event: String,
-        /// `events`, `runs`, `drafts`; repeatable. Empty = all.
+        /// `events`, `runs`, `drafts`, `tool_calls`; repeatable. Empty = all node types (`events`, `runs`, `drafts`).
         #[arg(long = "include")]
         include: Vec<String>,
         /// Events per page; 0 = the server's default.
@@ -764,7 +800,7 @@ pub async fn run(client: &Client, cmd: Command) -> Result<Value> {
         Command::Skill(SkillCmd::Export(a)) => crate::skill_io::export(client, a).await,
         Command::Skill(SkillCmd::Import(a)) => crate::skill_io::import(client, a).await,
         Command::Instance(InstanceCmd::List(a)) => list_instances(client, a).await,
-        Command::Page(PageCmd::Expand { page_id }) => expand(client, page_id).await,
+        Command::Page(PageCmd::Expand(a)) => expand(client, a).await,
         Command::Page(PageCmd::Validate { page_id }) => validate(client, page_id).await,
         Command::Page(PageCmd::Update { page_id }) => update_page(client, page_id).await,
         Command::Page(PageCmd::Delete {
@@ -990,13 +1026,20 @@ async fn list_instances(client: &Client, a: InstanceListArgs) -> Result<Value> {
     Ok(json!({ "instances": instances }))
 }
 
-async fn expand(client: &Client, page_id: String) -> Result<Value> {
+async fn expand(client: &Client, a: ExpandArgs) -> Result<Value> {
     let resp = client
         .expand(ExpandRequest {
-            page_id,
+            page_id: a.page_id,
             anchor: String::new(),
             version: String::new(),
-            ..Default::default()
+            as_of: a.as_of.unwrap_or_default(),
+            scenario: a.scenario.unwrap_or_default(),
+            full: a.full,
+            raw: a.raw,
+            render_viz: a.render_viz,
+            viz_summary: a.viz_summary,
+            viz_theme: a.viz_theme.map(|t| t.as_wire().to_owned()),
+            viz_width: a.viz_width,
         })
         .await?;
     Ok(expand_json(resp))
@@ -1025,22 +1068,35 @@ fn expand_json(resp: escurel_client::ExpandResponse) -> Value {
     if let Some(version) = resp.version {
         out["version"] = json!(version);
     }
+    if let Some(content) = resp.content {
+        out["content"] = json!(content);
+    }
     // Shadowed-base drift object (REQ-LAYER-03): printed only when the
     // server reports one (a tenant overlay shadowing a pack base skill).
     if let Some(shadow) = resp.shadow {
         out["shadow"] = shadow;
     }
+    if let Some(proj) = resp.backend_projection {
+        out["backend_projection"] = proj;
+    }
+    if let Some(viz) = resp.visualizations {
+        out["visualizations"] = viz;
+    }
+    if let Some(rendered) = resp.rendered_viz {
+        out["rendered_viz"] = rendered;
+    }
     out
 }
 
 /// Parse an optional CLI string argument as JSON; empty/absent → `null`.
-/// Invalid JSON is wrapped as a JSON string so a stray value still
-/// round-trips rather than hard-erroring.
-fn parse_json_arg(s: Option<String>) -> Value {
+/// Malformed JSON is rejected with a clear usage error instead of being
+/// silently wrapped as a JSON string.
+fn parse_json_arg(flag: &str, s: Option<String>) -> Result<Value> {
     match s {
-        None => Value::Null,
-        Some(s) if s.trim().is_empty() => Value::Null,
-        Some(s) => serde_json::from_str(&s).unwrap_or(Value::String(s)),
+        None => Ok(Value::Null),
+        Some(s) if s.trim().is_empty() => Ok(Value::Null),
+        Some(s) => serde_json::from_str(&s)
+            .with_context(|| format!("invalid JSON for {flag} (quote plain strings as \"...\")")),
     }
 }
 
@@ -1532,10 +1588,11 @@ async fn neighbours(client: &Client, a: NeighboursArgs) -> Result<Value> {
             page_id: a.page_id,
             direction: a.direction,
             link_skill: a.link_skill.unwrap_or_default(),
-            ..Default::default()
+            as_of: a.as_of.unwrap_or_default(),
+            scenario: a.scenario.unwrap_or_default(),
         })
         .await?;
-    let edges: Vec<Value> = resp
+    let mut edges: Vec<Value> = resp
         .edges
         .into_iter()
         .map(|e| {
@@ -1548,6 +1605,9 @@ async fn neighbours(client: &Client, a: NeighboursArgs) -> Result<Value> {
             })
         })
         .collect();
+    if a.limit > 0 {
+        edges.truncate(a.limit as usize);
+    }
     Ok(json!({ "edges": edges }))
 }
 
@@ -1726,7 +1786,7 @@ async fn event_cmd(client: &Client, cmd: EventCmd) -> Result<Value> {
                     instance_page_id: a.instance.unwrap_or_default(),
                     title: a.title,
                     body,
-                    provenance: parse_json_arg(a.provenance),
+                    provenance: parse_json_arg("--provenance", a.provenance)?,
                     kind: a.kind.unwrap_or_default(),
                 })
                 .await?;
@@ -2041,7 +2101,7 @@ async fn query_instance(client: &Client, a: QueryInstanceArgs) -> Result<Value> 
     let resp = client
         .query_instance(QueryInstanceRequest {
             query_ref: a.query_ref,
-            params: parse_json_arg(Some(a.params)),
+            params: parse_json_arg("--params", Some(a.params))?,
         })
         .await?;
     Ok(json!({
@@ -2066,7 +2126,7 @@ async fn chat_append(client: &Client, a: ChatAppendArgs) -> Result<Value> {
             content,
             author: a.author.unwrap_or_default(),
             ts: a.ts.unwrap_or_default(),
-            metadata: parse_json_arg(a.metadata),
+            metadata: parse_json_arg("--metadata", a.metadata)?,
             msg_id: a.msg_id.unwrap_or_default(),
             embed: !a.no_embed,
             page_revision_sha256: a.page_revision_sha256.unwrap_or_default(),
@@ -2193,15 +2253,48 @@ mod tests {
         let resp = escurel_client::ExpandResponse {
             content_sha256: Some("a".repeat(64)),
             version: Some("v42".to_owned()),
+            rendered_viz: Some(serde_json::json!([{ "id": "v1" }])),
+            visualizations: Some(serde_json::json!([{ "label": "s1" }])),
             ..Default::default()
         };
         let with_guard = super::expand_json(resp);
         assert_eq!(with_guard["content_sha256"], "a".repeat(64));
         assert_eq!(with_guard["version"], "v42");
+        assert_eq!(with_guard["rendered_viz"][0]["id"], "v1");
+        assert_eq!(with_guard["visualizations"][0]["label"], "s1");
 
         let empty = super::expand_json(escurel_client::ExpandResponse::default());
         assert!(empty.get("content_sha256").is_none());
         assert!(empty.get("version").is_none());
+        assert!(empty.get("rendered_viz").is_none());
+        assert!(empty.get("visualizations").is_none());
+    }
+
+    #[test]
+    fn parse_json_arg_parses_valid_json_and_rejects_malformed() {
+        assert_eq!(
+            super::parse_json_arg("--params", None).unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            super::parse_json_arg("--params", Some("   ".to_owned())).unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            super::parse_json_arg("--params", Some(r#"{"a":1}"#.to_owned())).unwrap(),
+            serde_json::json!({ "a": 1 })
+        );
+        assert_eq!(
+            super::parse_json_arg("--metadata", Some(r#""plain""#.to_owned())).unwrap(),
+            serde_json::json!("plain")
+        );
+        for bad in ["{bad", "[1,2", "not-json", r#"{"a":}"#] {
+            let err = super::parse_json_arg("--provenance", Some(bad.to_owned())).unwrap_err();
+            assert!(
+                err.to_string().contains("--provenance"),
+                "expected flag name in error for `{bad}`, got: {err}"
+            );
+        }
     }
 
     #[test]

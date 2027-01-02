@@ -1433,7 +1433,12 @@ fn crash_recovery_journal_detected_by_doctor_and_recovered_via_rollback_and_resu
 
     // 1. Simulate interrupted migration -> doctor MUST fail with `migration_pending`, sync status reports `migrating`.
     write_interrupted_journal("copying_files");
-    let doc_fail = cli.run_json(&["doctor"]);
+    let doc_fail_out = cli.cmd(&["doctor"]);
+    assert!(
+        !doc_fail_out.status.success(),
+        "doctor must exit non-zero on unfinished journal"
+    );
+    let doc_fail: Value = serde_json::from_slice(&doc_fail_out.stdout).expect("doctor JSON");
     assert_eq!(
         doc_fail["ok"], false,
         "doctor must fail on unfinished journal: {doc_fail}"

@@ -1267,9 +1267,9 @@ fn connect_agy_cli_merges_mcp_config_and_handles_skill_flag() {
     let skill_path = env
         .root
         .path()
-        .join(".gemini/config/skills/escurel-kb/SKILL.md");
+        .join(".gemini/config/skills/escurel-kb-personal/SKILL.md");
 
-    // 1. Default writes both mcp_config.json and ~/.gemini/config/skills/escurel-kb/SKILL.md.
+    // 1. Default writes both mcp_config.json and ~/.gemini/config/skills/escurel-kb-personal/SKILL.md.
     let res = env.run_json(&[
         "connect",
         "agy-cli",

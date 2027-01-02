@@ -123,6 +123,25 @@ impl IsolatedCli {
         })
     }
 
+    fn run_json_expect_fail(&self, args: &[&str]) -> Value {
+        let out = self.cmd(args);
+        assert!(
+            !out.status.success(),
+            "expected escurel {:?} to exit non-zero, got {:?}:\nstdout: {}\nstderr: {}",
+            args,
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON stdout from failing escurel {:?}: {e}\nstdout: {}",
+                args,
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    }
+
     fn config_path(&self) -> PathBuf {
         self.config_home.join("escurel/config.toml")
     }
@@ -546,7 +565,9 @@ Unique watcher token kugelblitz-928374 indexed from visible Escurel folder.\n";
             .contains(expected_personal.to_str().unwrap()),
         "status must surface workspace_dir: {status}"
     );
-    let doctor = cli.run_json(&["doctor"]);
+    // `work` was just added while the daemon is running and is not seeded yet,
+    // so `doctor` exits non-zero while still emitting its structured report.
+    let doctor = cli.run_json_expect_fail(&["doctor"]);
     assert!(
         doctor
             .to_string()
@@ -1501,7 +1522,7 @@ fn malformed_config_json_error_keeps_toml_cause_without_echoing_the_line() {
     let human = cli.cmd(&["--format", "table", "up"]);
     assert!(String::from_utf8_lossy(&human.stderr).contains("line 3"));
 
-    let doctor = cli.run_json(&["doctor"]);
+    let doctor = cli.run_json_expect_fail(&["doctor"]);
     let detail = doctor_check(&doctor, "config")["detail"].as_str().unwrap();
     assert!(detail.contains("line 3"), "{detail}");
 }
@@ -1533,7 +1554,7 @@ fn doctor_before_first_up_hints_how_to_seed_the_pack() {
     let cli = IsolatedCli::new();
     cli.init_personal();
 
-    let doctor = cli.run_json(&["doctor"]);
+    let doctor = cli.run_json_expect_fail(&["doctor"]);
     let pack = doctor_check(&doctor, "workspace:personal:pack");
     assert_eq!(pack["ok"], false);
     assert_eq!(pack["status"], "pack_not_seeded");
@@ -1541,13 +1562,14 @@ fn doctor_before_first_up_hints_how_to_seed_the_pack() {
     assert_eq!(pack["fix_hint"], HINT);
 
     let table = cli.cmd(&["doctor", "--format", "table"]);
+    assert!(!table.status.success());
     assert!(String::from_utf8_lossy(&table.stdout).contains(HINT));
 
     // With the daemon up, `up` would fail, so the hint must be a restart.
     cli.run_json(&["up"]);
     let skills = cli._root.path().join("Escurel/personal/markdown/skills");
     std::fs::remove_dir_all(&skills).unwrap();
-    let doctor = cli.run_json(&["doctor"]);
+    let doctor = cli.run_json_expect_fail(&["doctor"]);
     let pack = doctor_check(&doctor, "workspace:personal:pack");
     assert_eq!(pack["status"], "pack_not_seeded");
     assert!(
@@ -1571,7 +1593,7 @@ fn doctor_checks_the_internal_content_root_when_no_folder_is_synced() {
     assert!(init.status.success());
     assert!(!cli._root.path().join("Escurel").exists());
 
-    let before = cli.run_json(&["doctor"]);
+    let before = cli.run_json_expect_fail(&["doctor"]);
     let detail = doctor_check(&before, "workspace:personal:pack")["detail"].clone();
     assert!(
         detail
@@ -1604,7 +1626,8 @@ fn doctor_lists_sync_conflict_copies() {
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        let doctor = cli.run_json(&["doctor"]);
+        let out = cli.cmd(&["doctor"]);
+        let doctor: Value = serde_json::from_slice(&out.stdout).expect("doctor JSON");
         let found = doctor["checks"]
             .as_array()
             .unwrap()
@@ -1612,6 +1635,10 @@ fn doctor_lists_sync_conflict_copies() {
             .find(|c| c["name"] == "workspace:personal:sync_conflicts")
             .cloned();
         if let Some(check) = found {
+            assert!(
+                !out.status.success(),
+                "doctor must exit non-zero on conflict"
+            );
             assert_eq!(check["ok"], false);
             assert_eq!(doctor["ok"], false);
             assert!(

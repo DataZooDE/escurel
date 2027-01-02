@@ -22,13 +22,13 @@ include!(concat!(env!("OUT_DIR"), "/embedded_vsix.rs"));
 
 #[derive(Subcommand, Debug)]
 pub enum ConnectCmd {
-    /// Register an `escurel-<workspace>` stdio MCP entry (and optional `escurel-kb` skill) for Claude Code.
+    /// Register an `escurel-<workspace>` stdio MCP entry (and optional `escurel-kb-<workspace>` skill) for Claude Code.
     ClaudeCode(ClaudeCodeArgs),
     /// Backup and merge an `escurel-<workspace>` stdio MCP entry into `claude_desktop_config.json`.
     ClaudeDesktop(ClaudeDesktopArgs),
     /// Backup and merge an `escurel-<workspace>` stdio MCP entry into Antigravity `mcp_config.json`.
     AntigravityDesktop(AntigravityDesktopArgs),
-    /// Register an `escurel-<workspace>` stdio MCP entry (and optional `escurel-kb` skill) for AGY CLI.
+    /// Register an `escurel-<workspace>` stdio MCP entry (and optional `escurel-kb-<workspace>` skill) for AGY CLI.
     AgyCli(AgyCliArgs),
     /// Wire OpenAI local runtime `config.toml` and emit a manual STDIO snippet for ChatGPT Desktop.
     ChatgptDesktop(ChatgptDesktopArgs),
@@ -847,13 +847,14 @@ fn run_antigravity_mcp(spec: AntigravityConnectSpec, ctx: CliConnectContext<'_>)
         None
     };
 
+    let skill_name = format!("escurel-kb-{workspace}");
     let skill_path = if spec.write_skill {
         let h = home_dir()?;
         Some(
             h.join(".gemini")
                 .join("config")
                 .join("skills")
-                .join("escurel-kb")
+                .join(&skill_name)
                 .join("SKILL.md"),
         )
     } else {
@@ -896,7 +897,7 @@ fn run_antigravity_mcp(spec: AntigravityConnectSpec, ctx: CliConnectContext<'_>)
     let written_skill = match skill_path {
         Some(ref sp) => Some(write_skill_snippet(
             sp,
-            "escurel-kb",
+            &skill_name,
             &workspace,
             &server_name,
         )?),

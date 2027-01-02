@@ -3499,8 +3499,39 @@ pub fn run_workspaces(bin: &Path) -> Result<Vec<WorkspaceSummary>, CliError> {
 }
 
 /// Invoke `escurel doctor` and return the parsed JSON report.
+///
+/// `escurel doctor` exits with status `1` whenever any check reports `ok: false`
+/// while still emitting the complete diagnostic JSON report on stdout; accept
+/// that report so Desktop Health Check can render unhealthy diagnostics cleanly.
 pub fn run_doctor(bin: &Path) -> Result<Value, CliError> {
-    run_cli_json_value(bin, &["doctor".to_owned()])
+    let args = ["doctor".to_owned()];
+    let mut cmd = Command::new(bin);
+    cmd.args(&args);
+    configure_no_window(&mut cmd);
+    let timeout = cli_capture_timeout(&args);
+    let (status, stdout_bytes, stderr_bytes) =
+        run_command_capture_via_tempfiles(&mut cmd, bin, &args, timeout)?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    if let Ok(val) = serde_json::from_str::<Value>(&stdout)
+        && val.is_object()
+        && val.get("ok").and_then(Value::as_bool).is_some()
+        && val.get("checks").and_then(Value::as_array).is_some()
+    {
+        return Ok(val);
+    }
+    if !status.success() {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_owned()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim().to_owned()
+        } else {
+            format!("exit status {status}")
+        };
+        return Err(CliError::new(sanitize_cli_failure(&detail)));
+    }
+    serde_json::from_str(&stdout)
+        .map_err(|e| CliError::new(format!("invalid JSON from `escurel doctor`: {e}")))
 }
 
 /// Build CLI arguments for `escurel [--workspace <ws>] mobile pair [--url <url>] [--label <label>]`.
@@ -8310,6 +8341,37 @@ esac
         assert_eq!(backup["status"], "backed_up");
         assert_eq!(backup["workspace"], "personal");
         assert!(run_cli(&bin, &["bogus".to_owned()]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_doctor_accepts_exit_1_diagnostic_report_and_rejects_real_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // 1. Unhealthy report: exits 1 while emitting `{ "ok": false, "checks": [...] }`.
+        let unhealthy_bin = dir.path().join("escurel-unhealthy");
+        std::fs::write(
+            &unhealthy_bin,
+            "#!/bin/sh\necho '{\"ok\":false,\"checks\":[{\"name\":\"config\",\"ok\":false}]}'\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&unhealthy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let report = run_doctor(&unhealthy_bin).expect("unhealthy doctor report should parse");
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["checks"][0]["name"], "config");
+
+        // 2. Genuine failure (non-report stderr + exit 1) still returns Err.
+        let crash_bin = dir.path().join("escurel-crash");
+        std::fs::write(
+            &crash_bin,
+            "#!/bin/sh\necho '{\"error\":\"fatal crash\"}' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&crash_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = run_doctor(&crash_bin).expect_err("crash must return Err");
+        assert!(err.message.contains("fatal crash"), "{}", err.message);
     }
 
     #[test]

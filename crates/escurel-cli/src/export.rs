@@ -43,7 +43,7 @@ pub enum VizThemeArg {
 }
 
 impl VizThemeArg {
-    fn as_wire(self) -> &'static str {
+    pub(crate) fn as_wire(self) -> &'static str {
         match self {
             Self::Light => "light",
             Self::Dark => "dark",
@@ -55,13 +55,13 @@ impl VizThemeArg {
 pub struct ExportArgs {
     /// Repo-relative page id to export (e.g. `markdown/instances/dashboard/q3.md`).
     pub page_id: String,
-    /// Output format: standalone `html` or `markdown` + SVG asset files (accepts `--format` or `--as`).
+    /// Output format: standalone `html` or `markdown` + SVG asset files (accepts `--as` or `--format html|markdown`).
     #[arg(id = "export_format", long = "as", value_enum)]
     pub format: ExportFormat,
-    /// Output file path for the exported HTML or Markdown document.
+    /// Output file path for the exported HTML or Markdown document (required for `--as markdown`; when omitted for `--as html`, the HTML is returned inside the JSON output).
     #[arg(long)]
-    pub out: PathBuf,
-    /// Relative directory name for SVG assets when `--format markdown` (default: `assets`).
+    pub out: Option<PathBuf>,
+    /// Relative directory name for SVG assets when `--as markdown` (default: `assets`).
     #[arg(long)]
     pub assets_dir: Option<PathBuf>,
     /// Visualization theme variant (`light` or `dark`).
@@ -429,13 +429,18 @@ pub async fn cmd_export(client: &Client, args: &ExportArgs) -> Result<Value> {
         None
     };
 
+    if args.format == ExportFormat::Markdown && args.out.is_none() {
+        bail!("--out <PATH> is required when exporting as markdown");
+    }
+
     // Refuse symlink on `--out` before even hitting the network.
-    if let Ok(meta) = fs::symlink_metadata(&args.out)
+    if let Some(out_path) = args.out.as_deref()
+        && let Ok(meta) = fs::symlink_metadata(out_path)
         && meta.file_type().is_symlink()
     {
         bail!(
             "refusing to write to symlink target: {}",
-            args.out.display()
+            out_path.display()
         );
     }
 
@@ -457,16 +462,29 @@ pub async fn cmd_export(client: &Client, args: &ExportArgs) -> Result<Value> {
             let html = resp["html"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("server export_page response missing `html`"))?;
-            write_file_no_follow(&args.out, html.as_bytes())?;
-            Ok(json!({
-                "page_id": args.page_id,
-                "format": "html",
-                "out": args.out.display().to_string(),
-                "had_errors": had_errors,
-                "viz_errors": viz_errors,
-            }))
+            if let Some(out_path) = args.out.as_deref() {
+                write_file_no_follow(out_path, html.as_bytes())?;
+                Ok(json!({
+                    "page_id": args.page_id,
+                    "format": "html",
+                    "out": out_path.display().to_string(),
+                    "had_errors": had_errors,
+                    "viz_errors": viz_errors,
+                }))
+            } else {
+                Ok(json!({
+                    "page_id": args.page_id,
+                    "format": "html",
+                    "html": html,
+                    "had_errors": had_errors,
+                    "viz_errors": viz_errors,
+                }))
+            }
         }
         ExportFormat::Markdown => {
+            let out_path = args.out.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("--out <PATH> is required when exporting as markdown")
+            })?;
             let markdown = resp["markdown"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("server export_page response missing `markdown`"))?;
@@ -474,13 +492,12 @@ pub async fn cmd_export(client: &Client, args: &ExportArgs) -> Result<Value> {
                 .as_array()
                 .ok_or_else(|| anyhow::anyhow!("server export_page response missing `assets`"))?;
             let (rel_dir, wire_dir) = assets_rel.expect("assets_rel set for markdown");
-            let out_parent = args
-                .out
+            let out_parent = out_path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let out_file = args.out.file_name().ok_or_else(|| {
-                anyhow::anyhow!("output path must name a file: {}", args.out.display())
+            let out_file = out_path.file_name().ok_or_else(|| {
+                anyhow::anyhow!("output path must name a file: {}", out_path.display())
             })?;
 
             // Validate every asset filename and decode bytes before touching disk.
@@ -509,7 +526,7 @@ pub async fn cmd_export(client: &Client, args: &ExportArgs) -> Result<Value> {
             Ok(json!({
                 "page_id": args.page_id,
                 "format": "markdown",
-                "out": args.out.display().to_string(),
+                "out": out_path.display().to_string(),
                 "assets_dir": wire_dir,
                 "assets_written": decoded.len(),
                 "had_errors": had_errors,
@@ -519,9 +536,14 @@ pub async fn cmd_export(client: &Client, args: &ExportArgs) -> Result<Value> {
     }
 }
 
-/// Rewrite `--format` / `--format=<val>` appearing after the `export` subcommand
-/// to `--as` so `escurel export ... --format html|markdown` coexists cleanly with
-/// the global `--format json|table` output switch (matching `skill export --as`).
+fn is_export_format_value(val: &str) -> bool {
+    val.eq_ignore_ascii_case("html") || val.eq_ignore_ascii_case("markdown")
+}
+
+/// Rewrite `--format html|markdown` / `--format=html|markdown` appearing after
+/// the `export` subcommand to `--as` so `escurel export ... --format html|markdown`
+/// coexists cleanly with the global `--format json|table` output switch
+/// (matching `skill export --as`).
 pub(crate) fn normalize_export_format_args(
     args: Vec<std::ffi::OsString>,
 ) -> Vec<std::ffi::OsString> {
@@ -542,7 +564,12 @@ pub(crate) fn normalize_export_format_args(
                 }
                 if matches!(
                     s,
-                    "--server" | "--token" | "--workspace" | "--config" | "--format"
+                    "--server"
+                        | "--token"
+                        | "--token-file"
+                        | "--workspace"
+                        | "--config"
+                        | "--format"
                 ) {
                     out.push(arg);
                     if let Some((_, val)) = it.next() {
@@ -571,14 +598,24 @@ pub(crate) fn normalize_export_format_args(
                 break;
             }
             if s == "--format" {
-                out.push(std::ffi::OsString::from("--as"));
                 if let Some((_, val)) = it.next() {
+                    if val.to_str().is_some_and(is_export_format_value) {
+                        out.push(std::ffi::OsString::from("--as"));
+                    } else {
+                        out.push(arg);
+                    }
                     out.push(val);
+                } else {
+                    out.push(arg);
                 }
                 continue;
             }
             if let Some(rest) = s.strip_prefix("--format=") {
-                out.push(std::ffi::OsString::from(format!("--as={rest}")));
+                if is_export_format_value(rest) {
+                    out.push(std::ffi::OsString::from(format!("--as={rest}")));
+                } else {
+                    out.push(arg);
+                }
                 continue;
             }
         }
@@ -670,6 +707,37 @@ mod tests {
                 "escurel", "skill", "list", "--format", "table"
             ]))),
             vec!["escurel", "skill", "list", "--format", "table"]
+        );
+        // Global `--format json` / `--format=table` after `export` must stay `--format`!
+        assert_eq!(
+            to_str(normalize_export_format_args(to_os(&[
+                "escurel", "export", "p.md", "--as", "html", "--format", "json"
+            ]))),
+            vec![
+                "escurel", "export", "p.md", "--as", "html", "--format", "json"
+            ]
+        );
+        assert_eq!(
+            to_str(normalize_export_format_args(to_os(&[
+                "escurel",
+                "--token-file",
+                "tok.txt",
+                "export",
+                "p.md",
+                "--format",
+                "html",
+                "--format=table"
+            ]))),
+            vec![
+                "escurel",
+                "--token-file",
+                "tok.txt",
+                "export",
+                "p.md",
+                "--as",
+                "html",
+                "--format=table"
+            ]
         );
     }
 
