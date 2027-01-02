@@ -1,7 +1,5 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
-use serde_json::Value;
 use tempfile::TempDir;
 
 use super::*;
@@ -406,8 +404,10 @@ fn inspect_maintenance_lock_and_pending_journal_detect_active_states() {
 #[cfg(unix)]
 #[test]
 fn stream_cli_ndjson_streams_events_redacts_secrets_and_supports_cancel() {
+    use serde_json::Value;
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     let tmp = TempDir::new().unwrap();
     let script = tmp.path().join("fake-sync.sh");
