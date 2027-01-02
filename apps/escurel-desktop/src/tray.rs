@@ -215,9 +215,10 @@ fn build_menu<R: Runtime>(
         .try_state::<TrayPhoneStatus>()
         .and_then(|s| s.0.lock().ok().map(|g| g.clone()))
         .unwrap_or_else(|| "Not connected".to_owned());
-    let phone_item = MenuItemBuilder::with_id("phone_status", format_phone_menu_label(&phone_label))
-        .enabled(false)
-        .build(app)?;
+    let phone_item =
+        MenuItemBuilder::with_id("phone_status", format_phone_menu_label(&phone_label))
+            .enabled(false)
+            .build(app)?;
     builder = builder.item(&phone_item);
 
     if let Some(st) = status
