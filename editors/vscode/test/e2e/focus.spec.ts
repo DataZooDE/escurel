@@ -63,7 +63,7 @@ test('a line on the board opens the thing it names', async ({ stack }) => {
   await board.locator('section.tile').first().locator('button.item').first().click();
   const picker = page.locator('.quick-input-widget');
   await expect(picker).toBeVisible();
-  await expect(picker.getByRole('option', { name: /Apply all changes/ })).toBeVisible();
+  await expect(picker.getByRole('option', { name: /Approve all changes/ })).toBeVisible();
   await stack.shot('21-focus-board-opened-a-decision');
   await page.keyboard.press('Escape');
   await expect(picker).toBeHidden();

@@ -17,7 +17,7 @@ async function approve(stack: Stack, row: RegExp) {
   const item = pane(page, 'Awaiting You').getByRole('treeitem', { name: row }).first();
   await item.hover();
   await item
-    .getByRole('button', { name: /Promote/ })
+    .getByRole('button', { name: /Approve/ })
     .first()
     .click();
 }

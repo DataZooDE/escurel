@@ -396,7 +396,7 @@ export class ReviewController implements vscode.Disposable {
     const target = resolveReviewTarget(arg, activeUri);
 
     if (!target) {
-      void vscode.window.showErrorMessage('Open a change from Awaiting you first, then apply it.');
+      void vscode.window.showErrorMessage('Open a change from Awaiting you first, then approve it.');
       return;
     }
 
@@ -500,8 +500,8 @@ export class ReviewController implements vscode.Disposable {
 
     const before = this.extensions?.hooks.size ? await this.draftsOf(target) : [];
     const gate = await this.beforeDecision('rejected', before, {
-      prompt: `Reason for discarding ${target.kind === 'draft' ? 'draft' : 'changeset'} (optional)`,
-      placeHolder: 'Optional discard reason',
+      prompt: `Reason for rejecting ${target.kind === 'draft' ? 'draft' : 'changeset'} (optional)`,
+      placeHolder: 'Optional rejection reason',
     });
     // Escape, or a companion's veto
     if (!gate) return;

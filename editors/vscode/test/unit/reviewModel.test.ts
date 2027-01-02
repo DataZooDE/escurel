@@ -103,7 +103,7 @@ describe('reviewModel', () => {
     it('returns conflict warning and re-draft hint when base_moved is true', () => {
       const res = checkBaseMoved({ base_moved: true });
       expect(res.baseMoved).toBe(true);
-      expect(res.warning).toContain('conflict');
+      expect(res.warning).toContain('approving will conflict');
       expect(res.warning).toContain('Re-draft');
       expect(res.hint).toContain('Re-draft');
     });
@@ -231,8 +231,8 @@ describe('reviewModel', () => {
 
       expect(items[0]).toEqual({
         action: 'promote_all',
-        label: '$(check) Apply all changes',
-        description: 'Apply all 2 changes: alpina-biotech, acme',
+        label: '$(check) Approve all changes',
+        description: 'Approve all 2 changes: alpina-biotech, acme',
       });
       expect(items[1]).toEqual({
         action: 'discard_all',
@@ -275,7 +275,7 @@ describe('reviewModel', () => {
       const diffs = new Map<string, DiffDraftResponse>();
       const items = buildChangesetQuickPickItems('01M3CAHP14HT8AGG0CH60H73HM', [draftA], diffs);
 
-      expect(items[0]!.description).toBe('Apply the change: alpina-biotech');
+      expect(items[0]!.description).toBe('Approve the change: alpina-biotech');
       expect(items[1]!.description).toBe('Reject the change');
     });
   });

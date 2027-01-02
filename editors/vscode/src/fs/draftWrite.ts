@@ -34,7 +34,7 @@ function heldByAnother(draftId: string): EscurelError {
   return new EscurelError(
     'forbidden',
     `escurel: this page already has an open draft (${draftId}) that is not yours — ` +
-      'review or discard it before editing',
+      'review or reject it before editing',
   );
 }
 

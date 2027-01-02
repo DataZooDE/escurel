@@ -172,6 +172,12 @@ describe('command titles', () => {
       );
     expect(bad).toEqual([]);
   });
+
+  it('uses unified Approve / Reject titles for draft decision commands while preserving command IDs', () => {
+    const cmds = manifest.contributes.commands as unknown as { command: string; title: string }[];
+    expect(cmds.find((c) => c.command === 'escurel.promote')?.title).toBe('Approve');
+    expect(cmds.find((c) => c.command === 'escurel.discard')?.title).toBe('Reject');
+  });
 });
 
 describe('the details view', () => {
