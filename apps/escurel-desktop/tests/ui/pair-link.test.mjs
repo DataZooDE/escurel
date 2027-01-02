@@ -1,28 +1,56 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import vm from "node:vm";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const uiDir = path.resolve(here, "../../ui");
 const repoRoot = path.resolve(here, "../../../..");
-const ctx = { URL, URLSearchParams, TextDecoder, TextEncoder, Uint8Array, Map, Set };
-ctx.globalThis = ctx;
-vm.runInNewContext(fs.readFileSync(path.join(uiDir, "pair-link.js"), "utf8"), ctx);
+
+// Minimal DOM globals so the bundled Lit ES module can load in pure Node
+// to verify the exact canonical pairing-link helpers shipped to Desktop/Mobile.
+globalThis.window = globalThis;
+globalThis.Document = globalThis.Document || class Document {};
+globalThis.document = globalThis.document || {
+  createElement: () => ({}),
+  createComment: () => ({}),
+  adoptedStyleSheets: [],
+  createTreeWalker: () => ({ nextNode: () => null }),
+};
+globalThis.HTMLElement = globalThis.HTMLElement || class HTMLElement {};
+globalThis.CSSStyleSheet =
+  globalThis.CSSStyleSheet ||
+  class CSSStyleSheet {
+    replaceSync() {}
+  };
+globalThis.customElements = globalThis.customElements || {
+  get: () => undefined,
+  define: () => {},
+};
+globalThis.ShadowRoot = globalThis.ShadowRoot || class ShadowRoot {};
+
+const explorerVendorPath = path.join(uiDir, "vendor/escurel-explorer.js");
+const vendorMod = await import(pathToFileURL(explorerVendorPath).href);
 const {
   parsePairingLinkV3,
-  classifyPairInput,
   classifyMobilePairInput,
   classifyDesktopPairInput,
   validateHttpsOrigin,
+  validateHttpsOriginInfo,
   looksLikePairingLink,
   extractPairingLinkFromSharedText,
   PAIRING_LINK_V3_UPDATE_MESSAGE,
   PAIRING_LINK_V3_COMPANION_REFUSAL_MESSAGE,
   PAIRING_LINK_V3_NODE_ON_PHONE_MESSAGE,
-} = ctx.EscurelPairLink;
+} = vendorMod;
+const classifyPairInput = classifyMobilePairInput;
+
+test("P2-36 #2: hand-mirrored apps/escurel-desktop/ui/pair-link.js is deleted", () => {
+  assert.equal(fs.existsSync(path.join(uiDir, "pair-link.js")), false);
+  const indexHtml = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
+  assert.equal(indexHtml.includes("pair-link.js"), false);
+});
 
 const VECTORS = JSON.parse(
   fs.readFileSync(path.join(repoRoot, "tests/pairing_vectors.json"), "utf8")
@@ -223,8 +251,15 @@ test("control characters are rejected", () => {
   assert.equal(res.kind, "invalid");
 });
 
-test("validateHttpsOrigin normalizes clean https origins", () => {
-  assert.equal(validateHttpsOrigin("https://gateway.escurel.io/"), "https://gateway.escurel.io");
-  assert.equal(validateHttpsOrigin("https://gateway.escurel.io:8443"), "https://gateway.escurel.io:8443");
+test("validateHttpsOrigin and validateHttpsOriginInfo normalize clean https origins", () => {
+  assert.deepEqual(validateHttpsOrigin("https://gateway.escurel.io/"), {
+    origin: "https://gateway.escurel.io",
+    displayHost: "gateway.escurel.io",
+  });
+  assert.deepEqual(validateHttpsOriginInfo("https://gateway.escurel.io:8443"), {
+    origin: "https://gateway.escurel.io:8443",
+    displayHost: "gateway.escurel.io:8443",
+  });
   assert.equal(validateHttpsOrigin("http://gateway.escurel.io"), null);
+  assert.equal(validateHttpsOriginInfo("http://gateway.escurel.io"), null);
 });

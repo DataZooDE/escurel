@@ -2,7 +2,7 @@
  * Realistic Headless Chromium E2E tests for PR 2B (Mobile Capture, Outbox, OAuth UX,
  * Multi-KB Allowlist & Desktop Send-To).
  *
- * Loads the REAL `apps/escurel-desktop/ui/{index.html,styles.css,app.js,phone-offline.js,pair-link.js}`
+ * Loads the REAL `apps/escurel-desktop/ui/{index.html,styles.css,app.js,phone-offline.js,vendor/escurel-explorer.js}`
  * in headless Chromium and exercises:
  *   - P1-6: 11 MiB unified file cap (plain-English MB message, rejected before submission)
  *           + multi-file Share Sheet partial failure prunes succeeded file #1 so Retry only

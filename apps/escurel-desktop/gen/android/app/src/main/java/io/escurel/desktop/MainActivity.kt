@@ -22,6 +22,7 @@ import android.os.Message
 import android.view.View
 import android.webkit.ConsoleMessage
 import android.webkit.GeolocationPermissions
+import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.PermissionRequest
@@ -33,6 +34,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -47,6 +49,7 @@ class MainActivity : TauriActivity() {
   private var proxyWebView: WebView? = null
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var pendingAudioPermissionRequest: PermissionRequest? = null
+  private var webThemeOverrideDark: Boolean? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(
@@ -64,6 +67,11 @@ class MainActivity : TauriActivity() {
   override fun onDestroy() {
     denyAndClearPendingAudioPermission()
     unregisterProxyCallback()
+    try {
+      proxyWebView?.removeJavascriptInterface(SystemBarThemePolicy.BRIDGE_NAME)
+    } catch (_: Exception) {
+    }
+    proxyWebView = null
     super.onDestroy()
   }
 
@@ -91,6 +99,10 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     proxyWebView = webView
+    webView.addJavascriptInterface(
+      EscurelSystemUiBridge(webView),
+      SystemBarThemePolicy.BRIDGE_NAME,
+    )
     ShareIntentHandler.attachWebView(webView)
     // Idempotent fallback in case a future Wry version installs `RustWebChromeClient` later.
     webView.post { installAudioPermissionWebChromeClient(webView) }
@@ -459,19 +471,43 @@ class MainActivity : TauriActivity() {
     wv.post { wv.evaluateJavascript(js, null) }
   }
 
+  private inner class EscurelSystemUiBridge(
+    private val webView: WebView,
+  ) {
+    @JavascriptInterface
+    fun setTheme(isDark: Boolean) {
+      runOnUiThread {
+        if (isFinishing || isDestroyed) return@runOnUiThread
+        if (!SystemBarThemePolicy.isTrustedWebViewUrl(webView.url)) return@runOnUiThread
+        webThemeOverrideDark = isDark
+        applySystemBarAppearance(isDark)
+      }
+    }
+  }
+
   private fun applyThemeChrome(config: Configuration = resources.configuration) {
-    val nightMode =
+    val systemNightMode =
       (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
         Configuration.UI_MODE_NIGHT_YES
+    val isDark = SystemBarThemePolicy.resolveEffectiveDark(webThemeOverrideDark, systemNightMode)
+    applySystemBarAppearance(isDark)
+  }
+
+  private fun applySystemBarAppearance(isDark: Boolean) {
+    val appearance = SystemBarThemePolicy.computeAppearance(isDark)
     val barStyle =
-      if (nightMode) {
+      if (appearance.isDark) {
         SystemBarStyle.dark(Color.TRANSPARENT)
       } else {
         SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
       }
     enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+    WindowCompat.getInsetsController(window, window.decorView).apply {
+      isAppearanceLightStatusBars = appearance.isAppearanceLightStatusBars
+      isAppearanceLightNavigationBars = appearance.isAppearanceLightNavigationBars
+    }
     val contentRoot: View = findViewById(android.R.id.content) ?: return
-    contentRoot.setBackgroundColor(if (nightMode) Color.parseColor("#0F172A") else Color.WHITE)
+    contentRoot.setBackgroundColor(Color.parseColor(appearance.rootBackgroundHex))
   }
 
   /**

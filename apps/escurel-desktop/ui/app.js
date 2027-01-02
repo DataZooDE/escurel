@@ -4,7 +4,27 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const TRAY_HINT_STORAGE_KEY = "escurel_tray_hint_shown";
   const DEV_INSPECTOR_STORAGE_KEY = "escurel_dev_inspector";
+  const THEME_STORAGE_KEY = "escurel_theme";
   const POLL_INTERVAL_MS = 10000;
+
+  // Apply persisted theme synchronously before first paint to prevent light/dark FOUC
+  // under strict `script-src 'self'` CSP (zero inline scripts).
+  (function applyInitialThemeBeforePaint() {
+    let saved = "system";
+    try {
+      saved = localStorage.getItem(THEME_STORAGE_KEY) || "system";
+    } catch {
+      saved = "system";
+    }
+    const mode = saved === "light" || saved === "dark" ? saved : "system";
+    if (typeof document !== "undefined" && document.documentElement) {
+      if (mode === "system") {
+        document.documentElement.removeAttribute("data-theme");
+      } else {
+        document.documentElement.dataset.theme = mode;
+      }
+    }
+  })();
   const POLL_INTERVAL_CONNECTED_MS = 60000;
   const PUSH_DEBOUNCE_MS = 250;
   const MAX_ACTIVITY_ITEMS = 15;
@@ -1602,11 +1622,15 @@
           activeKind === "gdrive"
             ? "Enter your Google Drive Client ID above to sign in — or switch to Synced Folder if you use Google Drive for Desktop."
             : "Enter your Microsoft Entra Client ID above to sign in — or switch to Synced Folder if you use the OneDrive desktop app.";
+        const advEl = $("sync-oauth-advanced");
+        if (advEl) advEl.open = true;
         const hintEl = $("sync-oauth-hint");
         if (hintEl) hintEl.open = true;
       } else if (errCode === "missing_client_secret") {
         errMsg =
           "Google Drive also requires the OAuth Client Secret from your Google Cloud TV / Limited Input client.";
+        const advEl = $("sync-oauth-advanced");
+        if (advEl) advEl.open = true;
         const hintEl = $("sync-oauth-hint");
         if (hintEl) hintEl.open = true;
       }
@@ -1693,6 +1717,11 @@
       error: "",
     };
 
+    const advOauthEl = $("sync-oauth-advanced");
+    if (advOauthEl) advOauthEl.open = false;
+    const hintOauthEl = $("sync-oauth-hint");
+    if (hintOauthEl) hintOauthEl.open = false;
+
     renderSyncConfigModal(snap);
     openModal("modal-sync-config", {
       initialFocus: () => (focusAuth ? $("sync-oauth-start-btn") : $("sync-config-close-btn")),
@@ -1718,6 +1747,10 @@
     }
     const secretToggle = $("sync-client-secret-toggle");
     if (secretToggle) secretToggle.textContent = "Show";
+    const advOauthEl = $("sync-oauth-advanced");
+    if (advOauthEl) advOauthEl.open = false;
+    const hintOauthEl = $("sync-oauth-hint");
+    if (hintOauthEl) hintOauthEl.open = false;
     state.syncOauth = {
       status: "idle",
       provider: "",
@@ -2054,6 +2087,8 @@
             ? "Enter your Google Drive Client ID above to sign in — or switch to Synced Folder if you use Google Drive for Desktop."
             : "Enter your Microsoft Entra Client ID above to sign in — or switch to Synced Folder if you use the OneDrive desktop app.",
       };
+      const advEl = $("sync-oauth-advanced");
+      if (advEl) advEl.open = true;
       const hintEl = $("sync-oauth-hint");
       if (hintEl) hintEl.open = true;
       renderSyncConfigModal(state.snapshot);
@@ -2073,6 +2108,8 @@
           error:
             "Google Drive also requires the OAuth Client Secret from your Google Cloud TV / Limited Input client.",
         };
+        const advEl = $("sync-oauth-advanced");
+        if (advEl) advEl.open = true;
         const hintEl = $("sync-oauth-hint");
         if (hintEl) hintEl.open = true;
         renderSyncConfigModal(state.snapshot);
@@ -5690,6 +5727,36 @@
     return explorerModulePromise;
   }
 
+  function getLoadedPairingLinkApi() {
+    if (
+      explorerModule &&
+      typeof explorerModule.classifyMobilePairInput === "function" &&
+      typeof explorerModule.classifyDesktopPairInput === "function" &&
+      typeof explorerModule.validateHttpsOriginInfo === "function" &&
+      typeof explorerModule.extractPairingLinkFromSharedText === "function"
+    ) {
+      return explorerModule;
+    }
+    if (window.EscurelPairLink && typeof window.EscurelPairLink.classifyDesktopPairInput === "function") {
+      return window.EscurelPairLink;
+    }
+    return null;
+  }
+
+  async function getPairingLinkApi() {
+    const loaded = getLoadedPairingLinkApi();
+    if (loaded) return loaded;
+    try {
+      const mod = await loadExplorerModule();
+      if (mod && typeof mod.classifyDesktopPairInput === "function") {
+        return mod;
+      }
+    } catch {
+      // Non-module test harness fallback handled by callers
+    }
+    return getLoadedPairingLinkApi();
+  }
+
   async function getHostTauriTransport(ws, targetId) {
     const mod = await loadExplorerModule();
     return window.__TAURI__?.core?.invoke && typeof mod.createTauriTransport === "function"
@@ -9004,7 +9071,8 @@
     async function startDesktopGatewayPairing(rawUri) {
       const input = $("gw-pair-uri-input");
       const btn = $("gw-pair-start-btn");
-      const classifyDesktop = window.EscurelPairLink?.classifyDesktopPairInput;
+      const pairApi = await getPairingLinkApi();
+      const classifyDesktop = pairApi?.classifyDesktopPairInput;
       const classified = classifyDesktop
         ? classifyDesktop(rawUri)
         : (() => {
@@ -9469,9 +9537,23 @@
             error: "",
           };
         }
+        const advEl = $("sync-oauth-advanced");
+        if (advEl) advEl.open = false;
+        const hintEl = $("sync-oauth-hint");
+        if (hintEl) hintEl.open = false;
         renderSyncConfigModal(state.snapshot);
       });
     }
+    $("sync-switch-to-folder-btn")?.addEventListener("click", () => {
+      if (state.syncOauth.status === "starting" || state.syncOauth.status === "device_code") {
+        void cancelSyncOauthLogin();
+      }
+      state.syncDraft.kind = "local_folder";
+      state.syncConfigError = "";
+      const advEl = $("sync-oauth-advanced");
+      if (advEl) advEl.open = false;
+      renderSyncConfigModal(state.snapshot);
+    });
     $("sync-folder-select")?.addEventListener("change", (e) => {
       const val = String(e.target.value || "").trim();
       if (!val) return;
@@ -10946,10 +11028,50 @@
     }
   }
 
+  function getSavedThemePreference() {
+    let saved = "system";
+    try {
+      saved = localStorage.getItem(THEME_STORAGE_KEY) || "system";
+    } catch {
+      saved = "system";
+    }
+    return saved === "light" || saved === "dark" ? saved : "system";
+  }
+
+  function resolveEffectiveIsDark(mode) {
+    if (mode === "dark") return true;
+    if (mode === "light") return false;
+    try {
+      return Boolean(
+        typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-color-scheme: dark)").matches
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function syncNativeSystemUiTheme(mode) {
+    const isDark = resolveEffectiveIsDark(mode);
+    try {
+      if (
+        typeof window !== "undefined" &&
+        window.EscurelSystemUi &&
+        typeof window.EscurelSystemUi.setTheme === "function"
+      ) {
+        window.EscurelSystemUi.setTheme(isDark);
+      }
+    } catch {
+      // Optional Android native SystemBarStyle bridge
+    }
+    return isDark;
+  }
+
   function applyThemePreference(choice) {
     const mode = choice === "light" || choice === "dark" ? choice : "system";
     try {
-      localStorage.setItem("escurel_theme", mode);
+      localStorage.setItem(THEME_STORAGE_KEY, mode);
     } catch {
       // Optional storage
     }
@@ -10962,6 +11084,54 @@
       const selected = btn.dataset.themeChoice === mode;
       btn.setAttribute("aria-checked", selected ? "true" : "false");
       btn.setAttribute("tabindex", selected ? "0" : "-1");
+    });
+    document.querySelectorAll("#desktop-theme-group [data-theme-choice]").forEach((btn) => {
+      const selected = btn.dataset.themeChoice === mode;
+      btn.classList.toggle("active", selected);
+      btn.setAttribute("aria-checked", selected ? "true" : "false");
+      btn.setAttribute("tabindex", selected ? "0" : "-1");
+    });
+    syncNativeSystemUiTheme(mode);
+  }
+
+  let themeMediaListenerBound = false;
+  function bindSystemThemeMediaListener() {
+    if (themeMediaListenerBound) return;
+    themeMediaListenerBound = true;
+    try {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      const onChange = () => {
+        if (getSavedThemePreference() === "system") {
+          syncNativeSystemUiTheme("system");
+        }
+      };
+      if (typeof mq.addEventListener === "function") {
+        mq.addEventListener("change", onChange);
+      } else if (typeof mq.addListener === "function") {
+        mq.addListener(onChange);
+      }
+    } catch {
+      // Ignore environments without matchMedia listener support
+    }
+  }
+
+  function bindThemeRadiogroup(selector) {
+    const btns = Array.from(document.querySelectorAll(selector));
+    btns.forEach((btn, idx) => {
+      btn.addEventListener("click", () => applyThemePreference(btn.dataset.themeChoice));
+      btn.addEventListener("keydown", (e) => {
+        const isNext = e.key === "ArrowRight" || e.key === "ArrowDown";
+        const isPrev = e.key === "ArrowLeft" || e.key === "ArrowUp";
+        if (!isNext && !isPrev) return;
+        e.preventDefault();
+        const nextIdx = (idx + (isNext ? 1 : btns.length - 1)) % btns.length;
+        const nextBtn = btns[nextIdx];
+        if (nextBtn) {
+          applyThemePreference(nextBtn.dataset.themeChoice);
+          nextBtn.focus();
+        }
+      });
     });
   }
 
@@ -10986,13 +11156,8 @@
   }
 
   function initThemePreference() {
-    let saved = "system";
-    try {
-      saved = localStorage.getItem("escurel_theme") || "system";
-    } catch {
-      saved = "system";
-    }
-    applyThemePreference(saved);
+    applyThemePreference(getSavedThemePreference());
+    bindSystemThemeMediaListener();
   }
 
   function openMobileSettingsSheet() {
@@ -12732,7 +12897,7 @@
   function hostDisplayFromGatewayUrl(rawUrl) {
     const trimmed = String(rawUrl || "").trim();
     if (!trimmed) return "";
-    const infoFn = window.EscurelPairLink?.validateHttpsOriginInfo;
+    const infoFn = getLoadedPairingLinkApi()?.validateHttpsOriginInfo;
     if (typeof infoFn === "function") {
       const info = infoFn(trimmed);
       if (info && info.displayHost) return info.displayHost;
@@ -12749,7 +12914,8 @@
     const pasteInput = $("mobile-pair-uri-paste");
     if (pasteInput) pasteInput.value = "";
 
-    const classifier = window.EscurelPairLink?.classifyMobilePairInput || window.EscurelPairLink?.classifyPairInput;
+    const pairApi = await getPairingLinkApi();
+    const classifier = pairApi?.classifyMobilePairInput || pairApi?.classifyPairInput;
     const classified = classifier
       ? classifier(rawInput)
       : { kind: rawInput && String(rawInput).trim() ? "desktop_qr" : "empty", uri: String(rawInput || "").trim(), error: "Paste a pairing link first." };
@@ -12869,11 +13035,10 @@
     setToast("danger", safe);
   }
 
-  function handleIncomingShare(payload) {
-    if (!payload || typeof payload !== "object") return;
+  function handleIncomingShareWithPairApi(payload, pairApi) {
     // Intercept v=3 and legacy pairing links BEFORE Quick Capture so one-time pairing
     // codes are NEVER prefilled, ingested, queued, or synced as notes.
-    const extractor = window.EscurelPairLink?.extractPairingLinkFromSharedText;
+    const extractor = pairApi?.extractPairingLinkFromSharedText;
     if (typeof extractor === "function") {
       const candidates = [];
       if (typeof payload.url === "string" && payload.url.trim()) candidates.push(payload.url);
@@ -12898,6 +13063,18 @@
       prefill.stagedFiles = payload.stagedFiles;
     }
     openQuickCaptureModal(prefill);
+  }
+
+  function handleIncomingShare(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const loadedApi = getLoadedPairingLinkApi();
+    if (loadedApi) {
+      handleIncomingShareWithPairApi(payload, loadedApi);
+      return;
+    }
+    return getPairingLinkApi().then((pairApi) => {
+      handleIncomingShareWithPairApi(payload, pairApi);
+    });
   }
 
   function bindCaptureAndMobileEvents() {
@@ -13040,20 +13217,8 @@
       openMobilePairSheet("choose");
       pushMobileHistory({ escurelSheet: "pair" });
     });
-    const themeBtns = Array.from(document.querySelectorAll("#mobile-theme-group .mobile-theme-btn"));
-    themeBtns.forEach((btn, idx) => {
-      btn.addEventListener("click", () => applyThemePreference(btn.dataset.themeChoice));
-      btn.addEventListener("keydown", (e) => {
-        if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
-        e.preventDefault();
-        const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : themeBtns.length - 1)) % themeBtns.length;
-        const nextBtn = themeBtns[nextIdx];
-        if (nextBtn) {
-          applyThemePreference(nextBtn.dataset.themeChoice);
-          nextBtn.focus();
-        }
-      });
-    });
+    bindThemeRadiogroup("#desktop-theme-group [data-theme-choice]");
+    bindThemeRadiogroup("#mobile-theme-group .mobile-theme-btn");
     $("mobile-signout-btn")?.addEventListener("click", () => {
       $("mobile-signout-confirm")?.classList.remove("hidden");
     });
@@ -13321,6 +13486,8 @@
   }
 
   document.addEventListener("DOMContentLoaded", async () => {
+    initThemePreference();
+    void loadExplorerModule().catch(() => {});
     await detectPlatformInfo();
     bindEvents();
     bindCaptureAndMobileEvents();

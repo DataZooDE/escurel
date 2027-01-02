@@ -1159,6 +1159,57 @@
               </div>
             </div>
 
+            <div id="settings-appearance-group" class="pref-group">
+              <h3 class="pref-group-label settings-section-heading">Appearance</h3>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div id="desktop-theme-label" class="pref-row-title">Theme</div>
+                    <div id="desktop-theme-desc" class="pref-row-desc">
+                      Choose Light, Dark, or follow your operating system appearance.
+                    </div>
+                  </div>
+                  <div
+                    id="desktop-theme-group"
+                    class="segmented theme-segmented"
+                    role="radiogroup"
+                    aria-labelledby="desktop-theme-label"
+                  >
+                    <button
+                      type="button"
+                      class="seg-btn active"
+                      role="radio"
+                      tabindex="0"
+                      data-theme-choice="system"
+                      aria-checked="true"
+                    >
+                      System
+                    </button>
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      role="radio"
+                      tabindex="-1"
+                      data-theme-choice="light"
+                      aria-checked="false"
+                    >
+                      Light
+                    </button>
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      role="radio"
+                      tabindex="-1"
+                      data-theme-choice="dark"
+                      aria-checked="false"
+                    >
+                      Dark
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <div id="settings-notifications-group" class="pref-group hidden">
               <div class="pref-group-label">Notifications</div>
               <div class="pref-card">
@@ -1182,7 +1233,7 @@
                 </div>
                 <div class="pref-row">
                   <div class="pref-row-text">
-                    <label class="sync-inline-check" style="margin-top: 0;">
+                    <label class="sync-inline-check sync-inline-check-first">
                       <input type="checkbox" id="notif-inbox-check" checked />
                       <span>New Inbox items &amp; approvals</span>
                     </label>
@@ -1199,94 +1250,288 @@
               </div>
             </div>
 
-            <div id="settings-cloud-gateway-group" class="pref-group">
-              <div class="pref-group-label">Cloud Gateway</div>
-              <div class="pref-card gw-card">
-                <div class="pref-row gw-header-row">
-                  <div class="gw-status-summary">
-                    <div class="gw-status-title-row">
-                      <span id="gw-status-badge" class="gw-status-badge is-disconnected">
-                        <span class="gw-status-dot" aria-hidden="true"></span>
-                        <span id="gw-status-badge-label">Not connected</span>
-                      </span>
-                      <span id="gw-status-origin" class="gw-status-origin hidden"></span>
+            <section
+              id="settings-connections-section"
+              class="pref-group settings-connections-group"
+              aria-labelledby="settings-connections-heading"
+            >
+              <h3 id="settings-connections-heading" class="pref-group-label settings-section-heading">
+                Connections &amp; Mobile
+              </h3>
+              <div class="pref-card connections-card">
+                <div id="settings-cloud-gateway-group" class="connections-subsection gw-card">
+                  <div class="connections-subhead">
+                    <h4 class="connections-subhead-title">Cloud Gateway</h4>
+                    <span class="connections-subhead-desc">Access your knowledge base from your phone and remote AI clients</span>
+                  </div>
+                  <div class="pref-row gw-header-row">
+                    <div class="gw-status-summary">
+                      <div class="gw-status-title-row">
+                        <span id="gw-status-badge" class="gw-status-badge is-disconnected">
+                          <span class="gw-status-dot" aria-hidden="true"></span>
+                          <span id="gw-status-badge-label">Not connected</span>
+                        </span>
+                        <span id="gw-status-origin" class="gw-status-origin hidden"></span>
+                      </div>
+                      <div id="gw-status-text" class="pref-row-desc">Connect this desktop to access your knowledge base from your phone and AI clients without a VPN or open ports.</div>
+                      <div id="gw-status-meta" class="gw-status-meta hidden"></div>
                     </div>
-                    <div id="gw-status-text" class="pref-row-desc">Connect this desktop to access your knowledge base from your phone and AI clients without a VPN or open ports.</div>
-                    <div id="gw-status-meta" class="gw-status-meta hidden"></div>
-                  </div>
-                  <div class="gw-actions">
-                    <button id="gw-open-console-btn" type="button" class="btn btn-sm">Open Console</button>
-                    <button id="gw-unpair-btn" type="button" class="btn btn-sm btn-danger hidden">Unpair</button>
-                    <button id="gw-refresh-btn" type="button" class="btn btn-sm btn-ghost" title="Refresh status" aria-label="Refresh Cloud Gateway status">Refresh</button>
-                  </div>
-                </div>
-
-                <div id="gw-reachable-row" class="pref-row hidden">
-                  <div class="pref-row-text">
-                    <div class="pref-row-title">Reachable from my phone</div>
-                    <div id="gw-reachable-desc" class="pref-row-desc">Keep this computer connected automatically while Escurel Desktop is running.</div>
-                  </div>
-                  <button
-                    type="button"
-                    id="gw-reachable-toggle"
-                    class="switch"
-                    role="switch"
-                    aria-checked="true"
-                    aria-label="Reachable from my phone"
-                  >
-                    <span class="switch-thumb"></span>
-                  </button>
-                </div>
-
-                <div id="gw-shared-kbs-row" class="pref-row gw-shared-kbs-row hidden">
-                  <div class="pref-row-text">
-                    <div class="pref-row-title">Shared knowledge bases</div>
-                    <div id="gw-shared-kbs-hint" class="pref-row-desc">Choose which knowledge bases are available on your phone and connected AI clients.</div>
-                  </div>
-                  <div class="gw-kb-controls">
-                    <div id="gw-shared-kbs-list" class="gw-kb-picker" role="group" aria-label="Shared knowledge bases"></div>
-                    <button id="gw-shared-kbs-save-btn" type="button" class="btn btn-sm btn-primary hidden">Save</button>
-                  </div>
-                </div>
-
-                <div id="gw-unpair-confirm" class="gw-confirm-strip hidden" role="alertdialog" aria-label="Confirm unpair">
-                  <span class="gw-confirm-text">Disconnect this desktop from the cloud gateway? Local files and settings stay intact.</span>
-                  <div class="gw-confirm-actions">
-                    <button id="gw-unpair-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
-                    <button id="gw-unpair-confirm-btn" type="button" class="btn btn-sm btn-danger">Remove Pairing</button>
-                  </div>
-                </div>
-
-                <div id="gw-pair-row" class="pref-row gw-pair-row">
-                  <div class="pref-row-text">
-                    <div class="pref-row-title">Pairing link</div>
-                    <div class="pref-row-desc">In the gateway Console, choose <strong>Pair a computer</strong> and paste the pairing link here.</div>
-                  </div>
-                  <div class="gw-pair-controls">
-                    <input id="gw-pair-uri-input" type="text" class="input gw-pair-input" placeholder="https://gateway.escurel.io/pair#v=3&amp;…" autocomplete="off" spellcheck="false" />
-                    <button id="gw-pair-start-btn" type="button" class="btn btn-sm btn-primary gw-pair-btn">Pair</button>
-                  </div>
-                </div>
-
-                <div id="gw-sas-box" class="gw-sas-box hidden" role="region" aria-live="polite">
-                  <div class="gw-sas-details">
-                    <div id="gw-sas-title" class="gw-sas-title">Verify this code matches the gateway Console</div>
-                    <div id="gw-sas-subtitle" class="pref-row-desc"></div>
-                  </div>
-                  <div class="gw-sas-right">
-                    <div id="gw-sas-code" class="gw-sas-code">—</div>
-                    <div class="gw-sas-actions">
-                      <button id="gw-sas-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
-                      <button id="gw-sas-confirm-btn" type="button" class="btn btn-sm btn-primary">Confirm &amp; Connect</button>
+                    <div class="gw-actions">
+                      <button id="gw-open-console-btn" type="button" class="btn btn-sm">Open Console</button>
+                      <button id="gw-unpair-btn" type="button" class="btn btn-sm btn-danger hidden">Unpair</button>
+                      <button id="gw-refresh-btn" type="button" class="btn btn-sm btn-ghost" title="Refresh status" aria-label="Refresh Cloud Gateway status">Refresh</button>
                     </div>
                   </div>
+
+                  <div id="gw-reachable-row" class="pref-row hidden">
+                    <div class="pref-row-text">
+                      <div class="pref-row-title">Reachable from my phone</div>
+                      <div id="gw-reachable-desc" class="pref-row-desc">Keep this computer connected automatically while Escurel Desktop is running.</div>
+                    </div>
+                    <button
+                      type="button"
+                      id="gw-reachable-toggle"
+                      class="switch"
+                      role="switch"
+                      aria-checked="true"
+                      aria-label="Reachable from my phone"
+                    >
+                      <span class="switch-thumb"></span>
+                    </button>
+                  </div>
+
+                  <div id="gw-shared-kbs-row" class="pref-row gw-shared-kbs-row hidden">
+                    <div class="pref-row-text">
+                      <div class="pref-row-title">Shared knowledge bases</div>
+                      <div id="gw-shared-kbs-hint" class="pref-row-desc">Choose which knowledge bases are available on your phone and connected AI clients.</div>
+                    </div>
+                    <div class="gw-kb-controls">
+                      <div id="gw-shared-kbs-list" class="gw-kb-picker" role="group" aria-label="Shared knowledge bases"></div>
+                      <button id="gw-shared-kbs-save-btn" type="button" class="btn btn-sm btn-primary hidden">Save</button>
+                    </div>
+                  </div>
+
+                  <div id="gw-unpair-confirm" class="gw-confirm-strip hidden" role="alertdialog" aria-label="Confirm unpair">
+                    <span class="gw-confirm-text">Disconnect this desktop from the cloud gateway? Local files and settings stay intact.</span>
+                    <div class="gw-confirm-actions">
+                      <button id="gw-unpair-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
+                      <button id="gw-unpair-confirm-btn" type="button" class="btn btn-sm btn-danger">Remove Pairing</button>
+                    </div>
+                  </div>
+
+                  <div id="gw-pair-row" class="pref-row gw-pair-row">
+                    <div class="pref-row-text">
+                      <div class="pref-row-title">Pairing link</div>
+                      <div class="pref-row-desc">In the gateway Console, choose <strong>Pair a computer</strong> and paste the pairing link here.</div>
+                    </div>
+                    <div class="gw-pair-controls">
+                      <input id="gw-pair-uri-input" type="text" class="input gw-pair-input" placeholder="https://gateway.escurel.io/pair#v=3&amp;…" autocomplete="off" spellcheck="false" />
+                      <button id="gw-pair-start-btn" type="button" class="btn btn-sm btn-primary gw-pair-btn">Pair</button>
+                    </div>
+                  </div>
+
+                  <div id="gw-sas-box" class="gw-sas-box hidden" role="region" aria-live="polite">
+                    <div class="gw-sas-details">
+                      <div id="gw-sas-title" class="gw-sas-title">Verify this code matches the gateway Console</div>
+                      <div id="gw-sas-subtitle" class="pref-row-desc"></div>
+                    </div>
+                    <div class="gw-sas-right">
+                      <div id="gw-sas-code" class="gw-sas-code">—</div>
+                      <div class="gw-sas-actions">
+                        <button id="gw-sas-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
+                        <button id="gw-sas-confirm-btn" type="button" class="btn btn-sm btn-primary">Confirm &amp; Connect</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div id="gw-feedback-box" class="net-proxy-test-result hidden" role="status" aria-live="polite">
+                    <div id="gw-feedback-text" class="net-proxy-test-detail"></div>
+                  </div>
                 </div>
 
-                <div id="gw-feedback-box" class="net-proxy-test-result hidden" role="status" aria-live="polite">
-                  <div id="gw-feedback-text" class="net-proxy-test-detail"></div>
+                <div id="settings-mobile-companion-card" class="connections-subsection">
+                  <div class="connections-subhead">
+                    <h4 class="connections-subhead-title">Mobile Companion (Direct / Tailscale)</h4>
+                    <span class="connections-subhead-desc">Pair phones and tablets over your private Tailscale network</span>
+                  </div>
+                  <div class="pref-row">
+                    <div class="pref-row-text">
+                      <div class="pref-row-title-row">
+                        <span class="pref-row-title">Phone &amp; Tablet Pairing</span>
+                        <span id="mobile-ts-pill" class="pill pill-stopped">
+                          <span class="pill-dot"></span>
+                          <span id="mobile-ts-pill-text">Checking…</span>
+                        </span>
+                      </div>
+                      <div id="mobile-companion-desc" class="pref-row-desc">
+                        Pair Escurel Mobile over a private Tailscale connection with revocable device access.
+                      </div>
+                    </div>
+                    <button id="mobile-status-refresh-btn" type="button" class="btn btn-sm">
+                      Refresh
+                    </button>
+                  </div>
+
+                  <div id="mobile-ts-hint-box" class="mobile-ts-hint hidden">
+                    <div class="mobile-ts-hint-title">Tailscale Serve is not active</div>
+                    <div class="mobile-ts-hint-row">
+                      <code id="mobile-ts-hint-cmd" class="mobile-ts-hint-cmd"></code>
+                      <button id="mobile-ts-copy-hint-btn" type="button" class="btn btn-sm">
+                        Copy
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="mobile-pair-form">
+                    <div class="gw-form-grid">
+                      <div class="field">
+                        <label for="mobile-pair-workspace">Knowledge base</label>
+                        <select id="mobile-pair-workspace" class="input"></select>
+                      </div>
+                      <div class="field">
+                        <label for="mobile-pair-label">Device label</label>
+                        <input
+                          id="mobile-pair-label"
+                          type="text"
+                          class="input"
+                          placeholder="Pixel 9 / iPhone"
+                          autocomplete="off"
+                        />
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label for="mobile-pair-url">Tailscale / Remote HTTPS URL (optional override)</label>
+                      <input
+                        id="mobile-pair-url"
+                        type="text"
+                        class="input"
+                        placeholder="https://my-mac.tail1234.ts.net"
+                        spellcheck="false"
+                        autocomplete="off"
+                      />
+                    </div>
+                    <div class="gw-form-actions">
+                      <span id="mobile-pair-feedback" class="inline-feedback-text"></span>
+                      <button id="mobile-generate-qr-btn" type="button" class="btn btn-sm btn-primary">
+                        Generate Pairing QR
+                      </button>
+                    </div>
+                  </div>
+
+                  <div id="mobile-qr-status-bar" class="mobile-qr-status-row hidden">
+                    <span id="mobile-qr-state-pill" class="pill pill-running">Ready to scan</span>
+                    <span id="mobile-qr-countdown" class="field-hint"></span>
+                  </div>
+
+                  <div id="mobile-qr-panel" class="mobile-qr-panel hidden">
+                    <div class="mobile-qr-card">
+                      <div id="mobile-qr-svg-host" class="mobile-qr-svg-host" role="img" aria-label="Mobile pairing QR code"></div>
+                      <div class="mobile-qr-meta">
+                        <div class="mobile-qr-title">Scan with Escurel Mobile</div>
+                        <p class="field-hint">
+                          This link grants revocable access for this device. Do not share screenshots.
+                        </p>
+                        <div class="mobile-qr-uri-row">
+                          <input id="mobile-pair-uri-input" type="text" class="input input-mono" readonly aria-label="Pairing URI" />
+                          <button id="mobile-copy-uri-btn" type="button" class="btn btn-sm">Copy</button>
+                          <button id="mobile-hide-qr-btn" type="button" class="btn btn-sm btn-ghost">Hide</button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="mobile-devices-section">
+                    <div class="mobile-devices-label">Paired Devices</div>
+                    <div id="mobile-devices-list" class="gw-list"></div>
+                  </div>
+                </div>
+
+                <div id="settings-remote-gateways-group" class="connections-subsection">
+                  <div class="connections-subhead">
+                    <h4 class="connections-subhead-title">Remote Team / Org Gateways</h4>
+                    <span class="connections-subhead-desc">Switch between your local daemon and remote Escurel servers</span>
+                  </div>
+                  <div class="pref-row">
+                    <div class="pref-row-text">
+                      <div class="pref-row-title">Active Target</div>
+                      <div id="remote-active-target-desc" class="pref-row-desc">
+                        Local Solo daemon
+                      </div>
+                    </div>
+                    <div class="header-btn-group">
+                      <span id="remote-active-target-pill" class="chip chip-teal">Local</span>
+                      <button id="remote-use-local-btn" type="button" class="btn btn-sm hidden">
+                        Use Local
+                      </button>
+                    </div>
+                  </div>
+
+                  <div id="remote-gateways-list" class="gw-list"></div>
+
+                  <details class="disclosure-card">
+                    <summary>+ Add Remote Gateway</summary>
+                    <div class="gw-form">
+                      <div class="gw-form-grid">
+                        <div class="field">
+                          <label for="remote-gw-name">Profile name</label>
+                          <input
+                            id="remote-gw-name"
+                            type="text"
+                            class="input"
+                            placeholder="team-prod"
+                            spellcheck="false"
+                          />
+                        </div>
+                        <div class="field">
+                          <label for="remote-gw-workspace">Knowledge base (optional)</label>
+                          <input
+                            id="remote-gw-workspace"
+                            type="text"
+                            class="input"
+                            placeholder="ops"
+                            spellcheck="false"
+                          />
+                        </div>
+                      </div>
+                      <div class="field">
+                        <label for="remote-gw-url">Gateway URL</label>
+                        <input
+                          id="remote-gw-url"
+                          type="text"
+                          class="input"
+                          placeholder="https://escurel.team.internal"
+                          spellcheck="false"
+                        />
+                        <p class="field-hint">
+                          Requires <code>https://</code> (or local <code>http://</code> on this computer for testing).
+                        </p>
+                      </div>
+                      <div class="field">
+                        <label>Bearer token file (optional)</label>
+                        <div class="picker-inline">
+                          <button id="remote-gw-pick-token-btn" type="button" class="btn btn-sm">
+                            Choose Token File…
+                          </button>
+                          <span id="remote-gw-token-label" class="path-inline">None selected</span>
+                          <button id="remote-gw-clear-token-btn" type="button" class="btn btn-sm btn-ghost hidden">
+                            Clear
+                          </button>
+                        </div>
+                        <p class="field-hint">
+                          Stored securely on this computer and never exposed to web views.
+                        </p>
+                      </div>
+                      <div class="gw-form-actions">
+                        <span id="remote-gw-status" class="inline-feedback-text"></span>
+                        <button id="remote-gw-save-btn" type="button" class="btn btn-sm btn-primary">
+                          Save &amp; Connect
+                        </button>
+                      </div>
+                    </div>
+                  </details>
                 </div>
               </div>
-            </div>
+            </section>
 
             <div id="settings-network-group" class="pref-group">
               <div class="pref-group-label">Network</div>
@@ -1564,186 +1809,6 @@
                     State, logs, and run ledgers stay inside OS app data with owner-only permissions.
                   </p>
                   <div id="runner-status-feedback" class="inline-feedback-text"></div>
-                </div>
-              </div>
-            </div>
-
-            <div class="pref-group">
-              <div class="pref-group-label">Remote Team / Org Gateway</div>
-              <div class="pref-card">
-                <div class="pref-row">
-                  <div class="pref-row-text">
-                    <div class="pref-row-title">Active Target</div>
-                    <div id="remote-active-target-desc" class="pref-row-desc">
-                      Local Solo daemon
-                    </div>
-                  </div>
-                  <div class="header-btn-group">
-                    <span id="remote-active-target-pill" class="chip chip-teal">Local</span>
-                    <button id="remote-use-local-btn" type="button" class="btn btn-sm hidden">
-                      Use Local
-                    </button>
-                  </div>
-                </div>
-
-                <div id="remote-gateways-list" class="gw-list"></div>
-
-                <details class="disclosure-card">
-                  <summary>+ Add Remote Gateway</summary>
-                  <div class="gw-form">
-                    <div class="gw-form-grid">
-                      <div class="field">
-                        <label for="remote-gw-name">Profile name</label>
-                        <input
-                          id="remote-gw-name"
-                          type="text"
-                          class="input"
-                          placeholder="team-prod"
-                          spellcheck="false"
-                        />
-                      </div>
-                      <div class="field">
-                        <label for="remote-gw-workspace">Knowledge base (optional)</label>
-                        <input
-                          id="remote-gw-workspace"
-                          type="text"
-                          class="input"
-                          placeholder="ops"
-                          spellcheck="false"
-                        />
-                      </div>
-                    </div>
-                    <div class="field">
-                      <label for="remote-gw-url">Gateway URL</label>
-                      <input
-                        id="remote-gw-url"
-                        type="text"
-                        class="input"
-                        placeholder="https://escurel.team.internal"
-                        spellcheck="false"
-                      />
-                      <p class="field-hint">
-                        Requires <code>https://</code> (or local <code>http://</code> on this computer for testing).
-                      </p>
-                    </div>
-                    <div class="field">
-                      <label>Bearer token file (optional)</label>
-                      <div class="picker-inline">
-                        <button id="remote-gw-pick-token-btn" type="button" class="btn btn-sm">
-                          Choose Token File…
-                        </button>
-                        <span id="remote-gw-token-label" class="path-inline">None selected</span>
-                        <button id="remote-gw-clear-token-btn" type="button" class="btn btn-sm btn-ghost hidden">
-                          Clear
-                        </button>
-                      </div>
-                      <p class="field-hint">
-                        Stored securely on this computer and never exposed to web views.
-                      </p>
-                    </div>
-                    <div class="gw-form-actions">
-                      <span id="remote-gw-status" class="inline-feedback-text"></span>
-                      <button id="remote-gw-save-btn" type="button" class="btn btn-sm btn-primary">
-                        Save &amp; Connect
-                      </button>
-                    </div>
-                  </div>
-                </details>
-              </div>
-            </div>
-
-            <div id="settings-mobile-companion-card" class="pref-group">
-              <div class="pref-group-label">Mobile Companion</div>
-              <div class="pref-card">
-                <div class="pref-row">
-                  <div class="pref-row-text">
-                    <div class="pref-row-title-row">
-                      <span class="pref-row-title">Phone &amp; Tablet Pairing</span>
-                      <span id="mobile-ts-pill" class="pill pill-stopped">
-                        <span class="pill-dot"></span>
-                        <span id="mobile-ts-pill-text">Checking…</span>
-                      </span>
-                    </div>
-                    <div id="mobile-companion-desc" class="pref-row-desc">
-                      Pair Escurel Mobile over a private Tailscale connection with revocable device access.
-                    </div>
-                  </div>
-                  <button id="mobile-status-refresh-btn" type="button" class="btn btn-sm">
-                    Refresh
-                  </button>
-                </div>
-
-                <div id="mobile-ts-hint-box" class="mobile-ts-hint hidden">
-                  <div class="mobile-ts-hint-title">Tailscale Serve is not active</div>
-                  <div class="mobile-ts-hint-row">
-                    <code id="mobile-ts-hint-cmd" class="mobile-ts-hint-cmd"></code>
-                    <button id="mobile-ts-copy-hint-btn" type="button" class="btn btn-sm">
-                      Copy
-                    </button>
-                  </div>
-                </div>
-
-                <div class="mobile-pair-form">
-                  <div class="gw-form-grid">
-                    <div class="field">
-                      <label for="mobile-pair-workspace">Knowledge base</label>
-                      <select id="mobile-pair-workspace" class="input"></select>
-                    </div>
-                    <div class="field">
-                      <label for="mobile-pair-label">Device label</label>
-                      <input
-                        id="mobile-pair-label"
-                        type="text"
-                        class="input"
-                        placeholder="Pixel 9 / iPhone"
-                        autocomplete="off"
-                      />
-                    </div>
-                  </div>
-                  <div class="field">
-                    <label for="mobile-pair-url">Tailscale / Remote HTTPS URL (optional override)</label>
-                    <input
-                      id="mobile-pair-url"
-                      type="text"
-                      class="input"
-                      placeholder="https://my-mac.tail1234.ts.net"
-                      spellcheck="false"
-                      autocomplete="off"
-                    />
-                  </div>
-                  <div class="gw-form-actions">
-                    <span id="mobile-pair-feedback" class="inline-feedback-text"></span>
-                    <button id="mobile-generate-qr-btn" type="button" class="btn btn-sm btn-primary">
-                      Generate Pairing QR
-                    </button>
-                  </div>
-                </div>
-
-                <div id="mobile-qr-status-bar" class="mobile-qr-status-row hidden">
-                  <span id="mobile-qr-state-pill" class="pill pill-running">Ready to scan</span>
-                  <span id="mobile-qr-countdown" class="field-hint"></span>
-                </div>
-
-                <div id="mobile-qr-panel" class="mobile-qr-panel hidden">
-                  <div class="mobile-qr-card">
-                    <div id="mobile-qr-svg-host" class="mobile-qr-svg-host" role="img" aria-label="Mobile pairing QR code"></div>
-                    <div class="mobile-qr-meta">
-                      <div class="mobile-qr-title">Scan with Escurel Mobile</div>
-                      <p class="field-hint">
-                        This link grants revocable access for this device. Do not share screenshots.
-                      </p>
-                      <div class="mobile-qr-uri-row">
-                        <input id="mobile-pair-uri-input" type="text" class="input input-mono" readonly aria-label="Pairing URI" />
-                        <button id="mobile-copy-uri-btn" type="button" class="btn btn-sm">Copy</button>
-                        <button id="mobile-hide-qr-btn" type="button" class="btn btn-sm btn-ghost">Hide</button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="mobile-devices-section">
-                  <div class="mobile-devices-label">Paired Devices</div>
-                  <div id="mobile-devices-list" class="gw-list"></div>
                 </div>
               </div>
             </div>
@@ -2142,21 +2207,24 @@
             <div class="field">
               <label>Sync backend</label>
               <div id="sync-backend-picker" class="sync-backend-grid" role="radiogroup" aria-label="Sync backend">
+                <button type="button" class="sync-backend-btn" data-sync-kind="local_folder" role="radio" aria-checked="false">
+                  <span class="sync-backend-title-row">
+                    <span class="sync-backend-title">Synced Folder</span>
+                    <span class="sync-recommended-badge">Recommended</span>
+                  </span>
+                  <span class="sync-backend-sub">iCloud, OneDrive, Dropbox…</span>
+                </button>
                 <button type="button" class="sync-backend-btn selected" data-sync-kind="local" role="radio" aria-checked="true">
                   <span class="sync-backend-title">Local only</span>
                   <span class="sync-backend-sub">This device</span>
                 </button>
-                <button type="button" class="sync-backend-btn" data-sync-kind="local_folder" role="radio" aria-checked="false">
-                  <span class="sync-backend-title">Synced Folder</span>
-                  <span class="sync-backend-sub">iCloud, Dropbox…</span>
-                </button>
                 <button type="button" class="sync-backend-btn" data-sync-kind="onedrive" role="radio" aria-checked="false">
                   <span class="sync-backend-title">OneDrive</span>
-                  <span class="sync-backend-sub">Microsoft account</span>
+                  <span class="sync-backend-sub">Direct cloud API</span>
                 </button>
                 <button type="button" class="sync-backend-btn" data-sync-kind="gdrive" role="radio" aria-checked="false">
                   <span class="sync-backend-title">Google Drive</span>
-                  <span class="sync-backend-sub">Google account</span>
+                  <span class="sync-backend-sub">Direct cloud API</span>
                 </button>
               </div>
             </div>
@@ -2170,6 +2238,9 @@
 
             <!-- Synced Folder Disclosure -->
             <div id="sync-panel-local-folder" class="sync-disclosure-panel hidden">
+              <p id="sync-local-folder-rec-note" class="sync-panel-note sync-rec-note">
+                <strong>Recommended:</strong> Use your existing iCloud Drive, OneDrive, Dropbox, or Google Drive desktop folder — your desktop sync app handles syncing automatically with no OAuth setup required.
+              </p>
               <div class="field">
                 <label for="sync-folder-select">Detected cloud folders</label>
                 <div class="select-wrap">
@@ -2205,6 +2276,12 @@
 
             <!-- OneDrive / Google Drive Disclosure -->
             <div id="sync-panel-cloud" class="sync-disclosure-panel hidden">
+              <div id="sync-cloud-folder-tip" class="sync-cloud-tip">
+                <span>Already have the OneDrive or Google Drive desktop app installed?</span>
+                <button id="sync-switch-to-folder-btn" type="button" class="btn btn-sm btn-ghost sync-cloud-tip-btn">
+                  Use Synced Folder instead
+                </button>
+              </div>
               <div class="sync-two-col">
                 <div class="field">
                   <label for="sync-remote-folder-input">Remote folder</label>
@@ -2227,54 +2304,58 @@
                   />
                 </div>
               </div>
-              <div class="sync-two-col">
-                <div class="field">
-                  <label for="sync-client-id-input">Client ID</label>
-                  <input
-                    id="sync-client-id-input"
-                    type="text"
-                    class="input"
-                    placeholder="OAuth Client ID (or env default)"
-                    spellcheck="false"
-                  />
+              <div class="field">
+                <label for="sync-interval-select">Sync interval</label>
+                <div class="select-wrap">
+                  <select id="sync-interval-select" class="select select-full">
+                    <option value="15">Every 15 seconds</option>
+                    <option value="30" selected>Every 30 seconds (default)</option>
+                    <option value="60">Every minute</option>
+                    <option value="300">Every 5 minutes</option>
+                  </select>
+                  <svg class="select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
                 </div>
-                <div class="field">
-                  <label for="sync-interval-select">Sync interval</label>
-                  <div class="select-wrap">
-                    <select id="sync-interval-select" class="select select-full">
-                      <option value="15">Every 15 seconds</option>
-                      <option value="30" selected>Every 30 seconds (default)</option>
-                      <option value="60">Every minute</option>
-                      <option value="300">Every 5 minutes</option>
-                    </select>
-                    <svg class="select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="m6 9 6 6 6-6" />
-                    </svg>
+              </div>
+
+              <details id="sync-oauth-advanced" class="disclosure disclosure-compact sync-oauth-advanced">
+                <summary id="sync-oauth-advanced-summary">Advanced OAuth app settings</summary>
+                <div class="disclosure-body sync-oauth-advanced-body">
+                  <div class="field">
+                    <label for="sync-client-id-input">Client ID</label>
+                    <input
+                      id="sync-client-id-input"
+                      type="text"
+                      class="input"
+                      placeholder="OAuth Client ID (or env default)"
+                      spellcheck="false"
+                    />
                   </div>
-                </div>
-              </div>
 
-              <div id="sync-client-secret-wrap" class="field hidden">
-                <label for="sync-client-secret-input">Client Secret</label>
-                <div class="secret-input-group">
-                  <input
-                    id="sync-client-secret-input"
-                    type="password"
-                    class="input"
-                    autocomplete="off"
-                    placeholder="Google OAuth Client Secret"
-                    spellcheck="false"
-                  />
-                  <button id="sync-client-secret-toggle" type="button" class="btn btn-sm btn-ghost">Show</button>
-                </div>
-                <p class="field-hint">
-                  Stored privately in your app settings folder — never in your configuration file or knowledge base.
-                </p>
-              </div>
+                  <div id="sync-client-secret-wrap" class="field hidden">
+                    <label for="sync-client-secret-input">Client Secret</label>
+                    <div class="secret-input-group">
+                      <input
+                        id="sync-client-secret-input"
+                        type="password"
+                        class="input"
+                        autocomplete="off"
+                        placeholder="Google OAuth Client Secret"
+                        spellcheck="false"
+                      />
+                      <button id="sync-client-secret-toggle" type="button" class="btn btn-sm btn-ghost">Show</button>
+                    </div>
+                    <p class="field-hint">
+                      Stored privately in your app settings folder — never in your configuration file or knowledge base.
+                    </p>
+                  </div>
 
-              <details id="sync-oauth-hint" class="disclosure disclosure-compact">
-                <summary id="sync-oauth-hint-summary">How to create a Client ID</summary>
-                <ol id="sync-oauth-hint-steps" class="sync-hint-list"></ol>
+                  <details id="sync-oauth-hint" class="disclosure disclosure-compact">
+                    <summary id="sync-oauth-hint-summary">How to create a Client ID</summary>
+                    <ol id="sync-oauth-hint-steps" class="sync-hint-list"></ol>
+                  </details>
+                </div>
               </details>
 
               <div id="sync-auth-card" class="sync-auth-card">
@@ -2724,7 +2805,6 @@
     </div>
 
     <script type="module" src="vendor/escurel-explorer.js"></script>
-    <script src="pair-link.js"></script>
     <script src="phone-offline.js"></script>
     <script src="app.js"></script>
   </body>

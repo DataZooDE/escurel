@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -18,13 +18,33 @@ const appJsSource = fs.readFileSync(
   path.join(repoRoot, "apps/escurel-desktop/ui/app.js"),
   "utf8"
 );
-const pairLinkJsSource = fs.readFileSync(
-  path.join(repoRoot, "apps/escurel-desktop/ui/pair-link.js"),
-  "utf8"
-);
 const indexHtmlSource = fs.readFileSync(
   path.join(repoRoot, "apps/escurel-desktop/ui/index.html"),
   "utf8"
+);
+
+// Load canonical pairing-link helpers directly from the shipped vendor bundle (P2-36 #2).
+globalThis.window = globalThis.window || globalThis;
+globalThis.Document = globalThis.Document || class Document {};
+globalThis.document = globalThis.document || {
+  createElement: () => ({}),
+  createComment: () => ({}),
+  adoptedStyleSheets: [],
+  createTreeWalker: () => ({ nextNode: () => null }),
+};
+globalThis.HTMLElement = globalThis.HTMLElement || class HTMLElement {};
+globalThis.CSSStyleSheet =
+  globalThis.CSSStyleSheet ||
+  class CSSStyleSheet {
+    replaceSync() {}
+  };
+globalThis.customElements = globalThis.customElements || {
+  get: () => undefined,
+  define: () => {},
+};
+globalThis.ShadowRoot = globalThis.ShadowRoot || class ShadowRoot {};
+const vendorExplorerMod = await import(
+  pathToFileURL(path.join(repoRoot, "apps/escurel-desktop/ui/vendor/escurel-explorer.js")).href
 );
 
 class MockClassList {
@@ -162,6 +182,9 @@ class MockElement {
   }
   getAttribute(k) {
     return this.attrs[k] ?? null;
+  }
+  hasAttribute(k) {
+    return Object.prototype.hasOwnProperty.call(this.attrs, k);
   }
   removeAttribute(k) {
     delete this.attrs[k];
@@ -432,7 +455,8 @@ async function bootApp(mockInvoke, options = {}) {
     requestAnimationFrame: (fn) => fn(),
   });
 
-  vm.runInContext(pairLinkJsSource, context, { filename: "pair-link.js" });
+  context.EscurelPairLink = vendorExplorerMod;
+  mockWindow.EscurelPairLink = vendorExplorerMod;
   vm.runInContext(appJsSource, context, { filename: "app.js" });
 
   for (const fn of docListeners.get("DOMContentLoaded") || []) {
