@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
+use base64::Engine as _;
+use escurel_local::paths::{EnvLookup, ProcessEnv, TargetOs, default_data_dir_for, non_empty_env};
+use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -14,8 +17,12 @@ use crate::http_client;
 pub const MAX_CONVERT_READ_BYTES: u64 = 10 * 1024 * 1024;
 /// Maximum number of data rows rendered in a converted CSV/TSV Markdown table.
 pub const MAX_CSV_ROWS: usize = 200;
-/// Maximum number of files extracted from a single ZIP archive.
+/// Maximum number of entries (files and directories combined) extracted from a single ZIP archive.
 pub const MAX_ZIP_FILES: usize = 250;
+/// Maximum directory nesting depth allowed for any extracted ZIP entry.
+pub const MAX_ZIP_DEPTH: usize = 16;
+/// Maximum entries scanned when building a quick UI summary for a ZIP archive.
+const MAX_ZIP_SUMMARY_SCAN: usize = 4096;
 /// Maximum total uncompressed bytes extracted from a single ZIP archive (200 MiB).
 pub const MAX_ZIP_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
 /// Maximum uncompressed bytes allowed for any single ZIP entry (50 MiB).
@@ -64,6 +71,200 @@ pub struct OsSendToStatus {
     pub detail: String,
 }
 
+/// Resolve the default user-private staging root directory for a specific OS and environment.
+#[must_use]
+pub fn private_staging_root_for(os: TargetOs, env: &dyn EnvLookup) -> PathBuf {
+    match os {
+        TargetOs::Linux => {
+            if let Some(cache) = non_empty_env(env, "XDG_CACHE_HOME") {
+                return PathBuf::from(cache).join("escurel").join("send-to-staging");
+            }
+            if let Some(home) = non_empty_env(env, "HOME") {
+                return PathBuf::from(home)
+                    .join(".cache")
+                    .join("escurel")
+                    .join("send-to-staging");
+            }
+            if let Some(runtime) = non_empty_env(env, "XDG_RUNTIME_DIR") {
+                return PathBuf::from(runtime)
+                    .join("escurel")
+                    .join("send-to-staging");
+            }
+            default_data_dir_for(os, env).join("send-to-staging")
+        }
+        TargetOs::MacOs => {
+            if let Some(home) = non_empty_env(env, "HOME") {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Caches")
+                    .join("escurel")
+                    .join("send-to-staging");
+            }
+            default_data_dir_for(os, env).join("send-to-staging")
+        }
+        TargetOs::Windows => {
+            if let Some(local) = non_empty_env(env, "LOCALAPPDATA") {
+                return PathBuf::from(local)
+                    .join("escurel")
+                    .join("cache")
+                    .join("send-to-staging");
+            }
+            if let Some(profile) = non_empty_env(env, "USERPROFILE") {
+                return PathBuf::from(profile)
+                    .join("AppData")
+                    .join("Local")
+                    .join("escurel")
+                    .join("cache")
+                    .join("send-to-staging");
+            }
+            default_data_dir_for(os, env).join("send-to-staging")
+        }
+    }
+}
+
+/// Resolve the default user-private staging root directory for the current OS.
+#[must_use]
+pub fn private_staging_root() -> PathBuf {
+    private_staging_root_for(TargetOs::current(), &ProcessEnv)
+}
+
+fn is_predictable_shared_temp_staging_root(path: &Path) -> bool {
+    let sys_temp = std::env::temp_dir();
+    if path == sys_temp || path == sys_temp.join("escurel-send-to-staging") {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if path == Path::new("/tmp")
+            || path == Path::new("/tmp/escurel-send-to-staging")
+            || path == Path::new("/var/tmp")
+            || path == Path::new("/var/tmp/escurel-send-to-staging")
+            || path == Path::new("/private/tmp")
+            || path == Path::new("/private/tmp/escurel-send-to-staging")
+        {
+            return true;
+        }
+        if path.file_name() == Some(std::ffi::OsStr::new("escurel-send-to-staging"))
+            && let Some(parent) = path.parent()
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                use std::os::unix::fs::PermissionsExt as _;
+                if (meta.permissions().mode() & 0o002) != 0 {
+                    return true;
+                }
+            }
+            if let (Ok(cp), Ok(ct)) = (
+                std::fs::canonicalize(parent),
+                std::fs::canonicalize(&sys_temp),
+            ) && cp == ct
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ensure_private_dir_0700(dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "staging root must not be a symlink: {}",
+                    dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "staging root is not a directory: {}",
+                    dir.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = meta.permissions().mode() & 0o777;
+                if (mode & 0o002) != 0 {
+                    return Err(format!(
+                        "staging root must not be world-writable (mode {mode:04o}): {}",
+                        dir.display()
+                    ));
+                }
+                if mode != 0o700 {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                        |e| {
+                            format!(
+                                "failed to enforce 0700 permissions on staging root {}: {e}",
+                                dir.display()
+                            )
+                        },
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder
+                .create(dir)
+                .map_err(|err| format!("failed to create staging root {}: {err}", dir.display()))?;
+            let meta = std::fs::symlink_metadata(dir).map_err(|err| {
+                format!("failed to inspect staging root {}: {err}", dir.display())
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "staging root must be a real directory (not a symlink): {}",
+                    dir.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |err| {
+                        format!(
+                            "failed to enforce 0700 permissions on staging root {}: {err}",
+                            dir.display()
+                        )
+                    },
+                )?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "failed to inspect staging root {}: {e}",
+            dir.display()
+        )),
+    }
+}
+
+fn generate_random_staging_name() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "failed to generate CSPRNG bytes for staging directory".to_owned())?;
+    Ok(format!("send-to-{}", hex::encode(bytes)))
+}
+
+fn create_private_dir_all(dir: &Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|e| format!("failed to create directory {}: {e}", dir.display()))
+}
+
 /// RAII guard that removes a temporary staging directory when dropped.
 #[derive(Debug)]
 pub struct StagingDirGuard {
@@ -72,14 +273,42 @@ pub struct StagingDirGuard {
 }
 
 impl StagingDirGuard {
-    /// Create a fresh unique staging subdirectory under `staging_root`.
+    /// Create a fresh unique `0700` staging subdirectory under `staging_root`.
+    ///
+    /// Predictable shared temp roots (such as `/tmp/escurel-send-to-staging`) are
+    /// automatically redirected to [`private_staging_root`]; symlinked or world-writable
+    /// staging roots are rejected.
     pub fn create(staging_root: &Path) -> Result<Self, String> {
-        std::fs::create_dir_all(staging_root)
-            .map_err(|e| format!("failed to create staging root: {e}"))?;
-        let unique = format!("send-to-{}", uuid::Uuid::new_v4().simple());
-        let dir = staging_root.join(unique);
-        std::fs::create_dir(&dir)
-            .map_err(|e| format!("failed to create staging directory: {e}"))?;
+        let effective_root = if is_predictable_shared_temp_staging_root(staging_root) {
+            private_staging_root()
+        } else {
+            staging_root.to_path_buf()
+        };
+        ensure_private_dir_0700(&effective_root)?;
+
+        let unique = generate_random_staging_name()?;
+        let dir = effective_root.join(unique);
+        #[cfg(unix)]
+        let create_res = {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let create_res = std::fs::DirBuilder::new().create(&dir);
+        create_res.map_err(|e| format!("failed to create staging directory: {e}"))?;
+        let meta = std::fs::symlink_metadata(&dir)
+            .map_err(|e| format!("failed to inspect staging directory: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(
+                "created staging directory is unexpectedly not a real directory".to_owned(),
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("failed to enforce 0700 permissions on staging dir: {e}"))?;
+        }
         Ok(Self {
             path: dir,
             armed: true,
@@ -311,7 +540,9 @@ fn summarize_zip_archive(path: &Path) -> (Option<usize>, Option<String>) {
 
     let mut count = 0usize;
     let mut ext_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for i in 0..archive.len() {
+    let total_entries = archive.len();
+    let scan_limit = total_entries.min(MAX_ZIP_SUMMARY_SCAN);
+    for i in 0..scan_limit {
         let Ok(entry) = archive.by_index(i) else {
             continue;
         };
@@ -326,6 +557,15 @@ fn summarize_zip_archive(path: &Path) -> (Option<usize>, Option<String>) {
             .filter(|e| !e.is_empty())
             .unwrap_or_else(|| "other".to_owned());
         *ext_counts.entry(label).or_insert(0) += 1;
+    }
+
+    if total_entries > MAX_ZIP_SUMMARY_SCAN {
+        return (
+            Some(total_entries),
+            Some(format!(
+                "{total_entries} entries (exceeds {MAX_ZIP_FILES}-entry extraction limit)"
+            )),
+        );
     }
 
     if count == 0 {
@@ -996,10 +1236,12 @@ pub fn convert_to_markdown(path: &Path) -> Result<ConvertedNote, String> {
     })
 }
 
-/// Extract a ZIP archive safely into a fresh subdirectory under `staging_root`.
+/// Extract a ZIP archive safely into a fresh `0700` private subdirectory under `staging_root`.
 ///
-/// Rejects zip-slip (`..`, absolute paths, Windows drive prefixes, symlinks) and enforces
-/// [`MAX_ZIP_FILES`], [`MAX_ZIP_TOTAL_BYTES`], and [`MAX_ZIP_ENTRY_BYTES`].
+/// Redirects predictable world-readable temp staging roots (such as `/tmp/escurel-send-to-staging`)
+/// to a user-private `0700` cache directory, rejects zip-slip (`..`, absolute paths, Windows drive
+/// prefixes, symlinks), and enforces [`MAX_ZIP_FILES`] across BOTH directory and file entries,
+/// [`MAX_ZIP_DEPTH`], [`MAX_ZIP_TOTAL_BYTES`], and [`MAX_ZIP_ENTRY_BYTES`].
 pub fn extract_zip_to_staging(zip_path: &Path, staging_root: &Path) -> Result<PathBuf, String> {
     if !zip_path.is_file() {
         return Err(format!("ZIP archive not found: {}", zip_path.display()));
@@ -1009,11 +1251,25 @@ pub fn extract_zip_to_staging(zip_path: &Path, staging_root: &Path) -> Result<Pa
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| format!("invalid ZIP archive {}: {e}", zip_path.display()))?;
 
+    if archive.len() > MAX_ZIP_FILES {
+        return Err(format!(
+            "ZIP archive exceeds maximum entry limit ({MAX_ZIP_FILES} entries)"
+        ));
+    }
+
     let guard = StagingDirGuard::create(staging_root)?;
-    let mut file_count = 0usize;
+    let mut entry_count = 0usize;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     let mut total_uncompressed = 0u64;
 
     for i in 0..archive.len() {
+        entry_count += 1;
+        if entry_count > MAX_ZIP_FILES {
+            return Err(format!(
+                "ZIP archive exceeds maximum entry limit ({MAX_ZIP_FILES} entries)"
+            ));
+        }
+
         let entry = archive
             .by_index(i)
             .map_err(|e| format!("failed to read ZIP entry #{i}: {e}"))?;
@@ -1034,23 +1290,46 @@ pub fn extract_zip_to_staging(zip_path: &Path, staging_root: &Path) -> Result<Pa
         {
             return Err(format!("unsafe ZIP entry path components: {raw_name}"));
         }
+        let depth = rel_path
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .count();
+        if depth > MAX_ZIP_DEPTH {
+            return Err(format!(
+                "ZIP entry {raw_name} exceeds maximum nesting depth ({MAX_ZIP_DEPTH})"
+            ));
+        }
 
         let dest = guard.path().join(&rel_path);
         if !dest.starts_with(guard.path()) {
             return Err(format!("unsafe ZIP entry escapes staging root: {raw_name}"));
         }
 
-        if entry.is_dir() {
-            std::fs::create_dir_all(&dest)
-                .map_err(|e| format!("failed to create directory {}: {e}", dest.display()))?;
-            continue;
+        // Track every directory level created (explicit or implicit) so crafted paths
+        // cannot fan out into > MAX_ZIP_FILES directories either.
+        let dir_target = if entry.is_dir() {
+            Some(rel_path.as_path())
+        } else {
+            rel_path.parent().filter(|p| !p.as_os_str().is_empty())
+        };
+        if let Some(dir_rel) = dir_target {
+            let mut acc = PathBuf::new();
+            for comp in dir_rel.components() {
+                if let Component::Normal(seg) = comp {
+                    acc.push(seg);
+                    created_dirs.insert(acc.clone());
+                    if created_dirs.len() > MAX_ZIP_FILES {
+                        return Err(format!(
+                            "ZIP archive exceeds maximum directory limit ({MAX_ZIP_FILES} directories)"
+                        ));
+                    }
+                }
+            }
         }
 
-        file_count += 1;
-        if file_count > MAX_ZIP_FILES {
-            return Err(format!(
-                "ZIP archive exceeds maximum file limit ({MAX_ZIP_FILES} files)"
-            ));
+        if entry.is_dir() {
+            create_private_dir_all(&dest)?;
+            continue;
         }
 
         let declared = entry.size();
@@ -1066,10 +1345,22 @@ pub fn extract_zip_to_staging(zip_path: &Path, staging_root: &Path) -> Result<Pa
         }
 
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create parent directory: {e}"))?;
+            create_private_dir_all(parent)?;
         }
-        let mut out_file = std::fs::File::create(&dest)
+        if let Ok(meta) = std::fs::symlink_metadata(&dest)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!("unsafe ZIP destination (symlink): {raw_name}"));
+        }
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            open_opts.mode(0o600);
+        }
+        let mut out_file = open_opts
+            .open(&dest)
             .map_err(|e| format!("failed to create extracted file {}: {e}", dest.display()))?;
         let written = std::io::copy(
             &mut entry.take(MAX_ZIP_ENTRY_BYTES.saturating_add(1)),
@@ -1127,8 +1418,29 @@ pub fn os_sendto_metadata(os: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// Escape all PowerShell 5.1+ single-quoted string delimiters:
+/// ASCII apostrophe (`'`) plus Unicode smart single quotes (`U+2018`–`U+201B`),
+/// which PowerShell's `CharTraits.IsSingleQuote` treats identically to `'`.
 fn escape_ps_single(value: &str) -> String {
-    value.replace('\'', "''")
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            '\0' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Encode a PowerShell script as UTF-16LE Base64 for `powershell -EncodedCommand`.
+#[must_use]
+pub fn encode_powershell_command(script: &str) -> String {
+    let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16le)
 }
 
 fn escape_sh_single(value: &str) -> String {
@@ -1584,8 +1896,9 @@ pub fn install_os_sendto(exe_path: &Path) -> Result<(), String> {
                 .map_err(|e| format!("failed to create SendTo directory: {e}"))?;
         }
         let script = build_powershell_shortcut_script(&shortcut, exe_path);
+        let encoded = encode_powershell_command(&script);
         let output = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("failed to run PowerShell: {e}"))?;
@@ -2049,5 +2362,267 @@ mod tests {
 
         let (label, _) = os_sendto_metadata("linux");
         assert_eq!(label, "File Manager 'Send to / Open With Escurel'");
+    }
+
+    fn parse_ps51_single_quoted_literals(script: &str) -> Result<Vec<String>, String> {
+        fn is_ps_single_quote(ch: char) -> bool {
+            matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+        }
+        let chars: Vec<char> = script.chars().collect();
+        let mut i = 0;
+        let mut literals = Vec::new();
+        while i < chars.len() {
+            if is_ps_single_quote(chars[i]) {
+                i += 1;
+                let mut buf = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    if is_ps_single_quote(chars[i]) {
+                        if i + 1 < chars.len() && is_ps_single_quote(chars[i + 1]) {
+                            buf.push(chars[i + 1]);
+                            i += 2;
+                            continue;
+                        }
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    buf.push(chars[i]);
+                    i += 1;
+                }
+                if !closed {
+                    return Err("unterminated single-quoted string".to_owned());
+                }
+                literals.push(buf);
+            } else {
+                i += 1;
+            }
+        }
+        Ok(literals)
+    }
+
+    #[test]
+    fn p2_33_escape_ps_single_neutralizes_powershell_51_curly_quotes() {
+        for (label, quote) in [
+            ("ascii", '\''),
+            ("left_curly", '\u{2018}'),
+            ("right_curly", '\u{2019}'),
+            ("low9_curly", '\u{201A}'),
+            ("high_rev9_curly", '\u{201B}'),
+        ] {
+            let shortcut_str = format!(
+                r"C:\Users\O{quote}; Start-Process calc; #\AppData\Roaming\Microsoft\Windows\SendTo\Escurel.lnk"
+            );
+            let exe_str = format!(r"C:\Program Files\O{quote}Brien\escurel-desktop.exe");
+            let exe_path = Path::new(&exe_str);
+            let work_dir_str = exe_path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let script = build_powershell_shortcut_script(Path::new(&shortcut_str), exe_path);
+            let literals = parse_ps51_single_quoted_literals(&script).unwrap_or_else(|e| {
+                panic!("PowerShell 5.1 parse failed for {label}: {e}\nscript: {script}")
+            });
+            assert_eq!(
+                literals,
+                vec![
+                    shortcut_str.clone(),
+                    exe_str.clone(),
+                    work_dir_str.clone(),
+                    format!("{exe_str},0"),
+                    "Send files to Escurel".to_owned(),
+                ],
+                "curly quote {label} broke out of PowerShell 5.1 single-quoted string: {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn p2_33_extract_zip_rejects_300_empty_dirs_and_mixed_entries_and_deep_nesting() {
+        let dir = tempdir().unwrap();
+        let staging_root = dir.path().join("staging");
+
+        // 1. 300 empty directory entries must be rejected cleanly before creating >250 dirs.
+        let dirs_zip = dir.path().join("empty_dirs.zip");
+        {
+            let file = std::fs::File::create(&dirs_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for i in 0..300 {
+                writer.add_directory(format!("dir_{i:03}/"), opts).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let err = extract_zip_to_staging(&dirs_zip, &staging_root)
+            .expect_err("300 empty directories must be rejected");
+        assert!(
+            err.contains("250"),
+            "expected entry cap error mentioning 250, got: {err}"
+        );
+        if staging_root.exists() {
+            let leftover: Vec<_> = std::fs::read_dir(&staging_root).unwrap().collect();
+            assert!(
+                leftover.is_empty(),
+                "rejected ZIP must not leave staged directories behind"
+            );
+        }
+
+        // 2. Mixed 150 directories + 101 files = 251 entries must be rejected.
+        let mixed_zip = dir.path().join("mixed_251.zip");
+        {
+            let file = std::fs::File::create(&mixed_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for i in 0..150 {
+                writer.add_directory(format!("d{i}/"), opts).unwrap();
+            }
+            for i in 0..101 {
+                writer.start_file(format!("f{i}.txt"), opts).unwrap();
+                writer.write_all(b"a").unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let mixed_err = extract_zip_to_staging(&mixed_zip, &staging_root)
+            .expect_err("150 dirs + 101 files must exceed 250 entry cap");
+        assert!(mixed_err.contains("250"), "got: {mixed_err}");
+
+        // 3. Deeply nested ZIP entry (> MAX_ZIP_DEPTH) must be rejected.
+        let deep_zip = dir.path().join("deep.zip");
+        let deep_path = (0..25)
+            .map(|i| format!("d{i}"))
+            .collect::<Vec<_>>()
+            .join("/")
+            + "/leaf.txt";
+        make_zip(&deep_zip, &[(&deep_path, b"deep")]);
+        let deep_err = extract_zip_to_staging(&deep_zip, &staging_root)
+            .expect_err("deeply nested ZIP entry must be rejected");
+        assert!(
+            deep_err.to_ascii_lowercase().contains("depth"),
+            "expected nesting depth error, got: {deep_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p2_33_extract_zip_hardens_staging_dir_0700_and_redirects_predictable_temp() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let ok_zip = dir.path().join("ok.zip");
+        make_zip(&ok_zip, &[("sub/secret.txt", b"confidential")]);
+
+        // 1. Caller passing predictable temp staging root (like lib.rs does) is redirected
+        //    to a user-private 0700 directory, NOT /tmp/escurel-send-to-staging.
+        let predictable = std::env::temp_dir().join("escurel-send-to-staging");
+        let extracted = extract_zip_to_staging(&ok_zip, &predictable).unwrap();
+        let _cleanup = StagingDirGuard::wrap(extracted.clone());
+        assert!(
+            !extracted.starts_with(&predictable),
+            "predictable temp dir {} must be redirected, got {}",
+            predictable.display(),
+            extracted.display()
+        );
+        assert!(
+            !extracted.starts_with("/tmp/escurel-send-to-staging"),
+            "must never stage under /tmp/escurel-send-to-staging: {}",
+            extracted.display()
+        );
+        let parent = extracted.parent().expect("staging parent");
+        let parent_mode = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(&extracted).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o700, "staging parent must be 0700");
+        assert_eq!(dir_mode, 0o700, "staging extraction dir must be 0700");
+
+        // 2. Symlinked staging root is refused.
+        let real_target = dir.path().join("real-target");
+        std::fs::create_dir(&real_target).unwrap();
+        let symlink_root = dir.path().join("symlink-root");
+        std::os::unix::fs::symlink(&real_target, &symlink_root).unwrap();
+        let sym_err = StagingDirGuard::create(&symlink_root)
+            .expect_err("symlink staging root must be refused");
+        assert!(
+            sym_err.to_ascii_lowercase().contains("symlink"),
+            "expected symlink error, got: {sym_err}"
+        );
+
+        // 3. World-writable custom staging root (0777) is refused.
+        let world_root = dir.path().join("world-root");
+        std::fs::create_dir(&world_root).unwrap();
+        std::fs::set_permissions(&world_root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let world_err = StagingDirGuard::create(&world_root)
+            .expect_err("world-writable staging root must be refused");
+        assert!(
+            world_err.to_ascii_lowercase().contains("world-writable")
+                || world_err.to_ascii_lowercase().contains("permissions"),
+            "expected world-writable error, got: {world_err}"
+        );
+
+        // 4. Extracted files inside staging dir have 0600 permissions.
+        let extracted_file = extracted.join("sub/secret.txt");
+        let file_mode = std::fs::metadata(&extracted_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "extracted file must be 0600");
+    }
+
+    #[test]
+    fn p2_33_private_staging_root_and_encoded_powershell_command() {
+        let linux_xdg = private_staging_root_for(TargetOs::Linux, &|k: &str| match k {
+            "XDG_CACHE_HOME" => Some("/var/cache/alice".to_owned()),
+            "HOME" => Some("/home/alice".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            linux_xdg,
+            PathBuf::from("/var/cache/alice/escurel/send-to-staging")
+        );
+
+        let linux_home = private_staging_root_for(TargetOs::Linux, &|k: &str| match k {
+            "HOME" => Some("/home/alice".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            linux_home,
+            PathBuf::from("/home/alice/.cache/escurel/send-to-staging")
+        );
+
+        let macos = private_staging_root_for(TargetOs::MacOs, &|k: &str| match k {
+            "HOME" => Some("/Users/alice".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            macos,
+            PathBuf::from("/Users/alice/Library/Caches/escurel/send-to-staging")
+        );
+
+        let windows = private_staging_root_for(TargetOs::Windows, &|k: &str| match k {
+            "LOCALAPPDATA" => Some(r"C:\Users\Alice\AppData\Local".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            windows,
+            PathBuf::from(r"C:\Users\Alice\AppData\Local")
+                .join("escurel")
+                .join("cache")
+                .join("send-to-staging")
+        );
+
+        // Verify UTF-16LE base64 round-trip for PowerShell -EncodedCommand with curly quotes.
+        let sample = "Write-Output 'O\u{2019}\u{2019}Brien'";
+        let encoded = encode_powershell_command(sample);
+        let decoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .expect("valid base64");
+        assert_eq!(decoded_bytes.len() % 2, 0);
+        let u16s: Vec<u16> = decoded_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded = String::from_utf16(&u16s).expect("valid utf-16le");
+        assert_eq!(decoded, sample);
     }
 }

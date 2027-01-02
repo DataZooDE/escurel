@@ -11,7 +11,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -147,8 +147,9 @@ fn build_payload(
 }
 
 /// Pure, clock-injectable notification policy engine.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct NotificationEngine {
+    inbox_cooldown: Duration,
     connected_at: Option<Instant>,
     seen_keys: HashSet<String>,
     seen_order: VecDeque<String>,
@@ -163,10 +164,49 @@ pub struct NotificationEngine {
     user_stopped_daemon: bool,
 }
 
+impl Default for NotificationEngine {
+    fn default() -> Self {
+        Self::with_inbox_cooldown(INBOX_COOLDOWN)
+    }
+}
+
 impl NotificationEngine {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_inbox_cooldown(inbox_cooldown: Duration) -> Self {
+        Self {
+            inbox_cooldown,
+            connected_at: None,
+            seen_keys: HashSet::new(),
+            seen_order: VecDeque::new(),
+            last_inbox_sent: None,
+            pending_inbox_count: 0,
+            last_pending_inbox_title: None,
+            last_approval_sent: None,
+            last_runner_failure_sent: None,
+            sync_alert_active: false,
+            daemon_was_running: false,
+            daemon_alert_active: false,
+            user_stopped_daemon: false,
+        }
+    }
+
+    /// Remaining time until buffered Inbox items become eligible for flush, if any are pending.
+    #[must_use]
+    pub fn remaining_inbox_cooldown(&self, now: Instant) -> Option<Duration> {
+        if self.pending_inbox_count == 0 {
+            return None;
+        }
+        Some(match self.last_inbox_sent {
+            Some(last) => self
+                .inbox_cooldown
+                .saturating_sub(now.saturating_duration_since(last)),
+            None => Duration::ZERO,
+        })
     }
 
     /// Start the post-connect grace window to suppress initial WebSocket replay bursts.
@@ -244,7 +284,7 @@ impl NotificationEngine {
         if !prefs.enabled || !prefs.inbox_items || self.pending_inbox_count == 0 {
             return None;
         }
-        if !Self::cooldown_elapsed(self.last_inbox_sent, INBOX_COOLDOWN, now) {
+        if !Self::cooldown_elapsed(self.last_inbox_sent, self.inbox_cooldown, now) {
             return None;
         }
         let count = self.pending_inbox_count;
@@ -401,7 +441,7 @@ impl NotificationEngine {
             .map(|t| sanitize_text(t, MAX_BODY_CHARS))
             .filter(|s| !s.is_empty());
 
-        if !Self::cooldown_elapsed(self.last_inbox_sent, INBOX_COOLDOWN, now) {
+        if !Self::cooldown_elapsed(self.last_inbox_sent, self.inbox_cooldown, now) {
             self.pending_inbox_count = self.pending_inbox_count.saturating_add(1);
             self.last_pending_inbox_title = clean_title;
             return None;
@@ -472,15 +512,77 @@ struct ManagerState {
     engine: NotificationEngine,
     prefs: NotificationPrefs,
     initialized: bool,
+    flush_timer_armed: bool,
+    armed_timer_count: usize,
 }
 
 /// Managed Tauri state coordinating notification policy, preferences, and OS dispatch.
-#[derive(Default)]
 pub struct NotificationManager {
-    inner: Mutex<ManagerState>,
+    inner: Arc<Mutex<ManagerState>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for NotificationManager {
+    fn default() -> Self {
+        Self::with_inbox_cooldown(INBOX_COOLDOWN)
+    }
+}
+
+impl Drop for NotificationManager {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
 }
 
 impl NotificationManager {
+    /// Construct a manager with a custom Inbox cooldown (primarily for deterministic async tests).
+    #[must_use]
+    pub fn with_inbox_cooldown(inbox_cooldown: Duration) -> Self {
+        let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
+        Self {
+            inner: Arc::new(Mutex::new(ManagerState {
+                engine: NotificationEngine::with_inbox_cooldown(inbox_cooldown),
+                prefs: NotificationPrefs::default(),
+                initialized: false,
+                flush_timer_armed: false,
+                armed_timer_count: 0,
+            })),
+            shutdown_tx,
+        }
+    }
+
+    /// Cancel any armed coalesced-Inbox flush timer and clear buffered items.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut state) = self.inner.lock() {
+            state.engine.clear_pending_inbox();
+            state.flush_timer_armed = false;
+        }
+    }
+
+    /// Number of Inbox items currently buffered waiting for the cooldown flush timer.
+    #[must_use]
+    pub fn pending_inbox_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|s| s.engine.pending_inbox_count())
+            .unwrap_or(0)
+    }
+
+    /// Whether a one-shot Inbox flush timer is currently armed.
+    #[must_use]
+    pub fn is_flush_timer_armed(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|s| s.flush_timer_armed)
+            .unwrap_or(false)
+    }
+
+    /// Total number of one-shot Inbox flush timers armed over this manager's lifetime.
+    #[must_use]
+    pub fn armed_timer_count(&self) -> usize {
+        self.inner.lock().map(|s| s.armed_timer_count).unwrap_or(0)
+    }
     /// Load persisted preferences from `data_dir` on first call.
     pub fn init_if_needed(&self, data_dir: &Path) {
         let Ok(mut state) = self.inner.lock() else {
@@ -508,6 +610,9 @@ impl NotificationManager {
     ) -> Result<NotificationPrefs, String> {
         save_prefs(data_dir, &prefs)?;
         if let Ok(mut state) = self.inner.lock() {
+            if !prefs.enabled || !prefs.inbox_items {
+                state.engine.clear_pending_inbox();
+            }
             state.prefs = prefs.clone();
             state.initialized = true;
         }
@@ -532,24 +637,81 @@ impl NotificationManager {
         }
     }
 
+    /// Core push-event dispatch path shared by Tauri runtime and deterministic async tests.
+    ///
+    /// When an Inbox item is buffered during [`INBOX_COOLDOWN`], arms a deduplicated one-shot
+    /// flush timer so coalesced notifications are automatically delivered once the cooldown expires.
+    pub fn handle_push_event_with<F, D, S>(
+        &self,
+        event: &PushEventPayload,
+        window_focused: bool,
+        is_window_focused: F,
+        deliver: D,
+        spawn_task: S,
+    ) where
+        F: Fn() -> bool + Send + 'static,
+        D: Fn(NotificationPayload) + Send + Sync + 'static,
+        S: FnOnce(std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>),
+    {
+        let (maybe_notif, arm_delay) = {
+            let Ok(mut state) = self.inner.lock() else {
+                return;
+            };
+            let prefs = state.prefs.clone();
+            let now = Instant::now();
+            let immediate = state
+                .engine
+                .on_push_event(event, &prefs, window_focused, now);
+            let arm_delay = if state.engine.pending_inbox_count() > 0
+                && !state.flush_timer_armed
+                && !*self.shutdown_tx.borrow()
+            {
+                state.flush_timer_armed = true;
+                state.armed_timer_count = state.armed_timer_count.saturating_add(1);
+                Some(
+                    state
+                        .engine
+                        .remaining_inbox_cooldown(now)
+                        .unwrap_or(Duration::ZERO),
+                )
+            } else {
+                None
+            };
+            (immediate, arm_delay)
+        };
+        if let Some(notif) = maybe_notif {
+            deliver(notif);
+        }
+        if let Some(delay) = arm_delay {
+            let inner = Arc::clone(&self.inner);
+            let shutdown_rx = self.shutdown_tx.subscribe();
+            spawn_task(Box::pin(run_inbox_flush_timer(
+                inner,
+                shutdown_rx,
+                delay,
+                is_window_focused,
+                deliver,
+            )));
+        }
+    }
+
     pub fn handle_push_event<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         event: &PushEventPayload,
         window_focused: bool,
     ) {
-        let maybe_notif = {
-            let Ok(mut state) = self.inner.lock() else {
-                return;
-            };
-            let prefs = state.prefs.clone();
-            state
-                .engine
-                .on_push_event(event, &prefs, window_focused, Instant::now())
-        };
-        if let Some(notif) = maybe_notif {
-            send_os_notification(app, &notif.title, &notif.body);
-        }
+        let app_for_focus = app.clone();
+        let app_for_send = app.clone();
+        self.handle_push_event_with(
+            event,
+            window_focused,
+            move || is_main_window_focused(&app_for_focus),
+            move |notif| send_os_notification(&app_for_send, &notif.title, &notif.body),
+            |fut| {
+                tauri::async_runtime::spawn(fut);
+            },
+        );
     }
 
     pub fn handle_daemon_status<R: Runtime>(
@@ -583,6 +745,126 @@ impl NotificationManager {
             return;
         }
         send_os_notification(app, title, body);
+    }
+}
+
+struct TimerArmedGuard {
+    inner: Arc<Mutex<ManagerState>>,
+    armed: bool,
+}
+
+impl TimerArmedGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TimerArmedGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut state) = self.inner.lock()
+        {
+            state.flush_timer_armed = false;
+        }
+    }
+}
+
+async fn run_inbox_flush_timer<F, D>(
+    inner: Arc<Mutex<ManagerState>>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    mut delay: Duration,
+    is_window_focused: F,
+    deliver: D,
+) where
+    F: Fn() -> bool + Send + 'static,
+    D: Fn(NotificationPayload) + Send + 'static,
+{
+    let mut armed_guard = TimerArmedGuard {
+        inner: Arc::clone(&inner),
+        armed: true,
+    };
+
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        if !delay.is_zero() {
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+        if *shutdown_rx.borrow() {
+            return;
+        }
+
+        // Phase 1: verify items are still pending and cooldown has elapsed before checking focus.
+        let ready_for_focus_check = {
+            let Ok(mut state) = inner.lock() else {
+                return;
+            };
+            if state.engine.pending_inbox_count() == 0 {
+                state.flush_timer_armed = false;
+                armed_guard.disarm();
+                return;
+            }
+            if let Some(rem) = state.engine.remaining_inbox_cooldown(Instant::now())
+                && !rem.is_zero()
+            {
+                delay = rem;
+                false
+            } else {
+                true
+            }
+        };
+
+        if !ready_for_focus_check {
+            continue;
+        }
+
+        // Query window focus outside the state mutex to avoid any lock-ordering hazards.
+        let focused = is_window_focused();
+        if *shutdown_rx.borrow() {
+            return;
+        }
+
+        // Phase 2: atomically flush and clear `flush_timer_armed` under the same lock so no
+        // concurrent push event can observe `flush_timer_armed == true` after our final check.
+        let maybe_notif = {
+            let Ok(mut state) = inner.lock() else {
+                return;
+            };
+            if state.engine.pending_inbox_count() == 0 {
+                state.flush_timer_armed = false;
+                armed_guard.disarm();
+                return;
+            }
+            let now = Instant::now();
+            if let Some(rem) = state.engine.remaining_inbox_cooldown(now)
+                && !rem.is_zero()
+            {
+                delay = rem;
+                continue;
+            }
+            let prefs = state.prefs.clone();
+            let flushed = state.engine.flush_pending_inbox(&prefs, focused, now);
+            if flushed.is_none() && (!prefs.enabled || !prefs.inbox_items) {
+                state.engine.clear_pending_inbox();
+            }
+            state.flush_timer_armed = false;
+            armed_guard.disarm();
+            flushed
+        };
+
+        if let Some(notif) = maybe_notif {
+            deliver(notif);
+        }
+        return;
     }
 }
 
@@ -1349,5 +1631,240 @@ mod tests {
         // Corrupt JSON falls back safely to defaults.
         std::fs::write(prefs_path(tmp.path()), "{not json").expect("write");
         assert_eq!(load_prefs(tmp.path()), NotificationPrefs::default());
+    }
+
+    #[tokio::test]
+    async fn p2_4_async_inbox_burst_flushes_coalesced_summary_after_cooldown() {
+        let cooldown = Duration::from_millis(70);
+        let mgr = NotificationManager::with_inbox_cooldown(cooldown);
+        let delivered: Arc<Mutex<Vec<NotificationPayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let wake = Arc::new(tokio::sync::Notify::new());
+
+        let dispatch = |ev: PushEventPayload, focused: bool| {
+            let d = Arc::clone(&delivered);
+            let w = Arc::clone(&wake);
+            mgr.handle_push_event_with(
+                &ev,
+                focused,
+                || false,
+                move |payload| {
+                    d.lock().unwrap().push(payload);
+                    w.notify_one();
+                },
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            );
+        };
+
+        // (a) First item fires immediately without arming a flush timer.
+        dispatch(inbox_event("b1", "First invoice"), false);
+        assert_eq!(delivered.lock().unwrap().len(), 1);
+        assert_eq!(delivered.lock().unwrap()[0].body, "First invoice");
+        assert_eq!(mgr.armed_timer_count(), 0);
+        assert!(!mgr.is_flush_timer_armed());
+
+        // (b) 3 items arriving inside cooldown buffer and arm at most ONE flush timer.
+        dispatch(inbox_event("b2", "Note A"), false);
+        dispatch(inbox_event("b3", "Note B"), false);
+        dispatch(inbox_event("b4", "Note C"), false);
+        assert_eq!(delivered.lock().unwrap().len(), 1);
+        assert_eq!(mgr.pending_inbox_count(), 3);
+        assert_eq!(mgr.armed_timer_count(), 1);
+        assert!(mgr.is_flush_timer_armed());
+
+        // Wait for automatic coalesced flush once cooldown expires.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if delivered.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                wake.notified().await;
+            }
+        })
+        .await
+        .expect("coalesced inbox burst must flush automatically after cooldown");
+
+        {
+            let got = delivered.lock().unwrap();
+            assert_eq!(got.len(), 2);
+            assert_eq!(
+                got[1],
+                NotificationPayload {
+                    category: NotificationCategory::Inbox,
+                    title: "New in Escurel Inbox".to_owned(),
+                    body: "3 new items in Inbox".to_owned(),
+                }
+            );
+        }
+        assert_eq!(mgr.pending_inbox_count(), 0);
+        assert!(!mgr.is_flush_timer_armed());
+
+        // Verify no double-flush occurs if we wait another cooldown interval.
+        tokio::time::sleep(cooldown + Duration::from_millis(40)).await;
+        assert_eq!(delivered.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn p2_4_async_no_double_flush_when_queue_already_drained_and_clean_shutdown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Part 1: Queue already drained (window became focused) -> timer exits cleanly, no flush.
+        let cooldown = Duration::from_millis(70);
+        let mgr = NotificationManager::with_inbox_cooldown(cooldown);
+        let delivered: Arc<Mutex<Vec<NotificationPayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let focused_flag = Arc::new(AtomicBool::new(false));
+
+        let send = |m: &NotificationManager,
+                    ev: PushEventPayload,
+                    d: &Arc<Mutex<Vec<NotificationPayload>>>,
+                    f: &Arc<AtomicBool>| {
+            let d_clone = Arc::clone(d);
+            let f_clone = Arc::clone(f);
+            m.handle_push_event_with(
+                &ev,
+                f.load(Ordering::SeqCst),
+                move || f_clone.load(Ordering::SeqCst),
+                move |payload| {
+                    d_clone.lock().unwrap().push(payload);
+                },
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            );
+        };
+
+        send(
+            &mgr,
+            inbox_event("d1", "Initial"),
+            &delivered,
+            &focused_flag,
+        );
+        assert_eq!(delivered.lock().unwrap().len(), 1);
+        send(
+            &mgr,
+            inbox_event("d2", "Buffered"),
+            &delivered,
+            &focused_flag,
+        );
+        assert_eq!(mgr.pending_inbox_count(), 1);
+        assert!(mgr.is_flush_timer_armed());
+
+        // User focuses the window before cooldown expires -> pending burst is suppressed.
+        focused_flag.store(true, Ordering::SeqCst);
+        tokio::time::sleep(cooldown + Duration::from_millis(60)).await;
+        assert_eq!(delivered.lock().unwrap().len(), 1);
+        assert_eq!(mgr.pending_inbox_count(), 0);
+        assert!(!mgr.is_flush_timer_armed());
+
+        // Part 2: Clean shutdown cancels pending timer without delivering.
+        let mgr2 = NotificationManager::with_inbox_cooldown(Duration::from_millis(80));
+        let delivered2: Arc<Mutex<Vec<NotificationPayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let unfocused = Arc::new(AtomicBool::new(false));
+
+        send(&mgr2, inbox_event("s1", "First"), &delivered2, &unfocused);
+        send(&mgr2, inbox_event("s2", "Second"), &delivered2, &unfocused);
+        send(&mgr2, inbox_event("s3", "Third"), &delivered2, &unfocused);
+        assert_eq!(delivered2.lock().unwrap().len(), 1);
+        assert!(mgr2.is_flush_timer_armed());
+
+        mgr2.shutdown();
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert_eq!(
+            delivered2.lock().unwrap().len(),
+            1,
+            "shutdown must cancel armed timer with zero post-shutdown notifications"
+        );
+        assert_eq!(mgr2.pending_inbox_count(), 0);
+        assert!(!mgr2.is_flush_timer_armed());
+
+        // Part 3: Dropping manager cancels armed timer cleanly too.
+        let delivered3: Arc<Mutex<Vec<NotificationPayload>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mgr3 = NotificationManager::with_inbox_cooldown(Duration::from_millis(80));
+            send(&mgr3, inbox_event("x1", "One"), &delivered3, &unfocused);
+            send(&mgr3, inbox_event("x2", "Two"), &delivered3, &unfocused);
+            assert_eq!(delivered3.lock().unwrap().len(), 1);
+            assert!(mgr3.is_flush_timer_armed());
+        }
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert_eq!(
+            delivered3.lock().unwrap().len(),
+            1,
+            "dropping NotificationManager must cancel armed timer cleanly"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_4_async_single_buffered_item_and_back_to_back_bursts_and_already_drained_by_event()
+    {
+        // 1. Single buffered item flushes with its own title, then a second burst arms a 2nd timer.
+        let cooldown = Duration::from_millis(60);
+        let mgr = NotificationManager::with_inbox_cooldown(cooldown);
+        let delivered: Arc<Mutex<Vec<NotificationPayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let wake = Arc::new(tokio::sync::Notify::new());
+
+        let send = |ev: PushEventPayload, focused: bool| {
+            let d = Arc::clone(&delivered);
+            let w = Arc::clone(&wake);
+            mgr.handle_push_event_with(
+                &ev,
+                focused,
+                || false,
+                move |payload| {
+                    d.lock().unwrap().push(payload);
+                    w.notify_one();
+                },
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            );
+        };
+
+        send(inbox_event("m1", "First"), false);
+        send(inbox_event("m2", "Solo buffered item"), false);
+        assert_eq!(mgr.armed_timer_count(), 1);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if delivered.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                wake.notified().await;
+            }
+        })
+        .await
+        .expect("solo buffered item must flush");
+        assert_eq!(delivered.lock().unwrap()[1].body, "Solo buffered item");
+
+        // Second burst right after flush enters cooldown and arms a fresh timer (#2).
+        send(inbox_event("m3", "Burst2 A"), false);
+        send(inbox_event("m4", "Burst2 B"), false);
+        assert_eq!(mgr.armed_timer_count(), 2);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if delivered.lock().unwrap().len() >= 3 {
+                    break;
+                }
+                wake.notified().await;
+            }
+        })
+        .await
+        .expect("second burst must flush automatically");
+        assert_eq!(delivered.lock().unwrap()[2].body, "2 new items in Inbox");
+
+        // 2. Queue drained explicitly by a focused push event before timer fires -> zero double-flush.
+        send(inbox_event("m5", "Will be cleared"), false);
+        assert!(mgr.is_flush_timer_armed());
+        send(inbox_event("m6", "User opened app"), true);
+        assert_eq!(mgr.pending_inbox_count(), 0);
+        tokio::time::sleep(cooldown + Duration::from_millis(50)).await;
+        assert_eq!(
+            delivered.lock().unwrap().len(),
+            3,
+            "already-drained queue must never double-flush"
+        );
+        assert!(!mgr.is_flush_timer_armed());
     }
 }
