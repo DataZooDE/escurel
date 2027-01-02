@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.util.Log
 import android.webkit.WebView
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,16 +16,18 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.Collections
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Intercepts Android OS Share Sheet (`SEND`, `SEND_MULTIPLE`, `VIEW` content/file)
+ * Intercepts Android OS Share Sheet (`SEND`, `SEND_MULTIPLE`, `VIEW` `content://` only)
  * and `escurel://pair?...` deep links, staging shared streams immediately into
  * private `<filesDir>/share-staging/<uuid>.bin` with a strict 50 MiB cap.
  *
  * Security invariants:
+ * - Never accepts `file://` URIs, Escurel's own package/FileProvider authorities, or app-private paths.
  * - Never logs URIs, pairing tokens, subjects, or shared text payloads.
  * - Sanitizes filenames (strips path separators and control characters).
  * - Always closes content streams via `.use {}` and deletes oversized partial files.
@@ -89,10 +92,13 @@ object ShareIntentHandler {
           enqueueDispatch(PendingDispatch.PairUri(data.toString()))
           return
         }
-        if (data.scheme.equals("content", ignoreCase = true) ||
-          data.scheme.equals("file", ignoreCase = true)
-        ) {
+        val scheme = data.scheme?.lowercase(Locale.ROOT)
+        if (scheme == "content") {
           stageBatchAsync(appContext, listOf(data), intent.type, null, null)
+        } else if (scheme == "file") {
+          // Defense in depth: explicit intents targeting MainActivity bypass manifest intent-filters.
+          logRejectedUri("unsupported_scheme")
+          emitShareError("Only content:// files can be shared with Escurel.")
         }
       }
 
@@ -368,6 +374,40 @@ object ShareIntentHandler {
     enqueueDispatch(PendingDispatch.Share(payload))
   }
 
+  internal fun validateShareUri(context: Context, uri: Uri): ShareUriValidationResult {
+    val privateDirs = collectAppPrivateDirs(context)
+    return ShareUriValidator.validate(uri, context.packageName, privateDirs)
+  }
+
+  private fun collectAppPrivateDirs(context: Context): List<String> {
+    val dirs = LinkedHashSet<String>()
+    fun addDir(dir: File?) {
+      if (dir == null) return
+      dirs.add(dir.absolutePath)
+      try {
+        dirs.add(dir.canonicalPath)
+      } catch (_: Exception) {
+      }
+    }
+    addDir(context.filesDir)
+    addDir(context.cacheDir)
+    addDir(context.noBackupFilesDir)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      addDir(context.dataDir)
+    } else {
+      addDir(context.filesDir?.parentFile)
+    }
+    return dirs.toList()
+  }
+
+  private fun logRejectedUri(reasonCode: String?) {
+    try {
+      // Never log the URI itself; only log the fixed safe reason category.
+      Log.w("ShareIntentHandler", "Rejected shared URI: ${reasonCode ?: "invalid_uri"}")
+    } catch (_: Throwable) {
+    }
+  }
+
   private fun stageBatchAsync(
     context: Context,
     uris: List<Uri>,
@@ -379,8 +419,15 @@ object ShareIntentHandler {
     val entries = mutableListOf<OpenStreamEntry>()
     val openErrors = mutableListOf<String>()
 
-    // Open all streams immediately on arrival before temporary URI read grants expire.
+    // Validate every URI strictly before opening any stream or creating staging files.
+    // Open valid streams immediately on arrival before temporary URI read grants expire.
     for (uri in uris) {
+      val validation = validateShareUri(context, uri)
+      if (!validation.allowed) {
+        logRejectedUri(validation.reasonCode)
+        openErrors.add(validation.userMessage ?: "Unsupported shared file URI.")
+        continue
+      }
       val openedStream: InputStream = try {
         resolver.openInputStream(uri) ?: run {
           openErrors.add("Could not open shared file.")

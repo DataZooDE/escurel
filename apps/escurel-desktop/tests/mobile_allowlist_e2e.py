@@ -288,9 +288,7 @@ def make_mock(scenario: str) -> str:
               return {{ os: "android", mobile: true, version: {json.dumps(MOBILE_VERSION_NAME)}, build: {json.dumps(MOBILE_VERSION_CODE)} }};
             }}
             if (cmd === "get_snapshot") return snap;
-            if (cmd === "list_remote_gateways_cmd") return snap.remote_gateways;
             if (cmd === "outbox_list_cmd") return [];
-            if (cmd === "get_push_state_cmd") return {{ state: isOffline ? "offline" : "connected" }};
             if (cmd === "sync_delta_cached_cmd") {{
               if (isOffline) {{
                 return {{ events: [], has_more: false, offline_stale: true }};

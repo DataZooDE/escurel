@@ -6222,10 +6222,6 @@ pub fn call_local_mcp(
     send_loopback_mcp_post(&host, port, &path, Some(token), &req_body)
 }
 
-pub(crate) fn is_loopback_http_url(url: &str) -> bool {
-    parse_loopback_http_host_port(url).is_some()
-}
-
 pub(crate) fn normalize_remote_base_and_suffix(
     validated_base: &str,
     effective_ws: Option<&str>,

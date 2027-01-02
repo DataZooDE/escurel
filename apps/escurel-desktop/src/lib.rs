@@ -2,7 +2,6 @@
 
 pub mod cli_bridge;
 pub mod device_keys;
-pub mod federation;
 pub mod gateway_client;
 pub mod gateway_supervisor;
 pub mod http_client;
@@ -57,7 +56,7 @@ use crate::cli_bridge::{
 };
 
 /// Subdirectory under `<data_dir>` where Android's `ShareIntentHandler` stages incoming
-/// `content://` / `file://` share streams before handing them off to Rust.
+/// `content://` share streams before handing them off to Rust.
 pub const SHARE_STAGING_DIR_NAME: &str = "share-staging";
 
 #[derive(Default)]
@@ -797,233 +796,6 @@ async fn gateway_pair_cancel_cmd(app: AppHandle) -> Result<Value, String> {
 
 #[cfg(not(mobile))]
 #[tauri::command]
-async fn gateway_link_start_cmd(
-    app: AppHandle,
-    ca_bundle: Option<String>,
-) -> Result<Value, String> {
-    if let Ok(data_dir) = desktop_data_dir(&app) {
-        let _ = gateway_supervisor::ReachabilityPrefs {
-            reachable_from_phone: true,
-        }
-        .save(&data_dir);
-    }
-    start_gateway_supervisor(&app, ca_bundle)?;
-    Ok(serde_json::json!({ "started": true }))
-}
-
-#[cfg(not(mobile))]
-#[tauri::command]
-async fn gateway_link_stop_cmd(app: AppHandle) -> Result<Value, String> {
-    if let Ok(data_dir) = desktop_data_dir(&app) {
-        let _ = gateway_supervisor::ReachabilityPrefs {
-            reachable_from_phone: false,
-        }
-        .save(&data_dir);
-    }
-    stop_gateway_supervisor(&app, gateway_supervisor::ReachabilityState::Off);
-    Ok(serde_json::json!({ "stopped": true }))
-}
-
-/// Send a capture through the configured Cloud Gateway with automatic RFC 9180 HPKE
-/// offline-drop fallback on `503 NODE_OFFLINE`, persisting sealed ciphertext keyed by
-/// `event_id` before upload so retries are strictly idempotent.
-#[allow(clippy::too_many_arguments)]
-#[tauri::command]
-async fn gateway_offline_drop_send_cmd(
-    app: AppHandle,
-    profile_name: String,
-    target: gateway_client::OfflineDropTarget,
-    event_id: String,
-    filename: String,
-    mime: String,
-    bytes: Vec<u8>,
-    label_skill: Option<String>,
-    sender_sub: String,
-) -> Result<gateway_client::GatewayCaptureOutcome, String> {
-    let cached_dir = app
-        .state::<LocalDataDirCache>()
-        .0
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-    let ca_bundle = gateway_client::resolve_profile_ca_bundle_path(&data_dir, &profile_name);
-    let client = gateway_client::build_gateway_http_client(Some(&data_dir), ca_bundle.as_deref())?;
-    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
-    let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
-    let access_token = gateway_client::ensure_fresh_access_token_with_mirror(
-        &client,
-        &oauth_path,
-        Some(&tok_path),
-    )
-    .await?;
-    let key_store = device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
-    let kp = device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
-    let sk_bytes = device_keys::DeviceKeyStore::load(&key_store)?
-        .ok_or_else(|| "device signing key missing after load_or_create".to_owned())?;
-    let signing_key = p256::ecdsa::SigningKey::from_slice(&sk_bytes)
-        .map_err(|e| format!("invalid device signing key: {e}"))?;
-    let pk_b64 = kp.public_key_b64();
-    let sender_device_id = format!(
-        "device-{}",
-        &device_keys::sha256_hex(pk_b64.as_bytes())[..16]
-    );
-    let cache_dir = data_dir.join("offline_drops");
-    let req = gateway_client::OfflineDropRequest {
-        sender_device_id,
-        sender_sub,
-        event_id,
-        filename,
-        mime,
-        bytes,
-        label_skill,
-        ttl_sec: 0,
-    };
-    gateway_client::send_capture_with_offline_fallback(
-        &client,
-        &access_token,
-        &target,
-        &signing_key,
-        &req,
-        Some(&cache_dir),
-    )
-    .await
-}
-
-/// Poll owner-signed delivery receipts for offline drops queued on a gateway mailbox.
-#[tauri::command]
-async fn gateway_drop_receipts_cmd(
-    app: AppHandle,
-    profile_name: String,
-    target: gateway_client::OfflineDropTarget,
-    since_seq: u64,
-) -> Result<Value, String> {
-    let cached_dir = app
-        .state::<LocalDataDirCache>()
-        .0
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-    let ca_bundle = gateway_client::resolve_profile_ca_bundle_path(&data_dir, &profile_name);
-    let client = gateway_client::build_gateway_http_client(Some(&data_dir), ca_bundle.as_deref())?;
-    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
-    let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
-    let access_token = gateway_client::ensure_fresh_access_token_with_mirror(
-        &client,
-        &oauth_path,
-        Some(&tok_path),
-    )
-    .await?;
-    gateway_client::fetch_drop_receipts(&client, &access_token, &target, since_seq).await
-}
-
-/// Export this device's canonical `device.key` public key in standard base64 SEC1 format
-/// so a user can register it on the desktop via `escurel gateway add-sender`.
-#[tauri::command]
-async fn gateway_export_sender_key_cmd(app: AppHandle) -> Result<Value, String> {
-    use base64::Engine as _;
-    let cached_dir = app
-        .state::<LocalDataDirCache>()
-        .0
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-    let key_store = device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
-    let kp = device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
-    let sk_bytes = device_keys::DeviceKeyStore::load(&key_store)?
-        .ok_or_else(|| "device signing key missing".to_owned())?;
-    let sk = p256::ecdsa::SigningKey::from_slice(&sk_bytes)
-        .map_err(|e| format!("invalid device signing key: {e}"))?;
-    let sec1_b64 = base64::engine::general_purpose::STANDARD
-        .encode(sk.verifying_key().to_encoded_point(false).as_bytes());
-    let pk_b64 = kp.public_key_b64();
-    let device_id = format!(
-        "device-{}",
-        &device_keys::sha256_hex(pk_b64.as_bytes())[..16]
-    );
-    let account_sub = app
-        .state::<ActiveTargetState>()
-        .0
-        .lock()
-        .ok()
-        .and_then(|g| g.strip_prefix("remote:").map(str::to_owned))
-        .and_then(|pname| {
-            gateway_client::StoredOAuthSession::load(&data_dir.join(format!("oauth-{pname}.json")))
-                .ok()
-        })
-        .and_then(|s| s.account_sub);
-    Ok(serde_json::json!({
-        "device_id": device_id,
-        "pubkey_sec1_b64": sec1_b64,
-        "account_sub": account_sub,
-    }))
-}
-
-/// Import the desktop's `escurel gateway export-drop-key` JSON descriptor into a gateway
-/// profile so online capture targets the explicit node, offline drops use RFC 9180 HPKE,
-/// and owner receipts are strictly pinned.
-#[tauri::command]
-async fn gateway_import_drop_key_cmd(
-    app: AppHandle,
-    profile_name: String,
-    descriptor_json: String,
-) -> Result<Value, String> {
-    let cached_dir = app
-        .state::<LocalDataDirCache>()
-        .0
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-    let val: Value = serde_json::from_str(descriptor_json.trim())
-        .map_err(|e| format!("invalid drop-key JSON descriptor: {e}"))?;
-    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
-    let _oauth_guard = gateway_client::lock_oauth_session().await;
-    let mut stored = gateway_client::StoredOAuthSession::load(&oauth_path)?;
-    let validated = gateway_client::parse_and_validate_drop_key_descriptor(
-        &val,
-        &stored.gateway_url,
-        &stored.workspace,
-        false,
-    )?;
-    let node_id = validated.drop_target.node_id.clone();
-    let enc_kid = validated.drop_target.enc_kid.clone();
-    let hpke_pub = validated.drop_target.hpke_public_key_b64url.clone();
-    let owner_sig_pk = validated.owner_signing_pubkey_b64.clone();
-    stored.drop_target = Some(gateway_client::OfflineDropTarget {
-        gateway_url: stored.gateway_url.clone(),
-        workspace: stored.workspace.clone(),
-        ..validated.drop_target
-    });
-    stored.owner_signing_pubkey_b64 = Some(owner_sig_pk.clone());
-    stored.sender_registered_for_gen = None;
-    stored.save_0600(&oauth_path)?;
-
-    let store_lock = profiles::profile_store_lock(&data_dir);
-    let _sguard = store_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let pstore = profiles::ProfileStore::new(data_dir);
-    let mut all = pstore.load()?;
-    if let Some(rec) = all.iter_mut().find(|r| r.name == profile_name) {
-        rec.owner_node = Some(node_id.clone());
-        rec.owner_signing_pubkey_b64 = Some(owner_sig_pk);
-        rec.hpke_public_key_b64 = Some(hpke_pub);
-        rec.hpke_thumbprint = Some(enc_kid.clone());
-        pstore.save(&all)?;
-    }
-    Ok(serde_json::json!({
-        "imported": true,
-        "profile": profile_name,
-        "node_id": node_id,
-        "enc_kid": enc_kid,
-    }))
-}
-
-#[cfg(not(mobile))]
-#[tauri::command]
 async fn gateway_unpair_cmd(app: AppHandle) -> Result<Value, String> {
     stop_gateway_supervisor(&app, gateway_supervisor::ReachabilityState::NotPaired);
     let bin = gateway_cli_bin()?;
@@ -1210,12 +982,6 @@ impl Default for ActiveTargetState {
     }
 }
 
-#[derive(Default)]
-struct LivePollState {
-    running: AtomicBool,
-    generation: AtomicU64,
-}
-
 struct WsPushEntry {
     target_id: String,
     workspace: Option<String>,
@@ -1263,15 +1029,6 @@ impl PushSink for TauriPushSink {
             let _ = self.app.emit("escurel://sync-updated", &event);
         }
     }
-}
-
-fn is_ws_push_connected(app: &AppHandle) -> bool {
-    app.state::<WsPushManager>()
-        .current
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|e| e.connected.load(Ordering::SeqCst)))
-        .unwrap_or(false)
 }
 
 fn start_ws_push_subscription(
@@ -1417,28 +1174,6 @@ fn subscribe_push_cmd(
 #[tauri::command]
 fn unsubscribe_push_cmd(app: AppHandle) -> Result<bool, String> {
     Ok(stop_ws_push_subscription(&app))
-}
-
-#[tauri::command]
-fn get_push_state_cmd(
-    push_mgr: tauri::State<'_, WsPushManager>,
-) -> Result<PushSubscriptionStatus, String> {
-    let guard = push_mgr
-        .current
-        .lock()
-        .map_err(|_| "push subscription state lock poisoned".to_owned())?;
-    Ok(match guard.as_ref() {
-        Some(entry) => PushSubscriptionStatus {
-            subscribed: true,
-            connected: entry.connected.load(Ordering::SeqCst),
-            workspace: entry.workspace.clone(),
-        },
-        None => PushSubscriptionStatus {
-            subscribed: false,
-            connected: false,
-            workspace: None,
-        },
-    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1768,7 +1503,10 @@ async fn clear_remote_gateway_cmd(
     let (meta, next_target) = tauri::async_runtime::spawn_blocking(move || {
         let data_dir = resolve_data_dir_from_cache(cached_dir)?;
         let remaining = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(target_name) => cli_bridge::remove_remote_gateway(&data_dir, target_name)?,
+            Some(target_name) => {
+                profiles::validate_profile_name(target_name)?;
+                cli_bridge::remove_remote_gateway(&data_dir, target_name)?
+            }
             None => {
                 let store_lock = profiles::profile_store_lock(&data_dir);
                 let _sguard = store_lock
@@ -1822,39 +1560,6 @@ async fn clear_remote_gateway_cmd(
 }
 
 #[tauri::command]
-async fn list_remote_gateways_cmd(
-    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
-    target_state: tauri::State<'_, ActiveTargetState>,
-) -> Result<Value, String> {
-    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
-    let current_target = target_state
-        .0
-        .lock()
-        .ok()
-        .map(|g| g.clone())
-        .unwrap_or_else(|| "local".to_owned());
-    tauri::async_runtime::spawn_blocking(move || {
-        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-        let profiles = cli_bridge::load_remote_gateways(&data_dir).unwrap_or_default();
-        let active = if cli_bridge::resolve_gateway_target(&current_target, &profiles).is_ok() {
-            current_target
-        } else {
-            "local".to_owned()
-        };
-        let meta: Vec<RemoteGatewayMetadata> = profiles
-            .iter()
-            .map(RemoteGatewayProfile::to_metadata)
-            .collect();
-        Ok::<_, String>(serde_json::json!({
-            "active_target": active,
-            "remote_gateways": meta,
-        }))
-    })
-    .await
-    .map_err(|e| format!("background task failed: {e}"))?
-}
-
-#[tauri::command]
 async fn set_active_target_cmd(
     app: AppHandle,
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
@@ -1882,100 +1587,6 @@ async fn set_active_target_cmd(
     Ok(serde_json::json!({ "active_target": canonical }))
 }
 
-fn spawn_live_poller(app: AppHandle) {
-    let poll_state = app.state::<LivePollState>();
-    let poll_gen = poll_state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    poll_state.running.store(true, Ordering::SeqCst);
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let mut last_digest: Option<String> = None;
-        let mut last_target = String::new();
-        loop {
-            tokio_sleep_fallback(Duration::from_secs(3)).await;
-            let state = handle.state::<LivePollState>();
-            if !state.running.load(Ordering::SeqCst)
-                || state.generation.load(Ordering::SeqCst) != poll_gen
-            {
-                break;
-            }
-            if is_ws_push_connected(&handle) {
-                continue;
-            }
-            let cached_dir = handle
-                .state::<LocalDataDirCache>()
-                .0
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
-            let target_id = handle
-                .state::<ActiveTargetState>()
-                .0
-                .lock()
-                .ok()
-                .map(|g| g.clone())
-                .unwrap_or_else(|| "local".to_owned());
-            if target_id != last_target {
-                last_target.clone_from(&target_id);
-                last_digest = None;
-            }
-            let maybe_digest = tauri::async_runtime::spawn_blocking(move || {
-                let data_dir = resolve_data_dir_from_cache(cached_dir).ok()?;
-                let profiles = cli_bridge::load_remote_gateways(&data_dir).unwrap_or_default();
-                let target = cli_bridge::resolve_gateway_target(&target_id, &profiles).ok()?;
-                #[cfg(mobile)]
-                if matches!(target, GatewayTarget::Local) {
-                    return None;
-                }
-                let token_override = local_token_override_path();
-                let digest = cli_bridge::poll_live_digest_for_target(
-                    &data_dir,
-                    token_override.as_deref(),
-                    &target,
-                    None,
-                )?;
-                Some((target_id, digest))
-            })
-            .await
-            .ok()
-            .flatten();
-
-            if let Some((tid, digest)) = maybe_digest {
-                let changed = last_digest.as_deref() != Some(digest.as_str());
-                last_digest = Some(digest.clone());
-                if changed {
-                    let _ = handle.emit(
-                        "escurel://live-update",
-                        serde_json::json!({
-                            "target": tid,
-                            "digest": digest,
-                        }),
-                    );
-                }
-            }
-        }
-    });
-}
-
-async fn tokio_sleep_fallback(dur: Duration) {
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        std::thread::sleep(dur);
-    })
-    .await;
-}
-
-#[tauri::command]
-fn start_live_poll_cmd(app: AppHandle) -> Result<bool, String> {
-    spawn_live_poller(app);
-    Ok(true)
-}
-
-#[tauri::command]
-fn stop_live_poll_cmd(poll_state: tauri::State<'_, LivePollState>) -> Result<bool, String> {
-    poll_state.running.store(false, Ordering::SeqCst);
-    poll_state.generation.fetch_add(1, Ordering::SeqCst);
-    Ok(false)
-}
-
 #[tauri::command]
 async fn open_external_url_cmd(app: AppHandle, url: String) -> Result<(), String> {
     let validated = cli_bridge::validate_https_verification_url(&url)?;
@@ -1997,7 +1608,6 @@ const DESKTOP_ONLY_COMMANDS: &[&str] = &[
     "run_workspace_use_cmd",
     "run_workspace_add_cmd",
     "run_ingest_cmd",
-    "run_embedding_set_cmd",
     "save_api_key_and_set_embedding_cmd",
     "get_proxy_settings_cmd",
     "save_proxy_settings_cmd",
@@ -2012,7 +1622,6 @@ const DESKTOP_ONLY_COMMANDS: &[&str] = &[
     "run_doctor_cmd",
     "run_backup_cmd",
     "run_connect_cmd",
-    "open_workspace_folder_cmd",
     "set_autostart_cmd",
     "os_sendto_status_cmd",
     "set_os_sendto_cmd",
@@ -2464,16 +2073,18 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
         page_limit,
         initial_gen,
     } = req;
-    // OAuth gateway profiles do not expose direct `/w/{ws}/sync/delta`; avoid guaranteed 404.
-    if let Some(pname) = profile_name
-        && data_dir.join(format!("oauth-{pname}.json")).exists()
-    {
-        return Ok(serde_json::json!({
-            "skipped": true,
-            "reason": "gateway_oauth_profile",
-            "events": [],
-            "removed": [],
-        }));
+    // Validate profile_name before using it in any file path, and skip direct `/sync/delta`
+    // for OAuth gateway profiles (which do not expose it).
+    if let Some(pname) = profile_name {
+        profiles::validate_profile_name(pname)?;
+        if data_dir.join(format!("oauth-{pname}.json")).exists() {
+            return Ok(serde_json::json!({
+                "skipped": true,
+                "reason": "gateway_oauth_profile",
+                "events": [],
+                "removed": [],
+            }));
+        }
     }
     const MAX_CATCHUP_PAGES: usize = 25;
     let delta_mutex = sync_delta_lock(data_dir, target_id);
@@ -2657,197 +2268,6 @@ async fn sync_delta_catchup(req: SyncDeltaRequest<'_>) -> Result<Value, String> 
             }
         }
     }
-}
-
-async fn resolve_federation_targets(
-    data_dir: &Path,
-    target_ids: Option<Vec<String>>,
-    workspace: &str,
-) -> Result<(Vec<federation::OwnerTarget>, Vec<federation::OwnerReport>), String> {
-    let dd = data_dir.to_path_buf();
-    let ws = workspace.to_owned();
-    tauri::async_runtime::spawn_blocking(move || {
-        let store_lock = profiles::profile_store_lock(&dd);
-        let _sguard = store_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let remote_profiles = cli_bridge::load_remote_gateways(&dd)?;
-        let stored_records = profiles::ProfileStore::new(dd.clone()).load()?;
-        let cache = read_cache::EncryptedReadCache::open(dd.clone()).ok();
-        let filter: Option<std::collections::HashSet<String>> =
-            target_ids.map(|ids| ids.into_iter().collect());
-        let mut matched_filters: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut out = Vec::new();
-        let mut errors = Vec::new();
-        let err_report = |tid: String, label: String, w: String| federation::OwnerReport {
-            target_id: tid,
-            label,
-            workspace: w,
-            status: federation::OwnerStatus::Error,
-            status_label: federation::OwnerStatus::Error.label().to_owned(),
-            result_count: 0,
-            latency_ms: 0,
-            cached_at_ms: None,
-        };
-
-        let include_local = filter.as_ref().is_none_or(|f| f.contains("local"));
-        if include_local {
-            matched_filters.insert("local".to_owned());
-            let local_url = cli_bridge::read_server_lock_url(&dd).ok();
-            let local_tok = std::fs::read_to_string(
-                local_token_override_path().unwrap_or_else(|| dd.join("token")),
-            )
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-            match (local_url, local_tok) {
-                (Some(u), Some(tok)) if cli_bridge::is_loopback_http_url(&u) => {
-                    let initial_gen = cache.as_ref().map(|c| c.target_invalidation_gen("local"));
-                    let scope = read_cache::pairing_cache_scope("local", &u, None);
-                    let real_epoch = cache
-                        .as_ref()
-                        .and_then(|c| c.get_latest_offline(&ws, &scope, "delta:inbox"))
-                        .map(|e| e.acl_epoch);
-                    out.push(federation::OwnerTarget {
-                        target_id: "local".to_owned(),
-                        label: "This device".to_owned(),
-                        base_url: u,
-                        workspace: ws.clone(),
-                        route_workspace: Some(ws.clone()),
-                        bearer_token: Some(tok),
-                        acl_epoch: real_epoch,
-                        profile_name: None,
-                        token_id: None,
-                        initial_gen,
-                    });
-                }
-                _ => {
-                    errors.push(err_report(
-                        "local".to_owned(),
-                        "This device".to_owned(),
-                        ws.clone(),
-                    ));
-                }
-            }
-        }
-        for p in remote_profiles {
-            let tid = format!("remote:{}", p.name);
-            if let Some(ref f) = filter {
-                let hit_tid = f.contains(&tid);
-                let hit_name = f.contains(&p.name);
-                if !hit_tid && !hit_name {
-                    continue;
-                }
-                if hit_tid {
-                    matched_filters.insert(tid.clone());
-                }
-                if hit_name {
-                    matched_filters.insert(p.name.clone());
-                }
-            }
-            let rec = stored_records.iter().find(|r| r.name == p.name);
-            let label = rec
-                .and_then(|r| r.label.clone())
-                .unwrap_or_else(|| p.name.clone());
-            let route_workspace = p.workspace.clone();
-            let target_ws = route_workspace.clone().unwrap_or_else(|| ws.clone());
-            let validated = cli_bridge::validate_remote_gateway_url(&p.url).and_then(|v| {
-                cli_bridge::normalize_remote_base_and_suffix(&v, route_workspace.as_deref())
-            });
-            let Ok((base_url, _suffix)) = validated else {
-                errors.push(err_report(tid, label, target_ws));
-                continue;
-            };
-            let tok = p
-                .token_file
-                .as_deref()
-                .and_then(|tf| std::fs::read_to_string(tf).ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            let token_id = rec
-                .and_then(|r| r.token_id.clone())
-                .or_else(|| p.token_file.clone());
-            let profile_name = rec.filter(|r| r.refresh_supported).map(|r| r.name.clone());
-            let initial_gen = cache.as_ref().map(|c| c.target_invalidation_gen(&tid));
-            let scope = read_cache::pairing_cache_scope(&tid, &base_url, token_id.as_deref());
-            let real_epoch = cache
-                .as_ref()
-                .and_then(|c| c.get_latest_offline(&target_ws, &scope, "delta:inbox"))
-                .map(|e| e.acl_epoch);
-            out.push(federation::OwnerTarget {
-                target_id: tid,
-                label,
-                base_url,
-                workspace: target_ws,
-                route_workspace,
-                bearer_token: tok,
-                acl_epoch: real_epoch,
-                profile_name,
-                token_id,
-                initial_gen,
-            });
-        }
-        // Surface any explicitly requested target_id that could not be resolved.
-        if let Some(f) = filter {
-            for missing in f {
-                if !matched_filters.contains(&missing) {
-                    errors.push(err_report(missing.clone(), missing, ws.clone()));
-                }
-            }
-        }
-        Ok::<_, String>((out, errors))
-    })
-    .await
-    .map_err(|e| format!("background task failed: {e}"))?
-}
-
-#[tauri::command]
-async fn federate_search_cmd(
-    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
-    workspace: String,
-    query: String,
-    target_ids: Option<Vec<String>>,
-    limit: Option<usize>,
-    timeout_ms: Option<u64>,
-) -> Result<federation::FederatedResponse, String> {
-    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
-    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-    let (targets, errs) = resolve_federation_targets(&data_dir, target_ids, &workspace).await?;
-    let cfg = federation::FederationConfig {
-        per_owner_timeout: Duration::from_millis(timeout_ms.unwrap_or(3_000).clamp(50, 30_000)),
-        ..federation::FederationConfig::default()
-    };
-    Ok(federation::federate_search_with_errors(
-        &data_dir,
-        &targets,
-        errs,
-        &query,
-        limit.unwrap_or(20),
-        cfg,
-    )
-    .await)
-}
-
-#[tauri::command]
-async fn federate_inbox_cmd(
-    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
-    workspace: String,
-    target_ids: Option<Vec<String>>,
-    limit: Option<usize>,
-    timeout_ms: Option<u64>,
-) -> Result<federation::FederatedResponse, String> {
-    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
-    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-    let (targets, errs) = resolve_federation_targets(&data_dir, target_ids, &workspace).await?;
-    let cfg = federation::FederationConfig {
-        per_owner_timeout: Duration::from_millis(timeout_ms.unwrap_or(3_000).clamp(50, 30_000)),
-        ..federation::FederationConfig::default()
-    };
-    Ok(
-        federation::federate_inbox_with_errors(&data_dir, &targets, errs, limit.unwrap_or(50), cfg)
-            .await,
-    )
 }
 
 #[tauri::command]
@@ -3572,18 +2992,6 @@ async fn run_ingest_cmd(paths: Vec<String>) -> Result<Value, String> {
 }
 
 #[cfg(not(mobile))]
-#[tauri::command]
-async fn run_embedding_set_cmd(provider: String, model: Option<String>) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let bin = resolve_bin()?;
-        cli_bridge::run_embedding_set(&bin, &provider, model.as_deref(), None)
-            .map_err(|e| e.message)
-    })
-    .await
-    .map_err(|e| format!("background task failed: {e}"))?
-}
-
-#[cfg(not(mobile))]
 fn file_path_to_string(fp: FilePath) -> String {
     fp.as_path()
         .map(|p| p.to_string_lossy().into_owned())
@@ -3699,6 +3107,7 @@ async fn test_proxy_connection_cmd(
     proxy_settings::test_proxy_connection(input, None).await
 }
 
+#[cfg(mobile)]
 #[tauri::command]
 fn set_android_system_proxy_cmd(
     host: Option<String>,
@@ -4151,16 +3560,6 @@ async fn run_connect_cmd(client: String) -> Result<Value, String> {
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))?
-}
-
-#[cfg(not(mobile))]
-#[tauri::command]
-async fn open_workspace_folder_cmd(app: AppHandle, path: String) -> Result<(), String> {
-    let (requested, roots) = openable_path_request(&app, &path).await?;
-    let folder = cli_bridge::resolve_openable_folder(&requested, &roots)?;
-    app.opener()
-        .open_path(folder.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|e| format!("failed to open folder: {e}"))
 }
 
 #[cfg(not(mobile))]
@@ -4930,7 +4329,6 @@ pub fn run() {
         .manage(LocalDataDirCache::default())
         .manage(ActiveTargetState::default())
         .manage(PendingPairState::default())
-        .manage(LivePollState::default())
         .manage(WsPushManager::default())
         .plugin(tauri_plugin_opener::init());
 
@@ -5073,13 +4471,9 @@ pub fn run() {
             mcp_call_cmd,
             set_remote_gateway_cmd,
             clear_remote_gateway_cmd,
-            list_remote_gateways_cmd,
             set_active_target_cmd,
-            start_live_poll_cmd,
-            stop_live_poll_cmd,
             subscribe_push_cmd,
             unsubscribe_push_cmd,
-            get_push_state_cmd,
             notify_desktop_cmd,
             get_notification_prefs_cmd,
             set_notification_prefs_cmd,
@@ -5092,7 +4486,6 @@ pub fn run() {
             run_workspace_use_cmd,
             run_workspace_add_cmd,
             run_ingest_cmd,
-            run_embedding_set_cmd,
             save_api_key_and_set_embedding_cmd,
             pick_folder_cmd,
             pick_files_cmd,
@@ -5102,7 +4495,6 @@ pub fn run() {
             save_proxy_settings_cmd,
             clear_proxy_password_cmd,
             test_proxy_connection_cmd,
-            set_android_system_proxy_cmd,
             pick_backup_archive_cmd,
             run_restore_cmd,
             run_uninstall_dry_run_cmd,
@@ -5113,7 +4505,6 @@ pub fn run() {
             run_doctor_cmd,
             run_backup_cmd,
             run_connect_cmd,
-            open_workspace_folder_cmd,
             set_autostart_cmd,
             get_sync_status_cmd,
             trigger_sync_now_cmd,
@@ -5141,22 +4532,9 @@ pub fn run() {
             gateway_pair_start_cmd,
             gateway_pair_confirm_cmd,
             gateway_pair_cancel_cmd,
-            gateway_link_start_cmd,
-            gateway_link_stop_cmd,
             gateway_unpair_cmd,
             gateway_oauth_start_cmd,
-            gateway_offline_drop_send_cmd,
-            gateway_drop_receipts_cmd,
-            gateway_export_sender_key_cmd,
-            gateway_import_drop_key_cmd,
             sync_delta_cached_cmd,
-            federate_search_cmd,
-            federate_inbox_cmd,
-            get_proxy_settings_cmd,
-            save_proxy_settings_cmd,
-            clear_proxy_password_cmd,
-            test_proxy_connection_cmd,
-            set_android_system_proxy_cmd,
             pair_from_uri_cmd,
             take_pending_send_to_cmd,
             inspect_local_paths_cmd,
@@ -5196,13 +4574,9 @@ pub fn run() {
             mcp_call_cmd,
             set_remote_gateway_cmd,
             clear_remote_gateway_cmd,
-            list_remote_gateways_cmd,
             set_active_target_cmd,
-            start_live_poll_cmd,
-            stop_live_poll_cmd,
             subscribe_push_cmd,
             unsubscribe_push_cmd,
-            get_push_state_cmd,
             open_external_url_cmd,
             platform_info_cmd,
             outbox_enqueue_text_cmd,
@@ -5215,13 +4589,7 @@ pub fn run() {
             cancel_pending_pair_cmd,
             poll_pair_status_cmd,
             gateway_oauth_start_cmd,
-            gateway_offline_drop_send_cmd,
-            gateway_drop_receipts_cmd,
-            gateway_export_sender_key_cmd,
-            gateway_import_drop_key_cmd,
             sync_delta_cached_cmd,
-            federate_search_cmd,
-            federate_inbox_cmd,
             set_android_system_proxy_cmd,
             pair_from_uri_cmd,
         ]);
@@ -5353,7 +4721,10 @@ mod tests {
             "escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&TOKEN=perm_secret",
         ] {
             let err = super::validate_desktop_gateway_pair_uri(encoded_token).unwrap_err();
-            assert!(err.contains("bearer token"), "expected bearer token error for {encoded_token}: {err}");
+            assert!(
+                err.contains("bearer token"),
+                "expected bearer token error for {encoded_token}: {err}"
+            );
         }
     }
 
@@ -5797,5 +5168,164 @@ mod tests {
         let info = super::platform_info_cmd();
         assert_eq!(info["version"].as_str(), Some(expected_version));
         assert_eq!(info["build"].as_str(), Some(expected_build));
+    }
+
+    fn extract_generate_handler_blocks(src: &str) -> Vec<Vec<String>> {
+        let marker = "tauri::generate_handler![";
+        let mut blocks = Vec::new();
+        let mut rest = src;
+        while let Some(idx) = rest.find(marker) {
+            let after = &rest[idx + marker.len()..];
+            let end = after
+                .find(']')
+                .expect("matching ] for tauri::generate_handler![");
+            let body = &after[..end];
+            let mut entries = Vec::new();
+            for line in body.lines() {
+                let without_comment = line.split("//").next().unwrap_or("");
+                for item in without_comment.split(',') {
+                    let name = item.trim();
+                    if !name.is_empty() {
+                        entries.push(name.to_owned());
+                    }
+                }
+            }
+            blocks.push(entries);
+            rest = &after[end + 1..];
+        }
+        blocks
+    }
+
+    #[test]
+    fn generate_handler_has_no_duplicates_and_excludes_removed_commands() {
+        let src = include_str!("lib.rs");
+        let prod_src = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("prod source before mod tests");
+        let blocks = extract_generate_handler_blocks(prod_src);
+        assert_eq!(
+            blocks.len(),
+            2,
+            "expected desktop and mobile generate_handler! blocks"
+        );
+
+        const REMOVED_COMMANDS: &[&str] = &[
+            "federate_search_cmd",
+            "federate_inbox_cmd",
+            "start_live_poll_cmd",
+            "stop_live_poll_cmd",
+            "gateway_link_start_cmd",
+            "gateway_link_stop_cmd",
+            "gateway_offline_drop_send_cmd",
+            "gateway_drop_receipts_cmd",
+            "gateway_export_sender_key_cmd",
+            "gateway_import_drop_key_cmd",
+            "get_push_state_cmd",
+            "list_remote_gateways_cmd",
+            "run_embedding_set_cmd",
+            "open_workspace_folder_cmd",
+        ];
+
+        for (block_idx, entries) in blocks.iter().enumerate() {
+            let mut seen = std::collections::HashSet::new();
+            for entry in entries {
+                assert!(
+                    seen.insert(entry.as_str()),
+                    "duplicate handler `{entry}` in generate_handler! block #{block_idx}"
+                );
+                assert!(
+                    !REMOVED_COMMANDS.contains(&entry.as_str()),
+                    "removed zero-caller/vulnerable command `{entry}` still registered in block #{block_idx}"
+                );
+            }
+        }
+
+        // Desktop block (0) must NOT register Android-only set_android_system_proxy_cmd;
+        // mobile block (1) must register it once.
+        assert!(
+            !blocks[0]
+                .iter()
+                .any(|e| e == "set_android_system_proxy_cmd"),
+            "set_android_system_proxy_cmd must not be registered on desktop"
+        );
+        assert_eq!(
+            blocks[1]
+                .iter()
+                .filter(|e| e.as_str() == "set_android_system_proxy_cmd")
+                .count(),
+            1,
+            "set_android_system_proxy_cmd must be registered exactly once on mobile"
+        );
+        assert!(
+            !prod_src.contains("mod federation;"),
+            "dead federation module must be removed"
+        );
+        assert!(
+            !prod_src.contains("struct LivePollState"),
+            "dead LivePollState subsystem must be removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_name_validation_blocks_path_traversal() {
+        for valid in ["gw-1234abcd-personal", "home_mac", "kb-1"] {
+            assert!(
+                crate::profiles::validate_profile_name(valid).is_ok(),
+                "expected valid profile name {valid:?}"
+            );
+        }
+        for invalid in ["", ".", "..", "../escape", "a/b", "a\\b", "gw.evil", "a\0b"] {
+            assert!(
+                crate::profiles::validate_profile_name(invalid).is_err(),
+                "expected invalid profile name {invalid:?} to be rejected"
+            );
+        }
+
+        // Verify resolve_profile_ca_bundle_path never escapes data_dir via `../`.
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("app");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let fake_ca = root.path().join("evil-ca.pem");
+        std::fs::write(&fake_ca, "-----BEGIN CERTIFICATE-----\n").unwrap();
+        let trap_oauth = root.path().join("oauth-escape.json");
+        std::fs::write(
+            &trap_oauth,
+            serde_json::json!({
+                "gateway_url": "https://evil.example",
+                "workspace": "personal",
+                "client_id": "c",
+                "access_token": "secret",
+                "ca_bundle_path": fake_ca.display().to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // `data_dir.join("oauth-../escape.json")` would resolve to `root/oauth-escape.json`
+        // if profile_name were not validated; verify it is rejected cleanly.
+        assert_eq!(
+            crate::gateway_client::resolve_profile_ca_bundle_path(&data_dir, "../escape"),
+            None
+        );
+
+        // Verify sync_delta_catchup rejects traversal profile_name before touching disk/network.
+        let err = crate::sync_delta_catchup(crate::SyncDeltaRequest {
+            data_dir: &data_dir,
+            target_id: "remote:../escape",
+            profile_name: Some("../escape"),
+            ws: "personal",
+            base_url: "http://127.0.0.1:9",
+            initial_token: "tok".to_owned(),
+            remote_refresh_info: None,
+            explicit_cursor: None,
+            page_limit: 50,
+            initial_gen: None,
+        })
+        .await
+        .expect_err("traversal profile_name must be rejected");
+        assert!(
+            err.contains("invalid gateway profile name"),
+            "unexpected error: {err}"
+        );
     }
 }

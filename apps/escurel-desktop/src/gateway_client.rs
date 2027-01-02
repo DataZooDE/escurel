@@ -557,13 +557,15 @@ pub fn resolve_debug_ca_bundle_path(data_dir: Option<&Path>) -> Option<PathBuf> 
 /// Resolve a profile's persisted private CA bundle path from `oauth-<profile>.json`,
 /// falling back to `ESCUREL_CA_BUNDLE` or the Android DEBUG user CA export.
 pub fn resolve_profile_ca_bundle_path(data_dir: &Path, profile_name: &str) -> Option<PathBuf> {
-    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
-    if let Ok(stored) = StoredOAuthSession::load(&oauth_path)
-        && let Some(ref raw) = stored.ca_bundle_path
-    {
-        let p = PathBuf::from(raw.trim());
-        if !raw.trim().is_empty() && p.exists() {
-            return Some(p);
+    if crate::profiles::validate_profile_name(profile_name).is_ok() {
+        let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+        if let Ok(stored) = StoredOAuthSession::load(&oauth_path)
+            && let Some(ref raw) = stored.ca_bundle_path
+        {
+            let p = PathBuf::from(raw.trim());
+            if !raw.trim().is_empty() && p.exists() {
+                return Some(p);
+            }
         }
     }
     resolve_debug_ca_bundle_path(Some(data_dir))
@@ -1461,6 +1463,7 @@ pub async fn tofu_pin_drop_key(
     profile_name: &str,
     validated: &ValidatedDropKeyDescriptor,
 ) -> Result<(), String> {
+    crate::profiles::validate_profile_name(profile_name)?;
     let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
     let _oauth_guard = lock_oauth_session().await;
     let mut stored = StoredOAuthSession::load(&oauth_path)?;
@@ -1690,6 +1693,7 @@ pub async fn bootstrap_and_pin_oauth_profile(
     profile_name: &str,
     workspace_hint: Option<&str>,
 ) -> Result<BootstrapDropKeyOutcome, BootstrapDropKeyError> {
+    crate::profiles::validate_profile_name(profile_name).map_err(BootstrapDropKeyError::Other)?;
     let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
     let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
     let stored = StoredOAuthSession::load(&oauth_path).map_err(BootstrapDropKeyError::Other)?;

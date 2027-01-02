@@ -364,10 +364,15 @@ pub fn parse_pair_uri_with_options(
     })
 }
 
+/// Validate a remote gateway profile name so it can never inject path separators
+/// or traversal segments into `<data_dir>/oauth-<profile>.json` or `token-<profile>.txt`.
+pub fn validate_profile_name(name: &str) -> Result<(), String> {
+    validate_workspace_segment(name).map_err(|_| format!("invalid gateway profile name: {name:?}"))
+}
+
 fn validate_profile_record(mut profile: ProfileRecord) -> Result<ProfileRecord, String> {
     profile.name = profile.name.trim().to_owned();
-    validate_workspace_segment(&profile.name)
-        .map_err(|_| format!("invalid gateway profile name: {:?}", profile.name))?;
+    validate_profile_name(&profile.name)?;
     profile.url = validate_gateway_url(&profile.url)?;
     profile.workspace = profile
         .workspace
