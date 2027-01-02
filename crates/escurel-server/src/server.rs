@@ -951,6 +951,7 @@ pub async fn serve(
             "/mcp",
             post(mcp)
                 .get(crate::mcp::mcp_sse)
+                .delete(crate::mcp::mcp_delete)
                 .layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
         )
         .route("/ingest", post(crate::mcp::ingest))

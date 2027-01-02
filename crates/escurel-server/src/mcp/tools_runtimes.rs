@@ -135,12 +135,16 @@ pub(super) async fn tool_claim(
             JsonRpcError::invalid_params(format!("{tool}: no event `{}`", a.event_id))
                 .with_code("event_not_found", false)
         })?;
+    let won = match verb {
+        ClaimVerb::Claim => "claimed",
+        ClaimVerb::Renew => "renewed",
+    };
     // A processed event is done: claiming it would only let a second runner
     // whose inbox read was a moment stale run it again.
     if event.status == "processed" {
         return Ok(json!({
             "event_id": a.event_id,
-            "claimed": false,
+            won: false,
             "holder": null,
             "expires_at": null,
             "processed": true,
@@ -168,17 +172,13 @@ pub(super) async fn tool_claim(
     if outcome.lease.holder == PROCESSED {
         return Ok(json!({
             "event_id": a.event_id,
-            "claimed": false,
+            won: false,
             "holder": null,
             "expires_at": null,
             "processed": true,
         }));
     }
     let (holder, expires_at) = lease_json(&outcome.lease);
-    let won = match verb {
-        ClaimVerb::Claim => "claimed",
-        ClaimVerb::Renew => "renewed",
-    };
     Ok(json!({
         "event_id": a.event_id,
         won: outcome.won,

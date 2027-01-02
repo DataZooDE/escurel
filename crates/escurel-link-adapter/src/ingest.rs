@@ -1144,6 +1144,7 @@ struct UploadSession {
     part_hashes: BTreeMap<u32, String>,
     state: SessionState,
     last_activity: Instant,
+    owner_subject: Option<String>,
 }
 
 impl UploadSession {
@@ -1256,10 +1257,28 @@ impl ChunkedIngestService {
     }
 
     pub fn record_upload_subject(&self, upload_id: &str, subject: &str) {
+        let trimmed = subject.trim();
+        if !trimmed.is_empty()
+            && let Ok(mut g) = self.sessions.lock()
+            && let Some(sess) = g.by_id.get_mut(upload_id)
+            && sess.owner_subject.is_none()
+        {
+            sess.owner_subject = Some(trimmed.to_owned());
+        }
         self.store.record_upload_subject(upload_id, subject);
     }
 
     pub fn verify_upload_subject(&self, upload_id: &str, subject: &str) -> Result<()> {
+        let trimmed = subject.trim();
+        if let Ok(g) = self.sessions.lock()
+            && let Some(sess) = g.by_id.get(upload_id)
+            && let Some(ref owner) = sess.owner_subject
+            && !ct_equals_str(owner, trimmed)
+        {
+            return Err(AdapterError::Forbidden(
+                "ingest caller does not match upload initiator".to_owned(),
+            ));
+        }
         self.store.verify_upload_subject(upload_id, subject)
     }
 
@@ -1486,6 +1505,7 @@ impl ChunkedIngestService {
                             part_hashes: BTreeMap::new(),
                             state: SessionState::Active,
                             last_activity: now,
+                            owner_subject: None,
                         };
                         g.by_event.insert(key, upload_id.clone());
                         g.by_id.insert(upload_id.clone(), sess);

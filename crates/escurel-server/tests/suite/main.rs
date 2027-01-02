@@ -249,3 +249,4 @@ mod ws_session;
 mod skill_improvement;
 
 mod private_improvement_events;
+mod w3a_mcp_contracts;

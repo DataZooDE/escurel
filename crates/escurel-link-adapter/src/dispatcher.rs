@@ -9,6 +9,7 @@ use datazoo_link_core::{
     is_valid_workspace_id, parse_strict_json,
 };
 use datazoo_link_node::{DispatchContext, FrameSender, LoopbackDispatcher, TrustDecision};
+use escurel_types::ToolProfile;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::AbortHandle;
 
@@ -122,9 +123,80 @@ fn header_ci(headers: &BTreeMap<String, String>, target_lower: &str) -> Option<S
         .map(|(_, v)| v.clone())
 }
 
-fn is_allowed_mcp_path(path: &str, workspace: &str) -> bool {
-    let clean = path.split('?').next().unwrap_or("");
-    clean == "/mcp" || clean == format!("/w/{workspace}/mcp")
+fn decode_query_component(raw: &str) -> std::result::Result<String, ()> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(());
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16).ok_or(())?;
+                let lo = (bytes[i + 2] as char).to_digit(16).ok_or(())?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+/// Validate MCP path (`/mcp` or `/w/{workspace}/mcp`) and optional `?profile=<valid>` query.
+/// Returns the canonical path (with lowercased `?profile=` when present), or `(403, ...)` on
+/// disallowed path and `(400, ...)` on malformed/invalid query parameters.
+fn validate_and_normalize_mcp_path(
+    path: &str,
+    workspace: &str,
+) -> std::result::Result<String, (u16, &'static str)> {
+    if path.contains('#') || path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err((403, "EPL-AUTH-PATH-DENIED"));
+    }
+    let (base, query) = match path.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (path, None),
+    };
+    if base != "/mcp" && base != format!("/w/{workspace}/mcp") {
+        return Err((403, "EPL-AUTH-PATH-DENIED"));
+    }
+    let Some(q) = query else {
+        return Ok(base.to_owned());
+    };
+    if q.is_empty() {
+        return Ok(base.to_owned());
+    }
+    let mut effective_profile: Option<ToolProfile> = None;
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((raw_k, raw_v)) = pair.split_once('=') else {
+            return Err((400, "EPL-MALFORMED-INPUT"));
+        };
+        let key = decode_query_component(raw_k).map_err(|()| (400, "EPL-MALFORMED-INPUT"))?;
+        if key != "profile" {
+            return Err((400, "EPL-MALFORMED-INPUT"));
+        }
+        let val = decode_query_component(raw_v).map_err(|()| (400, "EPL-MALFORMED-INPUT"))?;
+        let parsed = ToolProfile::parse(&val).map_err(|_| (400, "EPL-MALFORMED-INPUT"))?;
+        effective_profile = Some(match effective_profile {
+            Some(cur) => cur.min(parsed),
+            None => parsed,
+        });
+    }
+    match effective_profile {
+        Some(p) => Ok(format!("{base}?profile={}", p.as_str())),
+        None => Ok(base.to_owned()),
+    }
 }
 
 impl EscurelLinkDispatcher {
@@ -172,7 +244,37 @@ impl EscurelLinkDispatcher {
         }
     }
 
-    fn forward_mcp_headers(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    fn forward_mcp_request_headers(
+        src: &BTreeMap<String, String>,
+    ) -> std::result::Result<BTreeMap<String, String>, (u16, &'static str)> {
+        let mut out = BTreeMap::new();
+        let mut effective_profile: Option<ToolProfile> = None;
+        for (k, v) in src {
+            let lower = k.to_ascii_lowercase();
+            match lower.as_str() {
+                "mcp-session-id" | "mcp-protocol-version" | "content-type" | "accept" => {
+                    out.insert(lower, v.clone());
+                }
+                "x-escurel-profile" => {
+                    if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err((400, "EPL-MALFORMED-INPUT"));
+                    }
+                    let parsed = ToolProfile::parse(v).map_err(|_| (400, "EPL-MALFORMED-INPUT"))?;
+                    effective_profile = Some(match effective_profile {
+                        Some(cur) => cur.min(parsed),
+                        None => parsed,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if let Some(p) = effective_profile {
+            out.insert("x-escurel-profile".to_owned(), p.as_str().to_owned());
+        }
+        Ok(out)
+    }
+
+    fn forward_mcp_response_headers(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         for (k, v) in src {
             let lower = k.to_ascii_lowercase();
@@ -338,10 +440,16 @@ impl EscurelLinkDispatcher {
                                 )
                                 .and_then(|()| self.ingest.begin(r))
                                 .and_then(|resp| {
-                                    self.ingest.record_upload_subject(
-                                        &resp.upload_id,
-                                        &authz.effective_subject,
-                                    );
+                                    if !resp.upload_id.is_empty() {
+                                        self.ingest.record_upload_subject(
+                                            &resp.upload_id,
+                                            &authz.effective_subject,
+                                        );
+                                        self.ingest.verify_upload_subject(
+                                            &resp.upload_id,
+                                            &authz.effective_subject,
+                                        )?;
+                                    }
                                     serde_json::to_vec(&resp)
                                         .map_err(|e| AdapterError::StorageError(e.to_string()))
                                 })
@@ -368,6 +476,11 @@ impl EscurelLinkDispatcher {
                     Err(AdapterError::Forbidden(
                         "upload_id does not belong to authorized workspace".to_owned(),
                     ))
+                } else if let Err(err) = self
+                    .ingest
+                    .verify_upload_subject(&upload_id, &authz.effective_subject)
+                {
+                    Err(err)
                 } else {
                     self.ingest
                         .put_part(IngestPartRequest {
@@ -439,6 +552,11 @@ impl EscurelLinkDispatcher {
                     Err(AdapterError::Forbidden(
                         "upload_id does not belong to authorized workspace".to_owned(),
                     ))
+                } else if let Err(err) = self
+                    .ingest
+                    .verify_upload_subject(&upload_id, &authz.effective_subject)
+                {
+                    Err(err)
                 } else {
                     self.ingest.abort_session(&upload_id).and_then(|aborted| {
                         serde_json::to_vec(&serde_json::json!({ "aborted": aborted }))
@@ -503,12 +621,21 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
                 .await;
             return;
         }
-        if !is_allowed_mcp_path(&req_frame.path, &ctx.verified_res) {
-            let _ = sender
-                .send_error(stream_id, 403, "EPL-AUTH-PATH-DENIED")
-                .await;
-            return;
-        }
+        let normalized_path =
+            match validate_and_normalize_mcp_path(&req_frame.path, &ctx.verified_res) {
+                Ok(p) => p,
+                Err((status, code)) => {
+                    let _ = sender.send_error(stream_id, status, code).await;
+                    return;
+                }
+            };
+        let forward_headers = match Self::forward_mcp_request_headers(&req_frame.headers) {
+            Ok(h) => h,
+            Err((status, code)) => {
+                let _ = sender.send_error(stream_id, status, code).await;
+                return;
+            }
+        };
         let Ok(tool_or_method) = Self::extract_mcp_tool(&body) else {
             let _ = sender
                 .send_error(stream_id, 400, "EPL-MALFORMED-INPUT")
@@ -542,8 +669,8 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
         let fwd = McpForwardRequest {
             workspace: ctx.verified_res.clone(),
             method: req_frame.method.clone(),
-            path: req_frame.path.clone(),
-            headers: Self::forward_mcp_headers(&req_frame.headers),
+            path: normalized_path,
+            headers: forward_headers,
             body,
         };
         let backend = self.mcp_backend.clone();
@@ -647,7 +774,7 @@ impl LoopbackDispatcher for EscurelLinkDispatcher {
         if let Ok(res) = handle.await {
             match res {
                 Ok(r) => {
-                    let hdrs = Self::forward_mcp_headers(&r.headers);
+                    let hdrs = Self::forward_mcp_response_headers(&r.headers);
                     Self::send_json_response(
                         &sender,
                         stream_id,

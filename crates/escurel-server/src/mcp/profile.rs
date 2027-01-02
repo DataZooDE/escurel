@@ -11,14 +11,15 @@ pub use escurel_types::ToolProfile;
 
 use super::schema;
 
-/// The 18 core tools exposed under [`ToolProfile::Personal`]:
-/// KB CRUD/search/graph + inbox triage + draft review.
+/// The 19 core tools exposed under [`ToolProfile::Personal`]:
+/// KB CRUD/search/graph/export + inbox triage + draft review.
 pub(crate) const PERSONAL_PROFILE_TOOLS: &[&str] = &[
     "list_skills",
     "list_instances",
     "search",
     "resolve",
     "expand",
+    "export_page",
     "neighbours",
     "update_page",
     "delete_page",
@@ -34,7 +35,7 @@ pub(crate) const PERSONAL_PROFILE_TOOLS: &[&str] = &[
     "discard_draft",
 ];
 
-/// Additional 4 tools exposed under [`ToolProfile::Knowledge`] (22 total):
+/// Additional 4 tools exposed under [`ToolProfile::Knowledge`] (23 total):
 /// blobs, validation, event history, and stored queries.
 pub(crate) const KNOWLEDGE_EXTRA_TOOLS: &[&str] =
     &["fetch_blob", "validate", "list_events", "query_instance"];
@@ -43,7 +44,7 @@ pub(crate) const KNOWLEDGE_EXTRA_TOOLS: &[&str] =
 /// operator-only admin tools hidden and refused when `ServerMode::Local`
 /// (`ESCUREL_MODE=local`, Solo Local Mode) is active.
 ///
-/// Solo Local Mode keeps all 18 [`PERSONAL_PROFILE_TOOLS`], all 4
+/// Solo Local Mode keeps all 19 [`PERSONAL_PROFILE_TOOLS`], all 4
 /// [`KNOWLEDGE_EXTRA_TOOLS`], drafts/changesets/branches, Solo runner and
 /// workbench tools (`mint_run_token`, `claim_event`, `renew_claim`,
 /// `report_runner_status`, `report_progress`, `put_run_transcript`,
@@ -136,6 +137,9 @@ fn personal_description(name: &str) -> Option<&'static str> {
         "search" => "Hybrid vector + full-text search across all indexed pages and documents.",
         "resolve" => "Resolve a [[skill::id]] wikilink to its target page.",
         "expand" => "Read a page's frontmatter, body, blocks, and outbound wikilinks.",
+        "export_page" => {
+            "Export a readable page as standalone HTML (safe SVGs) or Markdown + SVG assets."
+        }
         "neighbours" => "Traverse inbound or outbound wikilinks around a page.",
         "update_page" => {
             "Create or overwrite a markdown page (frontmatter: kind: instance, id, skill; autonomy: review|confirm returns held_for_review)."
@@ -169,17 +173,38 @@ fn personal_description(name: &str) -> Option<&'static str> {
 
 /// Concise call-critical parameter descriptions preserved under [`ToolProfile::Personal`]
 /// so LLMs retain path formats, CAS semantics, cursor contracts, and idempotency keys
-/// while keeping the 18-tool discovery payload strictly under 16 KB.
+/// while keeping the 19-tool discovery payload strictly under 16 KB.
 fn personal_param_description(tool: &str, param: &str) -> Option<&'static str> {
     Some(match (tool, param) {
         ("list_instances", "skill_id") => "Skill id from list_skills.",
         ("list_instances", "cursor") => "Resume cursor from previous next_cursor; null means done.",
+        ("list_instances", "order_by") => "Sort order: at asc or at desc.",
+        ("list_instances", "limit") => "Max instances per page (1-10000).",
+        ("list_instances", "frontmatter_key") => "Frontmatter field name to filter on.",
+        ("list_instances", "frontmatter_value") => "Required value for frontmatter_key.",
+        ("list_instances", "as_of") => "RFC 3339 time-travel cut.",
+        ("list_instances", "scenario") => "What-if overlay name.",
         ("search", "q") => "Single query string (provide q OR queries).",
         ("search", "queries") => "2-8 query variants fused by RRF (provide queries OR q).",
         ("resolve", "wikilink") => "Target wikilink like [[skill::id]].",
+        ("expand", "as_of") => "RFC 3339 time-travel cut; null if born after it.",
+        ("expand", "scenario") => "What-if overlay; absent = base timeline.",
         ("expand", "full") => "Return all chunks of a document instance.",
+        ("expand", "raw") => "Also return stored markdown verbatim as content.",
+        ("expand", "render_viz") => "Render viz blocks to SVG data URIs under rendered_viz.",
+        ("expand", "viz_summary") => "Evaluate viz blocks to compact summaries without SVG.",
+        ("expand", "viz_theme") => "Viz theme: light or dark.",
+        ("expand", "viz_width") => "Viz width in px (240-1600).",
+        ("export_page", "format") => "Output format: html or markdown.",
+        ("export_page", "assets_dir") => "SVG asset folder for markdown (default: assets).",
+        ("export_page", "viz_theme") => "Viz theme: light or dark.",
+        ("export_page", "viz_width") => "Viz width in px (240-1600).",
         ("neighbours", "direction") => "Link direction: in, out, or both.",
+        ("update_page", "content") => {
+            "Full markdown page with --- frontmatter (kind: instance, id, skill)."
+        }
         ("update_page", "base_sha256") => "CAS sha256 from expand; \"\" to create.",
+        ("update_page", "branch") => "Open branch name to write on instead of base timeline.",
         ("ingest_upload", "content") => {
             "Inline UTF-8/Markdown text (one of content, bytes_b64, or source_uri)."
         }
@@ -197,13 +222,17 @@ fn personal_param_description(tool: &str, param: &str) -> Option<&'static str> {
         ("capture_event", "label_skill") => "Skill id to route this event.",
         ("capture_event", "at") => "RFC 3339 event timestamp.",
         ("capture_event", "source") => "Origin source (e.g. gmail, desktop).",
+        ("capture_event", "mime") => "Payload MIME type (e.g. text/plain).",
+        ("capture_event", "instance_page_id") => "Candidate instance page path hint.",
+        ("capture_event", "title") => "Short event title.",
+        ("capture_event", "body") => "Event body text or payload.",
         ("list_inbox", "cursor") => "Resume cursor from previous next_cursor.",
         ("list_inbox", "since") => "RFC 3339 lower bound (pass previous checked_at).",
         ("list_inbox", "label_skill") => "Filter by exact label_skill.",
         ("list_inbox", "source") => "Filter by exact source.",
         ("list_inbox", "oldest_first") => "Drain FIFO (ascending order).",
-        ("list_inbox", "include_drafts") => "Include open drafts and summary.",
-        ("list_inbox", "include_summary") => "Include pending count summary.",
+        ("list_inbox", "include_drafts") => "Include open drafts (first page only) and summary.",
+        ("list_inbox", "include_summary") => "Include total pending count summary.",
         ("assign_event", "event_id") => "Inbox event id to assign.",
         ("assign_event", "instance_page_id") => "Target instance page path.",
         ("dismiss_event", "event_id") => "Inbox event id to dismiss.",
@@ -213,7 +242,12 @@ fn personal_param_description(tool: &str, param: &str) -> Option<&'static str> {
         ("promote_draft", "content") => "Optional corrected bytes to land instead.",
         ("discard_draft", "reason") => "Why the draft was rejected.",
         (
-            "expand" | "neighbours" | "update_page" | "delete_page" | "provenance_ancestry",
+            "expand"
+            | "export_page"
+            | "neighbours"
+            | "update_page"
+            | "delete_page"
+            | "provenance_ancestry",
             "page_id",
         ) => "Page path: markdown/instances/<skill>/<slug>.md.",
         _ => return None,
@@ -221,7 +255,7 @@ fn personal_param_description(tool: &str, param: &str) -> Option<&'static str> {
 }
 
 /// Trim verbose enterprise prose from `personal`-profile entries while retaining
-/// call-critical parameter contracts so the 18-tool payload stays strictly < 16 KB.
+/// call-critical parameter contracts so the 19-tool payload stays strictly < 16 KB.
 fn compact_personal_entry(mut entry: Value) -> Value {
     let Some(name) = entry["name"].as_str().map(str::to_owned) else {
         return entry;
@@ -319,12 +353,12 @@ mod tests {
         let full = names_for(ToolProfile::Full);
 
         assert_eq!(personal.len(), PERSONAL_PROFILE_TOOLS.len());
-        assert_eq!(personal.len(), 18);
+        assert_eq!(personal.len(), 19);
         assert_eq!(
             knowledge.len(),
             PERSONAL_PROFILE_TOOLS.len() + KNOWLEDGE_EXTRA_TOOLS.len()
         );
-        assert_eq!(knowledge.len(), 22);
+        assert_eq!(knowledge.len(), 23);
         assert!(personal.is_subset(&knowledge));
         assert!(knowledge.is_subset(&agent));
         assert!(agent.is_subset(&full));
@@ -392,7 +426,7 @@ mod tests {
         assert!(local_agent.len() < agent.len());
         assert_eq!(local_knowledge, knowledge);
         assert_eq!(local_personal, personal);
-        assert_eq!(local_personal.len(), 18);
+        assert_eq!(local_personal.len(), 19);
 
         let local_personal_payload =
             tools_list_payload_for_mode(None, None, ToolProfile::Personal, true);

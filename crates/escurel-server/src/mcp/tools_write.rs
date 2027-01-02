@@ -4738,6 +4738,45 @@ pub(super) async fn acl_filter_events(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn count_matching_inbox_events(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    event_acl: crate::server::EventAclMode,
+    include_system: bool,
+    since_ts: Option<escurel_index::EventTs>,
+    label_skill: Option<&str>,
+    source: Option<&str>,
+    oldest_first: bool,
+    initial_count: usize,
+    mut cursor: Option<String>,
+) -> Result<usize, JsonRpcError> {
+    let mut total = initial_count;
+    // Safety cap: 100 batches * EVENTS_MAX_LIMIT (10,000) = 1M open inbox events.
+    for _ in 0..100 {
+        let batch = indexer
+            .list_inbox_filtered_page(
+                escurel_index::EVENTS_MAX_LIMIT,
+                cursor.as_deref(),
+                include_system,
+                since_ts,
+                label_skill,
+                source,
+                oldest_first,
+            )
+            .await
+            .map_err(|e| cursor_aware_error("list_inbox", e))?;
+        let visible =
+            acl_filter_events(indexer, caller, event_acl, "list_inbox", batch.events).await?;
+        total += visible.len();
+        match batch.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(total)
+}
+
 pub(super) async fn tool_list_inbox(
     indexer: &Indexer,
     claims: &crate::event_claims::EventClaims,
@@ -4777,13 +4816,45 @@ pub(super) async fn tool_list_inbox(
     } else {
         None
     };
-    let inbox_count = events.len();
+    let page_events_len = events.len();
+    let more_after_page = page.next_cursor.clone();
     let mut result = events_page_json(events, page.next_cursor, page.resume_cursor);
     result["checked_at"] = json!(checked_at);
     if let Some(diagnostics) = diagnostics {
         result["diagnostics"] = diagnostics;
     }
     if a.include_drafts || a.include_summary {
+        let inbox_count = if a.cursor.is_none() && more_after_page.is_none() {
+            page_events_len
+        } else if a.cursor.is_none() {
+            count_matching_inbox_events(
+                indexer,
+                &caller,
+                event_acl,
+                a.include_system,
+                since_ts,
+                a.label_skill.as_deref(),
+                a.source.as_deref(),
+                a.oldest_first,
+                page_events_len,
+                more_after_page,
+            )
+            .await?
+        } else {
+            count_matching_inbox_events(
+                indexer,
+                &caller,
+                event_acl,
+                a.include_system,
+                since_ts,
+                a.label_skill.as_deref(),
+                a.source.as_deref(),
+                a.oldest_first,
+                0,
+                None,
+            )
+            .await?
+        };
         let drafts = super::tools_drafts::collect_pending_drafts_for_caller(
             indexer,
             &caller,
@@ -4791,7 +4862,8 @@ pub(super) async fn tool_list_inbox(
         )
         .await?;
         let draft_count = drafts.len();
-        if a.include_drafts {
+        // Only include the full drafts array on the first page (never repeat it on cursor pages).
+        if a.include_drafts && a.cursor.is_none() {
             result["drafts"] = Value::Array(
                 drafts
                     .iter()
@@ -4898,11 +4970,11 @@ pub(super) fn cursor_aware_error(tool: &str, e: IndexerError) -> JsonRpcError {
 
 /// `{events, next_cursor?, has_more?}`.
 ///
-/// `next_cursor` is where THIS page ended (present iff the page is non-empty, full or not): pass it back
-/// as `cursor` to continue, or poll from it to tail. It replaces `resume_cursor`, which is gone. A short
-/// page never means done (the ACL filter shortens pages): only a null `next_cursor` does, and a client
-/// paging until null makes one extra call that comes back empty. `has_more: true` says rows already lie
-/// past the page, for a client that wants to know without that call.
+/// `next_cursor` is where THIS page ended (present iff the page is non-empty; omitted — never
+/// `null` — on an empty page): pass it back as `cursor` to continue, or poll from it to tail.
+/// `has_more: true` says rows already lie past the page (absent when caught up), so a client
+/// paging forward can stop without an extra empty round-trip while tailing callers keep polling
+/// from `next_cursor`.
 fn events_page_json(
     events: Vec<EventInfo>,
     more_cursor: Option<String>,

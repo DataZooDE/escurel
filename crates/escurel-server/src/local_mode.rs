@@ -1332,6 +1332,7 @@ pub(crate) async fn serve_local(
             "/mcp",
             post(default_mcp)
                 .get(default_mcp_sse)
+                .delete(default_mcp_delete)
                 .layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
         )
         .route("/ingest", post(default_ingest))
@@ -1380,6 +1381,7 @@ pub(crate) async fn serve_local(
             "/w/{workspace}/mcp",
             post(workspace_mcp)
                 .get(workspace_mcp_sse)
+                .delete(workspace_mcp_delete)
                 .layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
         )
         .route("/w/{workspace}/ingest", post(workspace_ingest))
@@ -2519,6 +2521,25 @@ async fn workspace_mcp_sse(
 ) -> axum::response::Response {
     match local.workspaces.get(&workspace) {
         Some(st) => crate::mcp::mcp_sse(State(st.clone()), raw_query, headers).await,
+        None => workspace_not_found(&workspace),
+    }
+}
+
+async fn default_mcp_delete(
+    State(local): State<LocalRouterState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ws = local.default_workspace.clone();
+    workspace_mcp_delete(State(local), AxumPath(ws), headers).await
+}
+
+async fn workspace_mcp_delete(
+    State(local): State<LocalRouterState>,
+    AxumPath(workspace): AxumPath<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    match local.workspaces.get(&workspace) {
+        Some(st) => crate::mcp::mcp_delete(State(st.clone()), headers).await,
         None => workspace_not_found(&workspace),
     }
 }

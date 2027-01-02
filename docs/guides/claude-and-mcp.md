@@ -1,8 +1,8 @@
 # Connecting Claude Desktop, Claude Code, Codex, VS Code & MCP Clients
 
 Escurel is designed to keep your AI assistant's context window lean: instead of stuffing dozens of
-files or up to 110 tool schemas (76 in Solo local mode) into every prompt, you expose a compact
-**18-tool (`< 16 KB`)** MCP surface covering knowledge CRUD, search, inbox triage, and draft review,
+files or up to 112 tool schemas (78 in Solo local mode) into every prompt, you expose a compact
+**19-tool (`< 16 KB`)** MCP surface covering knowledge CRUD, export, search, inbox triage, and draft review,
 and retrieve only the exact blocks and pages needed. Online docs:
 [escurel.io/guides/claude-code-plugin/](https://escurel.io/guides/claude-code-plugin/).
 
@@ -12,8 +12,8 @@ and retrieve only the exact blocks and pages needed. Online docs:
 
 | Profile | Tools | Schema size | Included tools |
 |---|---|---|---|
-| `personal` *(default for `escurel mcp`, `.mcpb`, plugins, and `connect`)* | **18** | **`< 16 KB`** (`< 16,384` bytes) | `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry`, `capture_event`, `list_inbox`, `assign_event`, `dismiss_event`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft` |
-| `knowledge` | **22** | Compact | `personal` + `fetch_blob`, `validate`, `list_events`, `query_instance` |
+| `personal` *(default for `escurel mcp`, `.mcpb`, plugins, and `connect`)* | **19** | **`< 16 KB`** (`< 16,384` bytes) | `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `export_page`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry`, `capture_event`, `list_inbox`, `assign_event`, `dismiss_event`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft` |
+| `knowledge` | **23** | Compact | `personal` + `fetch_blob`, `validate`, `list_events`, `query_instance` |
 | `agent` | **49** (Solo) / **52** (server) | Medium | Adds drafts (`create_draft`), sessions, chat, and run tools |
 | `full` | **76** (Solo) / **110** (server) | Reduced / Full | In `ESCUREL_MODE=local`, excludes 34 cloud/multi-tenant tools (`tenant_*`, `mint_user_token`, `mint_agent_token`, `issue_agent_token`, `revoke_agent_tokens`, RBAC group tools, `admin_quota`, `admin_audit`, `admin_webhook_deliveries`, `admin_index_query`, `admin_delete_chat_history`, `admin_purge_events`, `admin_list_lanes`, `admin_lane_keys`, `admin_lane_blob`, `publish_snapshot`, and owned remote store-mirror tools) on both `tools/list` and `tools/call` (`-32001` / `local_mode_restricted`). |
 
@@ -31,7 +31,7 @@ directly editable. `list_skills` returns `open_draft_count` whenever it is `> 0`
 
 ### MCP Apps (`ui://`, SEP-1865)
 
-`escurel-server` embeds **7 offline single-file HTML MCP App views** (`ui://escurel/{explorer,page,skill,review,inspector,run,inbox}.html`, built from `packages/escurel-ui/dist/mcp-apps/`) served via `resources/list` and `resources/read` (`mimeType: "text/html;profile=mcp-app"`, empty CSP arrays `connectDomains: []` and `resourceDomains: []`). Adding these resources does not enlarge `tools/list`: `?profile=personal` remains 18 tools (`< 16 KB`). The same views run in Escurel Desktop — see [Escurel Desktop UI](desktop-ui.md).
+`escurel-server` embeds **7 offline single-file HTML MCP App views** (`ui://escurel/{explorer,page,skill,review,inspector,run,inbox}.html`, built from `packages/escurel-ui/dist/mcp-apps/`) served via `resources/list` and `resources/read` (`mimeType: "text/html;profile=mcp-app"`, empty CSP arrays `connectDomains: []` and `resourceDomains: []`). Adding these resources does not enlarge `tools/list`: `?profile=personal` remains 19 tools (`< 16 KB`). The same views run in Escurel Desktop — see [Escurel Desktop UI](desktop-ui.md).
 
 - `explorer.html`: `search`, `list_skills`, `list_instances`
 - `page.html`: `expand`

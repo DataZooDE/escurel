@@ -66,7 +66,7 @@ mod ingest;
 mod notifications;
 mod profile;
 mod schema;
-pub(crate) use notifications::{McpSessionStore, mcp_sse};
+pub(crate) use notifications::{McpSessionStore, mcp_delete, mcp_sse};
 mod tools_admin;
 mod tools_branches;
 mod tools_control;

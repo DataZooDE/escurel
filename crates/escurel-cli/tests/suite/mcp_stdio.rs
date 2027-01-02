@@ -253,7 +253,7 @@ fn mcp_stdio_autostart_initialize_tools_list_and_german_english_search_roundtrip
     );
     assert_eq!(ping_resp["result"], json!({}));
 
-    // 4. tools/list under `personal` profile: 18 tools & < 16 KB JSON
+    // 4. tools/list under `personal` profile: 19 tools & < 16 KB JSON
     let list_resp = send_and_recv(
         &mut stdin,
         &mut reader,
@@ -270,8 +270,8 @@ fn mcp_stdio_autostart_initialize_tools_list_and_german_english_search_roundtrip
         .unwrap_or_else(|| panic!("expected result.tools array: {list_resp}"));
     assert_eq!(
         tools.len(),
-        18,
-        "expected 18 tools under personal profile, got {}: {list_resp}",
+        19,
+        "expected 19 tools under personal profile, got {}: {list_resp}",
         tools.len()
     );
     let tools_json_bytes = serde_json::to_vec(&list_resp["result"]).unwrap().len();
@@ -633,8 +633,8 @@ fn mcp_with_auto_init_bootstraps_workspace_token_daemon_and_answers_initialize()
         .expect("result.tools array");
     assert_eq!(
         tools.len(),
-        18,
-        "expected exactly 18 tools in personal profile, got {}: {list_resp}",
+        19,
+        "expected exactly 19 tools in personal profile, got {}: {list_resp}",
         tools.len()
     );
     let tools_json_bytes = serde_json::to_vec(&list_resp["result"]).unwrap().len();
