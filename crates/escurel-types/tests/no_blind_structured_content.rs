@@ -20,7 +20,7 @@ const ALLOWED: &[(&str, &str)] = &[
         "the PRODUCER of the result: builds `structuredContent` and `isError`",
     ),
     (
-        "escurel-cli/src/gateway.rs",
+        "escurel-cli/src/gateway/drop_keys.rs",
         "PRODUCER of the `escurel_gateway_bootstrap` MCP tools/call result: builds `structuredContent` and `isError`",
     ),
     (
