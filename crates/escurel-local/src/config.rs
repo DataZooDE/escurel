@@ -1,7 +1,7 @@
 //! Lossless `config.toml` model preserving unknown server and user keys.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Serialize, Serializer};
@@ -62,11 +62,333 @@ pub const DEFAULT_LOCAL_LISTEN_HTTP: &str = "127.0.0.1:8080";
 /// Default background pull interval (seconds) for cloud peer sync.
 pub const DEFAULT_PEER_SYNC_SECS: u64 = 30;
 
-/// Default instance kinds mirrored by cloud peer sync when `sync.kinds` is omitted.
+/// Baseline user instance kinds mirrored by cloud peer sync when `sync.kinds` is
+/// omitted (merged with all non-system writable Markdown instance skills discovered
+/// in the workspace so empty/fresh workspaces mirror standard kinds immediately).
 pub const DEFAULT_PEER_SYNC_KINDS: &[&str] = &[
     "note", "notes", "project", "projects", "decision", "meeting", "task", "person", "customer",
     "document", "report",
 ];
+
+/// Skill-id prefix reserved for Escurel's internal system skills (`escurel-agent`,
+/// `escurel-runtime`, `escurel-chat-channel`, etc.).
+pub const SYSTEM_PEER_SYNC_KIND_PREFIX: &str = "escurel-";
+
+/// Internal system/operational kinds and reserved cloud folder names that are
+/// excluded from default cloud peer sync when `sync.kinds` is omitted.
+pub const EXCLUDED_SYSTEM_PEER_SYNC_KINDS: &[&str] =
+    &["escurel", "workflow-run", "inbox", "originals", "archive"];
+
+/// A workspace kind excluded from cloud peer sync, together with the machine-readable
+/// reason (`"system_skill"`, `"read_only_backend"`, or `"not_in_allowlist"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcludedPeerSyncKind {
+    pub kind: String,
+    pub reason: String,
+}
+
+/// Resolved cloud peer sync kind allowlist and explicitly excluded workspace kinds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSyncKindResolution {
+    /// `"auto"` when `sync.kinds` is omitted; `"explicit"` when `sync.kinds` is set.
+    pub mode: String,
+    /// Effective instance kinds mirrored by cloud peer sync.
+    pub mirrored_kinds: Vec<String>,
+    /// Workspace-discovered kinds not mirrored by cloud peer sync, with reasons.
+    pub excluded_kinds: Vec<ExcludedPeerSyncKind>,
+}
+
+/// Return `true` when `kind` is an internal Escurel system/operational kind or
+/// reserved cloud folder name that must not be mirrored by default.
+#[must_use]
+pub fn is_excluded_system_peer_sync_kind(kind: &str) -> bool {
+    let trimmed = kind.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with(SYSTEM_PEER_SYNC_KIND_PREFIX)
+        || EXCLUDED_SYSTEM_PEER_SYNC_KINDS.contains(&lower.as_str())
+}
+
+#[derive(Debug, Default)]
+struct SkillFrontmatterSummary {
+    id: Option<String>,
+    read_only_non_writable: bool,
+}
+
+fn parse_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return trimmed[1..trimmed.len() - 1].trim().to_owned();
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].trim().to_owned();
+    }
+    let without_comment = trimmed
+        .split_once(" #")
+        .map_or(trimmed, |(before, _)| before)
+        .trim();
+    without_comment.to_owned()
+}
+
+fn inspect_skill_frontmatter(raw: &str) -> SkillFrontmatterSummary {
+    let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut lines = content.lines();
+    let Some(first) = lines.next() else {
+        return SkillFrontmatterSummary::default();
+    };
+    if first.trim() != "---" {
+        return SkillFrontmatterSummary::default();
+    }
+
+    let mut id: Option<String> = None;
+    let mut top_read_only = false;
+    let mut in_backend = false;
+    let mut backend_child_indent: Option<usize> = None;
+    let mut backend_kind: Option<String> = None;
+    let mut backend_instances: Option<String> = None;
+    let mut backend_linked: Option<bool> = None;
+    let mut backend_read_only: Option<bool> = None;
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            break;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if indent == 0 {
+            in_backend = false;
+            backend_child_indent = None;
+            if let Some((key, val_raw)) = trimmed.split_once(':') {
+                let key = key.trim();
+                let val = parse_yaml_scalar(val_raw);
+                match key {
+                    "id" if !val.is_empty() => id = Some(val),
+                    "read_only" => top_read_only = val.eq_ignore_ascii_case("true"),
+                    "backend" => in_backend = true,
+                    _ => {}
+                }
+            }
+        } else if in_backend {
+            let child_indent = *backend_child_indent.get_or_insert(indent);
+            if indent == child_indent
+                && let Some((key, val_raw)) = trimmed.split_once(':')
+            {
+                let key = key.trim();
+                let val = parse_yaml_scalar(val_raw);
+                let lower = val.to_ascii_lowercase();
+                match key {
+                    "kind" if !lower.is_empty() => backend_kind = Some(lower),
+                    "instances" if !lower.is_empty() => backend_instances = Some(lower),
+                    "linked" => {
+                        backend_linked = Some(matches!(lower.as_str(), "true" | "markdown"));
+                    }
+                    "read_only" => {
+                        backend_read_only = Some(lower == "true");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let read_only_non_writable = top_read_only
+        || backend_read_only == Some(true)
+        || match backend_kind.as_deref() {
+            None | Some("markdown" | "document" | "workflow") => false,
+            Some("sql_view" | "openapi" | "mcp") => {
+                // `instances: rows` with `linked: true` (e.g. `supplier` / `sku`) has
+                // writable companion Markdown instances under `markdown/instances/<skill>/`.
+                !(backend_instances.as_deref() == Some("rows") && backend_linked == Some(true))
+            }
+            Some(_) => false,
+        };
+
+    SkillFrontmatterSummary {
+        id,
+        read_only_non_writable,
+    }
+}
+
+fn collect_skill_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_skill_markdown_files(&path, out);
+        } else if meta.is_file() && name_str.ends_with(".md") && !name_str.ends_with(".md.tmp") {
+            out.push(path);
+        }
+    }
+}
+
+/// Discover workspace Markdown skills/instance folders under `markdown_dir` and
+/// resolve which instance kinds cloud peer sync mirrors vs excludes.
+///
+/// - When `explicit_kinds` is `None`, mirrors all discovered non-system writable
+///   Markdown instance skills merged with [`DEFAULT_PEER_SYNC_KINDS`] (excluding
+///   any skill explicitly marked as a read-only external backend or system skill).
+/// - When `explicit_kinds` is `Some(list)`, strictly mirrors the cleaned allowlist
+///   and reports any discovered workspace kinds not in the allowlist in
+///   `excluded_kinds`.
+pub fn resolve_peer_sync_kinds(
+    markdown_dir: &Path,
+    explicit_kinds: Option<&[String]>,
+) -> Result<PeerSyncKindResolution, String> {
+    let mut discovered_writable = BTreeSet::<String>::new();
+    let mut system_excluded = BTreeSet::<String>::new();
+    let mut read_only_excluded = BTreeSet::<String>::new();
+
+    let skills_dir = markdown_dir.join("skills");
+    if skills_dir.is_dir() {
+        let mut skill_files = Vec::new();
+        collect_skill_markdown_files(&skills_dir, &mut skill_files);
+        skill_files.sort();
+        for file in skill_files {
+            let stem = file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let summary = std::fs::read_to_string(&file)
+                .map(|raw| inspect_skill_frontmatter(&raw))
+                .unwrap_or_default();
+            let Some(skill_id) = summary.id.or(stem) else {
+                continue;
+            };
+            if is_excluded_system_peer_sync_kind(&skill_id) {
+                system_excluded.insert(skill_id);
+            } else if summary.read_only_non_writable {
+                read_only_excluded.insert(skill_id);
+            } else {
+                discovered_writable.insert(skill_id);
+            }
+        }
+    }
+
+    let instances_dir = markdown_dir.join("instances");
+    if instances_dir.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&instances_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::trim).map(str::to_owned) else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            if is_excluded_system_peer_sync_kind(&name) {
+                system_excluded.insert(name);
+            } else if read_only_excluded.contains(&name) {
+                // Skill definition marks this kind as a non-writable external backend.
+            } else {
+                discovered_writable.insert(name);
+            }
+        }
+    }
+
+    if let Some(list) = explicit_kinds {
+        let mut cleaned = Vec::new();
+        for raw in list {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !cleaned.iter().any(|existing: &String| existing == trimmed) {
+                cleaned.push(trimmed.to_owned());
+            }
+        }
+        if cleaned.is_empty() {
+            return Err("sync.kinds must not be empty when set".to_owned());
+        }
+        let allowed: BTreeSet<&str> = cleaned.iter().map(String::as_str).collect();
+        let mut excluded_map = BTreeMap::<String, &'static str>::new();
+        for k in &discovered_writable {
+            if !allowed.contains(k.as_str()) {
+                excluded_map.insert(k.clone(), "not_in_allowlist");
+            }
+        }
+        for k in &read_only_excluded {
+            if !allowed.contains(k.as_str()) {
+                excluded_map.insert(k.clone(), "read_only_backend");
+            }
+        }
+        for k in &system_excluded {
+            if !allowed.contains(k.as_str()) {
+                excluded_map.insert(k.clone(), "system_skill");
+            }
+        }
+        let excluded_kinds = excluded_map
+            .into_iter()
+            .map(|(kind, reason)| ExcludedPeerSyncKind {
+                kind,
+                reason: reason.to_owned(),
+            })
+            .collect();
+        return Ok(PeerSyncKindResolution {
+            mode: "explicit".to_owned(),
+            mirrored_kinds: cleaned,
+            excluded_kinds,
+        });
+    }
+
+    let mut mirrored = discovered_writable;
+    for &default_kind in DEFAULT_PEER_SYNC_KINDS {
+        if !read_only_excluded.contains(default_kind) && !system_excluded.contains(default_kind) {
+            mirrored.insert(default_kind.to_owned());
+        }
+    }
+
+    let mut excluded_map = BTreeMap::<String, &'static str>::new();
+    for k in read_only_excluded {
+        excluded_map.insert(k, "read_only_backend");
+    }
+    for k in system_excluded {
+        excluded_map.insert(k, "system_skill");
+    }
+    let excluded_kinds = excluded_map
+        .into_iter()
+        .map(|(kind, reason)| ExcludedPeerSyncKind {
+            kind,
+            reason: reason.to_owned(),
+        })
+        .collect();
+
+    Ok(PeerSyncKindResolution {
+        mode: "auto".to_owned(),
+        mirrored_kinds: mirrored.into_iter().collect(),
+        excluded_kinds,
+    })
+}
 
 /// Canonicalized workspace `[workspaces.<name>.sync]` kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,19 +1040,35 @@ pub fn validate_sync_section_with_env(
     }
     let sync_secs = sync.sync_secs.unwrap_or(DEFAULT_PEER_SYNC_SECS);
 
-    let kinds = match sync.kinds.as_ref() {
+    let kinds = match sync.kinds.as_deref() {
         Some(list) => {
-            let cleaned: Vec<String> = list
-                .iter()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
+            let mut cleaned = Vec::new();
+            for raw in list {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty()
+                    && !cleaned.iter().any(|existing: &String| existing == trimmed)
+                {
+                    cleaned.push(trimmed.to_owned());
+                }
+            }
             if cleaned.is_empty() {
                 return Err(format!(
                     "workspace `{workspace}` sync.kinds must not be empty when set"
                 ));
             }
             cleaned
+        }
+        None if kind.is_cloud_peer() => {
+            let markdown_dir =
+                crate::paths::WorkspaceLayout::new(data_dir, workspace).markdown_dir();
+            resolve_peer_sync_kinds(&markdown_dir, None)
+                .map(|res| res.mirrored_kinds)
+                .unwrap_or_else(|_| {
+                    DEFAULT_PEER_SYNC_KINDS
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect()
+                })
         }
         None => DEFAULT_PEER_SYNC_KINDS
             .iter()
@@ -1661,5 +1999,131 @@ password = "secret"
         assert!(validate_proxy_url_no_userinfo("proxy.corp.local").is_err());
         assert!(validate_proxy_url_no_userinfo("[::1]:8080").is_ok());
         assert!(validate_proxy_url_no_userinfo("http://proxy.corp.local").is_ok());
+    }
+
+    #[test]
+    fn omitted_sync_kinds_discovers_custom_writable_skills_and_excludes_system_or_readonly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let md_dir = crate::paths::WorkspaceLayout::new(&data_dir, "personal").markdown_dir();
+        std::fs::create_dir_all(md_dir.join("skills")).unwrap();
+        std::fs::create_dir_all(md_dir.join("instances/vendor")).unwrap();
+        std::fs::create_dir_all(md_dir.join("instances/adr")).unwrap();
+        std::fs::create_dir_all(md_dir.join("instances/workflow-run")).unwrap();
+        std::fs::create_dir_all(md_dir.join("instances/inbox")).unwrap();
+
+        // Linked sql_view rows skill -> writable companion Markdown instances (must be included!)
+        std::fs::write(
+            md_dir.join("skills/supplier.md"),
+            "---\nkind: skill\nid: supplier\nbackend:\n  kind: sql_view\n  instances: rows\n  linked: true\n---\n# supplier\n",
+        )
+        .unwrap();
+        // Plain markdown custom skill -> must be included!
+        std::fs::write(
+            md_dir.join("skills/invoice.md"),
+            "---\nkind: skill\nid: invoice\n---\n# invoice\n",
+        )
+        .unwrap();
+        // Read-only non-linked sql_view skill -> must be excluded!
+        std::fs::write(
+            md_dir.join("skills/erp_order.md"),
+            "---\nkind: skill\nid: erp_order\nbackend:\n  kind: sql_view\n  source:\n    connector: json_dir\n    relation: orders\n---\n# erp_order\n",
+        )
+        .unwrap();
+        // System skills -> must be excluded!
+        std::fs::write(
+            md_dir.join("skills/escurel.md"),
+            "---\nkind: skill\nid: escurel\n---\n# escurel\n",
+        )
+        .unwrap();
+        std::fs::write(
+            md_dir.join("skills/escurel-agent.md"),
+            "---\nkind: skill\nid: escurel-agent\n---\n# escurel-agent\n",
+        )
+        .unwrap();
+        std::fs::write(
+            md_dir.join("skills/workflow-run.md"),
+            "---\nkind: skill\nid: workflow-run\n---\n# workflow-run\n",
+        )
+        .unwrap();
+        // Instance dirs without skill files
+        std::fs::write(md_dir.join("instances/vendor/acme.md"), "# Acme\n").unwrap();
+        std::fs::write(md_dir.join("instances/adr/001.md"), "# ADR 001\n").unwrap();
+        std::fs::write(md_dir.join("instances/workflow-run/r1.md"), "# Run 1\n").unwrap();
+        std::fs::write(md_dir.join("instances/inbox/raw.md"), "# Raw\n").unwrap();
+
+        let od_sync = SyncSection {
+            kind: Some("onedrive".to_owned()),
+            client_id: Some("cid-custom".to_owned()),
+            kinds: None,
+            ..Default::default()
+        };
+        let validated = validate_sync_section("personal", &od_sync, &data_dir, true).unwrap();
+        for expected in ["supplier", "invoice", "vendor", "adr", "note", "document"] {
+            assert!(
+                validated.kinds.iter().any(|k| k == expected),
+                "expected `{expected}` to be mirrored by default, got: {:?}",
+                validated.kinds
+            );
+        }
+        for forbidden in [
+            "escurel",
+            "escurel-agent",
+            "workflow-run",
+            "inbox",
+            "erp_order",
+        ] {
+            assert!(
+                !validated.kinds.iter().any(|k| k == forbidden),
+                "expected `{forbidden}` to be excluded by default, got: {:?}",
+                validated.kinds
+            );
+        }
+
+        // Empty workspace falls back cleanly to DEFAULT_PEER_SYNC_KINDS with no exclusions.
+        let empty_md = dir.path().join("empty-md");
+        let empty_res = resolve_peer_sync_kinds(&empty_md, None).unwrap();
+        assert_eq!(empty_res.mode, "auto");
+        assert!(empty_res.excluded_kinds.is_empty());
+        assert_eq!(
+            empty_res.mirrored_kinds.len(),
+            DEFAULT_PEER_SYNC_KINDS.len()
+        );
+
+        // Explicit `sync.kinds` allowlist is respected and surfaces excluded custom & system kinds.
+        let explicit_res =
+            resolve_peer_sync_kinds(&md_dir, Some(&["note".to_owned(), "supplier".to_owned()]))
+                .unwrap();
+        assert_eq!(explicit_res.mode, "explicit");
+        assert_eq!(
+            explicit_res.mirrored_kinds,
+            vec!["note".to_owned(), "supplier".to_owned()]
+        );
+        assert!(
+            explicit_res
+                .excluded_kinds
+                .iter()
+                .any(|e| e.kind == "invoice" && e.reason == "not_in_allowlist")
+        );
+        assert!(
+            explicit_res
+                .excluded_kinds
+                .iter()
+                .any(|e| e.kind == "vendor" && e.reason == "not_in_allowlist")
+        );
+        assert!(
+            explicit_res
+                .excluded_kinds
+                .iter()
+                .any(|e| e.kind == "erp_order" && e.reason == "read_only_backend")
+        );
+        assert!(
+            explicit_res
+                .excluded_kinds
+                .iter()
+                .any(|e| e.kind == "workflow-run" && e.reason == "system_skill")
+        );
+        // Empty explicit list still fails closed.
+        assert!(resolve_peer_sync_kinds(&md_dir, Some(&[])).is_err());
     }
 }

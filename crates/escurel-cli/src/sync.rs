@@ -14,13 +14,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
+use escurel_local::config::{
+    ExcludedPeerSyncKind, PeerSyncKindResolution, is_excluded_system_peer_sync_kind,
+    resolve_peer_sync_kinds,
+};
 use escurel_local::{
-    DEFAULT_PEER_SYNC_KINDS, DEFAULT_PEER_SYNC_SECS, LocalConfig, LocalInstanceLock, LockState,
-    REBUILD_CORPUS_MARKER, RunnerLockState, ServerLockInfo, SyncSection, WorkspaceLayout,
-    WorkspaceSyncKind, backups_dir, create_dir_0700, default_device_name,
-    default_oauth_client_secret, expand_tilde, inspect_lock, paths_overlap,
-    process_non_empty_env as non_empty_env, read_oauth_client_secret_file, validate_sync_section,
-    verify_token_permissions, write_file_atomic, write_secret_0600,
+    DEFAULT_PEER_SYNC_SECS, LocalConfig, LocalInstanceLock, LockState, REBUILD_CORPUS_MARKER,
+    RunnerLockState, ServerLockInfo, SyncSection, WorkspaceLayout, WorkspaceSyncKind, backups_dir,
+    create_dir_0700, default_device_name, default_oauth_client_secret, expand_tilde, inspect_lock,
+    paths_overlap, process_non_empty_env as non_empty_env, read_oauth_client_secret_file,
+    validate_sync_section, verify_token_permissions, write_file_atomic, write_secret_0600,
 };
 use escurel_storage::remote::device_oauth::{
     DeviceOAuthConfig, DeviceOAuthTokenProvider, StoredToken,
@@ -356,6 +359,12 @@ pub struct SyncHealthReport {
     pub notices: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirrored_kinds: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_kinds: Option<Vec<ExcludedPeerSyncKind>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,6 +552,8 @@ pub struct SyncMigrationJournal {
     pub bytes_copied: u64,
     #[serde(default)]
     pub conflicts_created: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_files_preserved: Vec<String>,
     pub was_server_running: bool,
     pub was_runner_running: bool,
     pub started_at: String,
@@ -940,11 +951,37 @@ pub(crate) fn evaluate_workspace_sync_health(
     let lock_migrating = maintenance
         .filter(|m| m.purpose == "sync-migrate" && maintenance_applies_to_workspace(m, workspace));
 
+    let cloud_kind_resolution = if kind_enum.is_cloud() {
+        let md_dir = markdown_dir_for_snapshot(&snap, &ws_dir, workspace);
+        resolve_peer_sync_kinds(&md_dir, snap.kinds.as_deref()).ok()
+    } else {
+        None
+    };
+
     // If daemon returned a first-class `sync_health` object in `/w/<ws>/readyz`,
     // adopt it directly (while still enforcing local migration lock/journal precedence!).
     if let Some(live_val) = readyz_body.and_then(|b| b.get("sync_health"))
         && let Ok(mut live) = serde_json::from_value::<SyncHealthReport>(live_val.clone())
     {
+        if let Some(ref res) = cloud_kind_resolution {
+            if live.kinds_mode.is_none() {
+                live.kinds_mode = Some(res.mode.clone());
+            }
+            if live.mirrored_kinds.is_none() {
+                live.mirrored_kinds = Some(res.mirrored_kinds.clone());
+            }
+            if live.excluded_kinds.is_none() {
+                live.excluded_kinds = Some(res.excluded_kinds.clone());
+            }
+            if res
+                .excluded_kinds
+                .iter()
+                .any(|e| e.reason == "not_in_allowlist")
+                && !live.notices.iter().any(|n| n == "peer_kinds_excluded")
+            {
+                live.notices.push("peer_kinds_excluded".to_owned());
+            }
+        }
         if lock_migrating.is_some() || unfinished_journal.is_some() {
             live.state = SyncHealthState::Migrating;
             if !live.notices.iter().any(|n| n == "sync_migration_pending") {
@@ -1102,6 +1139,16 @@ pub(crate) fn evaluate_workspace_sync_health(
         }
     }
 
+    if let Some(ref res) = cloud_kind_resolution
+        && res
+            .excluded_kinds
+            .iter()
+            .any(|e| e.reason == "not_in_allowlist")
+        && !notices.iter().any(|n| n == "peer_kinds_excluded")
+    {
+        notices.push("peer_kinds_excluded".to_owned());
+    }
+
     if lock_migrating.is_some() || unfinished_journal.is_some() {
         notices.push("sync_migration_pending".to_owned());
     }
@@ -1137,6 +1184,15 @@ pub(crate) fn evaluate_workspace_sync_health(
         SyncHealthState::Healthy
     };
 
+    let (kinds_mode, mirrored_kinds, excluded_kinds) = match cloud_kind_resolution {
+        Some(res) => (
+            Some(res.mode),
+            Some(res.mirrored_kinds),
+            Some(res.excluded_kinds),
+        ),
+        None => (None, None, None),
+    };
+
     SyncHealthReport {
         kind: kind_str,
         state,
@@ -1161,6 +1217,9 @@ pub(crate) fn evaluate_workspace_sync_health(
         errors,
         notices,
         remediation,
+        kinds_mode,
+        mirrored_kinds,
+        excluded_kinds,
     }
 }
 
@@ -1269,6 +1328,7 @@ async fn cmd_sync_status(
             "client_id": snap.client_id,
             "device_name": snap.device_name,
             "sync_secs": snap.sync_secs,
+            "kinds": snap.kinds,
         },
         "oauth": oauth,
     });
@@ -1685,13 +1745,14 @@ struct PreflightPlan {
     files_total: usize,
     bytes_total: u64,
     collisions: Vec<String>,
+    peer_sync_kinds: Option<PeerSyncKindResolution>,
     warnings: Vec<String>,
     safety_note: String,
 }
 
 impl PreflightPlan {
     fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "status": "dry_run",
             "workspace": self.workspace,
             "from": {
@@ -1728,7 +1789,15 @@ impl PreflightPlan {
             "collision_count": self.collisions.len(),
             "warnings": self.warnings,
             "safety_note": self.safety_note,
-        })
+        });
+        if let Some(ref kinds_res) = self.peer_sync_kinds
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("kinds_mode".to_owned(), json!(kinds_res.mode));
+            map.insert("mirrored_kinds".to_owned(), json!(kinds_res.mirrored_kinds));
+            map.insert("excluded_kinds".to_owned(), json!(kinds_res.excluded_kinds));
+        }
+        obj
     }
 }
 
@@ -1944,6 +2013,15 @@ fn data_dir_for_snapshot(snap: &SyncTargetSnapshot, ws_dir: &Path) -> PathBuf {
     ws_dir.join("data")
 }
 
+fn markdown_dir_for_snapshot(snap: &SyncTargetSnapshot, ws_dir: &Path, workspace: &str) -> PathBuf {
+    if snap.kind_enum() == SyncKindArg::LocalFolder
+        && let Some(path) = snap.expanded_path()
+    {
+        return path.join("markdown");
+    }
+    ws_dir.join("tenants").join(workspace).join("markdown")
+}
+
 fn same_path_normalized(a: &Path, b: &Path) -> bool {
     let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
     let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
@@ -2109,7 +2187,35 @@ async fn build_preflight_plan(
     let (dst_store, dst_root, dst_is_lf) = store_root_for_snapshot(&to, &ws_dir);
     let shared_local = snapshots_share_local_store(&from, &to, &ws_dir);
 
+    if src_is_lf && dst_is_lf && !shared_local && paths_overlap(&src_root, &dst_root) {
+        bail!(
+            "source synced folder {} must not overlap target synced folder {}",
+            src_root.display(),
+            dst_root.display()
+        );
+    }
+
     let mut warnings = Vec::new();
+    let peer_sync_kinds = if to.kind_enum().is_cloud() {
+        let src_md_dir = markdown_dir_for_snapshot(&from, &ws_dir, workspace);
+        let res = resolve_peer_sync_kinds(&src_md_dir, to.kinds.as_deref())
+            .map_err(|e| anyhow::anyhow!("workspace `{workspace}` {e}"))?;
+        let allowlist_excluded: Vec<&str> = res
+            .excluded_kinds
+            .iter()
+            .filter(|e| e.reason == "not_in_allowlist")
+            .map(|e| e.kind.as_str())
+            .collect();
+        if !allowlist_excluded.is_empty() {
+            warnings.push(format!(
+                "explicit sync.kinds allowlist excludes workspace skill(s): {}",
+                allowlist_excluded.join(", ")
+            ));
+        }
+        Some(res)
+    } else {
+        None
+    };
     if src_is_lf && !src_root.is_dir() {
         warnings.push(format!(
             "source synced folder {} does not exist; 0 source files found",
@@ -2202,11 +2308,31 @@ async fn build_preflight_plan(
     let will_stop_runner = matches!(inspect_runner_lock(data_dir), RunnerLockState::Running(_));
     let will_final_pull = from.kind_enum().is_cloud() && !args.skip_final_pull && will_stop_daemon;
 
+    if args.source_policy == SourcePolicy::Move
+        && args.conflict_policy == ConflictPolicy::PreferRemote
+        && src_is_lf
+        && dst_is_lf
+        && !shared_local
+        && !collisions.is_empty()
+    {
+        warnings.push(format!(
+            "{} differing source file(s) will remain in source because conflict policy is prefer-remote",
+            collisions.len()
+        ));
+    }
+
     let safety_note = if no_op {
         "Workspace is already configured for this sync target; no migration needed.".to_owned()
     } else if args.source_policy == SourcePolicy::Move && src_is_lf && dst_is_lf && !shared_local {
-        "Automatic backup will be created; verified source files will be moved after config commit."
-            .to_owned()
+        if args.conflict_policy == ConflictPolicy::PreferRemote && !collisions.is_empty() {
+            format!(
+                "Automatic backup will be created; verified source files will be moved after config commit, while {} differing source file(s) will be kept in source because conflict policy is prefer-remote.",
+                collisions.len()
+            )
+        } else {
+            "Automatic backup will be created; verified source files will be moved after config commit."
+                .to_owned()
+        }
     } else if from.kind_enum().is_cloud() {
         "Automatic backup will be created; remote cloud files are never deleted.".to_owned()
     } else {
@@ -2231,6 +2357,7 @@ async fn build_preflight_plan(
         files_total: canonical_files + data_files + user_files,
         bytes_total,
         collisions,
+        peer_sync_kinds,
         warnings,
         safety_note,
     })
@@ -2308,6 +2435,7 @@ async fn cmd_sync_set(
                 "files_copied": 0,
                 "bytes_copied": 0,
                 "conflicts_created": [],
+                "source_files_preserved": [],
                 "restarted_server": false,
                 "restarted_runner": false,
                 "sync_health": sync_health,
@@ -2457,6 +2585,7 @@ async fn cmd_sync_set(
         bytes_total: plan.bytes_total,
         bytes_copied: 0,
         conflicts_created: Vec::new(),
+        source_files_preserved: Vec::new(),
         was_server_running,
         was_runner_running,
         started_at: now_iso.clone(),
@@ -2499,6 +2628,7 @@ async fn cmd_sync_set(
                     "files_copied": done.files_copied,
                     "bytes_copied": done.bytes_copied,
                     "conflicts_created": done.conflicts_created,
+                    "source_files_preserved": done.source_files_preserved,
                     "restarted_server": restarted_server,
                     "restarted_runner": restarted_runner,
                     "sync_health": sync_health,
@@ -2515,6 +2645,7 @@ async fn cmd_sync_set(
                         "files_copied": done.files_copied,
                         "bytes_copied": done.bytes_copied,
                         "conflicts_created": done.conflicts_created,
+                        "source_files_preserved": done.source_files_preserved,
                         "restarted_server": restarted_server,
                         "restarted_runner": restarted_runner,
                         "sync_health": sync_health,
@@ -2565,6 +2696,7 @@ struct LockedMigrationOutcome {
     bytes_total: u64,
     bytes_copied: u64,
     conflicts_created: Vec<String>,
+    source_files_preserved: Vec<String>,
     was_server_running: bool,
     was_runner_running: bool,
 }
@@ -2608,6 +2740,7 @@ async fn execute_locked_migration_steps(
             bytes_total: journal.bytes_total,
             bytes_copied: journal.bytes_copied,
             conflicts_created: journal.conflicts_created,
+            source_files_preserved: journal.source_files_preserved,
             was_server_running: journal.was_server_running,
             was_runner_running: journal.was_runner_running,
         }),
@@ -2697,6 +2830,7 @@ async fn execute_steps_4_to_6_inner(
     journal.phase = MigrationPhase::CopyingFiles;
     journal.files_copied = 0;
     journal.bytes_copied = 0;
+    journal.source_files_preserved.clear();
     journal.updated_at = utc_now_rfc3339();
     write_migration_journal(data_dir, journal)?;
 
@@ -2734,69 +2868,36 @@ async fn execute_steps_4_to_6_inner(
         // 5a. Canonical `markdown/**` and `blobs/**` via FsStore + SHA-256 verification.
         let canonical_keys = list_canonical_keys(&src_store, &src_root, &workspace).await?;
         for key in &canonical_keys {
-            let src_bytes = src_store.read(key).await?;
-            let src_sha = sha256_hex(&src_bytes);
-            let mut written_key: Option<Key> = None;
-
-            match dst_store.read(key).await {
-                Ok(dst_bytes) => {
-                    let dst_sha = sha256_hex(&dst_bytes);
-                    if dst_sha != src_sha {
-                        match journal.conflict_policy {
-                            ConflictPolicy::KeepBoth => {
-                                let conflict_rel = find_free_conflict_key(
-                                    &dst_store,
-                                    &workspace,
-                                    key.path(),
-                                    &device_seg,
-                                    ts_ms,
-                                )
-                                .await?;
-                                let ckey = Key::new(&workspace, &conflict_rel).map_err(|e| {
-                                    anyhow::anyhow!("invalid conflict key `{conflict_rel}`: {e}")
-                                })?;
-                                dst_store.write(&ckey, src_bytes.to_vec().into()).await?;
-                                written_key = Some(ckey);
-                                if !journal.conflicts_created.contains(&conflict_rel) {
-                                    journal.conflicts_created.push(conflict_rel);
-                                }
-                            }
-                            ConflictPolicy::PreferLocal => {
-                                dst_store.write(key, src_bytes.to_vec().into()).await?;
-                                written_key = Some(key.clone());
-                            }
-                            ConflictPolicy::PreferRemote => {
-                                // Keep destination untouched.
-                            }
-                        }
-                    }
-                }
-                Err(StoreError::NotFound(_)) => {
-                    dst_store.write(key, src_bytes.to_vec().into()).await?;
-                    written_key = Some(key.clone());
-                }
-                Err(e) => return Err(e.into()),
-            }
-
-            if let Some(ref wkey) = written_key {
-                let verify = dst_store.read(wkey).await?;
-                if sha256_hex(&verify) != src_sha {
-                    bail!(
-                        "SHA-256 verification mismatch after copying `{}`",
-                        wkey.path()
-                    );
-                }
-            }
+            let outcome = copy_canonical_key_verified(
+                &src_store,
+                &dst_store,
+                &workspace,
+                key,
+                journal.conflict_policy,
+                &device_seg,
+                ts_ms,
+                &mut journal.conflicts_created,
+            )
+            .await?;
 
             if src_is_lf && dst_is_lf {
-                let abs_src = src_root.join(key.path());
-                if abs_src.is_file() {
-                    verified_source_files_to_move.push(abs_src);
+                match outcome.move_eligibility {
+                    MoveEligibility::VerifiedInDestination => {
+                        let abs_src = src_root.join(key.path());
+                        if abs_src.is_file() {
+                            verified_source_files_to_move.push(abs_src);
+                        }
+                    }
+                    MoveEligibility::PreservedInSource => {
+                        if journal.source_policy == SourcePolicy::Move {
+                            journal.source_files_preserved.push(key.path().to_owned());
+                        }
+                    }
                 }
             }
 
             journal.files_copied += 1;
-            journal.bytes_copied = journal.bytes_copied.saturating_add(src_bytes.len() as u64);
+            journal.bytes_copied = journal.bytes_copied.saturating_add(outcome.bytes);
             if journal.files_total <= 50 || journal.files_copied.is_multiple_of(10) {
                 emitter.step(
                     "copying_files",
@@ -2822,7 +2923,7 @@ async fn execute_steps_4_to_6_inner(
         if src_data != dst_data && src_data.is_dir() {
             let data_files = collect_relative_files(&src_data, &ignore_rules, &[])?;
             for (src_file, rel) in data_files {
-                let copied_len = copy_regular_file_verified(
+                let outcome = copy_regular_file_verified(
                     &src_file,
                     &dst_data,
                     &rel,
@@ -2833,10 +2934,19 @@ async fn execute_steps_4_to_6_inner(
                     &mut journal.conflicts_created,
                 )?;
                 if src_is_lf && dst_is_lf {
-                    verified_source_files_to_move.push(src_file);
+                    match outcome.move_eligibility {
+                        MoveEligibility::VerifiedInDestination => {
+                            verified_source_files_to_move.push(src_file);
+                        }
+                        MoveEligibility::PreservedInSource => {
+                            if journal.source_policy == SourcePolicy::Move {
+                                journal.source_files_preserved.push(format!("data/{rel}"));
+                            }
+                        }
+                    }
                 }
                 journal.files_copied += 1;
-                journal.bytes_copied = journal.bytes_copied.saturating_add(copied_len);
+                journal.bytes_copied = journal.bytes_copied.saturating_add(outcome.bytes);
             }
         }
 
@@ -2845,7 +2955,7 @@ async fn execute_steps_4_to_6_inner(
             let user_files =
                 collect_relative_files(&src_root, &ignore_rules, &["markdown", "blobs", "data"])?;
             for (src_file, rel) in user_files {
-                let copied_len = copy_regular_file_verified(
+                let outcome = copy_regular_file_verified(
                     &src_file,
                     &dst_root,
                     &rel,
@@ -2855,11 +2965,23 @@ async fn execute_steps_4_to_6_inner(
                     ts_ms,
                     &mut journal.conflicts_created,
                 )?;
-                verified_source_files_to_move.push(src_file);
+                match outcome.move_eligibility {
+                    MoveEligibility::VerifiedInDestination => {
+                        verified_source_files_to_move.push(src_file);
+                    }
+                    MoveEligibility::PreservedInSource => {
+                        if journal.source_policy == SourcePolicy::Move {
+                            journal.source_files_preserved.push(rel);
+                        }
+                    }
+                }
                 journal.files_copied += 1;
-                journal.bytes_copied = journal.bytes_copied.saturating_add(copied_len);
+                journal.bytes_copied = journal.bytes_copied.saturating_add(outcome.bytes);
             }
         }
+
+        journal.source_files_preserved.sort();
+        journal.source_files_preserved.dedup();
     } else {
         #[cfg(test)]
         if hooks.fail_after_phase == Some(MigrationPhase::CopyingFiles) {
@@ -3255,6 +3377,7 @@ async fn cmd_sync_recover(
                     &workspace,
                     from_phase.as_str(),
                     backup_archive.as_deref(),
+                    &[],
                     restarted_server,
                     restarted_runner,
                     &sync_health,
@@ -3302,6 +3425,7 @@ async fn cmd_sync_recover(
                 "files_copied": done.files_copied,
                 "bytes_copied": done.bytes_copied,
                 "conflicts_created": done.conflicts_created,
+                "source_files_preserved": done.source_files_preserved,
                 "restarted_server": restarted_server,
                 "restarted_runner": restarted_runner,
                 "sync_health": sync_health,
@@ -3316,6 +3440,7 @@ async fn cmd_sync_recover(
                         &workspace,
                         from_phase.as_str(),
                         done.backup_archive.as_deref(),
+                        &done.source_files_preserved,
                         restarted_server,
                         restarted_runner,
                         &sync_health,
@@ -3370,6 +3495,32 @@ fn mirrored_remote_path(lane_path: &str, kinds: &BTreeSet<String>) -> Option<Str
         || !file.ends_with(".md")
         || file.len() <= ".md".len()
     {
+        return None;
+    }
+    Some(rest.to_owned())
+}
+
+fn mirrored_remote_path_for_pull(
+    lane_path: &str,
+    explicit_allowlist: bool,
+    kinds: &BTreeSet<String>,
+    excluded: &BTreeSet<String>,
+) -> Option<String> {
+    let rest = lane_path.strip_prefix("markdown/instances/")?;
+    let (kind, file) = rest.split_once('/')?;
+    if file.contains('/')
+        || file.contains('@')
+        || file.starts_with('.')
+        || !file.ends_with(".md")
+        || file.len() <= ".md".len()
+    {
+        return None;
+    }
+    if explicit_allowlist {
+        if !kinds.contains(kind) {
+            return None;
+        }
+    } else if is_excluded_system_peer_sync_kind(kind) || excluded.contains(kind) {
         return None;
     }
     Some(rest.to_owned())
@@ -3479,13 +3630,17 @@ async fn run_initial_cloud_peer_sync(
     to_sync: &SyncTargetSnapshot,
     conflict_policy: ConflictPolicy,
 ) -> Result<Vec<String>> {
-    let kinds: BTreeSet<String> = match to_sync.kinds.as_ref() {
-        Some(list) if !list.is_empty() => list.iter().cloned().collect(),
-        _ => DEFAULT_PEER_SYNC_KINDS
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
-    };
+    let md_dir = markdown_dir_for_snapshot(to_sync, ws_dir, workspace);
+    let explicit_kinds = to_sync.kinds.as_deref().filter(|l| !l.is_empty());
+    let kind_resolution = resolve_peer_sync_kinds(&md_dir, explicit_kinds)
+        .map_err(|e| anyhow::anyhow!("workspace `{workspace}` {e}"))?;
+    let explicit_allowlist = explicit_kinds.is_some();
+    let kinds: BTreeSet<String> = kind_resolution.mirrored_kinds.iter().cloned().collect();
+    let excluded_kinds: BTreeSet<String> = kind_resolution
+        .excluded_kinds
+        .iter()
+        .map(|e| e.kind.clone())
+        .collect();
     let device_seg = sanitize_device_segment(device_name);
     let mut state = PersistedPeerState {
         version: 1,
@@ -3522,7 +3677,9 @@ async fn run_initial_cloud_peer_sync(
             continue;
         }
         let page_id = format!("markdown/instances/{remote_path}");
-        if mirrored_remote_path(&page_id, &kinds).is_none() {
+        if mirrored_remote_path_for_pull(&page_id, explicit_allowlist, &kinds, &excluded_kinds)
+            .is_none()
+        {
             continue;
         }
         let rkey = Key::new(workspace, remote_path)
@@ -3889,6 +4046,95 @@ async fn find_free_conflict_key(
     bail!("exhausted conflict filename attempts for `{rel_path}`")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveEligibility {
+    /// Destination already held SHA-256 identical bytes or source bytes were
+    /// written to destination (canonical or conflict copy) and SHA-256 verified.
+    VerifiedInDestination,
+    /// Destination held different bytes and `ConflictPolicy::PreferRemote` kept
+    /// destination untouched, so source bytes were not transferred and MUST NOT
+    /// be deleted under `SourcePolicy::Move`.
+    PreservedInSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CopyFileOutcome {
+    bytes: u64,
+    move_eligibility: MoveEligibility,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_canonical_key_verified(
+    src_store: &FsStore,
+    dst_store: &FsStore,
+    workspace: &str,
+    key: &Key,
+    policy: ConflictPolicy,
+    device_seg: &str,
+    ts_ms: i64,
+    conflicts_created: &mut Vec<String>,
+) -> Result<CopyFileOutcome> {
+    let src_bytes = src_store.read(key).await?;
+    let src_sha = sha256_hex(&src_bytes);
+
+    let (written_key, move_eligibility) = match dst_store.read(key).await {
+        Ok(dst_bytes) => {
+            if sha256_hex(&dst_bytes) == src_sha {
+                (None, MoveEligibility::VerifiedInDestination)
+            } else {
+                match policy {
+                    ConflictPolicy::KeepBoth => {
+                        let conflict_rel = find_free_conflict_key(
+                            dst_store,
+                            workspace,
+                            key.path(),
+                            device_seg,
+                            ts_ms,
+                        )
+                        .await?;
+                        let ckey = Key::new(workspace, &conflict_rel).map_err(|e| {
+                            anyhow::anyhow!("invalid conflict key `{conflict_rel}`: {e}")
+                        })?;
+                        dst_store.write(&ckey, src_bytes.to_vec().into()).await?;
+                        if !conflicts_created.contains(&conflict_rel) {
+                            conflicts_created.push(conflict_rel);
+                        }
+                        (Some(ckey), MoveEligibility::VerifiedInDestination)
+                    }
+                    ConflictPolicy::PreferLocal => {
+                        dst_store.write(key, src_bytes.to_vec().into()).await?;
+                        (Some(key.clone()), MoveEligibility::VerifiedInDestination)
+                    }
+                    ConflictPolicy::PreferRemote => {
+                        // Keep destination untouched; source bytes were NOT copied.
+                        (None, MoveEligibility::PreservedInSource)
+                    }
+                }
+            }
+        }
+        Err(StoreError::NotFound(_)) => {
+            dst_store.write(key, src_bytes.to_vec().into()).await?;
+            (Some(key.clone()), MoveEligibility::VerifiedInDestination)
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    if let Some(ref wkey) = written_key {
+        let verify = dst_store.read(wkey).await?;
+        if sha256_hex(&verify) != src_sha {
+            bail!(
+                "SHA-256 verification mismatch after copying `{}`",
+                wkey.path()
+            );
+        }
+    }
+
+    Ok(CopyFileOutcome {
+        bytes: src_bytes.len() as u64,
+        move_eligibility,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn copy_regular_file_verified(
     src_file: &Path,
@@ -3899,17 +4145,17 @@ fn copy_regular_file_verified(
     device_seg: &str,
     ts_ms: i64,
     conflicts_created: &mut Vec<String>,
-) -> Result<u64> {
+) -> Result<CopyFileOutcome> {
     let src_bytes =
         std::fs::read(src_file).with_context(|| format!("read {}", src_file.display()))?;
     let src_sha = sha256_hex(&src_bytes);
     let dst_file = dst_root.join(rel_slash);
 
-    let written_path = if dst_file.is_file() {
+    let (written_path, move_eligibility) = if dst_file.is_file() {
         let existing =
             std::fs::read(&dst_file).with_context(|| format!("read {}", dst_file.display()))?;
         if sha256_hex(&existing) == src_sha {
-            None
+            (None, MoveEligibility::VerifiedInDestination)
         } else {
             match policy {
                 ConflictPolicy::KeepBoth => {
@@ -3933,16 +4179,16 @@ fn copy_regular_file_verified(
                     if !conflicts_created.contains(&recorded) {
                         conflicts_created.push(recorded);
                     }
-                    Some(cand_path)
+                    (Some(cand_path), MoveEligibility::VerifiedInDestination)
                 }
                 ConflictPolicy::PreferLocal => {
                     if let Some(parent) = dst_file.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
                     write_file_atomic(&dst_file, &src_bytes)?;
-                    Some(dst_file)
+                    (Some(dst_file), MoveEligibility::VerifiedInDestination)
                 }
-                ConflictPolicy::PreferRemote => None,
+                ConflictPolicy::PreferRemote => (None, MoveEligibility::PreservedInSource),
             }
         }
     } else {
@@ -3950,7 +4196,7 @@ fn copy_regular_file_verified(
             std::fs::create_dir_all(parent)?;
         }
         write_file_atomic(&dst_file, &src_bytes)?;
-        Some(dst_file)
+        (Some(dst_file), MoveEligibility::VerifiedInDestination)
     };
 
     if let Some(ref written) = written_path {
@@ -3964,7 +4210,10 @@ fn copy_regular_file_verified(
         }
     }
 
-    Ok(src_bytes.len() as u64)
+    Ok(CopyFileOutcome {
+        bytes: src_bytes.len() as u64,
+        move_eligibility,
+    })
 }
 
 fn prune_empty_subdirs(root: &Path) {
@@ -4070,6 +4319,14 @@ fn backend_display_name(kind: &str) -> &'static str {
 // Crisp, calm human-readable renderers (ZERO raw JSON dumps, ZERO AI slop!)
 // ---------------------------------------------------------------------------
 
+fn format_excluded_kinds_human(excluded: &[ExcludedPeerSyncKind]) -> String {
+    excluded
+        .iter()
+        .map(|e| format!("{} ({})", e.kind, e.reason))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn render_sync_status_human(
     workspace: &str,
     daemon_running: bool,
@@ -4104,6 +4361,18 @@ fn render_sync_status_human(
         out.push_str(&format!("Synced:     {} item(s)\n", health.synced_count));
         out.push_str(&format!("Conflicts:  {}\n", health.conflict_count));
         out.push_str(&format!("Errors:     {}\n", health.error_count));
+    }
+    if let Some(ref kinds) = health.mirrored_kinds {
+        let mode = health.kinds_mode.as_deref().unwrap_or("auto");
+        out.push_str(&format!("Kinds:      {mode} ({} mirrored)\n", kinds.len()));
+    }
+    if let Some(ref excluded) = health.excluded_kinds
+        && !excluded.is_empty()
+    {
+        out.push_str(&format!(
+            "Excluded:   {}\n",
+            format_excluded_kinds_human(excluded)
+        ));
     }
     if let Some(auth) = health.auth_state.as_deref()
         && auth != "ok"
@@ -4225,6 +4494,20 @@ fn render_preflight_human(plan: &PreflightPlan) -> String {
         plan.collisions.len(),
         plan.conflict_policy.cli_label()
     ));
+    if let Some(ref kinds_res) = plan.peer_sync_kinds {
+        out.push_str(&format!(
+            "Kinds:      {} ({} mirrored: {})\n",
+            kinds_res.mode,
+            kinds_res.mirrored_kinds.len(),
+            kinds_res.mirrored_kinds.join(", ")
+        ));
+        if !kinds_res.excluded_kinds.is_empty() {
+            out.push_str(&format!(
+                "Excluded:   {}\n",
+                format_excluded_kinds_human(&kinds_res.excluded_kinds)
+            ));
+        }
+    }
     out.push_str(&format!("Safety:     {}\n", plan.safety_note));
     for w in &plan.warnings {
         out.push_str(&format!("Warning:    {w}\n"));
@@ -4260,6 +4543,29 @@ fn render_migration_done_human(
             done.conflicts_created.len()
         ));
     }
+    if !done.source_files_preserved.is_empty() {
+        out.push_str(&format!(
+            "Preserved:  {} differing source file(s) kept in source (conflict policy: prefer-remote)\n",
+            done.source_files_preserved.len()
+        ));
+        for p in done.source_files_preserved.iter().take(10) {
+            out.push_str(&format!("  kept:     {p}\n"));
+        }
+        if done.source_files_preserved.len() > 10 {
+            out.push_str(&format!(
+                "  ... and {} more\n",
+                done.source_files_preserved.len() - 10
+            ));
+        }
+    }
+    if let Some(ref excluded) = health.excluded_kinds
+        && !excluded.is_empty()
+    {
+        out.push_str(&format!(
+            "Excluded:   {}\n",
+            format_excluded_kinds_human(excluded)
+        ));
+    }
     if restarted_server || restarted_runner {
         let mut svcs = Vec::new();
         if restarted_server {
@@ -4274,11 +4580,13 @@ fn render_migration_done_human(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_recover_human(
     mode: &str,
     workspace: &str,
     from_phase: &str,
     backup_archive: Option<&str>,
+    source_files_preserved: &[String],
     restarted_server: bool,
     restarted_runner: bool,
     health: &SyncHealthReport,
@@ -4289,6 +4597,21 @@ fn render_recover_human(
     ));
     if let Some(b) = backup_archive {
         out.push_str(&format!("Backup:     {b}\n"));
+    }
+    if !source_files_preserved.is_empty() {
+        out.push_str(&format!(
+            "Preserved:  {} differing source file(s) kept in source (conflict policy: prefer-remote)\n",
+            source_files_preserved.len()
+        ));
+        for p in source_files_preserved.iter().take(10) {
+            out.push_str(&format!("  kept:     {p}\n"));
+        }
+        if source_files_preserved.len() > 10 {
+            out.push_str(&format!(
+                "  ... and {} more\n",
+                source_files_preserved.len() - 10
+            ));
+        }
     }
     if restarted_server || restarted_runner {
         let mut svcs = Vec::new();
@@ -4356,6 +4679,7 @@ mod tests {
             bytes_total: 1000,
             bytes_copied: 400,
             conflicts_created: Vec::new(),
+            source_files_preserved: Vec::new(),
             was_server_running: true,
             was_runner_running: false,
             started_at: now.clone(),
@@ -4515,6 +4839,9 @@ mod tests {
             errors: Vec::new(),
             notices: Vec::new(),
             remediation: None,
+            kinds_mode: Some("auto".to_owned()),
+            mirrored_kinds: Some(vec!["note".to_owned(), "supplier".to_owned()]),
+            excluded_kinds: Some(Vec::new()),
         };
         let rendered = render_sync_status_human("personal", true, &health, None, None);
         assert!(!rendered.trim_start().starts_with('{'));
@@ -4537,5 +4864,143 @@ mod tests {
             "sync login requires --client-id <CLIENT_ID>, or ESCUREL_GDRIVE_CLIENT_ID"
         );
         assert_eq!(classify_login_error_code(&id_err), "missing_client_id");
+    }
+
+    #[test]
+    fn copy_regular_file_verified_returns_move_eligibility_per_conflict_policy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("notes.txt");
+        let dst_file = dst_dir.join("notes.txt");
+        std::fs::write(&src_file, b"source-bytes").unwrap();
+        std::fs::write(&dst_file, b"remote-bytes").unwrap();
+
+        // PreferRemote with differing bytes -> PreservedInSource (MUST NOT delete source!)
+        let mut conflicts = Vec::new();
+        let res_remote = copy_regular_file_verified(
+            &src_file,
+            &dst_dir,
+            "notes.txt",
+            "",
+            ConflictPolicy::PreferRemote,
+            "host",
+            1700000000,
+            &mut conflicts,
+        )
+        .unwrap();
+        assert_eq!(
+            res_remote.move_eligibility,
+            MoveEligibility::PreservedInSource
+        );
+        assert_eq!(std::fs::read(&dst_file).unwrap(), b"remote-bytes");
+
+        // KeepBoth with differing bytes -> VerifiedInDestination (conflict copy written & verified)
+        let res_both = copy_regular_file_verified(
+            &src_file,
+            &dst_dir,
+            "notes.txt",
+            "",
+            ConflictPolicy::KeepBoth,
+            "host",
+            1700000000,
+            &mut conflicts,
+        )
+        .unwrap();
+        assert_eq!(
+            res_both.move_eligibility,
+            MoveEligibility::VerifiedInDestination
+        );
+        assert_eq!(conflicts.len(), 1);
+
+        // PreferLocal with differing bytes -> VerifiedInDestination (overwritten & verified)
+        let res_local = copy_regular_file_verified(
+            &src_file,
+            &dst_dir,
+            "notes.txt",
+            "",
+            ConflictPolicy::PreferLocal,
+            "host",
+            1700000000,
+            &mut conflicts,
+        )
+        .unwrap();
+        assert_eq!(
+            res_local.move_eligibility,
+            MoveEligibility::VerifiedInDestination
+        );
+        assert_eq!(std::fs::read(&dst_file).unwrap(), b"source-bytes");
+
+        // Identical bytes under PreferRemote -> VerifiedInDestination (safe to remove source!)
+        let res_same = copy_regular_file_verified(
+            &src_file,
+            &dst_dir,
+            "notes.txt",
+            "",
+            ConflictPolicy::PreferRemote,
+            "host",
+            1700000000,
+            &mut conflicts,
+        )
+        .unwrap();
+        assert_eq!(
+            res_same.move_eligibility,
+            MoveEligibility::VerifiedInDestination
+        );
+    }
+
+    #[test]
+    fn human_migration_done_reports_preserved_files_and_excluded_kinds() {
+        let done = LockedMigrationOutcome {
+            workspace: "personal".to_owned(),
+            from_sync: SyncTargetSnapshot {
+                kind: "local_folder".to_owned(),
+                path: Some("/src".to_owned()),
+                ..SyncTargetSnapshot::local()
+            },
+            to_sync: SyncTargetSnapshot {
+                kind: "local_folder".to_owned(),
+                path: Some("/dst".to_owned()),
+                ..SyncTargetSnapshot::local()
+            },
+            backup_archive: Some("/bkp.tar.gz".to_owned()),
+            files_total: 4,
+            files_copied: 4,
+            bytes_total: 100,
+            bytes_copied: 100,
+            conflicts_created: Vec::new(),
+            source_files_preserved: vec!["data/metrics.csv".to_owned(), "notes.txt".to_owned()],
+            was_server_running: false,
+            was_runner_running: false,
+        };
+        let health = SyncHealthReport {
+            kind: "local_folder".to_owned(),
+            state: SyncHealthState::Healthy,
+            target: Some("/dst".to_owned()),
+            folder_id: None,
+            device_name: None,
+            sync_secs: None,
+            syncing: false,
+            last_sync_at: None,
+            stale: false,
+            auth_state: None,
+            synced_count: 4,
+            conflict_count: 0,
+            error_count: 0,
+            conflicts: Vec::new(),
+            errors: Vec::new(),
+            notices: Vec::new(),
+            remediation: None,
+            kinds_mode: None,
+            mirrored_kinds: None,
+            excluded_kinds: None,
+        };
+        let txt = render_migration_done_human(&done, false, false, &health);
+        assert!(txt.contains("Preserved:  2 differing source file(s) kept in source"));
+        assert!(txt.contains("data/metrics.csv"));
+        assert!(txt.contains("notes.txt"));
     }
 }
