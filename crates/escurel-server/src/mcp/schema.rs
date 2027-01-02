@@ -1235,11 +1235,12 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                  events you may see: an event filed into an instance follows \
                  that instance's ACL, an un-triaged one is yours only if you \
                  captured it, and admin sees all (`ESCUREL_EVENT_ACL`). A page \
-                 may therefore come back shorter than `limit` — ONLY a null \
-                 `next_cursor` means the listing is complete; `next_cursor` is \
-                 where this page ENDED (pass it back as `cursor` to continue or \
-                 to tail), and `has_more: true` says rows already follow. `kind: system` \
-                 rows (run bookkeeping) are hidden unless `include_system`.",
+                 may therefore come back shorter than `limit`: `has_more: true` \
+                 says rows already follow (absent when caught up), and \
+                 `next_cursor` marks where this page ENDED (omitted — never null \
+                 — on an empty page; pass it back as `cursor` to continue or to \
+                 tail). `kind: system` rows (run bookkeeping) are hidden unless \
+                 `include_system`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1251,8 +1252,8 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                     "label_skill": { "type": "string", "description": "Optional exact label_skill filter." },
                     "source": { "type": "string", "description": "Optional exact source filter." },
                     "oldest_first": { "type": "boolean", "description": "Return events oldest first for FIFO draining. Default false." },
-                    "include_drafts": { "type": "boolean", "description": "Include ACL-filtered open drafts (`drafts`) and `summary`. Default false." },
-                    "include_summary": { "type": "boolean", "description": "Include `summary: { inbox_count, draft_count, total_pending, checked_at }`. Default false." }
+                    "include_drafts": { "type": "boolean", "description": "Include ACL-filtered open drafts (`drafts`, first page only — omitted when `cursor` is supplied) and `summary`. Default false." },
+                    "include_summary": { "type": "boolean", "description": "Include `summary: { inbox_count, draft_count, total_pending, checked_at }` (total matching open counts across all pages). Default false." }
                 }
             }),
         ),
@@ -1273,10 +1274,10 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                  bookkeeping) are hidden unless `include_system` (implied by \
                  `run_id`); `kind` narrows to one kind. Filtered by the same \
                  per-event ACL as `list_inbox`; an event you may not see is \
-                 absent, not an error. Paginated: ONLY a null \
-                 `next_cursor` means the listing is complete; it is where this \
-                 page ENDED (pass it back as `cursor` to read on or to tail), \
-                 and `has_more: true` says rows already follow. `since` / \
+                 absent, not an error. Paginated: `has_more: true` says rows \
+                 already follow (absent when caught up), and `next_cursor` marks \
+                 where this page ENDED (omitted — never null — on an empty page; \
+                 pass it back as `cursor` to read on or to tail). `since` / \
                  `until` (RFC 3339) bound any listing by the event's `at`.",
             json!({
                 "type": "object",
@@ -2435,36 +2436,7 @@ fn describe(name: &str, scope: Scope, description: &str) -> String {
 
 /// MCP `annotations` for a tool, by name.
 fn annotations_of(name: &str) -> Value {
-    let read_only = name.starts_with("list_")
-        || name.starts_with("get_")
-        || matches!(
-            name,
-            "resolve"
-                | "expand"
-                | "fetch_blob"
-                | "neighbours"
-                | "provenance_ancestry"
-                | "provenance_report"
-                | "search"
-                | "query_instance"
-                | "validate"
-                | "diff_draft"
-                | "get_draft"
-                | "describe_endpoint"
-                | "validate_bindings"
-                | "validate_endpoints"
-                | "admin_quota"
-                | "admin_audit"
-                | "admin_webhook_deliveries"
-                | "admin_index_query"
-                | "usage_report"
-                | "admin_list_lanes"
-                | "admin_lane_keys"
-                | "admin_lane_blob"
-                | "tenant_export"
-                | "export_pack"
-                | "store_status"
-        );
+    let read_only = escurel_types::tools::is_read_only_tool(name);
     let destructive = !read_only
         && matches!(
             name,
@@ -2496,8 +2468,8 @@ fn annotations_of(name: &str) -> Value {
             name,
             "capture_event" | "assign_event" | "promote_changeset" | "promote_draft"
         );
-    // Reads that can reach an external system (rows from REST/MCP/SQL sources) or tools that
-    // call one.
+    // Tools that can reach an external system or network resource (REST/MCP/SQL sources,
+    // VFS/HTTP ingest, external directory/DuckDB sources).
     let open_world = matches!(
         name,
         "list_instances"
@@ -2505,9 +2477,15 @@ fn annotations_of(name: &str) -> Value {
             | "resolve"
             | "describe_endpoint"
             | "validate_endpoints"
+            | "validate_bindings"
             | "write_instance"
             | "promote_draft"
             | "create_remote_instance"
+            | "create_sql_instance"
+            | "query_instance"
+            | "ingest_upload"
+            | "attach_external"
+            | "mint_user_token"
     );
     json!({
         "readOnlyHint": read_only,
@@ -2873,7 +2851,7 @@ fn output_schema_for(name: &str) -> Option<Value> {
         })),
         "resolve" => obj(json!({
             "parsed": { "type": "object" },
-            "page": { "type": "object" },
+            "page": { "type": ["object", "null"] },
             "exists": { "type": "boolean" }
         })),
         "list_instances" => obj(json!({
@@ -2931,12 +2909,12 @@ fn output_schema_for(name: &str) -> Option<Value> {
         "list_inbox" | "list_events" => obj(json!({
             "diagnostics": { "type": "object", "description": "Optional list_inbox admission snapshot: checked_at, complete, events keyed by event id with state and reason" },
             "events": { "type": "array" },
-            "drafts": { "type": "array", "description": "list_inbox(include_drafts: true) only: ACL-filtered open drafts" },
-            "summary": { "type": "object", "description": "list_inbox(include_summary|include_drafts) only: { inbox_count, draft_count, total_pending, checked_at }" },
+            "drafts": { "type": "array", "description": "list_inbox(include_drafts: true) first page only (omitted when cursor is supplied): ACL-filtered open drafts" },
+            "summary": { "type": "object", "description": "list_inbox(include_summary|include_drafts) only: { inbox_count, draft_count, total_pending, checked_at } (total matching open counts)" },
             "checked_at": { "type": "string", "description": "list_inbox only: RFC 3339 UTC timestamp captured before querying" },
             "claim": { "type": "object", "description": "list_events{event_id} only: the live claim lease {holder, expires_at}; absent when nobody holds one" },
-            "next_cursor": { "type": "string", "description": "where this page ENDED (present iff the page is non-empty): pass it back as `cursor` to continue or to tail; null = done" },
-            "has_more": { "type": "boolean", "description": "true iff rows already lie past this page" }
+            "next_cursor": { "type": "string", "description": "where this page ENDED (present iff the page is non-empty; omitted — never null — on an empty page): pass it back as `cursor` to continue or to tail" },
+            "has_more": { "type": "boolean", "description": "true iff rows already lie past this page (absent when caught up)" }
         })),
         "list_messages" => obj(json!({
             "messages": { "type": "array" },
@@ -2949,12 +2927,18 @@ fn output_schema_for(name: &str) -> Option<Value> {
             "event_id": { "type": "string" },
             "status": { "type": "string" }
         })),
-        "claim_event" | "renew_claim" => obj(json!({
+        "claim_event" => obj(json!({
             "event_id": { "type": "string" },
             "claimed": { "type": "boolean", "description": "claim_event: the caller holds the lease now" },
+            "holder": { "type": ["string", "null"], "description": "the current holder; null for a processed event" },
+            "expires_at": { "type": ["string", "null"], "description": "RFC 3339; null for a processed event" },
+            "processed": { "type": "boolean", "description": "the event is already processed: nothing to claim" }
+        })),
+        "renew_claim" => obj(json!({
+            "event_id": { "type": "string" },
             "renewed": { "type": "boolean", "description": "renew_claim: the lease was extended" },
-            "holder": { "type": "string", "description": "the current holder; null for a processed event" },
-            "expires_at": { "type": "string", "description": "RFC 3339; null for a processed event" },
+            "holder": { "type": ["string", "null"], "description": "the current holder; null for a processed event" },
+            "expires_at": { "type": ["string", "null"], "description": "RFC 3339; null for a processed event" },
             "processed": { "type": "boolean", "description": "the event is already processed: nothing to claim" }
         })),
         "list_runtimes" => obj(json!({

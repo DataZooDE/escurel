@@ -25,6 +25,7 @@ const PERSONAL_TOOLS: &[&str] = &[
     "discard_draft",
     "dismiss_event",
     "expand",
+    "export_page",
     "ingest_upload",
     "list_drafts",
     "list_inbox",
@@ -138,7 +139,7 @@ async fn personal_profile_exposes_ten_core_tools_under_8kb_via_query_and_header(
         "full surface baseline should be >30 KB, got {full_bytes}"
     );
 
-    // Query param: ?profile=personal -> 18 core tools, < 16 KB serialized JSON.
+    // Query param: ?profile=personal -> 19 core tools, < 16 KB serialized JSON.
     let q_url = format!("{}?profile=personal", p.mcp_url());
     let personal_q = tools_list(&q_url, None, None).await;
     let mut got_q = tool_names(&personal_q);
@@ -146,7 +147,7 @@ async fn personal_profile_exposes_ten_core_tools_under_8kb_via_query_and_header(
     let mut expected: Vec<String> = PERSONAL_TOOLS.iter().map(|s| (*s).to_owned()).collect();
     expected.sort();
     assert_eq!(got_q, expected, "query ?profile=personal tool set");
-    assert_eq!(got_q.len(), 18);
+    assert_eq!(got_q.len(), 19);
 
     let q_bytes = serde_json::to_vec(&personal_q).unwrap().len();
     assert!(
@@ -265,7 +266,7 @@ async fn knowledge_and_agent_profiles_and_invalid_profile_handling() {
     })
     .await;
 
-    // Knowledge profile: 22 tools (18 personal + 4 knowledge).
+    // Knowledge profile: 23 tools (19 personal + 4 knowledge).
     let k_resp = tools_list(&format!("{}?profile=knowledge", p.mcp_url()), None, None).await;
     let mut got_k = tool_names(&k_resp);
     got_k.sort();
@@ -358,7 +359,7 @@ async fn tools_call_enforces_profile_and_agent_cannot_escalate_via_profile_full(
         Some(("X-Escurel-Profile", "knowledge")),
     )
     .await;
-    assert_eq!(tool_names(&combined).len(), 18);
+    assert_eq!(tool_names(&combined).len(), 19);
     let refused = tools_call(
         &personal_url,
         Some(&admin),
@@ -442,7 +443,7 @@ async fn server_configured_personal_profile_cannot_be_widened_per_request() {
         Some(("X-Escurel-Profile", "full")),
     )
     .await;
-    assert_eq!(tool_names(&list).len(), 18);
+    assert_eq!(tool_names(&list).len(), 19);
     assert!(serde_json::to_vec(&list).unwrap().len() < 16 * 1024);
 
     let refused = tools_call(
@@ -1031,14 +1032,14 @@ async fn profile_aliases_whitespace_mixed_case_and_baselines_non_widening() {
         None,
     )
     .await;
-    assert_eq!(tool_names(&mixed).len(), 18);
+    assert_eq!(tool_names(&mixed).len(), 19);
     let header_ws = tools_list(
         &p.mcp_url(),
         Some(&admin),
         Some(("X-Escurel-Profile", "  KnOwLeDgE  ")),
     )
     .await;
-    assert_eq!(tool_names(&header_ws).len(), 22);
+    assert_eq!(tool_names(&header_ws).len(), 23);
 
     for bad_url in [
         format!("{}?profile=", p.mcp_url()),
@@ -1082,7 +1083,7 @@ async fn profile_aliases_whitespace_mixed_case_and_baselines_non_widening() {
         Some(("X-Escurel-Profile", "agent")),
     )
     .await;
-    assert_eq!(tool_names(&k_list).len(), 22);
+    assert_eq!(tool_names(&k_list).len(), 23);
     let k_refused = tools_call(
         &format!("{}?profile=full", pk.mcp_url()),
         Some(&admin_k),
@@ -1481,11 +1482,11 @@ async fn local_mode_excludes_cloud_tools_on_list_and_call_while_server_mode_keep
         );
     }
 
-    // 4. ?profile=personal in local mode remains 18 tools, strictly < 16,384 bytes.
+    // 4. ?profile=personal in local mode remains 19 tools, strictly < 16,384 bytes.
     let personal_url = format!("{local_url}?profile=personal");
     let personal_list = tools_list(&personal_url, Some(&token), None).await;
     let personal_names = tool_names(&personal_list);
-    assert_eq!(personal_names.len(), 18);
+    assert_eq!(personal_names.len(), 19);
     let personal_bytes = serde_json::to_vec(&personal_list).unwrap().len();
     assert!(
         personal_bytes < 16 * 1024,

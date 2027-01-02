@@ -304,6 +304,63 @@ async fn ingest_upload_inner(
     deposit_and_ingest(state, &indexer, &caller, req).await
 }
 
+/// Whether `raw` is a clean snake_case machine error code (never free-text prose).
+fn is_machine_error_code(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Normalize an upstream REST ingest error into `(machine_code, human_message)` so
+/// `tool_ingest_upload` never stuffs free-text sentences into `issues[0].code` or
+/// loses the human detail behind `"file upload failed"`.
+fn classify_ingest_error(status: StatusCode, payload: &Value) -> (String, String) {
+    let raw_error = payload
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_message = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(code) = raw_error
+        && is_machine_error_code(code)
+    {
+        let message = raw_message.unwrap_or(code).to_owned();
+        return (code.to_owned(), message);
+    }
+
+    let code = if status == StatusCode::BAD_REQUEST
+        && raw_error.is_some_and(|e| e.to_ascii_lowercase().contains("base64"))
+    {
+        "invalid_base64"
+    } else {
+        match status {
+            StatusCode::BAD_REQUEST => "bad_request",
+            StatusCode::UNAUTHORIZED => "unauthorized",
+            StatusCode::FORBIDDEN => "forbidden",
+            StatusCode::NOT_FOUND => "not_found",
+            StatusCode::CONFLICT => "conflict",
+            StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+            StatusCode::UNPROCESSABLE_ENTITY => "unprocessable_entity",
+            StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+            StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+            _ => "ingest_upload_failed",
+        }
+    };
+    let message = raw_message
+        .or(raw_error)
+        .unwrap_or("file upload failed")
+        .to_owned();
+    (code.to_owned(), message)
+}
+
 /// The MCP `ingest_upload` tool: the same deposit and ingest as
 /// `POST /ingest/upload`, for clients that hold only the MCP endpoint. The
 /// dispatcher has already authenticated and rate-limited the caller. A refusal
@@ -338,12 +395,13 @@ pub(super) async fn tool_ingest_upload(
     if status.is_success() {
         return Ok(payload);
     }
+    let (code, message) = classify_ingest_error(status, &payload);
     Ok(json!({
         "ok": false,
         "issues": [{
             "severity": "error",
-            "code": payload.get("error").and_then(Value::as_str).unwrap_or("ingest_upload_failed"),
-            "message": payload.get("message").and_then(Value::as_str).unwrap_or("file upload failed"),
+            "code": code,
+            "message": message,
             "http_status": status.as_u16(),
         }],
     }))
@@ -509,7 +567,10 @@ async fn deposit_and_ingest(
             Err(e) => {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("bytes_b64 is not base64: {e}") })),
+                    Json(json!({
+                        "error": "invalid_base64",
+                        "message": format!("bytes_b64 is not base64: {e}"),
+                    })),
                 )
                     .into_response();
             }

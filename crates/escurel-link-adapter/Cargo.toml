@@ -14,6 +14,7 @@ async-trait = "0.1"
 datazoo-link-core = { path = "../../third_party/datazoo-link-rs/crates/datazoo-link-core" }
 datazoo-link-node = { path = "../../third_party/datazoo-link-rs/crates/datazoo-link-node" }
 escurel-offline-drop = { path = "../escurel-offline-drop" }
+escurel-types = { path = "../escurel-types" }
 fs2 = "0.4"
 hex = "0.4"
 p256 = { version = "0.13.2", features = ["ecdsa", "pkcs8", "pem"] }

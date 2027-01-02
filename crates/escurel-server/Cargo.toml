@@ -123,11 +123,14 @@ assert_cmd = "2"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
+datazoo-link-core = { path = "../../third_party/datazoo-link-rs/crates/datazoo-link-core" }
+datazoo-link-node = { path = "../../third_party/datazoo-link-rs/crates/datazoo-link-node" }
 escurel-admin = { path = "../escurel-admin" }
 escurel-client = { path = "../escurel-client" }
 escurel-crdt = { path = "../escurel-crdt" }
 escurel-embed = { path = "../escurel-embed" }
 escurel-index = { path = "../escurel-index" }
+escurel-link-adapter = { path = "../escurel-link-adapter" }
 escurel-local = { path = "../escurel-local" }
 escurel-mirror = { path = "../escurel-mirror" }
 escurel-obs = { path = "../escurel-obs" }

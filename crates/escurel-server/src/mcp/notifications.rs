@@ -143,6 +143,23 @@ impl McpSessionStore {
         Ok(())
     }
 
+    /// Delete `session_id` if it exists and belongs to `subject` (Streamable-HTTP `DELETE /mcp`).
+    pub(super) fn delete_session(
+        &self,
+        session_id: &str,
+        subject: &str,
+    ) -> Result<(), SessionOpError> {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_expired(&mut map, now);
+        let session = map.get(session_id).ok_or(SessionOpError::NotFound)?;
+        if session.subject != subject {
+            return Err(SessionOpError::Forbidden);
+        }
+        map.remove(session_id);
+        Ok(())
+    }
+
     /// Snapshot the current subscribed URI set for `session_id`.
     pub(crate) fn subscriptions_for(&self, session_id: &str) -> HashSet<String> {
         let now = Instant::now();
@@ -533,4 +550,71 @@ pub(crate) async fn mcp_sse(
                 .text("keepalive"),
         )
         .into_response()
+}
+
+/// Streamable-HTTP `DELETE /mcp` session termination endpoint: authenticates
+/// the caller, enforces ownership on `Mcp-Session-Id`, and evicts the session
+/// from [`McpSessionStore`] (`204 No Content`).
+pub(crate) async fn mcp_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let resp = mcp_delete_inner(&state, &headers).await;
+    state.metrics.inc_request("/mcp", resp.status().as_u16());
+    resp
+}
+
+async fn mcp_delete_inner(state: &AppState, headers: &HeaderMap) -> axum::response::Response {
+    let principal = match crate::auth_gate::authenticate(state, headers).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Some(refused) = crate::role_gate::surface_refusal(state, &principal, "/mcp") {
+        return refused;
+    }
+    if state
+        .tenant_suspended
+        .load(std::sync::atomic::Ordering::Relaxed)
+        && principal.is_suspended_blocked()
+    {
+        let tenant = principal.tenant_id();
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({
+                "error": "tenant_suspended",
+                "message": format!("tenant `{tenant}` is suspended"),
+            })),
+        )
+            .into_response();
+    }
+    let Some(sid) = session_id_from_headers(headers) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "error": "missing_session_id",
+                "message": "Mcp-Session-Id header is required",
+            })),
+        )
+            .into_response();
+    };
+    let subject = session_subject(&principal);
+    match state.mcp_sessions.delete_session(&sid, &subject) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(SessionOpError::NotFound) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({
+                "error": "session_not_found",
+                "message": format!("MCP session not found: `{sid}`"),
+            })),
+        )
+            .into_response(),
+        Err(SessionOpError::Forbidden) => (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({
+                "error": "forbidden",
+                "message": "MCP session belongs to another caller",
+            })),
+        )
+            .into_response(),
+    }
 }

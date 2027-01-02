@@ -2564,10 +2564,10 @@ fn extract_assertion_res_hint(token: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Strict MCP metadata parser matching C++ `parse_strict_mcp_meta()` (`relay_link_client.cpp:82-135`).
+/// Strict MCP metadata parser matching C++ `parse_strict_mcp_meta()` (`relay_link_client.cpp:84-142`).
 fn parse_strict_mcp_meta(req_frame: &Frame, body: &[u8]) -> std::result::Result<McpCallMeta, ()> {
     if body.is_empty() {
-        if req_frame.method == "GET" {
+        if req_frame.method == "GET" || req_frame.method == "DELETE" {
             let args_sha256 = compute_mcp_args_sha256(
                 &req_frame.method,
                 &req_frame.path,
@@ -2581,6 +2581,9 @@ fn parse_strict_mcp_meta(req_frame: &Frame, body: &[u8]) -> std::result::Result<
                 args_sha256,
             });
         }
+        return Err(());
+    }
+    if !req_frame.method.is_empty() && req_frame.method != "POST" {
         return Err(());
     }
     let parsed = parse_strict_json(body).map_err(|_| ())?;
@@ -2742,5 +2745,63 @@ mod tests {
         );
         assert_eq!(extract_assertion_res_hint("a.b"), None);
         assert_eq!(extract_assertion_res_hint("a.b.c.d"), None);
+    }
+
+    #[test]
+    fn parse_strict_mcp_meta_handles_delete_get_post_and_rejects_invalid_combinations() {
+        let make_frame = |method: &str, path: &str| {
+            let mut f = Frame::new(FrameType::Req);
+            f.channel = "mcp".to_owned();
+            f.method = method.to_owned();
+            f.path = path.to_owned();
+            f
+        };
+
+        let del_path = "/w/personal/mcp";
+        let expected_del_sha =
+            compute_mcp_args_sha256("DELETE", del_path, &JsonValue::Object(BTreeMap::new()))
+                .unwrap();
+        let expected_get_sha =
+            compute_mcp_args_sha256("GET", del_path, &JsonValue::Object(BTreeMap::new())).unwrap();
+        assert_ne!(expected_del_sha, expected_get_sha);
+
+        // Empty-body DELETE -> accepted with ping meta and DELETE-bound args_sha256.
+        let del_meta = parse_strict_mcp_meta(&make_frame("DELETE", del_path), b"").unwrap();
+        assert_eq!(del_meta.method, "ping");
+        assert!(del_meta.tool_name.is_empty());
+        assert_eq!(del_meta.resource_uri, None);
+        assert_eq!(del_meta.args_sha256, expected_del_sha);
+
+        // Empty-body GET -> accepted with GET-bound args_sha256.
+        let get_meta = parse_strict_mcp_meta(&make_frame("GET", del_path), b"").unwrap();
+        assert_eq!(get_meta.method, "ping");
+        assert_eq!(get_meta.args_sha256, expected_get_sha);
+
+        // Empty-body POST, PUT, empty method, and lowercase "delete" -> rejected.
+        for bad_method in ["POST", "PUT", "PATCH", "", "delete", "get"] {
+            assert!(
+                parse_strict_mcp_meta(&make_frame(bad_method, del_path), b"").is_err(),
+                "empty-body method {bad_method:?} must be rejected"
+            );
+        }
+
+        let rpc_body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"core.ping","arguments":{}}}"#;
+
+        // Non-empty DELETE / GET / PUT -> rejected even with valid JSON-RPC body.
+        for bad_nonempty in ["DELETE", "GET", "PUT", "delete"] {
+            assert!(
+                parse_strict_mcp_meta(&make_frame(bad_nonempty, del_path), rpc_body).is_err(),
+                "non-empty method {bad_nonempty:?} must be rejected"
+            );
+        }
+        assert!(parse_strict_mcp_meta(&make_frame("DELETE", del_path), b"{}").is_err());
+
+        // Non-empty POST and legacy empty method -> accepted.
+        let post_meta = parse_strict_mcp_meta(&make_frame("POST", del_path), rpc_body).unwrap();
+        assert_eq!(post_meta.method, "tools/call");
+        assert_eq!(post_meta.tool_name, "core.ping");
+
+        let legacy_meta = parse_strict_mcp_meta(&make_frame("", del_path), rpc_body).unwrap();
+        assert_eq!(legacy_meta.args_sha256, post_meta.args_sha256);
     }
 }

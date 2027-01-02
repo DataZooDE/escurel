@@ -33,7 +33,8 @@ pub(super) struct ListLineageArgs {
     #[serde(default)]
     root_event_id: String,
     /// Node types to return: `events`, `runs`, `drafts` (drafts implies
-    /// changesets). Empty = all.
+    /// changesets). Empty (or `tool_calls`-only) = all node types. `tool_calls`
+    /// enriches run nodes with `tool_call_summary` without filtering node types.
     #[serde(default)]
     include: Vec<String>,
     /// Events per page (the drafts half is not paged).
@@ -108,7 +109,11 @@ pub(super) async fn tool_list_lineage(
             )));
         }
     }
-    let want = |t: &str| a.include.is_empty() || a.include.iter().any(|i| i == t);
+    let has_node_filter = a
+        .include
+        .iter()
+        .any(|i| matches!(i.as_str(), "events" | "runs" | "drafts"));
+    let want = |t: &str| !has_node_filter || a.include.iter().any(|i| i == t);
 
     // The root anchors every chain, on every page — resolved once, on its
     // own. An unknown root is an empty tree, not an error; an unreadable one
@@ -283,8 +288,8 @@ pub(super) async fn tool_list_lineage(
         });
     }
     // A summary of each run's recorded `/mcp` calls (P3-2), only when
-    // asked for: one grouped read for every run on this page.
-    let summaries = if a.include.iter().any(|i| i == "tool_calls") {
+    // asked for and runs are included: one grouped read for every run on this page.
+    let summaries = if want("runs") && a.include.iter().any(|i| i == "tool_calls") {
         let ids: Vec<String> = runs.values().map(|(id, _)| id.clone()).collect();
         indexer
             .run_tool_call_summaries(&ids)

@@ -358,7 +358,14 @@ fn trust_policy_fails_closed_for_read_only_users_on_mutating_and_unknown_tools()
         read_only_tools: default_read_only_tools(),
     });
 
-    for tool in ["search", "list_inbox", "get_page"] {
+    for tool in [
+        "search",
+        "list_inbox",
+        "expand",
+        "resolve",
+        "whoami",
+        "export_page",
+    ] {
         let d = policy.authorize_mcp(
             &enrollment,
             &sample_assertion("personal", "reader@example.com"),
@@ -378,6 +385,8 @@ fn trust_policy_fails_closed_for_read_only_users_on_mutating_and_unknown_tools()
         "capture_event",
         "create_draft",
         "dismiss_event",
+        "get_page",
+        "get_event",
         "future_write",
     ] {
         let d = policy.authorize_mcp(
@@ -2484,4 +2493,577 @@ fn vendored_file_enrollment_and_replay_ledger_roundtrip() {
         "jti-a",
         (NOW_S + 120) * 1000
     ));
+}
+
+#[derive(Default)]
+struct RecordingMcpBackend {
+    seen: Mutex<Vec<McpForwardRequest>>,
+    response_status: u16,
+}
+
+#[async_trait]
+impl McpBackend for RecordingMcpBackend {
+    async fn forward(
+        &self,
+        req: McpForwardRequest,
+        _authz: &TrustDecision,
+    ) -> std::result::Result<McpForwardResponse, (u16, String)> {
+        let mut resp_headers = BTreeMap::new();
+        if let Some(sid) = req.headers.get("mcp-session-id") {
+            resp_headers.insert("mcp-session-id".to_owned(), sid.clone());
+        }
+        self.seen.lock().unwrap().push(req);
+        let status = if self.response_status == 0 {
+            200
+        } else {
+            self.response_status
+        };
+        Ok(McpForwardResponse {
+            status,
+            headers: resp_headers,
+            body: if status == 204 {
+                Vec::new()
+            } else {
+                br#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_vec()
+            },
+        })
+    }
+}
+
+#[tokio::test]
+async fn dispatch_mcp_validates_and_forwards_profile_header_and_query() {
+    let node_sk = ec_generate();
+    let signer: Arc<dyn CoreSigner> = Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+    let ingest = Arc::new(ChunkedIngestService::new(
+        "node-1",
+        signer,
+        Arc::new(InMemoryIngestStore::new()),
+    ));
+    let backend = Arc::new(RecordingMcpBackend::default());
+    let disp = EscurelLinkDispatcher::new(
+        backend.clone(),
+        Arc::new(IdleEventSource),
+        ingest,
+        Arc::new(InMemoryAuditSink::new()),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sender = FrameSender::new(tx, Arc::new(Semaphore::new(64)));
+    let authz = TrustDecision {
+        allowed: true,
+        paired_subject: "alice@example.com".to_owned(),
+        effective_subject: "alice@example.com".to_owned(),
+        is_admin: false,
+        ..Default::default()
+    };
+    let ctx = DispatchContext {
+        cloud_exp_s: NOW_S + 30,
+        deadline_ms: 0,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        verified_res: "personal".to_owned(),
+        credit: None,
+    };
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec();
+
+    // 1. Valid X-Escurel-Profile header (mixed case) -> normalized lowercase & forwarded.
+    let mut r1 = Frame::new(FrameType::Req);
+    r1.stream_id = 1;
+    r1.method = "POST".to_owned();
+    r1.path = "/w/personal/mcp".to_owned();
+    r1.headers
+        .insert("X-Escurel-Profile".to_owned(), "  PeRsOnAl ".to_owned());
+    disp.dispatch_mcp(
+        1,
+        authz.clone(),
+        r1,
+        body.clone(),
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    let datazoo_link_node::OutboundItem::Frame(f1, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(f1.http_status, 200);
+
+    // 2. Valid ?profile= on /w/{ws}/mcp and /mcp -> normalized lowercase & forwarded.
+    let mut r2 = Frame::new(FrameType::Req);
+    r2.stream_id = 2;
+    r2.method = "POST".to_owned();
+    r2.path = "/w/personal/mcp?profile=KNOWLEDGE".to_owned();
+    disp.dispatch_mcp(
+        2,
+        authz.clone(),
+        r2,
+        body.clone(),
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    let datazoo_link_node::OutboundItem::Frame(f2, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(f2.http_status, 200);
+
+    let mut r3 = Frame::new(FrameType::Req);
+    r3.stream_id = 3;
+    r3.method = "POST".to_owned();
+    r3.path = "/mcp?profile=agent".to_owned();
+    disp.dispatch_mcp(
+        3,
+        authz.clone(),
+        r3,
+        body.clone(),
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    let datazoo_link_node::OutboundItem::Frame(f3, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(f3.http_status, 200);
+
+    // 3. Multiple headers / query params intersect to narrowest (never widen).
+    let mut r4 = Frame::new(FrameType::Req);
+    r4.stream_id = 4;
+    r4.method = "POST".to_owned();
+    r4.path = "/w/personal/mcp?profile=full&profile=personal".to_owned();
+    r4.headers
+        .insert("X-Escurel-Profile".to_owned(), "full".to_owned());
+    r4.headers
+        .insert("x-escurel-profile".to_owned(), "knowledge".to_owned());
+    disp.dispatch_mcp(
+        4,
+        authz.clone(),
+        r4,
+        body.clone(),
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    let datazoo_link_node::OutboundItem::Frame(f4, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(f4.http_status, 200);
+
+    {
+        let seen = backend.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(
+            seen[0].headers.get("x-escurel-profile").map(String::as_str),
+            Some("personal")
+        );
+        assert_eq!(seen[0].path, "/w/personal/mcp");
+        assert_eq!(seen[1].path, "/w/personal/mcp?profile=knowledge");
+        assert_eq!(seen[2].path, "/mcp?profile=agent");
+        assert_eq!(seen[3].path, "/w/personal/mcp?profile=personal");
+        assert_eq!(
+            seen[3].headers.get("x-escurel-profile").map(String::as_str),
+            Some("knowledge")
+        );
+    }
+
+    // 4. Invalid profile header or query -> 400 (never forwarded).
+    let mut bad_hdr = Frame::new(FrameType::Req);
+    bad_hdr.stream_id = 5;
+    bad_hdr.method = "POST".to_owned();
+    bad_hdr.path = "/w/personal/mcp".to_owned();
+    bad_hdr
+        .headers
+        .insert("X-Escurel-Profile".to_owned(), "superuser".to_owned());
+    disp.dispatch_mcp(
+        5,
+        authz.clone(),
+        bad_hdr,
+        body.clone(),
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    let datazoo_link_node::OutboundItem::Frame(fb, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(fb.http_status, 400);
+
+    for (idx, bad_path) in [
+        "/w/personal/mcp?profile=superuser",
+        "/w/personal/mcp?profile=",
+        "/w/personal/mcp?profile",
+        "/w/personal/mcp?evil=1",
+        "/mcp?profile=admin",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sid = 10 + idx as u64;
+        let mut r = Frame::new(FrameType::Req);
+        r.stream_id = sid;
+        r.method = "POST".to_owned();
+        r.path = bad_path.to_owned();
+        disp.dispatch_mcp(
+            sid,
+            authz.clone(),
+            r,
+            body.clone(),
+            sender.clone(),
+            ctx.clone(),
+        )
+        .await;
+        let datazoo_link_node::OutboundItem::Frame(f, _) = rx.recv().await.unwrap() else {
+            panic!("expected frame");
+        };
+        assert_eq!(
+            f.http_status, 400,
+            "invalid query path `{bad_path}` must return 400"
+        );
+    }
+    assert_eq!(
+        backend.seen.lock().unwrap().len(),
+        4,
+        "invalid profile requests must never reach backend"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_mcp_forwards_empty_body_delete_with_session_id_and_rejects_nonempty() {
+    let node_sk = ec_generate();
+    let signer: Arc<dyn CoreSigner> = Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+    let ingest = Arc::new(ChunkedIngestService::new(
+        "node-1",
+        signer,
+        Arc::new(InMemoryIngestStore::new()),
+    ));
+    let backend = Arc::new(RecordingMcpBackend {
+        seen: Mutex::new(Vec::new()),
+        response_status: 204,
+    });
+    let disp = EscurelLinkDispatcher::new(
+        backend.clone(),
+        Arc::new(IdleEventSource),
+        ingest,
+        Arc::new(InMemoryAuditSink::new()),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sender = FrameSender::new(tx, Arc::new(Semaphore::new(64)));
+    let authz = TrustDecision {
+        allowed: true,
+        paired_subject: "alice@example.com".to_owned(),
+        effective_subject: "alice@example.com".to_owned(),
+        is_admin: false,
+        ..Default::default()
+    };
+    let ctx = DispatchContext {
+        cloud_exp_s: NOW_S + 30,
+        deadline_ms: 0,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        verified_res: "personal".to_owned(),
+        credit: None,
+    };
+
+    // Empty-body DELETE /w/personal/mcp with Mcp-Session-Id -> forwarded!
+    let mut del = Frame::new(FrameType::Req);
+    del.stream_id = 50;
+    del.method = "DELETE".to_owned();
+    del.path = "/w/personal/mcp".to_owned();
+    del.headers
+        .insert("Mcp-Session-Id".to_owned(), "mcp_sess_42".to_owned());
+    disp.dispatch_mcp(
+        50,
+        authz.clone(),
+        del,
+        Vec::new(),
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    let datazoo_link_node::OutboundItem::Frame(f_ok, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(f_ok.http_status, 204);
+    {
+        let seen = backend.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "DELETE");
+        assert_eq!(seen[0].path, "/w/personal/mcp");
+        assert_eq!(
+            seen[0].headers.get("mcp-session-id").map(String::as_str),
+            Some("mcp_sess_42")
+        );
+        assert!(seen[0].body.is_empty());
+    }
+
+    // Non-empty DELETE -> rejected 400!
+    let mut bad_del = Frame::new(FrameType::Req);
+    bad_del.stream_id = 51;
+    bad_del.method = "DELETE".to_owned();
+    bad_del.path = "/w/personal/mcp".to_owned();
+    bad_del
+        .headers
+        .insert("Mcp-Session-Id".to_owned(), "mcp_sess_42".to_owned());
+    disp.dispatch_mcp(51, authz, bad_del, b"{}".to_vec(), sender, ctx)
+        .await;
+    let datazoo_link_node::OutboundItem::Frame(f_bad, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(f_bad.http_status, 400);
+    assert_eq!(backend.seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn default_read_only_tools_has_no_phantoms_and_covers_all_real_read_tools() {
+    let ro = default_read_only_tools();
+    assert!(
+        !ro.contains("get_event") && !ro.contains("get_page"),
+        "phantom tools must be removed: {ro:?}"
+    );
+    for expected in [
+        "whoami",
+        "list_skills",
+        "list_instances",
+        "get_operation",
+        "resolve",
+        "expand",
+        "export_page",
+        "fetch_blob",
+        "neighbours",
+        "provenance_ancestry",
+        "provenance_report",
+        "search",
+        "query_instance",
+        "validate",
+        "list_changesets",
+        "list_branches",
+        "diff_draft",
+        "get_draft",
+        "list_drafts",
+        "list_messages",
+        "list_lineage",
+        "get_run_tool_calls",
+        "list_runtimes",
+        "list_inbox",
+        "list_events",
+        "list_snapshots",
+        "list_op_authors",
+        "tenant_list",
+        "tenant_get",
+    ] {
+        assert!(ro.contains(expected), "missing real read tool `{expected}`");
+    }
+    for mutating in [
+        "update_page",
+        "delete_page",
+        "write_instance",
+        "ingest_upload",
+        "capture_event",
+        "mint_run_token",
+        "mint_user_token",
+        "issue_agent_token",
+        "embedding_reload",
+        "claim_event",
+        "renew_claim",
+    ] {
+        assert!(
+            !ro.contains(mutating),
+            "mutating/non-read tool `{mutating}` must not be in default_read_only_tools()"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ingest_part_and_abort_enforce_caller_subject_binding() {
+    let node_sk = ec_generate();
+    let signer: Arc<dyn CoreSigner> = Arc::new(LocalSigner::from_signing_key(node_sk).unwrap());
+    let ingest = Arc::new(ChunkedIngestService::new(
+        "node-1",
+        signer,
+        Arc::new(InMemoryIngestStore::new()),
+    ));
+    let disp = EscurelLinkDispatcher::new(
+        Arc::new(RecordingMcpBackend::default()),
+        Arc::new(IdleEventSource),
+        ingest,
+        Arc::new(InMemoryAuditSink::new()),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sender = FrameSender::new(tx, Arc::new(Semaphore::new(64)));
+    let alice = TrustDecision {
+        allowed: true,
+        paired_subject: "alice@example.com".to_owned(),
+        effective_subject: "alice@example.com".to_owned(),
+        is_admin: false,
+        ..Default::default()
+    };
+    let bob = TrustDecision {
+        allowed: true,
+        paired_subject: "bob@example.com".to_owned(),
+        effective_subject: "bob@example.com".to_owned(),
+        is_admin: false,
+        ..Default::default()
+    };
+    let ctx = DispatchContext {
+        cloud_exp_s: NOW_S + 30,
+        deadline_ms: 0,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        verified_res: "shared-ws".to_owned(),
+        credit: None,
+    };
+
+    let data = b"alice confidential upload".to_vec();
+    let sha = sha256_hex(&data);
+    let begin_body = serde_json::to_vec(&IngestBeginRequest {
+        workspace: "shared-ws".to_owned(),
+        event_id: "evt-alice-1".to_owned(),
+        filename: "secret.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        total_size_bytes: data.len() as u64,
+        content_sha256: sha.clone(),
+        label_skill: None,
+    })
+    .unwrap();
+
+    // Alice begins upload -> 200.
+    let mut begin_req = Frame::new(FrameType::Req);
+    begin_req.stream_id = 100;
+    begin_req.channel = "ingest".to_owned();
+    begin_req.path = "ingest.begin".to_owned();
+    disp.dispatch_channel(
+        "ingest",
+        100,
+        alice.clone(),
+        begin_req,
+        begin_body.clone(),
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    let datazoo_link_node::OutboundItem::Frame(fb, _) = rx.recv().await.unwrap() else {
+        panic!("expected begin response");
+    };
+    assert_eq!(fb.http_status, 200);
+    let begin_resp: escurel_link_adapter::IngestBeginResponse =
+        serde_json::from_slice(&b64std_decode(&fb.payload_b64).unwrap()).unwrap();
+    let upload_id = begin_resp.upload_id;
+
+    // Bob tries ingest.begin resume on Alice's in-progress event -> 403!
+    let mut bob_begin = Frame::new(FrameType::Req);
+    bob_begin.stream_id = 101;
+    bob_begin.channel = "ingest".to_owned();
+    bob_begin.path = "ingest.begin".to_owned();
+    disp.dispatch_channel(
+        "ingest",
+        101,
+        bob.clone(),
+        bob_begin,
+        begin_body,
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    let datazoo_link_node::OutboundItem::Frame(f_bob_begin, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(
+        f_bob_begin.http_status, 403,
+        "bob must not hijack alice's active upload via ingest.begin"
+    );
+
+    // Bob tries ingest.part with Alice's upload_id -> 403!
+    let mut bob_part = Frame::new(FrameType::Req);
+    bob_part.stream_id = 102;
+    bob_part.channel = "ingest".to_owned();
+    bob_part.path = "ingest.part".to_owned();
+    bob_part
+        .headers
+        .insert("x-upload-id".to_owned(), upload_id.clone());
+    bob_part
+        .headers
+        .insert("x-part-index".to_owned(), "0".to_owned());
+    bob_part
+        .headers
+        .insert("x-content-sha256".to_owned(), sha.clone());
+    disp.dispatch_channel(
+        "ingest",
+        102,
+        bob.clone(),
+        bob_part,
+        data.clone(),
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    let datazoo_link_node::OutboundItem::Frame(f_bob_part, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(
+        f_bob_part.http_status, 403,
+        "bob must not upload parts to alice's upload_id"
+    );
+
+    // Bob tries ingest.abort with Alice's upload_id -> 403!
+    let mut bob_abort = Frame::new(FrameType::Req);
+    bob_abort.stream_id = 103;
+    bob_abort.channel = "ingest".to_owned();
+    bob_abort.path = "ingest.abort".to_owned();
+    bob_abort
+        .headers
+        .insert("x-upload-id".to_owned(), upload_id.clone());
+    disp.dispatch_channel(
+        "ingest",
+        103,
+        bob,
+        bob_abort,
+        Vec::new(),
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    let datazoo_link_node::OutboundItem::Frame(f_bob_abort, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(
+        f_bob_abort.http_status, 403,
+        "bob must not abort alice's upload_id"
+    );
+
+    // Alice's own ingest.part + ingest.abort succeed with 200!
+    let mut alice_part = Frame::new(FrameType::Req);
+    alice_part.stream_id = 104;
+    alice_part.channel = "ingest".to_owned();
+    alice_part.path = "ingest.part".to_owned();
+    alice_part
+        .headers
+        .insert("x-upload-id".to_owned(), upload_id.clone());
+    alice_part
+        .headers
+        .insert("x-part-index".to_owned(), "0".to_owned());
+    alice_part
+        .headers
+        .insert("x-content-sha256".to_owned(), sha);
+    disp.dispatch_channel(
+        "ingest",
+        104,
+        alice.clone(),
+        alice_part,
+        data,
+        sender.clone(),
+        ctx.clone(),
+    )
+    .await;
+    let datazoo_link_node::OutboundItem::Frame(f_alice_part, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(f_alice_part.http_status, 200);
+
+    let mut alice_abort = Frame::new(FrameType::Req);
+    alice_abort.stream_id = 105;
+    alice_abort.channel = "ingest".to_owned();
+    alice_abort.path = "ingest.abort".to_owned();
+    alice_abort
+        .headers
+        .insert("x-upload-id".to_owned(), upload_id);
+    disp.dispatch_channel("ingest", 105, alice, alice_abort, Vec::new(), sender, ctx)
+        .await;
+    let datazoo_link_node::OutboundItem::Frame(f_alice_abort, _) = rx.recv().await.unwrap() else {
+        panic!("expected frame");
+    };
+    assert_eq!(f_alice_abort.http_status, 200);
 }

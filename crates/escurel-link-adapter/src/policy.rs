@@ -13,21 +13,15 @@ use datazoo_link_node::{
 
 use crate::errors::{AdapterError, Result};
 
-/// Explicit default allowlist of read-only Escurel MCP tools.
+/// Canonical default allowlist of read-only Escurel MCP tools, derived from
+/// `escurel_types::tools::READ_ONLY_TOOLS` (single source of truth shared with
+/// `escurel-server` `annotations.readOnlyHint`).
 /// Every other `tools/call` tool fails closed to `can_write`!
 pub fn default_read_only_tools() -> BTreeSet<String> {
-    [
-        "search",
-        "list_inbox",
-        "list_skills",
-        "list_instances",
-        "get_event",
-        "get_page",
-        "expand",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+    escurel_types::tools::READ_ONLY_TOOLS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect()
 }
 
 const ALLOWED_READ_ONLY_MCP_METHODS: &[&str] = &[
