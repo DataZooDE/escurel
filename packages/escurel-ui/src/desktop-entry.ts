@@ -27,8 +27,16 @@ export * from './components/inbox-panel/inbox-panel';
 export * from './components/shared/run-target';
 export * from './components/shared/run-rail';
 export * from './components/shared/trigger-dialog';
-export * from './components/shared/markdown-editor';
+export type {
+  EditorMode,
+  EditorPageSummary,
+  EscurelMarkdownEditor,
+} from './components/shared/markdown-editor';
 
+import {
+  ensureMarkdownEditor,
+  registerMarkdownEditorLoader,
+} from './components/shared/markdown-editor-loader';
 import { TauriTransport } from './transport/tauri';
 import type { EscurelKnowledgeExplorer } from './components/knowledge-explorer/knowledge-explorer';
 import type { ToolProfileFilter } from './shared/toolProfiles';
@@ -38,6 +46,19 @@ import type { EscurelChatPanel } from './components/chat-panel/chat-panel';
 import type { EscurelInboxPanel } from './components/inbox-panel/inbox-panel';
 
 export { clearTauriReadCache, clearTauriToolsCache } from './transport/tauri';
+export { ensureMarkdownEditor };
+
+/**
+ * Lazily loads the CodeMirror 6 `<escurel-markdown-editor>` chunk on demand.
+ * Kept out of the initial `escurel-explorer.js` entry so startup stays lean.
+ */
+export async function loadMarkdownEditor(): Promise<typeof import('./components/shared/markdown-editor')> {
+  return import('./components/shared/markdown-editor');
+}
+
+registerMarkdownEditorLoader(async () => {
+  await loadMarkdownEditor();
+});
 
 export function createTauriTransport(workspace: string, targetId?: string): TauriTransport {
   return new TauriTransport({ workspace, ...(targetId ? { targetId } : {}) });

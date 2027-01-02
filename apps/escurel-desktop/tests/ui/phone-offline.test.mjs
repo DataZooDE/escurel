@@ -6,9 +6,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const uiDir = path.resolve(here, "../../ui");
 const ctx = { Date, Math };
 ctx.globalThis = ctx;
-vm.runInNewContext(fs.readFileSync(path.join(here, "phone-offline.js"), "utf8"), ctx);
+vm.runInNewContext(fs.readFileSync(path.join(uiDir, "phone-offline.js"), "utf8"), ctx);
 const { isComputerOfflineError, createOfflineBackoff, formatOfflineBanner } = ctx.EscurelPhoneOffline;
 
 test("detects 503 NODE_OFFLINE and plain offline errors", () => {

@@ -816,11 +816,20 @@ export function isPairingLinkExpiredHint(
   return nowUnixSecs > expUnixSecs + toleranceSecs;
 }
 
-/** Strict `https://` origin validator (preserves punycode host, rejects userinfo/path/query/fragment). */
-export function validateHttpsOrigin(raw: string): { readonly origin: string; readonly displayHost: string } | null {
+export interface ValidatedHttpsOrigin {
+  readonly origin: string;
+  readonly displayHost: string;
+}
+
+/**
+ * Strict `https://` origin validator returning both canonical origin and punycode display host.
+ * Rejects non-`https://`, userinfo, paths, queries, fragments, backslashes, non-ASCII, and invalid ports.
+ */
+export function validateHttpsOriginInfo(raw: string): ValidatedHttpsOrigin | null {
   if (typeof raw !== 'string') return null;
+  if (hasControlChar(raw)) return null;
   const trimmed = raw.trim();
-  if (!trimmed || hasControlChar(trimmed)) return null;
+  if (!trimmed) return null;
   if (trimmed.includes('\\') || trimmed.includes('?') || trimmed.includes('#')) return null;
   const sep = trimmed.indexOf('://');
   if (sep < 0) return null;
@@ -866,6 +875,11 @@ export function validateHttpsOrigin(raw: string): { readonly origin: string; rea
   }
   const displayHost = port !== null ? `${host}:${port}` : host;
   return { origin: `https://${displayHost}`, displayHost };
+}
+
+/** Strict `https://` origin validator (preserves punycode host, rejects userinfo/path/query/fragment). */
+export function validateHttpsOrigin(raw: string): ValidatedHttpsOrigin | null {
+  return validateHttpsOriginInfo(raw);
 }
 
 function asciiLower(s: string): string {

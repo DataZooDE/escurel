@@ -8,6 +8,7 @@ import {
 } from '../../shared/toolProfiles';
 import { renderMarkdown, markdownStyles } from '../shared/markdown-view';
 import type { EditorPageSummary } from '../shared/markdown-editor';
+import { ensureMarkdownEditor } from '../shared/markdown-editor-loader';
 import { theme } from '../../theme/theme.css';
 import {
   resolveCapabilities,
@@ -571,6 +572,16 @@ export class EscurelInspectorShell extends LitElement {
       queueMicrotask(() => void this.bootstrap());
     } else if (changed.has('activeTab') && this.transport) {
       queueMicrotask(() => void this.loadTab(this.activeTab));
+    }
+    const tabs = this.visibleTabs();
+    const showingMarkdownTab =
+      !(this.loading && !this.caps) &&
+      (this.activeTab === 'markdown' ||
+        (Boolean(this.caps) && !tabs.some((t) => t.id === this.activeTab)));
+    if (showingMarkdownTab && !customElements.get('escurel-markdown-editor')) {
+      void ensureMarkdownEditor().then((loaded) => {
+        if (loaded) this.requestUpdate();
+      });
     }
   }
 

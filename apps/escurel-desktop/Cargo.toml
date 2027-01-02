@@ -31,7 +31,7 @@ escurel-offline-drop = { path = "../../crates/escurel-offline-drop" }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 hex = "0.4"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std", "arithmetic"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
@@ -40,7 +40,7 @@ sha2 = "0.10"
 tauri = { version = "2", features = ["image-png"] }
 tauri-plugin-opener = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1.8"
 
@@ -56,10 +56,12 @@ zip = { version = "7.2", default-features = false, features = ["deflate"] }
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tauri-plugin-barcode-scanner = "2"
 
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 # `rustls-native-certs` relies on `openssl-probe` (Termux-only path on Android).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
 tempfile = "3"
@@ -68,3 +70,8 @@ tokio = { version = "1", features = ["io-util"] }
 [lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

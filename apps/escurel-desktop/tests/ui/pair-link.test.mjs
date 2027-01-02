@@ -6,10 +6,11 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(here, "../../..");
+const uiDir = path.resolve(here, "../../ui");
+const repoRoot = path.resolve(here, "../../../..");
 const ctx = { URL, URLSearchParams, TextDecoder, TextEncoder, Uint8Array, Map, Set };
 ctx.globalThis = ctx;
-vm.runInNewContext(fs.readFileSync(path.join(here, "pair-link.js"), "utf8"), ctx);
+vm.runInNewContext(fs.readFileSync(path.join(uiDir, "pair-link.js"), "utf8"), ctx);
 const {
   parsePairingLinkV3,
   classifyPairInput,

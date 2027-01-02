@@ -30,6 +30,7 @@ import '../shared/draft-review';
 import '../shared/loading-state';
 import type { DraftApproveEventDetail, DraftDiscardEventDetail } from '../shared/draft-review';
 import type { EditorPageSummary } from '../shared/markdown-editor';
+import { ensureMarkdownEditor } from '../shared/markdown-editor-loader';
 import type { EscurelRunRail, RailFactRow, RailLinkItem } from '../shared/run-rail';
 
 const RAIL_PREF_KEY = 'escurel:explorer-rail-open';
@@ -1336,6 +1337,11 @@ export class EscurelKnowledgeExplorer extends LitElement {
     if (changed.has('transport') && this.transport && this.transport !== this.lastTransport) {
       this.lastTransport = this.transport;
       void this.bootstrap();
+    }
+    if (changed.has('rawMode') && this.rawMode && !customElements.get('escurel-markdown-editor')) {
+      void ensureMarkdownEditor().then((loaded) => {
+        if (loaded && this.rawMode) this.requestUpdate();
+      });
     }
   }
 
