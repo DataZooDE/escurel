@@ -444,10 +444,12 @@ pub(super) async fn sample_branch_fork_for_write(
                 "code": "conflict",
                 "location": "base_sha256",
                 "message": if sampled.head_markdown.is_none() {
-                    "base_sha256 names a page state, but no base page exists yet                      (send an empty base_sha256 to create on the branch)"
+                    "base_sha256 names a page state, but no base page exists yet \
+                     (send an empty base_sha256 to create on the branch)"
                         .to_owned()
                 } else {
-                    "base_sha256 is stale — the base page changed since you read it;                      re-read before writing to the branch"
+                    "base_sha256 is stale — the base page changed since you read it; \
+                     re-read before writing to the branch"
                         .to_owned()
                 },
             }],
@@ -512,7 +514,8 @@ pub(super) async fn sample_branch_fork_for_delete(
                 "severity": "error",
                 "code": "conflict",
                 "location": "base_sha256",
-                "message": "base_sha256 is stale — the base page changed since you read                             it; re-read before tombstoning on the branch",
+                "message": "base_sha256 is stale — the base page changed since you read \
+                            it; re-read before tombstoning on the branch",
             }],
             "head_sha256": sampled.base_sha256,
             "head_content": sampled.head_markdown,
