@@ -394,11 +394,13 @@ describe('Escurel Desktop Per-KB Sync UI', { timeout: 30_000 }, () => {
     await page.locator('#sync-choose-folder-btn').click();
     await expect.poll(() => page.locator('#sync-folder-path-input').inputValue()).toBe('/Users/jr/Dropbox/Escurel/personal');
 
-    // Progressive disclosure: OneDrive + collapsible 3-line setup hint + device-code OAuth
+    // Progressive disclosure: OneDrive + collapsed Advanced OAuth disclosure + device-code OAuth
     await page.locator('#sync-backend-picker [data-sync-kind="onedrive"]').click();
     expect(await page.locator('#sync-panel-cloud').isVisible()).toBe(true);
     expect(await page.locator('#sync-panel-local-folder').isVisible()).toBe(false);
     expect(await page.locator('#sync-remote-folder-input').inputValue()).toBe('Escurel/personal');
+    expect(await page.locator('#sync-oauth-advanced').evaluate((el) => (el as HTMLDetailsElement).open)).toBe(false);
+    await page.locator('#sync-oauth-advanced > summary').click();
     expect(await page.locator('#sync-oauth-hint').isVisible()).toBe(true);
     await page.locator('#sync-client-id-input').fill('azure-client-001');
 
@@ -796,20 +798,24 @@ describe('Escurel Desktop Per-KB Sync UI', { timeout: 30_000 }, () => {
     await page.locator('#overview-sync-configure-btn').click();
     await page.locator('#modal-sync-config:not(.hidden)').waitFor();
 
-    // OneDrive keeps Client Secret hidden
+    // OneDrive keeps Advanced OAuth collapsed and Client Secret hidden even when expanded
     await page.locator('#sync-backend-picker [data-sync-kind="onedrive"]').click();
+    expect(await page.locator('#sync-oauth-advanced').evaluate((el) => (el as HTMLDetailsElement).open)).toBe(false);
+    await page.locator('#sync-oauth-advanced > summary').click();
     expect(await page.locator('#sync-client-secret-wrap').isVisible()).toBe(false);
 
-    // Google Drive reveals Client Secret
+    // Google Drive starts with Advanced OAuth collapsed; blank Client ID auto-expands Advanced OAuth + hint + Client Secret
     await page.locator('#sync-backend-picker [data-sync-kind="gdrive"]').click();
-    expect(await page.locator('#sync-client-secret-wrap').isVisible()).toBe(true);
+    expect(await page.locator('#sync-oauth-advanced').evaluate((el) => (el as HTMLDetailsElement).open)).toBe(false);
 
-    // Blank Client ID -> friendly guidance, auto-expanded hint, zero CLI invocation
+    // Blank Client ID -> friendly guidance, auto-expanded Advanced OAuth + hint, zero CLI invocation
     await page.locator('#sync-oauth-start-btn').click();
     const errNoId = (await page.locator('#sync-auth-error').textContent()) ?? '';
     expect(errNoId).toContain('Google Drive Client ID');
     expect(errNoId).not.toContain('--client-id');
+    expect(await page.locator('#sync-oauth-advanced').evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true);
     expect(await page.locator('#sync-oauth-hint').evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true);
+    expect(await page.locator('#sync-client-secret-wrap').isVisible()).toBe(true);
     expect(await page.evaluate(() => (window as any).calls.some((c: any) => c.cmd === 'sync_login_start_cmd'))).toBe(false);
 
     // Client ID without Client Secret -> prompts for Client Secret, zero CLI invocation

@@ -86,3 +86,10 @@ test("P1-26d: duplicate packages/escurel-ui/dist/desktop/ is gitignored and untr
   ).trim();
   assert.equal(tracked, "", `packages/escurel-ui/dist/desktop should not be committed in git:\n${tracked}`);
 });
+
+test("P2-36 #2: hand-mirrored apps/escurel-desktop/ui/pair-link.js is deleted", () => {
+  const pairLinkPath = path.join(desktopRoot, "ui/pair-link.js");
+  assert.equal(fs.existsSync(pairLinkPath), false, "apps/escurel-desktop/ui/pair-link.js must remain deleted");
+  const indexHtml = fs.readFileSync(path.join(desktopRoot, "ui/index.html"), "utf8");
+  assert.equal(indexHtml.includes("pair-link.js"), false, "index.html must not reference pair-link.js");
+});

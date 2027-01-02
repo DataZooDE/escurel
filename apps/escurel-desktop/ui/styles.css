@@ -451,9 +451,10 @@ code {
 }
 
 .brand-name {
+  font-family: var(--font-display);
   font-size: 14.5px;
-  font-weight: 680;
-  letter-spacing: -0.02em;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   color: var(--ink);
 }
 
@@ -793,11 +794,12 @@ code {
 
 .topbar-title {
   margin: 0;
+  font-family: var(--font-display);
   font-size: 15.5px;
-  font-weight: 660;
-  letter-spacing: -0.015em;
+  font-weight: 700;
+  letter-spacing: -0.01em;
   color: var(--ink);
-  line-height: 1.2;
+  line-height: 1.25;
 }
 
 .topbar-subtitle {
@@ -1620,9 +1622,10 @@ code {
 
 .hero-title {
   margin: 0;
+  font-family: var(--font-display);
   font-size: 16.5px;
-  font-weight: 680;
-  letter-spacing: -0.02em;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   color: var(--ink);
 }
 
@@ -1795,8 +1798,10 @@ code {
 
 .panel-title {
   margin: 0;
+  font-family: var(--font-display);
   font-size: 13.5px;
-  font-weight: 650;
+  font-weight: 700;
+  letter-spacing: -0.01em;
   color: var(--ink);
 }
 
@@ -2663,12 +2668,64 @@ code {
 }
 
 .pref-group-label {
+  margin: 0;
   padding: 0 4px 6px;
   font-size: 11px;
   font-weight: 660;
   text-transform: uppercase;
   letter-spacing: 0.055em;
   color: var(--ink-subtle);
+}
+
+.settings-section-heading {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  text-transform: none;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  padding: 0 4px 8px;
+}
+
+.theme-segmented {
+  flex-shrink: 0;
+}
+
+.connections-card {
+  overflow: hidden;
+}
+
+.connections-subsection {
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.connections-subsection:last-child {
+  border-bottom: none;
+}
+
+.connections-subhead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 11px 16px 8px;
+  background: var(--canvas-bg);
+  border-bottom: 1px solid var(--line);
+}
+
+.connections-subhead-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.connections-subhead-desc {
+  font-size: 11.5px;
+  color: var(--ink-muted);
 }
 
 .pref-card {
@@ -3433,9 +3490,10 @@ code {
 
 .onboarding-title {
   margin: 0 0 6px;
+  font-family: var(--font-display);
   font-size: 19px;
-  font-weight: 690;
-  letter-spacing: -0.025em;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   color: var(--ink);
 }
 
@@ -5329,10 +5387,38 @@ code {
   box-shadow: 0 0 0 1px var(--primary);
 }
 
+.sync-backend-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
 .sync-backend-title {
   font-size: 12.5px;
-  font-weight: 640;
+  font-weight: 700;
   color: var(--ink);
+}
+
+.sync-recommended-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+  color: var(--primary);
+}
+
+.sync-backend-btn.selected .sync-recommended-badge {
+  background: var(--canvas-bg);
+  border-color: var(--primary-border);
+  color: var(--primary);
 }
 
 .sync-backend-sub {
@@ -5342,6 +5428,58 @@ code {
 
 .sync-backend-btn.selected .sync-backend-title {
   color: var(--primary);
+}
+
+.sync-rec-note {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+  color: var(--ink);
+}
+
+.sync-cloud-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--inset-bg);
+  border: 1px solid var(--line-strong);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.sync-cloud-tip-btn {
+  flex-shrink: 0;
+  font-weight: 700;
+  color: var(--primary);
+}
+
+.sync-oauth-advanced {
+  margin: 10px 0 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--inset-bg);
+}
+
+.sync-oauth-advanced > summary {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.sync-oauth-advanced-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.sync-inline-check-first {
+  margin-top: 0;
 }
 
 .sync-disclosure-panel {
