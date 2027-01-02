@@ -318,7 +318,12 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     !(ip.is_unspecified()
         || (s[0] & 0xffc0) == 0xfec0 // site-local fec0::/10 (deprecated, still routed by some stacks)
         || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 prefixes that did not embed a public IPv4
+        || (s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0) // SIIT IPv4-translated ::ffff:0:0/96 (RFC 2765)
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard-only 100::/64 (RFC 6666)
         || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo 2001::/32
+        || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // benchmarking 2001:2::/48 (RFC 5180)
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010) // ORCHID 2001:10::/28 (RFC 4843)
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020) // ORCHIDv2 2001:20::/28 (RFC 7343)
         || ip.is_loopback()
         || ip.is_multicast()
         || (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
@@ -793,6 +798,12 @@ mod tests {
             "2001:db8::1",
             "::ffff:169.254.169.254", // IPv4-mapped metadata
             "::ffff:10.0.0.1",
+            "::ffff:0:169.254.169.254", // SIIT IPv4-translated metadata (RFC 2765)
+            "::ffff:0:127.0.0.1",
+            "100::1",     // discard-only (RFC 6666)
+            "2001:2::1",  // benchmarking (RFC 5180)
+            "2001:10::1", // ORCHID (RFC 4843)
+            "2001:20::1", // ORCHIDv2 (RFC 7343)
         ] {
             assert!(!is_public_ip(ip(a)), "{a} must be refused");
         }
