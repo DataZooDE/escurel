@@ -14,7 +14,7 @@ const hero = document.createElement('div');
 hero.style.padding = '14px 16px';
 hero.style.borderRadius = '8px';
 hero.style.border = '1px solid var(--vscode-widget-border, #E2E8F0)';
-hero.style.borderLeft = '4px solid #0B4F4A';
+hero.style.borderLeft = '4px solid var(--vscode-focusBorder, #0B4F4A)';
 hero.style.background = 'var(--vscode-sideBar-background, #F8FAFC)';
 hero.style.marginBottom = '12px';
 
@@ -38,9 +38,11 @@ verdictPill.style.letterSpacing = '0.04em';
 verdictPill.style.padding = '2px 8px';
 verdictPill.style.borderRadius = '999px';
 verdictPill.style.marginBottom = '4px';
-verdictPill.style.background = '#E6F4F1';
-verdictPill.style.color = '#0B4F4A';
-verdictPill.style.border = '1px solid #99D5CE';
+verdictPill.style.background =
+  'color-mix(in srgb, var(--vscode-textLink-foreground, #0B4F4A) 14%, var(--vscode-editor-background, #FFFFFF))';
+verdictPill.style.color = 'var(--vscode-textLink-foreground, #0B4F4A)';
+verdictPill.style.border =
+  '1px solid color-mix(in srgb, var(--vscode-textLink-foreground, #0B4F4A) 38%, transparent)';
 verdictPill.textContent = 'Draft';
 
 const title = document.createElement('div');
@@ -74,7 +76,7 @@ approveBtn.style.padding = '6px 14px';
 approveBtn.style.fontWeight = '600';
 approveBtn.style.cursor = 'pointer';
 const discardBtn = document.createElement('button');
-discardBtn.textContent = 'Discard';
+discardBtn.textContent = 'Reject';
 discardBtn.style.border = '1px solid var(--vscode-widget-border, #E2E8F0)';
 discardBtn.style.background = 'var(--vscode-editor-background, #FFFFFF)';
 discardBtn.style.color = 'var(--vscode-foreground, #0F172A)';
@@ -141,15 +143,17 @@ function setDeciding(value: boolean): void {
 
 function resetDiscard(): void {
   confirmingDiscard = false;
-  discardBtn.textContent = 'Discard';
+  discardBtn.textContent = 'Reject';
 }
 
 function warning(text: string): HTMLElement {
   const warn = document.createElement('div');
   warn.textContent = text;
-  warn.style.color = '#92400E';
-  warn.style.background = '#FFFBEB';
-  warn.style.border = '1px solid #FCD34D';
+  warn.style.color = 'var(--vscode-editorWarning-foreground, #92400E)';
+  warn.style.background =
+    'color-mix(in srgb, var(--vscode-editorWarning-foreground, #92400E) 12%, var(--vscode-editor-background, #FFFFFF))';
+  warn.style.border =
+    '1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #92400E) 42%, transparent)';
   warn.style.borderRadius = '6px';
   warn.style.padding = '6px 10px';
   warn.style.fontWeight = '600';
@@ -159,20 +163,26 @@ function warning(text: string): HTMLElement {
 
 function applyVerdictStyle(verdict: 'create' | 'update' | 'conflict'): void {
   if (verdict === 'create') {
-    hero.style.borderLeftColor = '#15803D';
-    verdictPill.style.background = '#DCFCE7';
-    verdictPill.style.color = '#166534';
-    verdictPill.style.borderColor = '#86EFAC';
+    hero.style.borderLeftColor = 'var(--vscode-charts-green, #047857)';
+    verdictPill.style.background =
+      'color-mix(in srgb, var(--vscode-charts-green, #047857) 12%, var(--vscode-editor-background, #FFFFFF))';
+    verdictPill.style.color = 'var(--vscode-charts-green, #047857)';
+    verdictPill.style.borderColor =
+      'color-mix(in srgb, var(--vscode-charts-green, #047857) 40%, transparent)';
   } else if (verdict === 'conflict') {
-    hero.style.borderLeftColor = '#B45309';
-    verdictPill.style.background = '#FEF3C7';
-    verdictPill.style.color = '#92400E';
-    verdictPill.style.borderColor = '#FCD34D';
+    hero.style.borderLeftColor = 'var(--vscode-editorWarning-foreground, #92400E)';
+    verdictPill.style.background =
+      'color-mix(in srgb, var(--vscode-editorWarning-foreground, #92400E) 12%, var(--vscode-editor-background, #FFFFFF))';
+    verdictPill.style.color = 'var(--vscode-editorWarning-foreground, #92400E)';
+    verdictPill.style.borderColor =
+      'color-mix(in srgb, var(--vscode-editorWarning-foreground, #92400E) 42%, transparent)';
   } else {
-    hero.style.borderLeftColor = '#0B4F4A';
-    verdictPill.style.background = '#E6F4F1';
-    verdictPill.style.color = '#0B4F4A';
-    verdictPill.style.borderColor = '#99D5CE';
+    hero.style.borderLeftColor = 'var(--vscode-focusBorder, #0B4F4A)';
+    verdictPill.style.background =
+      'color-mix(in srgb, var(--vscode-textLink-foreground, #0B4F4A) 14%, var(--vscode-editor-background, #FFFFFF))';
+    verdictPill.style.color = 'var(--vscode-textLink-foreground, #0B4F4A)';
+    verdictPill.style.borderColor =
+      'color-mix(in srgb, var(--vscode-textLink-foreground, #0B4F4A) 38%, transparent)';
   }
 }
 
@@ -235,14 +245,21 @@ function renderBrief(draft: Draft, diff: DiffDraftResponse | undefined, problem 
       const card = document.createElement('div');
       card.style.padding = '6px 8px';
       card.style.borderRadius = '6px';
-      card.style.border = '1px solid var(--vscode-widget-border, #E2E8F0)';
+      card.style.border =
+        f.kind === 'changed'
+          ? '1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #92400E) 45%, transparent)'
+          : f.kind === 'added'
+            ? '1px solid color-mix(in srgb, var(--vscode-charts-green, #047857) 42%, transparent)'
+            : f.kind === 'removed'
+              ? '1px solid color-mix(in srgb, var(--vscode-errorForeground, #B91C1C) 45%, transparent)'
+              : '1px solid var(--vscode-widget-border, #E2E8F0)';
       card.style.background =
         f.kind === 'changed'
-          ? '#FFFBEB'
+          ? 'color-mix(in srgb, var(--vscode-editorWarning-foreground, #92400E) 12%, var(--vscode-editor-background, #FFFFFF))'
           : f.kind === 'added'
-            ? '#F0FDF4'
+            ? 'color-mix(in srgb, var(--vscode-charts-green, #047857) 12%, var(--vscode-editor-background, #FFFFFF))'
             : f.kind === 'removed'
-              ? '#FEF2F2'
+              ? 'color-mix(in srgb, var(--vscode-errorForeground, #B91C1C) 12%, var(--vscode-editor-background, #FFFFFF))'
               : 'var(--vscode-editor-background, #FFFFFF)';
       const lbl = document.createElement('div');
       lbl.textContent = f.label;
@@ -368,10 +385,10 @@ discardBtn.addEventListener('click', () => {
   // A sandboxed app has no modal: the button asks once more itself.
   if (!confirmingDiscard) {
     confirmingDiscard = true;
-    discardBtn.textContent = 'Discard this draft?';
+    discardBtn.textContent = 'Reject this draft?';
     return;
   }
-  decide((id) => transport.discardDraft(id), 'Discarded.');
+  decide((id) => transport.discardDraft(id), 'Rejected.');
 });
 discardBtn.addEventListener('blur', resetDiscard);
 

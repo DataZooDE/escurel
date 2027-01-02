@@ -248,6 +248,16 @@ export function buildApprovalEvent(req: {
   pageId?: string;
   planRunId: string;
   harness?: string;
+  model?: string;
+  thinking?: ThinkingLevel;
+  /** Pin to a specific runner by `runner_id` (converted to `runner:<slug>`). */
+  runnerId?: string;
+  /** Pre-resolved `runner:<slug>` identity label (takes precedence over `runnerId`). */
+  runnerLabel?: string;
+  /** Additional routing labels from the original plan event's `provenance.requires.labels`. */
+  requiresLabels?: readonly string[];
+  /** Explicit `provenance.requires.harness` constraint from the original plan event. */
+  requiresHarness?: string;
   title?: string;
   body?: string;
 }): CaptureEventRequest {
@@ -257,6 +267,30 @@ export function buildApprovalEvent(req: {
   if (!planRunId) throw new Error('Approving a plan needs the plan run id.');
   const target = req.pageId?.trim();
   const harness = req.harness?.trim();
+  const model = req.model?.trim();
+  const thinking = req.thinking;
+  const rawRunnerLabel = req.runnerLabel?.trim();
+  const rawRunnerId = req.runnerId?.trim();
+  const runnerLabel = rawRunnerLabel
+    ? rawRunnerLabel
+    : rawRunnerId
+      ? rawRunnerId.startsWith('runner:')
+        ? rawRunnerId
+        : runnerIdentityLabel(rawRunnerId)
+      : undefined;
+
+  const labels: string[] = [];
+  if (runnerLabel) labels.push(runnerLabel);
+  for (const raw of req.requiresLabels ?? []) {
+    const trimmed = raw.trim();
+    if (trimmed && !labels.includes(trimmed)) labels.push(trimmed);
+  }
+  const requiresHarness =
+    req.requiresHarness?.trim() || (labels.length > 0 && harness ? harness : undefined);
+  const requires: { harness?: string; labels?: string[] } = {};
+  if (requiresHarness) requires.harness = requiresHarness;
+  if (labels.length > 0) requires.labels = labels;
+
   const title = req.title?.trim() || (target ? pageSlug(target) : 'Started from the workbench');
   const body = req.body?.trim() || 'Started from the workbench.';
   return {
@@ -270,8 +304,11 @@ export function buildApprovalEvent(req: {
       manual: {
         mode: 'run',
         ...(harness ? { harness } : {}),
+        ...(model ? { model } : {}),
+        ...(thinking ? { thinking } : {}),
         approved_plan_run_id: planRunId,
       },
+      ...(requires.harness || requires.labels ? { requires } : {}),
     },
   };
 }

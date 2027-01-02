@@ -42,9 +42,11 @@ export const NIDOREL_LIGHT_TOKENS: Readonly<Record<string, string>> = Object.fre
   '--vscode-charts-orange': '#B45309',
   '--vscode-charts-green': '#047857',
   '--vscode-errorForeground': '#B91C1C',
-  '--vscode-editorWarning-foreground': '#B45309',
+  '--vscode-editorWarning-foreground': '#92400E',
   '--vscode-editorInfo-foreground': '#0B4F4A',
   '--vscode-widget-shadow': 'rgba(15, 23, 42, 0.08)',
+  '--escurel-danger-solid-bg': '#B91C1C',
+  '--escurel-danger-solid-fg': '#FFFFFF',
 });
 
 export const NIDOREL_DARK_TOKENS: Readonly<Record<string, string>> = Object.freeze({
@@ -86,6 +88,8 @@ export const NIDOREL_DARK_TOKENS: Readonly<Record<string, string>> = Object.free
   '--vscode-editorWarning-foreground': '#FBBF24',
   '--vscode-editorInfo-foreground': '#5EEAD4',
   '--vscode-widget-shadow': 'rgba(2, 6, 23, 0.45)',
+  '--escurel-danger-solid-bg': '#DC2626',
+  '--escurel-danger-solid-fg': '#FFFFFF',
 });
 
 function formatTokens(tokens: Readonly<Record<string, string>>): string {

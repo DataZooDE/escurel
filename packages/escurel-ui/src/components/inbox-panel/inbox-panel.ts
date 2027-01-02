@@ -204,8 +204,7 @@ export class EscurelInboxPanel extends LitElement {
   @state() private canListDrafts = false;
   @state() private draftDiffsById: Record<string, DiffDraftResponse> = {};
   @state() private draftDiffErrorsById: Record<string, string> = {};
-  @state() private decidingDraftId?: string;
-  @state() private decidingDraftAction?: 'approve' | 'discard';
+  @state() private committingDraftIds: ReadonlySet<string> = new Set();
 
   @state() private stackMode = false;
   @state() private stackQueueIds: string[] = [];
@@ -270,6 +269,7 @@ export class EscurelInboxPanel extends LitElement {
   @state() private triggeredRunByEvent: Record<string, { eventId: string; runId?: string; mode: 'run' | 'plan' }> = {};
 
   private lastTransport?: EscurelTransport;
+  private draftDiffInFlight = new Set<string>();
   private candidateReqSeq = new Map<string, number>();
   private spotlightReqSeq = 0;
   private spotlightTimer?: ReturnType<typeof setTimeout>;
@@ -294,13 +294,22 @@ export class EscurelInboxPanel extends LitElement {
       },
       onCommitted: (_id, decision) => {
         this.drafts = this.drafts.filter((d) => d.draft_id !== decision.draft.draft_id);
+        const nextCommitting = new Set(this.committingDraftIds);
+        nextCommitting.delete(decision.draft.draft_id);
+        this.committingDraftIds = nextCommitting;
+        this.statusMessage = `${decision.action === 'approve' ? 'Approved' : 'Rejected'}: ${decision.title}`;
+        this.statusOpenPageId = undefined;
         this.emitCountsChanged();
       },
       onCommitError: (_id, decision, err) => {
+        const nextCommitting = new Set(this.committingDraftIds);
+        nextCommitting.delete(decision.draft.draft_id);
+        this.committingDraftIds = nextCommitting;
         if (!this.drafts.some((d) => d.draft_id === decision.draft.draft_id)) {
           this.drafts = [decision.draft, ...this.drafts];
         }
-        this.errorMessage = `Failed to ${decision.action} "${decision.title}": ${errorText(err)}`;
+        const verb = decision.action === 'approve' ? 'approve' : 'reject';
+        this.errorMessage = `Failed to ${verb} "${decision.title}": ${errorText(err)}`;
         this.emitCountsChanged();
       },
     });
@@ -1855,15 +1864,21 @@ export class EscurelInboxPanel extends LitElement {
     }
   };
 
+  private readonly onPageHide = (): void => {
+    void this.decisionQueue.flushNow();
+  };
+
   override connectedCallback(): void {
     super.connectedCallback();
     this.isConnectedLive = true;
     window.addEventListener('keydown', this.onWindowKeydown);
+    window.addEventListener('pagehide', this.onPageHide);
   }
 
   override disconnectedCallback(): void {
     this.isConnectedLive = false;
     window.removeEventListener('keydown', this.onWindowKeydown);
+    window.removeEventListener('pagehide', this.onPageHide);
     void this.decisionQueue.flushNow();
     if (this.spotlightTimer) {
       clearTimeout(this.spotlightTimer);
@@ -1906,6 +1921,7 @@ export class EscurelInboxPanel extends LitElement {
     }
     if (changed.has('transport') && this.transport && this.transport !== this.lastTransport) {
       this.lastTransport = this.transport;
+      this.draftDiffInFlight.clear();
       queueMicrotask(() => void this.refresh());
     }
     if (changed.has('initialEventId') && this.initialEventId) {
@@ -1914,6 +1930,17 @@ export class EscurelInboxPanel extends LitElement {
     if (changed.has('initialDraftId') && this.initialDraftId) {
       const id = this.initialDraftId.trim();
       if (id) void this.ensureDraftDiff(id);
+    }
+    const changedKeys = changed as Map<PropertyKey, unknown>;
+    if (
+      !this.stackMode &&
+      (changedKeys.has('selectedDraftId') ||
+        changedKeys.has('drafts') ||
+        changedKeys.has('heldDecisions') ||
+        changedKeys.has('inboxFilter'))
+    ) {
+      const activeDraft = this.selectedDraft;
+      if (activeDraft) void this.ensureDraftDiff(activeDraft.draft_id);
     }
   }
 
@@ -1993,7 +2020,9 @@ export class EscurelInboxPanel extends LitElement {
 
   private get visibleDrafts(): Draft[] {
     const heldIds = new Set(this.heldDecisions.map((e) => e.id));
-    return this.drafts.filter((d) => !heldIds.has(d.draft_id));
+    return this.drafts.filter(
+      (d) => !heldIds.has(d.draft_id) && !this.committingDraftIds.has(d.draft_id),
+    );
   }
 
   private get groupedCaptures(): InboxGroup[] {
@@ -2133,12 +2162,21 @@ export class EscurelInboxPanel extends LitElement {
 
   private async ensureDraftDiff(draftId: string): Promise<void> {
     if (!this.transport?.diffDraft || !draftId) return;
-    if (this.draftDiffsById[draftId] || this.draftDiffErrorsById[draftId]) return;
+    if (
+      this.draftDiffsById[draftId] ||
+      this.draftDiffErrorsById[draftId] ||
+      this.draftDiffInFlight.has(draftId)
+    ) {
+      return;
+    }
+    this.draftDiffInFlight.add(draftId);
     try {
       const diff = await this.transport.diffDraft(draftId);
       this.draftDiffsById = { ...this.draftDiffsById, [draftId]: diff };
     } catch (err) {
       this.draftDiffErrorsById = { ...this.draftDiffErrorsById, [draftId]: errorText(err) };
+    } finally {
+      this.draftDiffInFlight.delete(draftId);
     }
   }
 
@@ -2226,48 +2264,6 @@ export class EscurelInboxPanel extends LitElement {
     }
   }
 
-  private async decideDraftDirect(
-    draft: Draft,
-    decision: 'approve' | 'discard',
-    editedContent?: string,
-  ): Promise<void> {
-    if (!this.transport || this.decidingDraftId) return;
-    const title = buildApprovalBrief(draft).headline;
-    this.decidingDraftId = draft.draft_id;
-    this.decidingDraftAction = decision;
-    this.errorMessage = '';
-    try {
-      const res =
-        decision === 'approve'
-          ? await this.transport.promoteDraft(
-              draft.draft_id,
-              editedContent ? { content: editedContent } : undefined,
-            )
-          : await this.transport.discardDraft(draft.draft_id);
-      if ((res as { ok?: boolean } | undefined)?.ok === false) {
-        throw new Error(
-          draftDecisionError(
-            res,
-            `The draft could not be ${decision === 'approve' ? 'approved' : 'discarded'}.`,
-          ),
-        );
-      }
-      this.drafts = this.drafts.filter((d) => d.draft_id !== draft.draft_id);
-      this.statusMessage = `${decision === 'approve' ? 'Approved' : 'Rejected'}: ${title}`;
-      this.statusOpenPageId = undefined;
-      this.syncSelection();
-      if (this.compactMobile && this.drafts.length === 0) {
-        this.emitMobileBack();
-      }
-      this.emitCountsChanged();
-    } catch (err) {
-      this.errorMessage = errorText(err);
-    } finally {
-      this.decidingDraftId = undefined;
-      this.decidingDraftAction = undefined;
-    }
-  }
-
   private startReviewStack(): void {
     const ids = this.visibleDrafts.map((d) => d.draft_id);
     if (!ids.length) return;
@@ -2279,7 +2275,7 @@ export class EscurelInboxPanel extends LitElement {
     void this.ensureDraftDiff(ids[0]!);
   }
 
-  private decideDraftInStack(
+  private decideDraftWithUndo(
     draft: Draft,
     action: 'approve' | 'discard',
     editedContent?: string,
@@ -2288,10 +2284,17 @@ export class EscurelInboxPanel extends LitElement {
       this.errorMessage = 'No transport connected; cannot decide draft.';
       return;
     }
-    if (this.decisionQueue.has(draft.draft_id)) return;
+    if (this.decisionQueue.has(draft.draft_id) || this.committingDraftIds.has(draft.draft_id)) {
+      return;
+    }
+    const prevDrafts = this.visibleDrafts;
+    const prevIdx = prevDrafts.findIndex((d) => d.draft_id === draft.draft_id);
     const title = buildApprovalBrief(draft).headline;
-    this.stackQueueIds = this.stackQueueIds.filter((id) => id !== draft.draft_id);
-    this.stackSkippedIds = this.stackSkippedIds.filter((id) => id !== draft.draft_id);
+    this.errorMessage = '';
+    if (this.stackMode) {
+      this.stackQueueIds = this.stackQueueIds.filter((id) => id !== draft.draft_id);
+      this.stackSkippedIds = this.stackSkippedIds.filter((id) => id !== draft.draft_id);
+    }
     this.lastHeldId = draft.draft_id;
     this.decisionQueue.enqueue(
       draft.draft_id,
@@ -2300,6 +2303,7 @@ export class EscurelInboxPanel extends LitElement {
         if (!this.transport) {
           throw new Error('No transport connected; cannot commit draft decision.');
         }
+        this.committingDraftIds = new Set([...this.committingDraftIds, draft.draft_id]);
         const res =
           action === 'approve'
             ? await this.transport.promoteDraft(
@@ -2311,14 +2315,37 @@ export class EscurelInboxPanel extends LitElement {
           throw new Error(
             draftDecisionError(
               res,
-              `The draft could not be ${action === 'approve' ? 'approved' : 'discarded'}.`,
+              `The draft could not be ${action === 'approve' ? 'approved' : 'rejected'}.`,
             ),
           );
         }
       },
     );
-    const next = this.currentStackDraft;
-    if (next) void this.ensureDraftDiff(next.draft_id);
+    if (this.stackMode) {
+      const next = this.currentStackDraft;
+      if (next) void this.ensureDraftDiff(next.draft_id);
+    } else {
+      const remaining = this.visibleDrafts;
+      if (remaining.length > 0 && this.inboxFilter !== 'captures') {
+        const nextDraft = remaining[Math.min(prevIdx >= 0 ? prevIdx : 0, remaining.length - 1)]!;
+        this.selectedDraftId = nextDraft.draft_id;
+        this.selectedEventId = undefined;
+        void this.ensureDraftDiff(nextDraft.draft_id);
+      } else {
+        this.syncSelection();
+        if (this.compactMobile && remaining.length === 0) {
+          this.emitMobileBack();
+        }
+      }
+    }
+  }
+
+  private decideDraftInStack(
+    draft: Draft,
+    action: 'approve' | 'discard',
+    editedContent?: string,
+  ): void {
+    this.decideDraftWithUndo(draft, action, editedContent);
   }
 
   private skipCurrentStackDraft(): void {
@@ -2342,6 +2369,8 @@ export class EscurelInboxPanel extends LitElement {
       this.stackQueueIds = [id, ...this.stackQueueIds.filter((x) => x !== id)];
     } else {
       this.selectedDraftId = id;
+      this.selectedEventId = undefined;
+      if (this.inboxFilter === 'captures') this.inboxFilter = 'all';
     }
     void this.ensureDraftDiff(id);
   }
@@ -2355,6 +2384,11 @@ export class EscurelInboxPanel extends LitElement {
       return;
     }
     if (this.selectedDraftId && drafts.some((d) => d.draft_id === this.selectedDraftId)) {
+      return;
+    }
+    if (this.inboxFilter === 'approvals' && drafts.length > 0) {
+      this.selectedDraftId = drafts[0]!.draft_id;
+      this.selectedEventId = undefined;
       return;
     }
     this.selectedDraftId = undefined;
@@ -4322,13 +4356,13 @@ export class EscurelInboxPanel extends LitElement {
     const latest =
       this.heldDecisions.find((e) => e.id === this.lastHeldId) ??
       this.heldDecisions[this.heldDecisions.length - 1]!;
-    const verb = latest.item.action === 'approve' ? 'Approved' : 'Discarded';
+    const verb = latest.item.action === 'approve' ? 'Approved' : 'Rejected';
     const extra = this.heldDecisions.length > 1 ? ` (+${this.heldDecisions.length - 1} more queued)` : '';
     return html`
       <div class="undo-bar" data-undo-bar role="status">
         <span>${verb} "${latest.item.title}"${extra} — committing shortly</span>
         <button type="button" data-action="undo-decision" @click=${() => this.undoLastDecision()}>
-          Undo (Z)
+          ${this.compactMobile ? 'Undo' : 'Undo (Z)'}
         </button>
       </div>
     `;
@@ -4378,7 +4412,7 @@ export class EscurelInboxPanel extends LitElement {
               ></escurel-draft-review>
               <div class="stack-actions">
                 <span class="stack-shortcuts">
-                  Shortcuts: <kbd>A</kbd> Approve · <kbd>R</kbd> Discard · <kbd>S</kbd> Skip · <kbd>Z</kbd> Undo
+                  Shortcuts: <kbd>A</kbd> Approve · <kbd>R</kbd> Reject · <kbd>S</kbd> Skip · <kbd>Z</kbd> Undo
                 </span>
                 <div class="candidate-actions">
                   <button
@@ -4657,14 +4691,10 @@ export class EscurelInboxPanel extends LitElement {
                   .diff=${this.draftDiffsById[selectedDraft.draft_id]}
                   .diffError=${this.draftDiffErrorsById[selectedDraft.draft_id] ?? ''}
                   .compactMobile=${this.compactMobile}
-                  .busy=${this.decidingDraftId === selectedDraft.draft_id}
-                  .busyAction=${this.decidingDraftId === selectedDraft.draft_id
-                    ? this.decidingDraftAction
-                    : undefined}
                   @draft-approve=${(e: CustomEvent<DraftApproveEventDetail>) =>
-                    void this.decideDraftDirect(e.detail.draft, 'approve', e.detail.editedContent)}
+                    this.decideDraftWithUndo(e.detail.draft, 'approve', e.detail.editedContent)}
                   @draft-discard=${(e: CustomEvent<DraftDiscardEventDetail>) =>
-                    void this.decideDraftDirect(e.detail.draft, 'discard')}
+                    this.decideDraftWithUndo(e.detail.draft, 'discard')}
                 ></escurel-draft-review>
               </div>`
             : selected

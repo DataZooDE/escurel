@@ -606,10 +606,14 @@ export class EscurelDraftReview extends LitElement {
         flex-wrap: wrap;
       }
       button.danger-solid {
-        background: var(--vscode-errorForeground, #b91c1c);
-        color: #ffffff;
+        background: var(--escurel-danger-solid-bg, #b91c1c);
+        color: var(--escurel-danger-solid-fg, #ffffff);
         border-color: transparent;
         font-weight: 600;
+      }
+      button.draft-discard {
+        color: var(--vscode-errorForeground, #b91c1c);
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 55%, transparent);
       }
     `,
   ];
@@ -825,7 +829,6 @@ export class EscurelDraftReview extends LitElement {
                 : html`<button
                     type="button"
                     class="draft-discard"
-                    style="color: var(--vscode-errorForeground, #b91c1c); border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 55%, transparent);"
                     ?disabled=${this.busy}
                     @click=${() => {
                       if (this.compactMobile) {
@@ -835,7 +838,9 @@ export class EscurelDraftReview extends LitElement {
                       }
                     }}
                   >
-                    Reject
+                    ${this.busy && this.busyAction === 'discard'
+                      ? html`<span class="escurel-spinner" aria-hidden="true"></span>Rejecting…`
+                      : 'Reject'}
                   </button>`}
             </div>
           </div>

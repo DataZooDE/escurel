@@ -10,6 +10,7 @@ import {
   buildManualTriggerEvent,
   type EscurelTransport,
 } from '../../transport/types';
+import { pageSlug } from '../../shared/pageId';
 import './run-target';
 import type { RunTargetChangeDetail } from './run-target';
 
@@ -46,7 +47,13 @@ export class EscurelTriggerDialog extends LitElement {
   private loadedSuggestionsSkill = '';
   @state() private submitting = false;
   @state() private errorMessage = '';
-  @state() private confirmation?: { eventId: string; runId?: string; skill: string; pageId: string };
+  @state() private confirmation?: {
+    eventId: string;
+    runId?: string;
+    skill: string;
+    pageId: string;
+    label: string;
+  };
 
   static override styles = [
     theme,
@@ -277,6 +284,7 @@ export class EscurelTriggerDialog extends LitElement {
 
   protected override willUpdate(changed: PropertyValues<this>): void {
     if (changed.has('open') && this.open) {
+      this.pendingEventId = undefined;
       this.selectedSkill = this.skill;
       this.selectedPageId = this.pageId;
       this.selectedMode = this.mode;
@@ -290,9 +298,21 @@ export class EscurelTriggerDialog extends LitElement {
         void this.refreshRuntimes();
       }
     }
-    if (changed.has('skill') && this.open) this.selectedSkill = this.skill;
-    if (changed.has('pageId') && this.open) this.selectedPageId = this.pageId;
-    if (changed.has('mode') && this.open) this.selectedMode = this.mode;
+    if (changed.has('open') && !this.open) {
+      this.pendingEventId = undefined;
+    }
+    if (changed.has('skill') && this.open) {
+      this.selectedSkill = this.skill;
+      this.pendingEventId = undefined;
+    }
+    if (changed.has('pageId') && this.open) {
+      this.selectedPageId = this.pageId;
+      this.pendingEventId = undefined;
+    }
+    if (changed.has('mode') && this.open) {
+      this.selectedMode = this.mode;
+      this.pendingEventId = undefined;
+    }
   }
 
   async refreshRuntimes(): Promise<void> {
@@ -330,6 +350,7 @@ export class EscurelTriggerDialog extends LitElement {
   close(): void {
     const dialog = this.renderRoot.querySelector('dialog');
     if (dialog?.open) dialog.close();
+    this.pendingEventId = undefined;
     if (!this.open) return;
     this.open = false;
     this.dispatchEvent(new CustomEvent('escurel-close', { bubbles: true, composed: true }));
@@ -408,11 +429,19 @@ export class EscurelTriggerDialog extends LitElement {
       });
       const res = await this.transport.captureEvent(payload);
       this.pendingEventId = undefined;
+      const trimmedPageId = this.selectedPageId.trim();
+      const skillLabel = this.activeSkillObj?.title?.trim() || skill;
+      const pageLabel =
+        this.titleInput.trim() ||
+        this.pageSuggestions.find((p) => p.pageId === trimmedPageId)?.label ||
+        (trimmedPageId ? pageSlug(trimmedPageId) : '');
+      const label = pageLabel ? `${skillLabel} — ${pageLabel}` : skillLabel;
       this.confirmation = {
         eventId: res.event_id,
         ...(res.run_id ? { runId: res.run_id } : {}),
         skill,
-        pageId: this.selectedPageId.trim(),
+        pageId: trimmedPageId,
+        label,
       };
       this.dispatchEvent(
         new CustomEvent('escurel-triggered', {
@@ -508,6 +537,7 @@ export class EscurelTriggerDialog extends LitElement {
                 .value=${this.selectedSkill}
                 @change=${(e: Event) => {
                   this.selectedSkill = (e.target as HTMLSelectElement).value;
+                  this.pendingEventId = undefined;
                 }}
               >
                 <option value="" ?selected=${this.selectedSkill === ''}>Select a skill…</option>
@@ -531,6 +561,7 @@ export class EscurelTriggerDialog extends LitElement {
                 .value=${this.selectedSkill}
                 @input=${(e: Event) => {
                   this.selectedSkill = (e.target as HTMLInputElement).value;
+                  this.pendingEventId = undefined;
                 }}
               />`}
 
@@ -545,6 +576,7 @@ export class EscurelTriggerDialog extends LitElement {
               .value=${this.selectedPageId}
               @input=${(e: Event) => {
                 this.selectedPageId = (e.target as HTMLInputElement).value;
+                this.pendingEventId = undefined;
               }}
             />
             ${this.pageSuggestions.length
@@ -563,6 +595,7 @@ export class EscurelTriggerDialog extends LitElement {
               data-mode="run"
               aria-pressed=${this.selectedMode === 'run' ? 'true' : 'false'}
               @click=${() => {
+                if (this.selectedMode !== 'run') this.pendingEventId = undefined;
                 this.selectedMode = 'run';
               }}
             >
@@ -573,6 +606,7 @@ export class EscurelTriggerDialog extends LitElement {
               data-mode="plan"
               aria-pressed=${this.selectedMode === 'plan' ? 'true' : 'false'}
               @click=${() => {
+                if (this.selectedMode !== 'plan') this.pendingEventId = undefined;
                 this.selectedMode = 'plan';
               }}
             >
@@ -588,6 +622,7 @@ export class EscurelTriggerDialog extends LitElement {
             .hideStartRunner=${this.compactMobile}
             @escurel-target-change=${(e: CustomEvent<RunTargetChangeDetail>) => {
               this.targetSelection = e.detail.selection;
+              this.pendingEventId = undefined;
             }}
             @escurel-start-runner=${(e: Event) => {
               e.stopPropagation();
@@ -609,6 +644,7 @@ export class EscurelTriggerDialog extends LitElement {
                 .value=${this.titleInput}
                 @input=${(e: Event) => {
                   this.titleInput = (e.target as HTMLInputElement).value;
+                  this.pendingEventId = undefined;
                 }}
               />
             </div>
@@ -621,6 +657,7 @@ export class EscurelTriggerDialog extends LitElement {
                 .value=${this.bodyInput}
                 @input=${(e: Event) => {
                   this.bodyInput = (e.target as HTMLTextAreaElement).value;
+                  this.pendingEventId = undefined;
                 }}
               ></textarea>
             </div>
@@ -632,8 +669,8 @@ export class EscurelTriggerDialog extends LitElement {
           : nothing}
 
         ${this.confirmation
-          ? html`<div class="banner ok" role="status">
-              <span>Queued event <strong>${this.confirmation.eventId}</strong>.</span>
+          ? html`<div class="banner ok" role="status" data-event-id=${this.confirmation.eventId}>
+              <span title=${this.confirmation.eventId}>Queued <strong>${this.confirmation.label}</strong>.</span>
               <button
                 type="button"
                 class="link"

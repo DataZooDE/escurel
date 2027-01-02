@@ -28,7 +28,7 @@ import '../review-preview/review-preview';
 import '../shared/run-rail';
 import '../shared/draft-review';
 import '../shared/loading-state';
-import type { DraftApproveEventDetail } from '../shared/draft-review';
+import type { DraftApproveEventDetail, DraftDiscardEventDetail } from '../shared/draft-review';
 import type { EditorPageSummary } from '../shared/markdown-editor';
 import type { EscurelRunRail, RailFactRow, RailLinkItem } from '../shared/run-rail';
 
@@ -305,25 +305,25 @@ export class EscurelKnowledgeExplorer extends LitElement {
         padding: 1px 7px;
         margin: 1px 4px 1px 0;
         border-radius: 999px;
-        border: 1px solid #99D5CE;
-        background: #E6F4F1;
-        color: #0B4F4A;
+        border: 1px solid color-mix(in srgb, var(--vscode-textLink-foreground, #0B4F4A) 38%, transparent);
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0B4F4A) 14%, var(--vscode-editor-background, #FFFFFF));
+        color: var(--vscode-textLink-foreground, #0B4F4A);
         font: inherit;
         font-size: 0.88em;
         font-weight: 500;
         cursor: pointer;
       }
       .wikilink-chip:hover {
-        background: #D1ECE7;
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0B4F4A) 22%, var(--vscode-editor-background, #FFFFFF));
       }
       .drafts-section.is-urgent {
         padding-bottom: 10px;
         border-bottom: 1px solid var(--escurel-border);
       }
       .drafts-section.is-urgent .count-badge {
-        background: #FEF3C7;
-        color: #92400E;
-        border-color: #FCD34D;
+        background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #92400E) 14%, var(--vscode-sideBar-background, #F8FAFC));
+        color: var(--vscode-editorWarning-foreground, #92400E);
+        border-color: color-mix(in srgb, var(--vscode-editorWarning-foreground, #92400E) 42%, transparent);
         font-weight: 700;
       }
       .mobile-back-btn {
@@ -627,12 +627,12 @@ export class EscurelKnowledgeExplorer extends LitElement {
         background: var(--vscode-list-hoverBackground, #F1F5F9);
       }
       .active {
-        background: color-mix(in srgb, #0B6B63 12%, transparent);
-        color: #084C46;
+        background: color-mix(in srgb, var(--vscode-textLink-foreground, #0B4F4A) 14%, transparent);
+        color: var(--vscode-textLink-foreground, #0B4F4A);
         font-weight: 600;
       }
       .draft-item.active {
-        border-color: #99D5CE;
+        border-color: color-mix(in srgb, var(--vscode-textLink-foreground, #0B4F4A) 42%, transparent);
       }
       .instance-list {
         margin: 2px 0 6px 12px;
@@ -1725,13 +1725,13 @@ export class EscurelKnowledgeExplorer extends LitElement {
         throw new Error(
           draftDecisionError(
             res,
-            `The draft could not be ${decision === 'approve' ? 'approved' : 'discarded'}.`,
+            `The draft could not be ${decision === 'approve' ? 'approved' : 'rejected'}.`,
           ),
         );
       this.drafts = this.drafts.filter((d) => d.draft_id !== draft.draft_id);
       this.emitCountsChanged();
       if (gen === this.loadGeneration) this.navigate({ kind: 'home' });
-      this.statusMessage = `${decision === 'approve' ? 'Approved' : 'Discarded'}: ${title}`;
+      this.statusMessage = `${decision === 'approve' ? 'Approved' : 'Rejected'}: ${title}`;
       await this.bootstrap({ preserveView: true });
     } catch (err) {
       this.errorMessage = errorText(err);
@@ -2133,7 +2133,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
             ? html`<div
                 class="escurel-progress-bar"
                 role="progressbar"
-                aria-label=${this.decidingAction === 'discard' ? 'Discarding draft…' : 'Approving draft…'}
+                aria-label=${this.decidingAction === 'discard' ? 'Rejecting draft…' : 'Approving draft…'}
               ></div>`
             : nothing}
           <div class="doc-measure">
@@ -2256,7 +2256,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
             ? html`<div
                 class="escurel-progress-bar"
                 role="progressbar"
-                aria-label=${this.decidingAction === 'discard' ? 'Discarding draft…' : 'Approving draft…'}
+                aria-label=${this.decidingAction === 'discard' ? 'Rejecting draft…' : 'Approving draft…'}
               ></div>`
             : nothing}
           <div class="doc-measure">
@@ -2283,12 +2283,17 @@ export class EscurelKnowledgeExplorer extends LitElement {
                     .diff=${this.activeDraftDiff}
                     .targetTitle=${liveTitle}
                     .diffError=${this.diffError}
+                    .compactMobile=${this.compactMobile}
                     .busy=${this.deciding}
                     .busyAction=${this.decidingAction}
                     @draft-approve=${(e: CustomEvent<DraftApproveEventDetail>) =>
                       void this.decideDraft(e.detail.draft, 'approve', e.detail.editedContent)}
-                    @draft-discard=${() => {
-                      this.confirmDiscard = true;
+                    @draft-discard=${(e: CustomEvent<DraftDiscardEventDetail>) => {
+                      if (this.compactMobile) {
+                        void this.decideDraft(e.detail.draft, 'discard');
+                      } else {
+                        this.confirmDiscard = true;
+                      }
                     }}
                   ></escurel-draft-review>
                 </div>
@@ -2296,15 +2301,15 @@ export class EscurelKnowledgeExplorer extends LitElement {
                   ? html`<div class="confirm-wrap">
                       ${confirmRow(
                         {
-                          message: 'Discard this draft?',
+                          message: 'Reject this draft?',
                           detail: 'The proposed change is dropped. The current page stays as it is.',
-                          button: 'Discard draft',
+                          button: 'Reject draft',
                         },
                         () => void this.decideDraft(draft, 'discard'),
                         () => {
                           this.confirmDiscard = false;
                         },
-                        { busy: this.deciding && this.decidingAction === 'discard', busyLabel: 'Discarding…' },
+                        { busy: this.deciding && this.decidingAction === 'discard', busyLabel: 'Rejecting…' },
                       )}
                     </div>`
                   : nothing}
