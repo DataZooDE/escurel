@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { isSystemSkillId, buildSkillPageModel } from '../../src/shared/skillPage';
@@ -181,7 +181,18 @@ describe('Round 1 UI fixes — unit tests', () => {
   });
 
   it('shows echo as Built-in / Available in Desktop Local Runner settings even if CLI detect omits it', () => {
-    const appJs = readFileSync(resolve('../../apps/escurel-desktop/ui/app.js'), 'utf8');
+    const uiDir = resolve('../../apps/escurel-desktop/ui');
+    const modDir = resolve(uiDir, 'modules');
+    const uiFiles = [
+      resolve(uiDir, 'app.js'),
+      ...(existsSync(modDir)
+        ? readdirSync(modDir)
+            .filter((f) => f.endsWith('.js'))
+            .sort()
+            .map((f) => resolve(modDir, f))
+        : []),
+    ];
+    const appJs = uiFiles.map((p) => readFileSync(p, 'utf8')).join('\n');
     expect(appJs).toContain('Built-in');
     expect(appJs).toContain('isEchoHarnessAvailable');
   });

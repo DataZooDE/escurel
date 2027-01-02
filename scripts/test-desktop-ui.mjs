@@ -14,14 +14,100 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
-const appJsSource = fs.readFileSync(
-  path.join(repoRoot, "apps/escurel-desktop/ui/app.js"),
-  "utf8"
-);
+const uiDir = path.join(repoRoot, "apps/escurel-desktop/ui");
+const appJsPath = path.join(uiDir, "app.js");
+const uiModulePaths = fs
+  .readdirSync(path.join(uiDir, "modules"))
+  .filter((f) => f.endsWith(".js"))
+  .sort()
+  .map((f) => path.join(uiDir, "modules", f));
+const allUiJsSource = [appJsPath, ...uiModulePaths]
+  .map((p) => fs.readFileSync(p, "utf8"))
+  .join("\n");
 const indexHtmlSource = fs.readFileSync(
-  path.join(repoRoot, "apps/escurel-desktop/ui/index.html"),
+  path.join(uiDir, "index.html"),
   "utf8"
 );
+
+const compiledUiModules = new Map();
+function compileUiModule(filePath) {
+  const resolved = path.resolve(filePath);
+  if (compiledUiModules.has(resolved)) return compiledUiModules.get(resolved);
+  let source = fs.readFileSync(resolved, "utf8");
+  source = source.replace(
+    /^import\s*\{([\s\S]*?)\}\s*from\s*["']([^"']+)["'];?/gm,
+    (_m, names, spec) => {
+      const bindings = names
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .map((part) => {
+          const asMatch = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(part);
+          return asMatch ? `${asMatch[1]}: ${asMatch[2]}` : part;
+        })
+        .join(", ");
+      return `const { ${bindings} } = __require(${JSON.stringify(spec)});`;
+    }
+  );
+  const exportedNames = [];
+  source = source.replace(
+    /^export\s+(async\s+function|function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/gm,
+    (_m, kw, name) => {
+      exportedNames.push(name);
+      return `${kw} ${name}`;
+    }
+  );
+  source = source.replace(/^export\s*\{([\s\S]*?)\};?/gm, (_m, names) => {
+    for (const part of names.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const asMatch = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(trimmed);
+      exportedNames.push(asMatch ? `${asMatch[2]}: ${asMatch[1]}` : trimmed);
+    }
+    return "";
+  });
+  const exportFooter = exportedNames.length
+    ? `\nObject.assign(__exports, { ${exportedNames.join(", ")} });\n`
+    : "\n";
+  const wrapped = `(function(__require, __exports) {\n"use strict";\n${source}${exportFooter}})`;
+  const relName = path.relative(uiDir, resolved);
+  const script = new vm.Script(wrapped, {
+    filename: relName,
+    importModuleDynamically: async (specifier) => {
+      if (specifier.endsWith("escurel-explorer.js")) return vendorExplorerMod;
+      throw new Error(`Unexpected dynamic import in VM harness: ${specifier}`);
+    },
+  });
+  compiledUiModules.set(resolved, script);
+  return script;
+}
+
+function loadUiModuleGraph(entryPath, context) {
+  const cache = new Map();
+  const loading = new Set();
+  function requireMod(filePath) {
+    const resolved = path.resolve(filePath);
+    if (cache.has(resolved)) return cache.get(resolved);
+    if (loading.has(resolved)) {
+      throw new Error(`Circular dependency detected while loading ${resolved}`);
+    }
+    loading.add(resolved);
+    const exportsObj = {};
+    const script = compileUiModule(resolved);
+    const factory = script.runInContext(context);
+    const dir = path.dirname(resolved);
+    factory((spec) => {
+      if (!spec.startsWith(".")) {
+        throw new Error(`Unsupported non-relative import ${spec} from ${resolved}`);
+      }
+      return requireMod(path.resolve(dir, spec));
+    }, exportsObj);
+    loading.delete(resolved);
+    cache.set(resolved, exportsObj);
+    return exportsObj;
+  }
+  return requireMod(entryPath);
+}
 
 // Load canonical pairing-link helpers directly from the shipped vendor bundle (P2-36 #2).
 globalThis.window = globalThis.window || globalThis;
@@ -457,7 +543,7 @@ async function bootApp(mockInvoke, options = {}) {
 
   context.EscurelPairLink = vendorExplorerMod;
   mockWindow.EscurelPairLink = vendorExplorerMod;
-  vm.runInContext(appJsSource, context, { filename: "app.js" });
+  loadUiModuleGraph(appJsPath, context);
 
   for (const fn of docListeners.get("DOMContentLoaded") || []) {
     await fn();
@@ -1276,15 +1362,15 @@ async function runTests() {
     console.log("PASS 10: Fairyfly 6-state QR pill stays visible outside QR panel and 120s countdown auto-expires with clearInterval");
   }
 
-  // 11. Sanity check: app.js has no undefined showToast() calls (uses setToast("warning", ...))
+  // 11. Sanity check: app.js and modules/*.js have no undefined showToast() calls (uses setToast("warning", ...))
   {
     assert.equal(
-      /\bshowToast\s*\(/.test(appJsSource),
+      /\bshowToast\s*\(/.test(allUiJsSource),
       false,
-      "app.js must never call undefined showToast()"
+      "app.js and modules/*.js must never call undefined showToast()"
     );
     assert.match(
-      appJsSource,
+      allUiJsSource,
       /setToast\("warning",\s*`Offline — showing saved inbox/,
       "onOfflineStale must call setToast(\"warning\", ...)"
     );
