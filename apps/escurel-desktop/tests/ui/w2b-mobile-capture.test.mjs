@@ -83,8 +83,18 @@ async function poll(fn, { timeoutMs = 4000, intervalMs = 30, label = "condition"
 }
 
 describe("PR 2B static contract checks", () => {
-  test("P1-6: app.js enforces unified 11 MiB cap with no 50 MiB capture limit", () => {
-    const src = readFileSync(join(uiDir, "app.js"), "utf8");
+  test("P1-6: Desktop UI enforces unified 11 MiB cap with no 50 MiB capture limit", () => {
+    const modDir = join(uiDir, "modules");
+    const uiFiles = [
+      join(uiDir, "app.js"),
+      ...(existsSync(modDir)
+        ? readdirSync(modDir)
+            .filter((f) => f.endsWith(".js"))
+            .sort()
+            .map((f) => join(modDir, f))
+        : []),
+    ];
+    const src = uiFiles.map((p) => readFileSync(p, "utf8")).join("\n");
     assert.match(src, /MAX_CAPTURE_FILE_BYTES\s*=\s*11\s*\*\s*1024\s*\*\s*1024/);
     assert.doesNotMatch(src, /MAX_CAPTURE_FILE_BYTES\s*=\s*50\s*\*\s*1024\s*\*\s*1024/);
   });

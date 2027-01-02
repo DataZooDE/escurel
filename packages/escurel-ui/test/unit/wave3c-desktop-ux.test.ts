@@ -3,7 +3,7 @@
  *
  * Covers: P1-20, P1-22, P1-24, P2-1, P2-2, P2-11, P2-14, P2-15, P2-16, P2-17, P2-18, P2-19, P2-23, P3-2.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, resolve } from 'node:path';
@@ -651,7 +651,17 @@ describe('Wave 3C Desktop UX, Contrast, Accessibility & Modal Contracts', () => 
 
   it('P2-14, P2-15, P2-17, P2-18 & P3-2: pairing copy, humanized errors, ARIA radio, confirm guards, Desktop QC skills, receipt title & clean copy', async () => {
     const html = readFileSync(resolve(ui, 'index.html'), 'utf8');
-    const appJs = readFileSync(resolve(ui, 'app.js'), 'utf8');
+    const modDir = resolve(ui, 'modules');
+    const uiFiles = [
+      resolve(ui, 'app.js'),
+      ...(existsSync(modDir)
+        ? readdirSync(modDir)
+            .filter((f) => f.endsWith('.js'))
+            .sort()
+            .map((f) => resolve(modDir, f))
+        : []),
+    ];
+    const appJs = uiFiles.map((p) => readFileSync(p, 'utf8')).join('\n');
 
     // P2-14: Pairing instructions & modern v=3 placeholder
     expect(html).toContain('Pair a computer');

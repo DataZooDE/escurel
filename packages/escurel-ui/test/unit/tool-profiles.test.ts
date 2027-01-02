@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -114,8 +114,19 @@ describe('canonical MCP tool profiles', () => {
     expect(KNOWLEDGE_PROFILE_TOOL_NAMES.length).toBe(rustKnowledge.length);
   });
 
-  it('removes hand-copied tool profile lists from Desktop app.js and consumes escurel-explorer.js exports (P1-24)', () => {
-    const appJs = readFileSync(resolve('../../apps/escurel-desktop/ui/app.js'), 'utf8');
+  it('removes hand-copied tool profile lists from Desktop app.js/modules and consumes escurel-explorer.js exports (P1-24)', () => {
+    const uiDir = resolve('../../apps/escurel-desktop/ui');
+    const modDir = resolve(uiDir, 'modules');
+    const uiFiles = [
+      resolve(uiDir, 'app.js'),
+      ...(existsSync(modDir)
+        ? readdirSync(modDir)
+            .filter((f) => f.endsWith('.js'))
+            .sort()
+            .map((f) => resolve(modDir, f))
+        : []),
+    ];
+    const appJs = uiFiles.map((p) => readFileSync(p, 'utf8')).join('\n');
     expect(appJs).not.toMatch(/const\s+PERSONAL_PROFILE_TOOL_NAMES\s*=/);
     expect(appJs).not.toMatch(/const\s+KNOWLEDGE_PROFILE_TOOL_NAMES\s*=/);
     expect(appJs).toContain('filterToolsByProfile');
