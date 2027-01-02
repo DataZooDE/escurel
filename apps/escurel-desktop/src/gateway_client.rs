@@ -37,6 +37,7 @@ pub const DEFAULT_OAUTH_SCOPE: &str = "mcp ingest drop";
 pub const GATEWAY_BOOTSTRAP_TOOL: &str = "escurel_gateway_bootstrap";
 const MAX_OAUTH_HEADER_BYTES: usize = 16 * 1024;
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
+const CACHED_DROP_EXPIRY_SAFETY_MARGIN_SECS: i64 = 300;
 
 static DEBUG_DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 
@@ -506,17 +507,19 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Returns `true` when a gateway HTTP response indicates the target desktop node is offline
-/// (`503` + `NODE_OFFLINE`), triggering automatic RFC 9180 HPKE offline-drop fallback.
+/// Returns `true` when a gateway HTTP response indicates the target desktop node or local daemon
+/// is offline (`503` + `NODE_OFFLINE` / `ESC-UPSTREAM-ERROR` / empty relayed 503 body), triggering
+/// automatic RFC 9180 HPKE offline-drop fallback.
 #[must_use]
 pub fn is_node_offline_error(status: Option<u16>, code: Option<&str>, body: &str) -> bool {
     if status != Some(503) {
         return false;
     }
-    if code.is_some_and(|c| c.eq_ignore_ascii_case("NODE_OFFLINE")) {
-        return true;
+    if let Some(c) = code {
+        return c.eq_ignore_ascii_case("NODE_OFFLINE")
+            || c.eq_ignore_ascii_case("ESC-UPSTREAM-ERROR");
     }
-    body.contains("NODE_OFFLINE")
+    body.contains("NODE_OFFLINE") || body.contains("ESC-UPSTREAM-ERROR") || body.trim().is_empty()
 }
 
 /// Resolve an optional PEM CA bundle path:
@@ -752,6 +755,146 @@ pub async fn refresh_oauth_token(
     serde_json::from_value(val).map_err(|e| format!("malformed OAuth refresh JSON: {e}"))
 }
 
+/// Best-effort RFC 7009 OAuth 2.1 token revocation (`POST /oauth/revoke`) with a bounded timeout.
+/// Returns `true` when the gateway acknowledged revocation with 2xx; returns `false` on any
+/// network/timeout/HTTP error so local sign-out is never blocked when offline.
+pub async fn revoke_oauth_token_with_client(
+    client: &reqwest::Client,
+    gateway_url: &str,
+    client_id: &str,
+    token: &str,
+    token_type_hint: Option<&str>,
+    timeout: Duration,
+) -> bool {
+    let Ok(clean_gw) = validate_gateway_url(gateway_url) else {
+        return false;
+    };
+    let clean_tok = token.trim();
+    if clean_tok.is_empty() {
+        return false;
+    }
+    let url = format!("{clean_gw}/oauth/revoke");
+    let mut form = format!("token={}", pct_encode(clean_tok));
+    let clean_cid = client_id.trim();
+    if !clean_cid.is_empty() {
+        form.push_str("&client_id=");
+        form.push_str(&pct_encode(clean_cid));
+    }
+    if let Some(hint) = token_type_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        form.push_str("&token_type_hint=");
+        form.push_str(&pct_encode(hint));
+    }
+    let req = client
+        .post(&url)
+        .header(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        )
+        .timeout(timeout)
+        .body(form);
+    matches!(
+        tokio::time::timeout(timeout, req.send()).await,
+        Ok(Ok(resp)) if resp.status().is_success()
+    )
+}
+
+/// Best-effort revoke for a persisted [`StoredOAuthSession`] (prefers `refresh_token` per
+/// `escurel-gateway` RFC 7009 grant-family revocation, falling back to `access_token`).
+pub async fn revoke_oauth_session_best_effort(
+    data_dir: &Path,
+    session: &StoredOAuthSession,
+    timeout: Duration,
+) -> bool {
+    let ca_override = session
+        .ca_bundle_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.exists());
+    let Ok(client) = build_gateway_http_client(Some(data_dir), ca_override.as_deref()) else {
+        return false;
+    };
+    let (token, hint) = match session
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(rt) => (rt, Some("refresh_token")),
+        None => (session.access_token.as_str(), Some("access_token")),
+    };
+    revoke_oauth_token_with_client(
+        &client,
+        &session.gateway_url,
+        &session.client_id,
+        token,
+        hint,
+        timeout,
+    )
+    .await
+}
+
+/// Synchronous wrapper around [`revoke_oauth_session_best_effort`] for blocking sign-out paths.
+pub fn revoke_oauth_session_best_effort_blocking(
+    data_dir: &Path,
+    session: &StoredOAuthSession,
+    timeout: Duration,
+) -> bool {
+    let dd = data_dir.to_path_buf();
+    let sess = session.clone();
+    let run = move || -> bool {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return false;
+        };
+        rt.block_on(revoke_oauth_session_best_effort(&dd, &sess, timeout))
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run).join().unwrap_or(false)
+    } else {
+        run()
+    }
+}
+
+/// Collect persisted [`StoredOAuthSession`]s to revoke before sign-out (`Some(name)` for one
+/// profile, or `None` for every `oauth-*.json` in `data_dir`).
+#[must_use]
+pub fn load_oauth_sessions_for_revoke(
+    data_dir: &Path,
+    name: Option<&str>,
+) -> Vec<StoredOAuthSession> {
+    if let Some(target_name) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        if crate::profiles::validate_profile_name(target_name).is_err() {
+            return Vec::new();
+        }
+        return StoredOAuthSession::load(&data_dir.join(format!("oauth-{target_name}.json")))
+            .into_iter()
+            .collect();
+    }
+    let mut sessions = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(data_dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            if let Some(fname) = entry.file_name().to_str()
+                && fname.starts_with("oauth-")
+                && fname.ends_with(".json")
+                && let Ok(sess) = StoredOAuthSession::load(&entry.path())
+            {
+                sessions.push(sess);
+            }
+        }
+    }
+    sessions
+}
+
 /// Ensure a persisted OAuth session has a fresh access token, serialized across concurrent callers,
 /// atomically updating both `oauth-*.json` and (if provided) `token-*.txt`.
 pub async fn ensure_fresh_access_token(
@@ -909,6 +1052,13 @@ fn load_or_seal_drop(
     sender_signing_key: &SigningKey,
     req: &OfflineDropRequest,
 ) -> Result<(DropEnvelope, Vec<DropPart>, i64), String> {
+    let now_s = now_unix_s();
+    let ttl_s = if req.ttl_sec > 0 {
+        req.ttl_sec
+    } else {
+        DEFAULT_DROP_TTL_SEC
+    };
+    let safety_margin = CACHED_DROP_EXPIRY_SAFETY_MARGIN_SECS.min(ttl_s / 4);
     let stem = cache_stem(&req.event_id, &target.enc_kid, target.enrollment_gen);
     if let Some(dir) = cache_dir {
         let env_path = dir.join(format!("{stem}.envelope.json"));
@@ -917,27 +1067,27 @@ fn load_or_seal_drop(
                 .map_err(|e| format!("read cached offline-drop envelope: {e}"))?;
             let env: DropEnvelope = serde_json::from_str(&raw)
                 .map_err(|e| format!("parse cached offline-drop envelope: {e}"))?;
-            let mut parts = Vec::with_capacity(env.parts.len());
-            for meta in &env.parts {
-                let p_path = dir.join(format!("{stem}.part.{}.bin", meta.index));
-                let bytes = std::fs::read(&p_path).map_err(|e| {
-                    format!(
-                        "corrupt offline-drop cache: missing part {} ({e}); refusing to re-seal",
-                        meta.index
-                    )
-                })?;
-                parts.push(DropPart {
-                    index: meta.index,
-                    sha256: meta.sha256.clone(),
-                    bytes,
-                });
+            // Check expiry (with safety margin) so items queued while offline >7 days
+            // re-seal fresh instead of wedging permanently on an expired ciphertext!
+            if env.aad.expires_at_unix > now_s.saturating_add(safety_margin) {
+                let mut parts = Vec::with_capacity(env.parts.len());
+                for meta in &env.parts {
+                    let p_path = dir.join(format!("{stem}.part.{}.bin", meta.index));
+                    let bytes = std::fs::read(&p_path).map_err(|e| {
+                        format!(
+                            "corrupt offline-drop cache: missing part {} ({e}); refusing to re-seal",
+                            meta.index
+                        )
+                    })?;
+                    parts.push(DropPart {
+                        index: meta.index,
+                        sha256: meta.sha256.clone(),
+                        bytes,
+                    });
+                }
+                return Ok((env, parts, ttl_s));
             }
-            let ttl_s = if req.ttl_sec > 0 {
-                req.ttl_sec
-            } else {
-                DEFAULT_DROP_TTL_SEC
-            };
-            return Ok((env, parts, ttl_s));
+            clear_cached_offline_drop(cache_dir, target, &req.event_id);
         }
     }
 
@@ -947,12 +1097,6 @@ fn load_or_seal_drop(
     let recipient_pub = PublicKey::from_sec1_bytes(&pub_bytes)
         .map_err(|e| format!("invalid desktop HPKE P-256 public key: {e}"))?;
 
-    let now_s = now_unix_s();
-    let ttl_s = if req.ttl_sec > 0 {
-        req.ttl_sec
-    } else {
-        DEFAULT_DROP_TTL_SEC
-    };
     let aad = DropAad {
         tenant: target.tenant_id.clone(),
         target_node_id: target.node_id.clone(),
@@ -2623,5 +2767,168 @@ mod tests {
                 "/n/node-pinned-1/w/personal/mcp".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn load_or_seal_drop_reseals_expired_cached_envelope_and_overwrites_cache() {
+        let kp = HpkeKeypair::generate("node-exp-1", 1).unwrap();
+        let desc = kp.public_descriptor();
+        let sender_sk = SigningKey::random(&mut OsRng);
+        let sender_vk = *sender_sk.verifying_key();
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        let target = OfflineDropTarget {
+            gateway_url: "https://gateway.escurel.io".to_owned(),
+            tenant_id: "t_acme".to_owned(),
+            node_id: "node-exp-1".to_owned(),
+            enrollment_gen: 1,
+            enc_kid: desc.enc_kid,
+            hpke_public_key_b64url: desc.public_key_b64url,
+            workspace: "personal".to_owned(),
+        };
+        let req = OfflineDropRequest {
+            sender_device_id: "pixel-exp".to_owned(),
+            sender_sub: "alice@acme.test".to_owned(),
+            event_id: "evt-exp-1".to_owned(),
+            filename: "note.md".to_owned(),
+            mime: "text/markdown".to_owned(),
+            bytes: b"offline for 8 days".to_vec(),
+            label_skill: None,
+            ttl_sec: 3600,
+        };
+
+        // Seed an expired cached envelope on disk (expired 1000s ago!).
+        let (mut old_env, old_parts, _) =
+            load_or_seal_drop(Some(tmp.path()), &target, &sender_sk, &req).unwrap();
+        let old_sha = old_env.ciphertext_sha256.clone();
+        old_env.aad.expires_at_unix = now_unix_s() - 1000;
+        let stem = cache_stem(&req.event_id, &target.enc_kid, target.enrollment_gen);
+        let env_path = tmp.path().join(format!("{stem}.envelope.json"));
+        write_atomic_0600(&env_path, &serde_json::to_vec(&old_env).unwrap()).unwrap();
+        assert!(!old_parts.is_empty());
+
+        // Calling load_or_seal_drop MUST notice expiry, re-seal fresh, and overwrite cache!
+        let (fresh_env, fresh_parts, _) =
+            load_or_seal_drop(Some(tmp.path()), &target, &sender_sk, &req).unwrap();
+        assert!(
+            fresh_env.aad.expires_at_unix > now_unix_s() + 3000,
+            "expired cached envelope must be re-sealed with fresh expires_at_unix (got {})",
+            fresh_env.aad.expires_at_unix
+        );
+        assert_ne!(
+            fresh_env.ciphertext_sha256, old_sha,
+            "re-sealed envelope must produce fresh ciphertext"
+        );
+
+        // Next call reuses the freshly overwritten cache deterministically.
+        let (reused_env, _, _) =
+            load_or_seal_drop(Some(tmp.path()), &target, &sender_sk, &req).unwrap();
+        assert_eq!(reused_env.ciphertext_sha256, fresh_env.ciphertext_sha256);
+
+        // Near-expiry (within the 300s safety margin) MUST also re-seal proactively.
+        let mut near_expiry = fresh_env.clone();
+        near_expiry.aad.expires_at_unix = now_unix_s() + 60;
+        write_atomic_0600(&env_path, &serde_json::to_vec(&near_expiry).unwrap()).unwrap();
+        let (margin_env, _, _) =
+            load_or_seal_drop(Some(tmp.path()), &target, &sender_sk, &req).unwrap();
+        assert!(margin_env.aad.expires_at_unix > now_unix_s() + 3000);
+        assert_ne!(margin_env.ciphertext_sha256, fresh_env.ciphertext_sha256);
+
+        // Verify the freshly sealed drop decrypts cleanly.
+        let (_inner, pt) = open_drop(
+            &kp,
+            &fresh_env,
+            &fresh_parts,
+            &ExpectedDropContext {
+                tenant: "t_acme".to_owned(),
+                target_node_id: "node-exp-1".to_owned(),
+            },
+            &sender_vk,
+            now_unix_s(),
+        )
+        .unwrap();
+        assert_eq!(pt, b"offline for 8 days");
+    }
+
+    #[test]
+    fn is_node_offline_error_accepts_node_offline_and_upstream_503_but_rejects_server_busy() {
+        assert!(is_node_offline_error(
+            Some(503),
+            Some("NODE_OFFLINE"),
+            r#"{"error":"NODE_OFFLINE"}"#
+        ));
+        assert!(is_node_offline_error(
+            Some(503),
+            Some("ESC-UPSTREAM-ERROR"),
+            ""
+        ));
+        assert!(is_node_offline_error(Some(503), None, ""));
+        assert!(!is_node_offline_error(
+            Some(503),
+            Some("SERVER_BUSY"),
+            r#"{"error_code":"SERVER_BUSY"}"#
+        ));
+        assert!(!is_node_offline_error(
+            Some(500),
+            Some("NODE_OFFLINE"),
+            "NODE_OFFLINE"
+        ));
+        assert!(!is_node_offline_error(
+            Some(502),
+            Some("NODE_OFFLINE"),
+            "NODE_OFFLINE"
+        ));
+    }
+
+    #[tokio::test]
+    async fn revoke_oauth_token_sends_rfc7009_form_and_ignores_unreachable_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let cap_clone = Arc::clone(&captured);
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            *cap_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = build_gateway_http_client(None, None).unwrap();
+        let ok = revoke_oauth_token_with_client(
+            &client,
+            &format!("http://{addr}"),
+            "cid-1",
+            "t1.fam.secret",
+            Some("refresh_token"),
+            Duration::from_secs(3),
+        )
+        .await;
+        srv.await.unwrap();
+        assert!(ok);
+        let raw = captured.lock().unwrap().clone();
+        assert!(raw.starts_with("POST /oauth/revoke "));
+        assert!(raw.contains("token=t1.fam.secret"));
+        assert!(raw.contains("client_id=cid-1"));
+        assert!(raw.contains("token_type_hint=refresh_token"));
+
+        // Unreachable port fails cleanly as `false` without blocking or erroring.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let offline_ok = revoke_oauth_token_with_client(
+            &client,
+            &format!("http://{closed_addr}"),
+            "cid-1",
+            "t1.fam.secret",
+            Some("refresh_token"),
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(!offline_ok);
     }
 }
