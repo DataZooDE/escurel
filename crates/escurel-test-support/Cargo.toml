@@ -34,7 +34,6 @@ loro = "1.12"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 rsa = { version = "0.9", features = ["pem"] }
-serde = { version = "1", features = ["derive"] }
 # Page frontmatter keeps the order it was written in, however this crate is built.
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"

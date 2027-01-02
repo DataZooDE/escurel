@@ -20,59 +20,18 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::cli_bridge::{
-    self, GatewayTarget, read_local_gateway_url_and_token, redact_secret,
-    validate_remote_gateway_url, validate_workspace_name,
+    self, GatewayTarget, read_local_gateway_url_and_token, validate_remote_gateway_url,
+    validate_workspace_name,
 };
+#[cfg(not(mobile))]
+pub(crate) use crate::sanitize::redact_bearer_tokens;
+use crate::sanitize::redact_secret;
+pub(crate) use crate::sanitize::sanitize_summary_text;
 
 const SUBSCRIPTION_ID: &str = "desktop-push";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default exponential backoff settings (`500ms -> 30s`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BackoffConfig {
-    pub initial: Duration,
-    pub max: Duration,
-}
-
-impl Default for BackoffConfig {
-    fn default() -> Self {
-        Self {
-            initial: Duration::from_millis(500),
-            max: Duration::from_secs(30),
-        }
-    }
-}
-
-/// Apply bounded ±25% jitter to `base` using a uniform sample `unit_sample` in `[0.0, 1.0]`.
-#[must_use]
-pub fn jittered_backoff_delay_with_unit(base: Duration, unit_sample: f64) -> Duration {
-    if base.is_zero() {
-        return Duration::ZERO;
-    }
-    let u = if unit_sample.is_finite() {
-        unit_sample.clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    let factor = 0.75 + 0.5 * u;
-    let nanos = (base.as_nanos() as f64 * factor).round().max(1.0);
-    if nanos >= u64::MAX as f64 {
-        Duration::from_nanos(u64::MAX)
-    } else {
-        Duration::from_nanos(nanos as u64)
-    }
-}
-
-/// Apply bounded ±25% CSPRNG-seeded jitter to a reconnect backoff delay so clients do not
-/// stampede the gateway simultaneously after a restart.
-#[must_use]
-pub fn jittered_backoff_delay(base: Duration) -> Duration {
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..8]);
-    let raw = u64::from_le_bytes(bytes);
-    let unit = ((raw >> 11) as f64) / ((1u64 << 53) as f64);
-    jittered_backoff_delay_with_unit(base, unit)
-}
+pub use escurel_net::{BackoffConfig, jittered_backoff_delay, jittered_backoff_delay_with_unit};
 
 /// Resolved WebSocket endpoint, optional bearer token (redacted in `Debug`), and config path.
 #[derive(Clone, PartialEq, Eq)]
@@ -323,51 +282,6 @@ fn parse_event_body_json(ev: &Value) -> Option<Value> {
         Some(Value::Object(_)) => ev.get("body").cloned(),
         _ => None,
     }
-}
-
-pub(crate) fn sanitize_summary_text(
-    raw: &str,
-    max_chars: usize,
-    secret_to_redact: Option<&str>,
-) -> String {
-    let cleaned = raw
-        .chars()
-        .map(|c| {
-            if c == '\r' || c == '\n' || c.is_control() {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let redacted = match secret_to_redact.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(tok) => redact_secret(&cleaned, tok),
-        None => cleaned,
-    };
-    let redacted = redact_bearer_tokens(&redacted);
-    redacted.chars().take(max_chars).collect()
-}
-
-pub(crate) fn redact_bearer_tokens(text: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut prev_bearer = false;
-    for part in text.split_whitespace() {
-        if prev_bearer {
-            out.push("[REDACTED]".to_owned());
-            prev_bearer = false;
-            continue;
-        }
-        if part.eq_ignore_ascii_case("bearer") {
-            out.push(part.to_owned());
-            prev_bearer = true;
-        } else {
-            out.push(part.to_owned());
-        }
-    }
-    out.join(" ")
 }
 
 /// Parse an incoming JSON WebSocket frame per the Escurel `/ws` protocol.
@@ -662,9 +576,7 @@ pub async fn run_push_loop<F, S>(
     F: Fn() -> Result<WsConnectionConfig, String> + Send + Sync + 'static,
     S: PushSink,
 {
-    let initial = backoff.initial.max(Duration::from_millis(10));
-    let max = backoff.max.max(initial);
-    let mut delay = initial;
+    let mut backoff_state = backoff.normalized(Duration::from_millis(10)).into_state();
 
     let resolver = Arc::new(resolve_config);
     while !*shutdown.borrow() {
@@ -683,11 +595,10 @@ pub async fn run_push_loop<F, S>(
         }
 
         if was_subscribed {
-            delay = initial;
+            backoff_state.reset();
         }
 
-        let wait_delay = jittered_backoff_delay(delay);
-        delay = delay.saturating_mul(2).min(max);
+        let wait_delay = backoff_state.next_jittered_delay();
 
         tokio::select! {
             biased;

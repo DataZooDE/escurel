@@ -5,6 +5,7 @@
 //! subprocesses or hitting the network.
 
 use std::path::Path;
+#[cfg(not(mobile))]
 use std::sync::atomic::{AtomicBool, AtomicU64};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::{Arc, Mutex};
@@ -12,8 +13,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::sanitize::sanitize_error_reason;
+
 const PREFS_FILENAME: &str = "gateway-reachability.json";
-const BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 16, 30];
+const SUPERVISOR_BACKOFF: escurel_net::BackoffConfig = escurel_net::BackoffConfig {
+    initial: Duration::from_secs(1),
+    max: Duration::from_secs(30),
+};
 const MAX_ERROR_REASON_CHARS: usize = 120;
 const MAX_TRAY_ERROR_CHARS: usize = 42;
 
@@ -330,35 +336,13 @@ pub fn stop_external_link_pid_file(pid_file: &Path) -> bool {
 /// Exponential reconnect delay (`1s → 2s → 4s → 8s → 16s → 30s` cap).
 #[must_use]
 pub fn reconnect_delay(consecutive_failures: u32) -> Duration {
-    let idx = (consecutive_failures as usize).min(BACKOFF_SECS.len() - 1);
-    Duration::from_secs(BACKOFF_SECS[idx])
+    SUPERVISOR_BACKOFF.delay_for_attempt(consecutive_failures)
 }
 
-/// Sanitize a user-facing error reason: collapse whitespace, drop control chars,
-/// replace internal `"relay"` wording if present, and cap length.
+/// CSPRNG-jittered (`±25%`) exponential reconnect delay for desktop gateway link restarts.
 #[must_use]
-pub fn sanitize_error_reason(raw: &str, max_chars: usize) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let de_jargoned = cleaned
-        .replace("outbound relay", "phone connection")
-        .replace("Outbound relay", "Phone connection")
-        .replace("relay", "connection")
-        .replace("Relay", "Connection");
-    if de_jargoned.chars().count() <= max_chars {
-        de_jargoned
-    } else if max_chars <= 1 {
-        de_jargoned.chars().take(max_chars).collect()
-    } else {
-        let mut out: String = de_jargoned.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
-    }
+pub fn reconnect_delay_jittered(consecutive_failures: u32) -> Duration {
+    SUPERVISOR_BACKOFF.jittered_delay_for_attempt(consecutive_failures)
 }
 
 /// Format a compact label suitable for the system tray menu item (`Phone: …`).

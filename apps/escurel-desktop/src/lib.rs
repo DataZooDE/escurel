@@ -9,6 +9,7 @@ pub mod outbox;
 pub mod profiles;
 pub mod proxy_settings;
 pub mod read_cache;
+pub mod sanitize;
 pub mod ws_push;
 
 #[cfg(not(mobile))]
@@ -332,8 +333,9 @@ fn start_gateway_supervisor<R: tauri::Runtime>(
                         &app_loop,
                         gateway_supervisor::ReachabilityState::Error { reason },
                     );
-                    let delay =
-                        gateway_supervisor::reconnect_delay(consecutive_failures.saturating_sub(1));
+                    let delay = gateway_supervisor::reconnect_delay_jittered(
+                        consecutive_failures.saturating_sub(1),
+                    );
                     let mut slept = Duration::ZERO;
                     while slept < delay {
                         if stop_flag.load(Ordering::SeqCst)
@@ -461,7 +463,9 @@ fn start_gateway_supervisor<R: tauri::Runtime>(
                 gateway_supervisor::ReachabilityState::Error { reason },
             );
 
-            let delay = gateway_supervisor::reconnect_delay(consecutive_failures.saturating_sub(1));
+            let delay = gateway_supervisor::reconnect_delay_jittered(
+                consecutive_failures.saturating_sub(1),
+            );
             let mut slept = Duration::ZERO;
             while slept < delay {
                 if stop_flag.load(Ordering::SeqCst) || generation.load(Ordering::SeqCst) != my_gen {
@@ -2998,25 +3002,6 @@ async fn run_down_cmd(app: AppHandle) -> Result<Value, String> {
     .map_err(|e| format!("background task failed: {e}"))?
 }
 
-#[cfg(test)]
-fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
-    raw.chars()
-        .map(|c| {
-            if c == '\r' || c == '\n' || c.is_control() {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(max_chars)
-        .collect()
-}
-
 #[cfg(not(mobile))]
 #[tauri::command]
 async fn notify_desktop_cmd(app: AppHandle, title: String, body: String) -> Result<(), String> {
@@ -4903,7 +4888,7 @@ fn extract_opened_pairing_and_file_urls(urls: &[String]) -> (Vec<String>, Vec<Pa
 mod tests {
     use super::{
         SHARE_STAGING_DIR_NAME, consume_staged_share_file, discard_staged_share_file,
-        sanitize_notification_text, validate_staged_share_filename, with_staged_share_file,
+        validate_staged_share_filename, with_staged_share_file,
     };
 
     #[cfg(not(mobile))]
@@ -4985,15 +4970,6 @@ mod tests {
         ]);
         assert_eq!(pairs, vec![v3.to_owned()]);
         assert!(paths.is_empty());
-    }
-
-    #[test]
-    fn sanitize_notification_text_strips_controls_collapses_spaces_and_caps() {
-        assert_eq!(
-            sanitize_notification_text("  Run\r\nfailed:\t  claude\u{0007}login  ", 120),
-            "Run failed: claude login"
-        );
-        assert_eq!(sanitize_notification_text("abcdefghij", 5), "abcde");
     }
 
     #[test]

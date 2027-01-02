@@ -3150,82 +3150,11 @@ pub fn resolve_workspace_folder_for(
         .map(|raw| expand_tilde_for(raw, os, env))
 }
 
-/// Longest CLI failure message shown in the UI, in characters.
-pub const CLI_FAILURE_MAX_CHARS: usize = 300;
-
-fn json_error_text(value: &Value) -> Option<String> {
-    let err = value.get("error")?;
-    err.as_str()
-        .or_else(|| err.get("message").and_then(Value::as_str))
-        .map(str::to_owned)
-}
-
-fn decode_cli_error(text: &str) -> Option<String> {
-    let parse = |s: &str| {
-        serde_json::from_str::<Value>(s)
-            .ok()
-            .and_then(|v| json_error_text(&v))
-    };
-    parse(text)
-        .or_else(|| text.find("\n{").and_then(|i| parse(&text[i + 1..])))
-        .or_else(|| text.lines().rev().find_map(parse))
-}
-
-/// The message of a JSON log line, or the line itself.
-fn log_line_text(line: &str) -> String {
-    serde_json::from_str::<Value>(line)
-        .ok()
-        .and_then(|v| {
-            ["/msg", "/message", "/fields/message", "/error"]
-                .iter()
-                .find_map(|p| v.pointer(p).and_then(Value::as_str).map(str::to_owned))
-        })
-        .unwrap_or_else(|| line.to_owned())
-}
-
-/// Turn raw CLI failure output into one short line that is safe to display.
-///
-/// Decodes the CLI's JSON `error` field, removes ANSI escapes, keeps the first
-/// line plus the last reported cause, redacts secrets, and caps the length.
-#[must_use]
-pub fn sanitize_cli_failure(raw: &str) -> String {
-    let plain = strip_ansi_escape_sequences(raw);
-    let decoded = decode_cli_error(plain.trim()).unwrap_or(plain);
-    let text = strip_ansi_escape_sequences(&decoded);
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let Some((headline, rest)) = lines.split_first() else {
-        return "escurel failed without an error message".to_owned();
-    };
-    let cause = rest.iter().enumerate().rev().find_map(|(i, line)| {
-        let lower = line.to_ascii_lowercase();
-        if lower == "caused by:" {
-            rest.get(i + 1).copied()
-        } else if lower.starts_with("error:") || lower.starts_with("caused by:") {
-            Some(*line)
-        } else {
-            None
-        }
-    });
-    let message = match cause {
-        // `escurel up` ends its headline with a colon and appends the log tail.
-        None if headline.ends_with(':') && !rest.is_empty() => {
-            format!("{headline} {}", log_line_text(rest[rest.len() - 1]))
-        }
-        Some(c) if c != *headline => format!("{headline} — {c}"),
-        _ => (*headline).to_owned(),
-    };
-    let message = redact_log_secrets(&message, &[]);
-    if message.chars().count() <= CLI_FAILURE_MAX_CHARS {
-        return message;
-    }
-    let mut capped: String = message.chars().take(CLI_FAILURE_MAX_CHARS - 1).collect();
-    capped.push('…');
-    capped
-}
+pub(crate) use crate::sanitize::redact_secret;
+pub use crate::sanitize::{
+    CLI_FAILURE_MAX_CHARS, redact_log_secrets, sanitize_cli_failure, sanitize_profile_name,
+    strip_ansi_escape_sequences,
+};
 
 fn cli_capture_timeout(args: &[String]) -> Duration {
     match args.first().map(String::as_str) {
@@ -3999,17 +3928,6 @@ pub fn validate_workspace_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn redact_token(text: &str, token: &str) -> String {
-    if token.is_empty() {
-        return text.to_owned();
-    }
-    text.replace(token, "[REDACTED]")
-}
-
-pub(crate) fn redact_secret(text: &str, token: &str) -> String {
-    redact_token(text, token)
-}
-
 /// Resolve the local loopback daemon URL (`server.lock`) and local bearer token strictly in Rust.
 pub(crate) fn read_local_gateway_url_and_token(
     data_dir: &Path,
@@ -4484,7 +4402,7 @@ fn send_loopback_mcp_post(
     req_body: &str,
 ) -> Result<Value, McpCallError> {
     let redact = |s: &str| match token {
-        Some(t) => redact_token(s, t),
+        Some(t) => redact_secret(s, t),
         None => s.to_owned(),
     };
 
@@ -4583,7 +4501,7 @@ fn parse_mcp_http_response(
     token: Option<&str>,
 ) -> Result<Value, McpCallError> {
     let redact = |s: &str| match token {
-        Some(t) => redact_token(s, t),
+        Some(t) => redact_secret(s, t),
         None => s.to_owned(),
     };
 
@@ -4793,28 +4711,6 @@ pub fn decode_base64_bounded(raw: &str, max_bytes: usize) -> Result<Vec<u8>, Str
         }
     }
     Ok(out)
-}
-
-/// Sanitize a human label into a valid gateway profile name (`[a-zA-Z0-9_-]+`).
-#[must_use]
-pub fn sanitize_profile_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut last_dash = false;
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            out.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash && !out.is_empty() {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        "mobile".to_owned()
-    } else {
-        trimmed.chars().take(48).collect()
-    }
 }
 
 fn short_endpoint_suffix(url: &str, workspace: &str) -> String {
@@ -5746,16 +5642,15 @@ impl HttpCaptureSender {
                 crate::gateway_client::build_gateway_http_client(Some(&self.data_dir), ca_path)?;
             let key_store =
                 crate::device_keys::FileDeviceKeyStore::new(self.data_dir.join("device.key"));
-            let kp = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
+            let _kp = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
             let sk_bytes = crate::device_keys::DeviceKeyStore::load(&key_store)?
                 .ok_or_else(|| "device signing key missing".to_owned())?;
             let signing_key = p256::ecdsa::SigningKey::from_slice(&sk_bytes)
                 .map_err(|e| format!("invalid device signing key: {e}"))?;
-            let pk_b64 = kp.public_key_b64();
-            let sender_device_id = format!(
-                "device-{}",
-                &crate::device_keys::sha256_hex(pk_b64.as_bytes())[..16]
-            );
+            let pub_sec1 = signing_key.verifying_key().to_encoded_point(false);
+            let sender_device_id =
+                escurel_offline_drop::derive_sender_device_id(pub_sec1.as_bytes())
+                    .map_err(|e| e.to_string())?;
             let Some(sender_sub) = stored
                 .account_sub
                 .clone()
@@ -7289,153 +7184,6 @@ pub fn collect_runtime_details(
         mcp_resources: Vec::new(),
         mcp_error: None,
     }
-}
-
-/// Strip ANSI CSI, OSC, and simple 2-byte ESC escape sequences from log text.
-#[must_use]
-pub fn strip_ansi_escape_sequences(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                // CSI: ESC [ ... final byte 0x40..=0x7E
-                b'[' => {
-                    i += 2;
-                    while i < bytes.len() {
-                        let b = bytes[i];
-                        i += 1;
-                        if (0x40..=0x7e).contains(&b) {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                // OSC: ESC ] ... BEL (0x07) or ST (ESC \)
-                b']' => {
-                    i += 2;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                // Other 2-byte escape sequence.
-                0x40..=0x5a | 0x5c..=0x5f => {
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        let Some(ch) = input[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn is_bearer_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~' | b'+' | b'/' | b'=')
-}
-
-fn is_key_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-}
-
-fn redact_bearer_values(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let at_word_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if at_word_start && i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
-        {
-            let mut ws_end = i + 6;
-            while ws_end < bytes.len() && (bytes[ws_end] == b' ' || bytes[ws_end] == b'\t') {
-                ws_end += 1;
-            }
-            if ws_end > i + 6 && ws_end < bytes.len() && is_bearer_token_char(bytes[ws_end]) {
-                let mut tok_end = ws_end;
-                while tok_end < bytes.len() && is_bearer_token_char(bytes[tok_end]) {
-                    tok_end += 1;
-                }
-                out.push_str(&input[i..ws_end]);
-                out.push_str("[REDACTED]");
-                i = tok_end;
-                continue;
-            }
-        }
-        let Some(ch) = input[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn redact_prefixed_api_keys(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
-        let at_alnum_boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric());
-        if at_alnum_boundary && input[i..].starts_with("AIza") {
-            let mut end = i + 4;
-            while end < bytes.len() && is_key_token_char(bytes[end]) {
-                end += 1;
-            }
-            if end - (i + 4) >= 10 {
-                out.push_str("[REDACTED]");
-                i = end;
-                continue;
-            }
-        }
-        let at_sk_boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'-');
-        if at_sk_boundary && input[i..].starts_with("sk-") {
-            let mut end = i + 3;
-            while end < bytes.len() && is_key_token_char(bytes[end]) {
-                end += 1;
-            }
-            if end - (i + 3) >= 8 {
-                out.push_str("[REDACTED]");
-                i = end;
-                continue;
-            }
-        }
-        let Some(ch) = input[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Redact exact known secrets plus common bearer tokens and provider API key shapes.
-#[must_use]
-pub fn redact_log_secrets(text: &str, extra_secrets: &[String]) -> String {
-    let mut cleaned = text.to_owned();
-    for secret in extra_secrets {
-        let trimmed = secret.trim();
-        if !trimmed.is_empty() {
-            cleaned = cleaned.replace(trimmed, "[REDACTED]");
-        }
-    }
-    let cleaned = redact_bearer_values(&cleaned);
-    redact_prefixed_api_keys(&cleaned)
 }
 
 /// Read an allow-listed runtime log tail (`"server"` or `"runner"`), strip ANSI escapes,
