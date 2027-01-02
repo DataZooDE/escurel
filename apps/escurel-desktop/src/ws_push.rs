@@ -43,6 +43,37 @@ impl Default for BackoffConfig {
     }
 }
 
+/// Apply bounded ±25% jitter to `base` using a uniform sample `unit_sample` in `[0.0, 1.0]`.
+#[must_use]
+pub fn jittered_backoff_delay_with_unit(base: Duration, unit_sample: f64) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let u = if unit_sample.is_finite() {
+        unit_sample.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let factor = 0.75 + 0.5 * u;
+    let nanos = (base.as_nanos() as f64 * factor).round().max(1.0);
+    if nanos >= u64::MAX as f64 {
+        Duration::from_nanos(u64::MAX)
+    } else {
+        Duration::from_nanos(nanos as u64)
+    }
+}
+
+/// Apply bounded ±25% CSPRNG-seeded jitter to a reconnect backoff delay so clients do not
+/// stampede the gateway simultaneously after a restart.
+#[must_use]
+pub fn jittered_backoff_delay(base: Duration) -> Duration {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..8]);
+    let raw = u64::from_le_bytes(bytes);
+    let unit = ((raw >> 11) as f64) / ((1u64 << 53) as f64);
+    jittered_backoff_delay_with_unit(base, unit)
+}
+
 /// Resolved WebSocket endpoint, optional bearer token (redacted in `Debug`), and config path.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WsConnectionConfig {
@@ -238,10 +269,9 @@ pub fn resolve_ws_connection(
                         .to_owned(),
                 );
             }
-            let effective_ws = profile
-                .workspace
+            let effective_ws = clean_ws
                 .as_deref()
-                .or(clean_ws.as_deref())
+                .or(profile.workspace.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
@@ -656,7 +686,7 @@ pub async fn run_push_loop<F, S>(
             delay = initial;
         }
 
-        let wait_delay = delay;
+        let wait_delay = jittered_backoff_delay(delay);
         delay = delay.saturating_mul(2).min(max);
 
         tokio::select! {
@@ -782,7 +812,7 @@ mod tests {
                 workspace: Some("ops".to_owned()),
                 token_file: Some(remote_tok.to_string_lossy().into_owned()),
             }),
-            Some("ignored"),
+            None,
         )
         .expect("resolve remote");
         assert_eq!(remote_cfg.url, "wss://team.escurel.example/w/ops/ws");
@@ -1383,6 +1413,69 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&tok_file).unwrap().trim(),
             "fresh-ws-tok"
+        );
+    }
+
+    #[test]
+    fn resolve_ws_connection_prefers_workspace_override_over_profile_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let remote_tok = dir.path().join("remote.tok");
+        std::fs::write(&remote_tok, "remote-jwt-multi\n").expect("write remote token");
+        let profile = RemoteGatewayProfile {
+            name: "team".to_owned(),
+            url: "https://team.escurel.example/mcp".to_owned(),
+            workspace: Some("personal".to_owned()),
+            token_file: Some(remote_tok.to_string_lossy().into_owned()),
+        };
+
+        let switched = resolve_ws_connection(
+            dir.path(),
+            None,
+            &GatewayTarget::Remote(profile.clone()),
+            Some("supplier-lead-times"),
+        )
+        .expect("resolve switched workspace");
+        assert_eq!(
+            switched.url,
+            "wss://team.escurel.example/w/supplier-lead-times/ws"
+        );
+        assert_eq!(switched.workspace.as_deref(), Some("supplier-lead-times"));
+
+        let fallback =
+            resolve_ws_connection(dir.path(), None, &GatewayTarget::Remote(profile), None)
+                .expect("resolve fallback workspace");
+        assert_eq!(fallback.url, "wss://team.escurel.example/w/personal/ws");
+        assert_eq!(fallback.workspace.as_deref(), Some("personal"));
+    }
+
+    #[test]
+    fn jittered_backoff_delay_is_bounded_and_spreads_reconnects() {
+        let base = Duration::from_secs(10);
+        let min_bound = Duration::from_millis(7_500);
+        let max_bound = Duration::from_millis(12_500);
+
+        assert_eq!(
+            jittered_backoff_delay_with_unit(Duration::ZERO, 0.5),
+            Duration::ZERO
+        );
+        assert_eq!(jittered_backoff_delay_with_unit(base, 0.0), min_bound);
+        assert_eq!(jittered_backoff_delay_with_unit(base, 0.5), base);
+        assert_eq!(jittered_backoff_delay_with_unit(base, 1.0), max_bound);
+        assert_eq!(jittered_backoff_delay_with_unit(base, f64::NAN), base);
+
+        let mut distinct = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let d = jittered_backoff_delay(base);
+            assert!(
+                d >= min_bound && d <= max_bound,
+                "jittered delay {d:?} outside ±25% bounds [{min_bound:?}, {max_bound:?}]"
+            );
+            distinct.insert(d.as_nanos());
+        }
+        assert!(
+            distinct.len() > 20,
+            "expected CSPRNG jitter spread, got only {} distinct values",
+            distinct.len()
         );
     }
 }

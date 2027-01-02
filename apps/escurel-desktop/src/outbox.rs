@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,6 +23,82 @@ pub const DEFAULT_MAX_QUEUE_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_MAX_QUEUE_ITEMS: usize = 500;
 const MAX_EVENT_ID_LEN: usize = 128;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const RENAME_SHARING_MAX_RETRIES: usize = 8;
+const RENAME_SHARING_BASE_DELAY: Duration = Duration::from_millis(10);
+const RENAME_SHARING_MAX_DELAY: Duration = Duration::from_millis(100);
+
+fn format_size_short_mb(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", (bytes as f64) / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", (bytes as f64) / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_max_limit_short(max_bytes: u64) -> String {
+    const MIB_U64: u64 = 1024 * 1024;
+    if max_bytes >= MIB_U64 && max_bytes.is_multiple_of(MIB_U64) {
+        format!("{} MB", max_bytes / MIB_U64)
+    } else {
+        format_size_short_mb(max_bytes)
+    }
+}
+
+/// Format a plain-English file-size rejection message using MB/KB labels (never raw byte limits).
+#[must_use]
+pub fn format_file_too_large_error(actual_bytes: Option<u64>, max_bytes: u64) -> String {
+    let max_label = format_max_limit_short(max_bytes);
+    match actual_bytes {
+        Some(actual) if actual > max_bytes => format!(
+            "File is too large ({}). Maximum size is {max_label}.",
+            format_size_short_mb(actual)
+        ),
+        _ => format!("File is too large. Maximum size is {max_label}."),
+    }
+}
+
+fn is_transient_fs_sharing_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn retry_transient_fs_op<F>(
+    max_retries: usize,
+    base_delay: Duration,
+    mut op: F,
+) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let mut attempt = 0usize;
+    let mut delay = base_delay;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_fs_sharing_error(&err) && attempt < max_retries => {
+                attempt += 1;
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                    delay = delay.saturating_mul(2).min(RENAME_SHARING_MAX_DELAY);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn atomic_replace_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
+    retry_transient_fs_op(
+        RENAME_SHARING_MAX_RETRIES,
+        RENAME_SHARING_BASE_DELAY,
+        || escurel_local::atomic_replace_file(src, dst),
+    )
+    .map_err(|e| format!("failed to rename {} into place: {e}", dst.display()))
+}
 
 /// Configurable per-blob and aggregate outbox limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,38 +360,22 @@ pub(crate) fn write_atomic_0600(target: &Path, bytes: &[u8]) -> Result<(), Strin
         .ok_or_else(|| format!("target path has no parent directory: {}", target.display()))?;
     ensure_dir_private(parent)?;
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp_name = format!(
-        ".{}.{}.{nanos}.tmp",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
+    let (mut file, tmp_path) = escurel_local::create_randomized_temp_file(target, true)
+        .map_err(|e| format!("failed to create temp file for {}: {e}", target.display()))?;
 
     let write_res = (|| -> Result<(), String> {
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|e| format!("failed to create temp file {}: {e}", tmp_path.display()))?;
         file.write_all(bytes)
             .map_err(|e| format!("failed to write temp file {}: {e}", tmp_path.display()))?;
         file.sync_all()
             .map_err(|e| format!("failed to sync temp file {}: {e}", tmp_path.display()))?;
         drop(file);
-        std::fs::rename(&tmp_path, target)
-            .map_err(|e| format!("failed to rename {} into place: {e}", target.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("failed to set mode 0600 on {}: {e}", tmp_path.display()))?;
+        }
+        atomic_replace_with_retry(&tmp_path, target)?;
         Ok(())
     })();
 
@@ -335,31 +395,10 @@ fn write_streaming_0600<R: std::io::Read>(
         .ok_or_else(|| format!("target path has no parent directory: {}", target.display()))?;
     ensure_dir_private(parent)?;
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp_name = format!(
-        ".{}.{}.{nanos}.tmp",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
+    let (mut file, tmp_path) = escurel_local::create_randomized_temp_file(target, true)
+        .map_err(|e| format!("failed to create temp file for {}: {e}", target.display()))?;
 
     let write_res = (|| -> Result<(u64, String), String> {
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|e| format!("failed to create temp file {}: {e}", tmp_path.display()))?;
         let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
         let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
         let mut total: u64 = 0;
@@ -372,9 +411,7 @@ fn write_streaming_0600<R: std::io::Read>(
             }
             total = total.saturating_add(n as u64);
             if total > max_bytes {
-                return Err(format!(
-                    "blob size ({total} bytes) exceeds limit ({max_bytes} bytes)"
-                ));
+                return Err(format_file_too_large_error(None, max_bytes));
             }
             hasher.update(&buf[..n]);
             file.write_all(&buf[..n])
@@ -383,8 +420,13 @@ fn write_streaming_0600<R: std::io::Read>(
         file.sync_all()
             .map_err(|e| format!("failed to sync temp file {}: {e}", tmp_path.display()))?;
         drop(file);
-        std::fs::rename(&tmp_path, target)
-            .map_err(|e| format!("failed to rename {} into place: {e}", target.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("failed to set mode 0600 on {}: {e}", tmp_path.display()))?;
+        }
+        atomic_replace_with_retry(&tmp_path, target)?;
         let digest = hasher
             .finish()
             .as_ref()
@@ -870,9 +912,9 @@ impl OutboxStore {
     pub fn enqueue_blob_bytes(&self, input: BlobCapture) -> Result<OutboxItem, String> {
         let len = input.bytes.len();
         if len > self.config.max_blob_bytes {
-            return Err(format!(
-                "blob size ({len} bytes) exceeds limit ({} bytes)",
-                self.config.max_blob_bytes
+            return Err(format_file_too_large_error(
+                Some(len as u64),
+                self.config.max_blob_bytes as u64,
             ));
         }
         self.enqueue_blob_reader(
@@ -947,7 +989,7 @@ impl OutboxStore {
             let _ = std::fs::remove_file(&stage_path);
             return Err("outbox byte quota reached; existing captures retained safely".to_owned());
         }
-        if let Err(e) = std::fs::rename(&stage_path, &blob_path) {
+        if let Err(e) = atomic_replace_with_retry(&stage_path, &blob_path) {
             let _ = std::fs::remove_file(&stage_path);
             return Err(format!("failed to finalize staged blob: {e}"));
         }
@@ -2301,5 +2343,113 @@ mod tests {
             fs_human,
             "Could not send this capture right now. Please try again."
         );
+    }
+
+    #[test]
+    fn oversized_blob_enqueue_returns_plain_english_mb_without_raw_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = OutboxStore::new(tmp.path().to_path_buf()).unwrap();
+        let oversized_len = (14.2 * 1024.0 * 1024.0) as usize;
+        let err = store
+            .enqueue_blob_bytes(BlobCapture {
+                event_id: Some("evt-big-1".to_owned()),
+                workspace: Some("personal".to_owned()),
+                target_id: Some("local".to_owned()),
+                filename: "video.mp4".to_owned(),
+                mime: "video/mp4".to_owned(),
+                bytes: vec![0u8; oversized_len],
+                title: None,
+                label_skill: None,
+                conversation: None,
+            })
+            .expect_err("oversized blob must be rejected");
+        assert_eq!(err, "File is too large (14.2 MB). Maximum size is 11 MB.");
+        assert!(
+            !err.contains("11534336"),
+            "must never expose raw byte limit: {err}"
+        );
+    }
+
+    #[test]
+    fn retry_transient_fs_op_retries_sharing_violations_and_fails_fast_on_other_errors() {
+        // 1) Transient PermissionDenied / Windows ERROR_SHARING_VIOLATION (32) / ERROR_ACCESS_DENIED (5)
+        //    retries until success within budget.
+        let mut attempts = 0usize;
+        retry_transient_fs_op(4, Duration::ZERO, || {
+            attempts += 1;
+            match attempts {
+                1 => Err(std::io::Error::from_raw_os_error(32)),
+                2 => Err(std::io::Error::from_raw_os_error(5)),
+                3 => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "locked by indexer",
+                )),
+                _ => Ok(()),
+            }
+        })
+        .expect("should succeed once transient sharing lock clears");
+        assert_eq!(attempts, 4);
+
+        // 2) Non-transient NotFound fails immediately on attempt 1 without retrying.
+        let mut nf_attempts = 0usize;
+        let nf_err = retry_transient_fs_op(5, Duration::ZERO, || {
+            nf_attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing source",
+            ))
+        })
+        .expect_err("NotFound must not be retried");
+        assert_eq!(nf_attempts, 1);
+        assert_eq!(nf_err.kind(), std::io::ErrorKind::NotFound);
+
+        // 3) Exhausting retry budget returns the final sharing error cleanly.
+        let mut exhausted = 0usize;
+        let ex_err = retry_transient_fs_op(3, Duration::ZERO, || {
+            exhausted += 1;
+            Err(std::io::Error::from_raw_os_error(32))
+        })
+        .expect_err("exhausted retries must error");
+        assert_eq!(exhausted, 4); // 1 initial + 3 retries
+        assert_eq!(ex_err.raw_os_error(), Some(32));
+    }
+
+    #[test]
+    fn write_atomic_0600_uses_randomized_temps_enforces_0600_and_survives_concurrent_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("state").join("queue.json");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let t = target.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..8 {
+                        let payload = format!(r#"{{"worker":{i},"iter":{iter}}}"#);
+                        write_atomic_0600(&t, payload.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_body = std::fs::read_to_string(&target).unwrap();
+        let parsed: Value =
+            serde_json::from_str(&final_body).expect("final file must be valid JSON");
+        assert!(parsed.get("worker").is_some());
+
+        // Zero leftover temp files in directory!
+        let entries: Vec<String> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(entries, vec!["queue.json".to_owned()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

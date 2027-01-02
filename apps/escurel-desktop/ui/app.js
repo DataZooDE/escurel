@@ -207,6 +207,29 @@
     return stripped || fallback;
   }
 
+  /** Plain-English humanizer for mobile & desktop OAuth sign-in errors. */
+  function humanizeOAuthError(err) {
+    const raw = sanitizeToastText(errorText(err), 280);
+    if (!raw) return "Sign-in failed. Please try again.";
+    const lower = raw.toLowerCase();
+    if (/access_denied|cancelled|canceled|user_cancelled/.test(lower)) {
+      return "Sign-in was cancelled. Tap Sign in to try again.";
+    }
+    if (/timed out waiting for oauth|timeout/.test(lower)) {
+      return "Sign-in timed out. Tap Sign in to try again.";
+    }
+    if (/state mismatch|csrf/.test(lower)) {
+      return "Sign-in could not be verified. Please try again.";
+    }
+    if (/registration rejected|invalid_client/.test(lower)) {
+      return "Could not start sign-in with this gateway. Check the gateway address and try again.";
+    }
+    if (/token exchange|invalid_grant|missing authorization code/.test(lower)) {
+      return "Sign-in expired before completing. Tap Sign in to try again.";
+    }
+    return humanizeDesktopError(raw, "Sign-in failed. Please try again.");
+  }
+
   function tauriInvoke(cmd, args) {
     const fn =
       window.__TAURI__?.core?.invoke ||
@@ -340,6 +363,7 @@
     qcSendToItems: [],
     qcSendToMode: "extract_index",
     qcStagedFiles: [],
+    qcStagedEnqueuedIds: [],
     qcSubmitting: false,
     qcReceipt: null,
     qcMediaRecorder: null,
@@ -359,6 +383,7 @@
     mobilePairFeedbackKind: "",
     mobilePairSheetOpen: false,
     mobilePairSheetError: "",
+    mobileGwOAuthBusy: false,
     mobileSkills: [],
     mobileSkillsLoadedKey: "",
     availableSkills: [],
@@ -3013,6 +3038,7 @@
   }
 
   let refreshCloudGatewayStatusFn = null;
+  let renderCloudGatewayWorkspacesFn = null;
   let handleDesktopPairUriFn = null;
 
   function isMobileShell() {
@@ -5330,6 +5356,16 @@
     if (state.platformMobile && skillsList) {
       skillsList.classList.toggle("hidden", active);
     }
+    const settingsModal = $("modal-mobile-settings");
+    if (state.platformMobile && settingsModal && !settingsModal.classList.contains("hidden")) {
+      const connDesc = $("mobile-settings-conn-desc");
+      const activeGw = (state.snapshot?.remote_gateways || []).find(
+        (g) => `remote:${g.name}` === getActiveTargetId(state.snapshot)
+      );
+      if (connDesc && typeof getMobileConnectionStatusText === "function") {
+        connDesc.textContent = getMobileConnectionStatusText(activeGw);
+      }
+    }
   }
 
   function markPhoneOffline(err) {
@@ -6691,6 +6727,9 @@
   }
 
   function renderSettingsView(snap) {
+    if (typeof renderCloudGatewayWorkspacesFn === "function") {
+      renderCloudGatewayWorkspacesFn();
+    }
     const sw = $("autostart-switch");
     const enabled = Boolean(snap.autostart_enabled);
     sw.setAttribute("aria-checked", String(enabled));
@@ -8465,8 +8504,113 @@
       sasWaitingApproval: false,
       busy: false,
       unpairConfirmOpen: false,
+      lastStatus: null,
+      savedWorkspaces: [],
+      selectedWorkspaces: [],
+      workspacesDirty: false,
+      savingWorkspaces: false,
     };
     const DEFAULT_CLOUD_GATEWAY_URL = "https://gateway.escurel.io";
+    function getKnownLocalWorkspaceNames() {
+      const list = Array.isArray(state.snapshot?.status?.workspaces)
+        ? state.snapshot.status.workspaces
+        : [];
+      const names = [];
+      for (const ws of list) {
+        const name = String(ws?.name || "").trim();
+        if (name && !names.includes(name)) names.push(name);
+      }
+      return names;
+    }
+    function sameWorkspaceSet(a, b) {
+      const sa = Array.from(new Set((Array.isArray(a) ? a : []).map(String))).sort();
+      const sb = Array.from(new Set((Array.isArray(b) ? b : []).map(String))).sort();
+      return sa.length === sb.length && sa.every((v, i) => v === sb[i]);
+    }
+    function renderGatewaySharedWorkspaces(st = gwState.lastStatus) {
+      const sharedKbsRow = $("gw-shared-kbs-row");
+      const sharedKbsList = $("gw-shared-kbs-list");
+      const sharedKbsHint = $("gw-shared-kbs-hint");
+      const saveBtn = $("gw-shared-kbs-save-btn");
+      if (!sharedKbsRow || !sharedKbsList) return;
+
+      const paired = Boolean(st && st.paired);
+      const localNames = getKnownLocalWorkspaceNames();
+      const saved = paired
+        ? (Array.isArray(st?.workspaces) && st.workspaces.length > 0
+            ? st.workspaces.map((w) => String(w || "").trim()).filter(Boolean)
+            : ["personal"])
+        : [];
+      const allNames = [];
+      for (const name of [...localNames, ...saved]) {
+        if (name && !allNames.includes(name)) allNames.push(name);
+      }
+
+      gwState.savedWorkspaces = saved.slice();
+      if (!gwState.workspacesDirty) {
+        if (paired) {
+          gwState.selectedWorkspaces = saved.slice();
+        } else {
+          const activeWs = getActiveWorkspace(state.snapshot)?.name;
+          const fallback = activeWs && allNames.includes(activeWs) ? [activeWs] : allNames.slice(0, 1);
+          gwState.selectedWorkspaces = fallback;
+        }
+      } else {
+        gwState.selectedWorkspaces = gwState.selectedWorkspaces.filter((name) =>
+          allNames.includes(name)
+        );
+      }
+
+      if (!allNames.length || (gwState.sasPending && !paired)) {
+        sharedKbsRow.classList.add("hidden");
+        saveBtn?.classList.add("hidden");
+        return;
+      }
+
+      const selectedSet = new Set(gwState.selectedWorkspaces);
+      sharedKbsList.replaceChildren();
+      for (const wsName of allNames) {
+        const checkbox = el("input", {
+          type: "checkbox",
+          value: wsName,
+          checked: selectedSet.has(wsName),
+          disabled: Boolean(gwState.savingWorkspaces || gwState.busy),
+          "aria-label": `Share ${wsName} knowledge base`,
+          onChange: (e) => {
+            const next = new Set(gwState.selectedWorkspaces);
+            if (e.target.checked) next.add(wsName);
+            else next.delete(wsName);
+            gwState.selectedWorkspaces = allNames.filter((n) => next.has(n));
+            gwState.workspacesDirty = paired
+              ? !sameWorkspaceSet(gwState.selectedWorkspaces, gwState.savedWorkspaces)
+              : true;
+            renderGatewaySharedWorkspaces(gwState.lastStatus);
+          },
+        });
+        sharedKbsList.appendChild(
+          el("label", { class: "gw-kb-check" }, [checkbox, el("span", { text: wsName })])
+        );
+      }
+
+      const emptySelection = gwState.selectedWorkspaces.length === 0;
+      if (sharedKbsHint) {
+        sharedKbsHint.textContent = emptySelection
+          ? "Select at least one knowledge base to share."
+          : paired
+            ? "Choose which knowledge bases are available on your phone and connected AI clients."
+            : "Choose which knowledge bases to expose when you pair this computer.";
+      }
+
+      if (saveBtn) {
+        const showSave = paired && !sameWorkspaceSet(gwState.selectedWorkspaces, gwState.savedWorkspaces);
+        saveBtn.classList.toggle("hidden", !showSave);
+        setButtonLoading(saveBtn, gwState.savingWorkspaces, "Saving…", "Save");
+        saveBtn.disabled = Boolean(gwState.savingWorkspaces || emptySelection);
+      }
+
+      sharedKbsRow.classList.remove("hidden");
+    }
+    renderCloudGatewayWorkspacesFn = () => renderGatewaySharedWorkspaces(gwState.lastStatus);
     function formatSasCode(raw) {
       const digits = String(raw || "").replace(/\s+/g, "");
       if (/^\d{6}$/.test(digits)) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
@@ -8518,6 +8662,7 @@
       const rLabel = (st && st.reachability_label)
         || (rKind === "connected" ? "Connected" : rKind === "connecting" ? "Connecting…" : rKind === "off" ? "Off" : rKind === "error" ? `Error: ${st?.reachability_error || "disconnected"}` : "Not connected");
 
+      gwState.lastStatus = st || null;
       gwState.paired = paired;
       gwState.reachableFromPhone = reachable;
       gwState.reachabilityKind = rKind;
@@ -8569,13 +8714,7 @@
             ? "Keep this computer connected automatically while Escurel Desktop is running."
             : "Off — your phone will see \"Your computer is not connected right now\".";
         }
-        if (sharedKbsRow && sharedKbsList) {
-          sharedKbsList.replaceChildren();
-          for (const wsName of wsList) {
-            sharedKbsList.appendChild(el("span", { class: "gw-kb-chip", text: String(wsName) }));
-          }
-          sharedKbsRow.classList.remove("hidden");
-        }
+        renderGatewaySharedWorkspaces(st);
         // When paired, show ONLY the paired status card — never the initial pairing UI.
         pairRow?.classList.add("hidden");
         if (!gwState.sasPending) sasBox?.classList.add("hidden");
@@ -8587,12 +8726,12 @@
         originEl?.classList.add("hidden");
         metaEl?.classList.add("hidden");
         reachableRow?.classList.add("hidden");
-        sharedKbsRow?.classList.add("hidden");
         if (statusEl) {
           statusEl.textContent = "Connect this desktop to access your knowledge base from your phone and AI clients without a VPN or open ports.";
         }
         pairRow?.classList.toggle("hidden", gwState.sasPending);
         sasBox?.classList.toggle("hidden", !gwState.sasPending);
+        renderGatewaySharedWorkspaces(st);
         openBtn?.classList.remove("hidden");
         unpairBtn?.classList.add("hidden");
         unpairStrip?.classList.add("hidden");
@@ -8619,6 +8758,28 @@
     $("gw-refresh-btn")?.addEventListener("click", () => {
       setGwFeedback("", "");
       void refreshCloudGatewayStatus();
+    });
+    $("gw-shared-kbs-save-btn")?.addEventListener("click", async () => {
+      if (gwState.savingWorkspaces || !gwState.paired) return;
+      const selected = gwState.selectedWorkspaces.slice();
+      if (!selected.length) {
+        setGwFeedback("warning", "Select at least one knowledge base to share.");
+        return;
+      }
+      gwState.savingWorkspaces = true;
+      renderGatewaySharedWorkspaces(gwState.lastStatus);
+      setGwFeedback("running", "Updating shared knowledge bases…");
+      try {
+        const updated = await tauriInvoke("gateway_set_workspaces_cmd", { workspaces: selected });
+        gwState.workspacesDirty = false;
+        setGwFeedback("ok", "Updated shared knowledge bases.");
+        applyCloudGatewayUi(updated);
+      } catch (err) {
+        setGwError(err);
+      } finally {
+        gwState.savingWorkspaces = false;
+        renderGatewaySharedWorkspaces(gwState.lastStatus);
+      }
     });
     $("gw-open-console-btn")?.addEventListener("click", async () => {
       const targetUrl = gwState.origin || DEFAULT_CLOUD_GATEWAY_URL;
@@ -8883,6 +9044,12 @@
         return;
       }
 
+      const selectedWorkspaces = gwState.selectedWorkspaces.slice();
+      if (getKnownLocalWorkspaceNames().length > 0 && selectedWorkspaces.length === 0) {
+        setGwFeedback("warning", "Select at least one knowledge base to share.");
+        return;
+      }
+
       gwState.busy = true;
       if (btn) {
         btn.disabled = true;
@@ -8890,7 +9057,10 @@
       }
       setGwFeedback("running", "Contacting gateway to verify pairing link…");
       try {
-        const sas = await tauriInvoke("gateway_pair_start_cmd", { uri: classified.uri });
+        const pairPayload = selectedWorkspaces.length > 0
+          ? { uri: classified.uri, workspaces: selectedWorkspaces }
+          : { uri: classified.uri };
+        const sas = await tauriInvoke("gateway_pair_start_cmd", pairPayload);
         gwState.sasPending = true;
         gwState.sasWaitingApproval = false;
         const codeEl = $("gw-sas-code");
@@ -9044,21 +9214,31 @@
       void refreshCloudGatewayStatus();
     });
     tauriListen?.("escurel://gateway-oauth-done", (event) => {
+      state.mobileGwOAuthBusy = false;
       if (event?.payload?.ok) {
         const profile = event.payload.profile;
         const statusEl = $("gw-status-text");
         if (statusEl) statusEl.textContent = `Signed in (${profile})`;
+        state.mobileGwError = "";
         if (state.platformMobile) {
           closeMobilePairSheet();
         }
+        setToast("success", "Signed in.");
         void refresh();
       } else {
         const msg = String(event?.payload?.error || "OAuth sign-in failed");
-        if (state.platformMobile && state.mobilePairSheetOpen) {
-          state.mobilePairSheetError = msg;
+        const friendly = humanizeOAuthError(msg);
+        if (state.platformMobile) {
+          state.mobileGwError = friendly;
+          state.mobilePairStep = "signin";
+          const wasClosed = !state.mobilePairSheetOpen;
+          state.mobilePairSheetOpen = true;
           renderMobilePairSheet(state.snapshot);
+          if (wasClosed) {
+            openModal("modal-mobile-pair", { onClose: () => closeMobilePairSheet() });
+          }
         } else {
-          setGwError(msg);
+          setGwError(friendly);
         }
       }
     });
@@ -10532,7 +10712,7 @@
     rescheduleBackgroundPolling();
   }
 
-  const MAX_CAPTURE_FILE_BYTES = 50 * 1024 * 1024;
+  const MAX_CAPTURE_FILE_BYTES = 11 * 1024 * 1024;
   const ALLOWED_QR_TAGS = new Set([
     "svg",
     "rect",
@@ -10622,6 +10802,61 @@
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function formatMaxLimitShort(maxBytes) {
+    const mib = 1024 * 1024;
+    if (maxBytes >= mib && maxBytes % mib === 0) {
+      return `${maxBytes / mib} MB`;
+    }
+    return formatFileSizeShort(maxBytes);
+  }
+
+  function formatFileTooLargeMessage(sizeBytes, maxBytes = MAX_CAPTURE_FILE_BYTES) {
+    const maxLabel = formatMaxLimitShort(maxBytes);
+    if (typeof sizeBytes === "number" && Number.isFinite(sizeBytes) && sizeBytes > maxBytes) {
+      return `File is too large (${formatFileSizeShort(sizeBytes)}). Maximum size is ${maxLabel}.`;
+    }
+    return `File is too large. Maximum size is ${maxLabel}.`;
+  }
+
+  function didEnqueuedItemsDeliver(report, enqueuedIds) {
+    const ids = Array.isArray(enqueuedIds)
+      ? enqueuedIds.map((id) => String(id || "").trim()).filter(Boolean)
+      : [];
+    const deliveredItems = Array.isArray(report?.delivered_items) ? report.delivered_items : null;
+    if (ids.length > 0 && deliveredItems !== null) {
+      const deliveredSet = new Set(
+        deliveredItems
+          .map((item) => (typeof item === "string" ? item : item?.event_id))
+          .map((id) => String(id || "").trim())
+          .filter(Boolean)
+      );
+      return ids.every((id) => deliveredSet.has(id));
+    }
+    const deliveredCount = Number(report?.delivered || 0);
+    const remainingCount = Number(report?.remaining || 0);
+    if (ids.length > 0) {
+      return deliveredCount >= ids.length && remainingCount === 0;
+    }
+    return deliveredCount > 0 && remainingCount === 0;
+  }
+
+  function getMobileConnectionStatusText(activeGw) {
+    if (!activeGw) {
+      return "Connect to your computer or sign in to sync your notes.";
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      return "Offline — waiting for internet connection";
+    }
+    const offlineState = phoneOfflineBackoff?.state?.();
+    if (offlineState && offlineState.offlineSinceMs !== null) {
+      const attempts = Number(offlineState.attempts || 0);
+      return attempts > 1
+        ? "Computer offline — reconnecting automatically…"
+        : "Reconnecting to your computer…";
+    }
+    return "Connected";
   }
 
   function populateWorkspaceSelect(selectEl, snap, preferred) {
@@ -10776,9 +11011,7 @@
         : "Not connected";
     }
     if (connDesc) {
-      connDesc.textContent = activeGw
-        ? "Connected"
-        : "Connect to your computer or sign in to sync your notes.";
+      connDesc.textContent = getMobileConnectionStatusText(activeGw);
     }
     if (connBtn) connBtn.textContent = activeGw ? "Manage" : "Connect";
     if (acctSection) acctSection.classList.toggle("hidden", !activeGw);
@@ -11027,7 +11260,7 @@
     }
     if (file.size > MAX_CAPTURE_FILE_BYTES) {
       if (errEl) {
-        errEl.textContent = `File exceeds 50 MB limit (${formatFileSizeShort(file.size)}).`;
+        errEl.textContent = formatFileTooLargeMessage(file.size, MAX_CAPTURE_FILE_BYTES);
         errEl.classList.remove("hidden");
       }
       return;
@@ -11213,15 +11446,24 @@
     }
   }
 
-  function pickRecommendedSendToMode(items) {
-    if (!Array.isArray(items) || !items.length) return "extract_index";
-    if (items.some((item) => item?.recommended_mode === "extract_index")) {
+  function isSendToRemoteTarget(snap) {
+    const wsSelect = $("qc-workspace");
+    const selectedTargetId = wsSelect?.selectedOptions?.[0]?.dataset?.targetId || "";
+    if (selectedTargetId) return selectedTargetId !== "local";
+    return isRemoteTargetActive(snap);
+  }
+
+  function pickRecommendedSendToMode(items, { remoteTarget = false } = {}) {
+    if (!Array.isArray(items) || !items.length) {
+      return remoteTarget ? "convert_markdown" : "extract_index";
+    }
+    if (!remoteTarget && items.some((item) => item?.recommended_mode === "extract_index")) {
       return "extract_index";
     }
     if (items.some((item) => item?.recommended_mode === "convert_markdown")) {
       return "convert_markdown";
     }
-    return "attach_raw";
+    return remoteTarget ? "convert_markdown" : "attach_raw";
   }
 
   function sendToBadgeLabel(item) {
@@ -11254,7 +11496,9 @@
       }
       state.qcSendToItems = items;
       state.qcSendToPaths = items.map((item) => String(item.path));
-      state.qcSendToMode = pickRecommendedSendToMode(items);
+      state.qcSendToMode = pickRecommendedSendToMode(items, {
+        remoteTarget: isRemoteTargetActive(state.snapshot),
+      });
       openQuickCaptureModal({
         sendTo: true,
         workspace: getEffectiveWorkspaceName(state.snapshot),
@@ -11379,6 +11623,7 @@
     state.qcOpen = true;
     state.qcReceipt = null;
     state.qcSubmitting = false;
+    state.qcStagedEnqueuedIds = [];
     const incomingStaged = Array.isArray(prefill.stagedFiles)
       ? prefill.stagedFiles.filter((f) => f && f.stagingName)
       : [];
@@ -11443,6 +11688,7 @@
     state.qcSendToItems = [];
     state.qcSendToMode = "extract_index";
     state.qcStagedFiles = [];
+    state.qcStagedEnqueuedIds = [];
     state.qcReceipt = null;
     state.qcSubmitting = false;
     closeModal("modal-quick-capture");
@@ -11511,6 +11757,8 @@
     const mediaActions = $("qc-media-actions");
     const drop = $("qc-file-drop");
     const bodyField = $("qc-body-field");
+    const titleField = $("qc-title-field");
+    const skillField = $("qc-skill-field");
 
     sendToSection?.classList.toggle("hidden", !isSendTo);
     stagedSection?.classList.toggle("hidden", !isStagedShare);
@@ -11518,6 +11766,10 @@
     mediaActions?.classList.toggle("hidden", isSendTo || isStagedShare);
     drop?.classList.toggle("hidden", isSendTo || isStagedShare);
     bodyField?.classList.toggle("hidden", isSendTo);
+    if (!isSendTo) {
+      titleField?.classList.remove("hidden");
+      skillField?.classList.remove("hidden");
+    }
 
     if (isStagedShare) {
       const countEl = $("qc-staged-count");
@@ -11602,14 +11854,33 @@
           listEl.appendChild(li);
         }
       }
+      const remoteTarget = isSendToRemoteTarget(state.snapshot);
+      if (remoteTarget && state.qcSendToMode === "extract_index") {
+        state.qcSendToMode = pickRecommendedSendToMode(state.qcSendToItems, {
+          remoteTarget: true,
+        });
+      }
       for (const btn of document.querySelectorAll("#qc-mode-segmented .seg-btn")) {
-        const active = btn.dataset.qcMode === state.qcSendToMode;
+        const isExtract = btn.dataset.qcMode === "extract_index";
+        const disabled = isExtract && remoteTarget;
+        btn.disabled = disabled;
+        btn.setAttribute("aria-disabled", String(disabled));
+        btn.title = disabled
+          ? "Extract & Index is only available for your local knowledge base."
+          : "";
+        const active = !disabled && btn.dataset.qcMode === state.qcSendToMode;
         btn.classList.toggle("active", active);
         btn.setAttribute("aria-checked", String(active));
       }
+      const hideMetaFields = state.qcSendToMode === "extract_index";
+      titleField?.classList.toggle("hidden", hideMetaFields);
+      skillField?.classList.toggle("hidden", hideMetaFields);
       const modeHint = $("qc-mode-hint");
       if (modeHint) {
-        modeHint.textContent = QC_MODE_HINTS[state.qcSendToMode] || "";
+        const baseHint = QC_MODE_HINTS[state.qcSendToMode] || "";
+        modeHint.textContent = remoteTarget
+          ? `${baseHint} Extract & Index is only available for your local knowledge base.`
+          : baseHint;
       }
       if (submitBtn) {
         setButtonLoading(submitBtn, state.qcSubmitting, "Sending…", "Send");
@@ -11687,15 +11958,22 @@
     };
     try {
       if (isSendTo) {
+        if (state.qcSendToMode === "extract_index" && isSendToRemoteTarget(state.snapshot)) {
+          throw new Error(
+            "Extract & Index is only available for your local knowledge base. Choose Convert to Markdown or Attach Original."
+          );
+        }
         if (state.qcSendToMode !== "extract_index") {
           await ensureSelectedTargetActive();
         }
+        const effectiveTitle = state.qcSendToMode === "extract_index" ? null : title || null;
+        const effectiveSkill = state.qcSendToMode === "extract_index" ? null : labelSkill || null;
         const res = await tauriInvoke("execute_send_to_cmd", {
           paths: state.qcSendToPaths,
           workspace,
           mode: state.qcSendToMode,
-          title: title || null,
-          labelSkill: labelSkill || null,
+          title: effectiveTitle,
+          labelSkill: effectiveSkill,
         });
         const delivered = Boolean(res?.delivered);
         const remaining = Number(res?.queued_remaining || 0);
@@ -11720,10 +11998,14 @@
       } else {
         await ensureSelectedTargetActive();
         if (isStagedShare) {
+          const priorIds = state.qcStagedEnqueuedIds.slice();
+          const currentIds = [];
           const filesToSend = state.qcStagedFiles.slice();
-          let enqueuedCount = 0;
           for (const item of filesToSend) {
-            await tauriInvoke("outbox_enqueue_staged_file_cmd", {
+            if (typeof item.sizeBytes === "number" && item.sizeBytes > MAX_CAPTURE_FILE_BYTES) {
+              throw new Error(formatFileTooLargeMessage(item.sizeBytes, MAX_CAPTURE_FILE_BYTES));
+            }
+            const enq = await tauriInvoke("outbox_enqueue_staged_file_cmd", {
               workspace,
               stagingName: item.stagingName,
               filename: item.filename || "shared-file.bin",
@@ -11731,23 +12013,45 @@
               title: title || item.title || item.filename || null,
               labelSkill: labelSkill || null,
             });
-            enqueuedCount += 1;
+            state.qcStagedFiles = state.qcStagedFiles.filter(
+              (f) => f.stagingName !== item.stagingName
+            );
+            const evId = String(enq?.event_id || "");
+            if (evId) {
+              state.qcStagedEnqueuedIds.push(evId);
+              currentIds.push(evId);
+            }
           }
           if (body) {
             const isUrl = /^https?:\/\/\S+$/i.test(body);
-            await tauriInvoke("outbox_enqueue_text_cmd", {
+            const enqText = await tauriInvoke("outbox_enqueue_text_cmd", {
               workspace,
               title: title || null,
               body,
               mime: isUrl ? "text/uri-list" : "text/markdown",
               labelSkill: labelSkill || null,
             });
-            enqueuedCount += 1;
+            const evId = String(enqText?.event_id || "");
+            if (evId) {
+              state.qcStagedEnqueuedIds.push(evId);
+              currentIds.push(evId);
+            }
           }
+          const enqueuedCount = priorIds.length + currentIds.length || filesToSend.length;
           state.qcStagedFiles = [];
+          state.qcStagedEnqueuedIds = [];
           const report = await flushOutboxAndRefresh();
           const remaining = Number(report?.remaining || 0);
-          const delivered = remaining === 0;
+          const pendingOutboxIds = new Set(
+            (Array.isArray(state.outboxItems) ? state.outboxItems : [])
+              .map((it) => String(it?.event_id || "").trim())
+              .filter(Boolean)
+          );
+          const currentDelivered = didEnqueuedItemsDeliver(report, currentIds);
+          const priorDelivered = priorIds.every(
+            (id) => !pendingOutboxIds.has(id) || didEnqueuedItemsDeliver(report, [id])
+          );
+          const delivered = currentDelivered && priorDelivered;
           const itemLabel = enqueuedCount === 1 ? "1 item" : `${enqueuedCount} items`;
           state.qcReceipt = delivered
             ? {
@@ -11767,10 +12071,14 @@
                 desc: `Saved safely in your local outbox for ${workspace}. Will send automatically when reachable.`,
               };
         } else {
+          let enqueuedId = "";
           if (state.qcFile) {
+            if (state.qcFile.size > MAX_CAPTURE_FILE_BYTES) {
+              throw new Error(formatFileTooLargeMessage(state.qcFile.size, MAX_CAPTURE_FILE_BYTES));
+            }
             const buf = await state.qcFile.arrayBuffer();
             const bytesB64 = arrayBufferToBase64(buf);
-            await tauriInvoke("outbox_enqueue_file_cmd", {
+            const enq = await tauriInvoke("outbox_enqueue_file_cmd", {
               workspace,
               filename: state.qcFile.name || "capture.bin",
               mime: state.qcFile.type || "application/octet-stream",
@@ -11778,19 +12086,21 @@
               title: title || null,
               labelSkill: labelSkill || null,
             });
+            enqueuedId = String(enq?.event_id || "");
           } else {
             const isUrl = /^https?:\/\/\S+$/i.test(body);
-            await tauriInvoke("outbox_enqueue_text_cmd", {
+            const enq = await tauriInvoke("outbox_enqueue_text_cmd", {
               workspace,
               title: title || null,
               body,
               mime: isUrl ? "text/uri-list" : "text/markdown",
               labelSkill: labelSkill || null,
             });
+            enqueuedId = String(enq?.event_id || "");
           }
 
           const report = await flushOutboxAndRefresh();
-          const delivered = Number(report?.delivered || 0) > 0 && Number(report?.remaining || 0) === 0;
+          const delivered = didEnqueuedItemsDeliver(report, enqueuedId ? [enqueuedId] : []);
           state.qcReceipt = delivered
             ? {
                 delivered: true,
@@ -12186,6 +12496,7 @@
     state.mobileGwError = "";
     state.mobileGwHint = "";
     state.mobileGwHostPreview = "";
+    state.mobileGwOAuthBusy = false;
     state.pendingPairUri = null;
     const input = $("mobile-pair-uri-paste");
     if (input) input.value = "";
@@ -12209,6 +12520,7 @@
     state.mobileGwError = "";
     state.mobileGwHint = "";
     state.mobileGwHostPreview = "";
+    state.mobileGwOAuthBusy = false;
     state.pendingPairUri = null;
     const input = $("mobile-pair-uri-paste");
     if (input) input.value = "";
@@ -12281,6 +12593,11 @@
     if (gwErrEl) {
       gwErrEl.textContent = state.mobileGwError || "";
       gwErrEl.classList.toggle("hidden", !state.mobileGwError);
+    }
+    const oauthBtn = $("mobile-gw-oauth-btn");
+    if (oauthBtn) {
+      setButtonLoading(oauthBtn, Boolean(state.mobileGwOAuthBusy), "Opening browser…", "Sign in");
+      oauthBtn.disabled = Boolean(state.mobileGwOAuthBusy);
     }
 
     if (step === "confirm" && pending) {
@@ -12618,12 +12935,17 @@
     $("qc-staged-clear-btn")?.addEventListener("click", () => {
       discardStagedFiles(state.qcStagedFiles);
       state.qcStagedFiles = [];
+      state.qcStagedEnqueuedIds = [];
       renderQuickCaptureModal(state.snapshot);
+    });
+    $("qc-workspace")?.addEventListener("change", () => {
+      if (state.qcOpen) renderQuickCaptureModal(state.snapshot);
     });
     for (const btn of document.querySelectorAll("#qc-mode-segmented .seg-btn")) {
       btn.addEventListener("click", () => {
         const mode = btn.dataset.qcMode;
-        if (!mode) return;
+        if (!mode || btn.disabled) return;
+        if (mode === "extract_index" && isSendToRemoteTarget(state.snapshot)) return;
         state.qcSendToMode = mode;
         renderQuickCaptureModal(state.snapshot);
       });
@@ -12855,6 +13177,7 @@
       state.mobileGwError = "";
       state.mobileGwHint = "";
       state.mobileGwHostPreview = "";
+      state.mobileGwOAuthBusy = false;
       renderMobilePairSheet(state.snapshot);
     });
     $("mobile-choose-signin-btn")?.addEventListener("click", () => {
@@ -12862,6 +13185,7 @@
       state.mobileGwError = "";
       state.mobileGwHint = "";
       state.mobileGwHostPreview = "";
+      state.mobileGwOAuthBusy = false;
       const gwInput = $("mobile-gw-url-input");
       if (gwInput && !gwInput.value.trim()) gwInput.value = "https://gateway.escurel.io";
       renderMobilePairSheet(state.snapshot);
@@ -12869,6 +13193,7 @@
     $("mobile-choose-scan-btn")?.addEventListener("click", () => {
       state.mobilePairStep = "scan";
       state.mobilePairSheetError = "";
+      state.mobileGwOAuthBusy = false;
       renderMobilePairSheet(state.snapshot);
     });
     $("mobile-gw-url-input")?.addEventListener("input", () => {
@@ -12879,19 +13204,26 @@
       }
     });
     $("mobile-gw-oauth-btn")?.addEventListener("click", async () => {
+      if (state.mobileGwOAuthBusy) return;
       const gatewayUrl = ($("mobile-gw-url-input")?.value || "").trim() || "https://gateway.escurel.io";
       const workspace = ($("mobile-gw-ws-input")?.value || "personal").trim() || "personal";
       const gwInput = $("mobile-gw-url-input");
       if (gwInput && !gwInput.value.trim()) gwInput.value = gatewayUrl;
+      state.mobileGwOAuthBusy = true;
       state.mobileGwError = "";
       renderMobilePairSheet(state.snapshot);
       try {
         const started = await tauriInvoke("gateway_oauth_start_cmd", { gatewayUrl, workspace });
         if (started?.authorize_url) {
           await tauriInvoke("open_external_url_cmd", { url: started.authorize_url });
+        } else {
+          state.mobileGwOAuthBusy = false;
+          state.mobileGwError = "Could not start sign-in. Please try again.";
+          renderMobilePairSheet(state.snapshot);
         }
       } catch (err) {
-        state.mobileGwError = errorText(err);
+        state.mobileGwOAuthBusy = false;
+        state.mobileGwError = humanizeOAuthError(err);
         renderMobilePairSheet(state.snapshot);
       }
     });

@@ -4735,8 +4735,9 @@ pub fn decode_base64_bounded(raw: &str, max_bytes: usize) -> Result<Vec<u8>, Str
         .and_then(|n| n.checked_sub(pad))
         .ok_or_else(|| "base64 size overflow".to_owned())?;
     if estimated > max_bytes {
-        return Err(format!(
-            "decoded file size ({estimated} bytes) exceeds limit ({max_bytes} bytes)"
+        return Err(crate::outbox::format_file_too_large_error(
+            Some(estimated as u64),
+            max_bytes as u64,
         ));
     }
 
@@ -6318,12 +6319,16 @@ pub fn call_remote_mcp(
     }
 
     let validated_base = validate_remote_gateway_url(&profile.url)?;
-    let effective_ws = profile
-        .workspace
-        .as_deref()
-        .or(workspace_override)
+    let effective_ws = workspace_override
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .workspace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
     let (base_url, mcp_suffix) = normalize_remote_base_and_suffix(&validated_base, effective_ws)?;
 
     let token_owned = if let Some(tf) = profile
@@ -13645,6 +13650,81 @@ sleep 30\n",
                 && reqs[0].contains("client_id=cli-revoke-1"),
             "expected RFC 7009 token & client_id form params, got: {}",
             reqs[0]
+        );
+    }
+
+    #[test]
+    fn call_remote_mcp_prefers_workspace_override_over_profile_default() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("app-data");
+        let token = "tok_multi_kb_switch_778899";
+        let token_file = dir.path().join("remote.token");
+        write_test_token_0600(&token_file, &format!("{token}\n"));
+
+        let ok_resp = |ws: &str| {
+            let rpc_resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "structuredContent": { "workspace": ws } }
+            });
+            let body = serde_json::to_string(&rpc_resp).unwrap();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        };
+
+        // 1) Explicit workspace_override ("supplier-lead-times") MUST override profile.workspace ("personal").
+        let (url1, rx1, h1) = spawn_mock_mcp_server(ok_resp("supplier-lead-times"));
+        let target1 = GatewayTarget::Remote(RemoteGatewayProfile {
+            name: "gw-multi".to_owned(),
+            url: url1,
+            workspace: Some("personal".to_owned()),
+            token_file: Some(token_file.to_string_lossy().into_owned()),
+        });
+        let res1 = call_mcp_for_target(
+            &data_dir,
+            None,
+            &target1,
+            Some("supplier-lead-times"),
+            "tools/call",
+            Some(serde_json::json!({ "name": "list_skills", "arguments": {} })),
+        )
+        .expect("switched workspace call succeeds");
+        h1.join().unwrap();
+        let req1 = rx1.recv().unwrap();
+        assert!(
+            req1.starts_with("POST /w/supplier-lead-times/mcp HTTP/1.1\r\n"),
+            "workspace_override MUST take precedence over profile.workspace, got: {req1}"
+        );
+        assert_eq!(
+            res1["structuredContent"]["workspace"],
+            "supplier-lead-times"
+        );
+
+        // 2) None / blank workspace_override falls back cleanly to profile.workspace ("personal").
+        let (url2, rx2, h2) = spawn_mock_mcp_server(ok_resp("personal"));
+        let target2 = GatewayTarget::Remote(RemoteGatewayProfile {
+            name: "gw-multi".to_owned(),
+            url: url2,
+            workspace: Some("personal".to_owned()),
+            token_file: Some(token_file.to_string_lossy().into_owned()),
+        });
+        let _ = call_mcp_for_target(
+            &data_dir,
+            None,
+            &target2,
+            Some("   "),
+            "tools/call",
+            Some(serde_json::json!({ "name": "list_skills", "arguments": {} })),
+        )
+        .expect("blank override falls back to profile workspace");
+        h2.join().unwrap();
+        let req2 = rx2.recv().unwrap();
+        assert!(
+            req2.starts_with("POST /w/personal/mcp HTTP/1.1\r\n"),
+            "blank workspace_override must fall back to profile.workspace, got: {req2}"
         );
     }
 }

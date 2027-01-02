@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Intercepts Android OS Share Sheet (`SEND`, `SEND_MULTIPLE`, `VIEW` `content://` only)
  * and `escurel://pair?...` deep links, staging shared streams immediately into
- * private `<filesDir>/share-staging/<uuid>.bin` with a strict 50 MiB cap.
+ * private `<filesDir>/share-staging/<uuid>.bin` with a strict 11 MiB cap.
  *
  * Security invariants:
  * - Never accepts `file://` URIs, Escurel's own package/FileProvider authorities, or app-private paths.
@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *   Share Receipt modal so users never get duplicate/split receipts.
  */
 object ShareIntentHandler {
-  private const val MAX_SHARE_BYTES: Long = 50L * 1024L * 1024L
+  internal const val MAX_SHARE_BYTES: Long = 11L * 1024L * 1024L
   private const val COPY_BUFFER_BYTES: Int = 64 * 1024
   private const val STAGING_DIR_NAME: String = "share-staging"
   private const val MAX_FILENAME_LEN: Int = 128
@@ -46,7 +46,7 @@ object ShareIntentHandler {
   private const val MAX_RETRY_ATTEMPTS: Int = 80
   private const val RETRY_DELAY_MS: Long = 250L
 
-  private val mainHandler = Handler(Looper.getMainLooper())
+  private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
   private val copyExecutor = Executors.newSingleThreadExecutor()
   private val pendingDispatches = ArrayDeque<PendingDispatch>()
   private var webViewRef: WebView? = null
@@ -70,7 +70,49 @@ object ShareIntentHandler {
     val stream: InputStream,
     val filename: String,
     val mime: String,
+    val knownSizeBytes: Long?,
   )
+
+  internal fun formatSizeShort(bytes: Long): String {
+    val mib = 1024.0 * 1024.0
+    val kib = 1024.0
+    return when {
+      bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes.toDouble() / mib)
+      bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes.toDouble() / kib)
+      else -> "$bytes B"
+    }
+  }
+
+  internal fun formatMaxLimitShort(maxBytes: Long): String {
+    val mib = 1024L * 1024L
+    return if (maxBytes >= mib && maxBytes % mib == 0L) {
+      "${maxBytes / mib} MB"
+    } else {
+      formatSizeShort(maxBytes)
+    }
+  }
+
+  internal fun formatFileTooLargeError(
+    actualBytes: Long?,
+    maxBytes: Long = MAX_SHARE_BYTES,
+  ): String {
+    val maxLabel = formatMaxLimitShort(maxBytes)
+    return if (actualBytes != null && actualBytes > maxBytes) {
+      "File is too large (${formatSizeShort(actualBytes)}). Maximum size is $maxLabel."
+    } else {
+      "File is too large. Maximum size is $maxLabel."
+    }
+  }
+
+  internal fun checkPreStageFileSize(
+    knownSizeBytes: Long?,
+    maxBytes: Long = MAX_SHARE_BYTES,
+  ): String? {
+    if (knownSizeBytes != null && knownSizeBytes > maxBytes) {
+      return formatFileTooLargeError(knownSizeBytes, maxBytes)
+    }
+    return null
+  }
 
   fun attachWebView(webView: WebView) {
     mainHandler.post {
@@ -428,6 +470,12 @@ object ShareIntentHandler {
         openErrors.add(validation.userMessage ?: "Unsupported shared file URI.")
         continue
       }
+      val knownSize = queryOpenableSize(resolver, uri)
+      val sizeError = checkPreStageFileSize(knownSize)
+      if (sizeError != null) {
+        openErrors.add(sizeError)
+        continue
+      }
       val openedStream: InputStream = try {
         resolver.openInputStream(uri) ?: run {
           openErrors.add("Could not open shared file.")
@@ -452,7 +500,7 @@ object ShareIntentHandler {
         openErrors.add("Could not read shared file metadata.")
         continue
       }
-      entries.add(OpenStreamEntry(openedStream, meta.first, meta.second))
+      entries.add(OpenStreamEntry(openedStream, meta.first, meta.second, knownSize))
     }
 
     if (entries.isEmpty()) {
@@ -503,7 +551,11 @@ object ShareIntentHandler {
     for (entry in entries) {
       try {
         copyExecutor.execute {
-          val result = stageStreamBounded(context.filesDir, entry.stream)
+          val result = stageStreamBounded(
+            filesDir = context.filesDir,
+            stream = entry.stream,
+            knownSizeBytes = entry.knownSizeBytes,
+          )
           if (result.stagingName != null) {
             stagedFiles.add(
               StagedFileMeta(
@@ -527,13 +579,23 @@ object ShareIntentHandler {
     }
   }
 
-  private data class StageResult(
+  internal data class StageResult(
     val stagingName: String?,
     val bytesWritten: Long,
     val errorMessage: String?,
   )
 
-  private fun stageStreamBounded(filesDir: File, stream: InputStream): StageResult {
+  internal fun stageStreamBounded(
+    filesDir: File,
+    stream: InputStream,
+    maxBytes: Long = MAX_SHARE_BYTES,
+    knownSizeBytes: Long? = null,
+  ): StageResult {
+    val preError = checkPreStageFileSize(knownSizeBytes, maxBytes)
+    if (preError != null) {
+      stream.closeQuietly()
+      return StageResult(null, 0L, preError)
+    }
     val stagingDir = File(filesDir, STAGING_DIR_NAME)
     if (!stagingDir.exists() && !stagingDir.mkdirs()) {
       stream.closeQuietly()
@@ -551,7 +613,7 @@ object ShareIntentHandler {
             val read = input.read(buffer)
             if (read <= 0) break
             totalBytes += read.toLong()
-            if (totalBytes > MAX_SHARE_BYTES) {
+            if (totalBytes > maxBytes) {
               throw SizeLimitExceededException()
             }
             output.write(buffer, 0, read)
@@ -562,7 +624,7 @@ object ShareIntentHandler {
       StageResult(stagingName, totalBytes, null)
     } catch (_: SizeLimitExceededException) {
       targetFile.delete()
-      StageResult(null, 0L, "Shared file exceeds the 50 MiB limit.")
+      StageResult(null, 0L, formatFileTooLargeError(knownSizeBytes, maxBytes))
     } catch (_: Exception) {
       targetFile.delete()
       StageResult(null, 0L, "Could not read shared file.")
@@ -573,6 +635,27 @@ object ShareIntentHandler {
 
   private fun emitShareError(safeMessage: String) {
     enqueueDispatch(PendingDispatch.ShareError(safeMessage))
+  }
+
+  private fun queryOpenableSize(resolver: ContentResolver, uri: Uri): Long? {
+    if (!uri.scheme.equals("content", ignoreCase = true)) return null
+    return try {
+      resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+          if (idx >= 0 && !cursor.isNull(idx)) {
+            val value = cursor.getLong(idx)
+            if (value >= 0L) value else null
+          } else {
+            null
+          }
+        } else {
+          null
+        }
+      }
+    } catch (_: Exception) {
+      null
+    }
   }
 
   private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {

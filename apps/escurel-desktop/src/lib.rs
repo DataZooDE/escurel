@@ -560,9 +560,29 @@ fn validate_desktop_gateway_pair_uri(raw: &str) -> Result<String, String> {
 }
 
 #[cfg(not(mobile))]
+fn normalize_gateway_workspaces(workspaces: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for raw in workspaces {
+        let ws = raw.trim();
+        if ws.is_empty() {
+            continue;
+        }
+        cli_bridge::validate_workspace_name(ws)?;
+        if !out.iter().any(|existing| existing == ws) {
+            out.push(ws.to_owned());
+        }
+    }
+    if out.is_empty() {
+        return Err("Select at least one knowledge base to share.".to_owned());
+    }
+    Ok(out)
+}
+
+#[cfg(not(mobile))]
 fn build_gateway_pair_cli_args(
     flag_path: &Path,
     workspace: Option<&str>,
+    workspaces: Option<&[String]>,
     approval_mode: Option<&str>,
     ca_bundle: Option<&str>,
 ) -> Vec<String> {
@@ -574,7 +594,18 @@ fn build_gateway_pair_cli_args(
         "--confirm-flag".to_owned(),
         flag_path.display().to_string(),
     ];
-    if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+    let mut added_allow = false;
+    if let Some(ws_list) = workspaces {
+        for raw in ws_list {
+            let ws = raw.trim();
+            if !ws.is_empty() {
+                args.push("--allow-workspace".to_owned());
+                args.push(ws.to_owned());
+                added_allow = true;
+            }
+        }
+    }
+    if !added_allow && let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--workspace".to_owned());
         args.push(ws.to_owned());
     }
@@ -594,14 +625,80 @@ fn build_gateway_pair_cli_args(
 
 #[cfg(not(mobile))]
 #[tauri::command]
+async fn gateway_set_workspaces_cmd(
+    app: AppHandle,
+    workspaces: Vec<String>,
+) -> Result<Value, String> {
+    let clean_ws = normalize_gateway_workspaces(&workspaces)?;
+    let bin = gateway_cli_bin()?;
+    let cli_args: Vec<String> = {
+        let mut a = vec![
+            "gateway".to_owned(),
+            "set-workspaces".to_owned(),
+            "--json".to_owned(),
+        ];
+        for ws in &clean_ws {
+            a.push("--allow-workspace".to_owned());
+            a.push(ws.clone());
+        }
+        a
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = new_hidden_cli_command(&bin)
+            .args(&cli_args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("failed to update shared knowledge bases: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() {
+                "failed to update shared knowledge bases".to_owned()
+            } else {
+                err
+            });
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
+
+    let raw = tauri::async_runtime::spawn_blocking(query_gateway_status_raw)
+        .await
+        .map_err(|e| e.to_string())??;
+    let paired = raw.get("paired").and_then(Value::as_bool).unwrap_or(false);
+    let reachable = desktop_data_dir(&app)
+        .map(|d| gateway_supervisor::ReachabilityPrefs::load(&d).reachable_from_phone)
+        .unwrap_or(true);
+    if gateway_supervisor::should_run_link(paired, reachable) {
+        stop_gateway_supervisor(
+            &app,
+            gateway_supervisor::ReachabilityState::Connecting { attempt: 1 },
+        )
+        .await;
+        start_gateway_supervisor(&app, None)?;
+    }
+    let refreshed = tauri::async_runtime::spawn_blocking(query_gateway_status_raw)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or(raw);
+    Ok(enrich_gateway_status(&app, refreshed))
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
 async fn gateway_pair_start_cmd(
     app: AppHandle,
     uri: String,
     workspace: Option<String>,
+    workspaces: Option<Vec<String>>,
     approval_mode: Option<String>,
     ca_bundle: Option<String>,
 ) -> Result<Value, String> {
     let mut clean_uri = validate_desktop_gateway_pair_uri(&uri)?;
+    let validated_workspaces = match workspaces {
+        Some(list) if !list.is_empty() => Some(normalize_gateway_workspaces(&list)?),
+        _ => None,
+    };
     let bin = gateway_cli_bin()?;
     let cached_dir = app
         .state::<LocalDataDirCache>()
@@ -639,6 +736,7 @@ async fn gateway_pair_start_cmd(
     let args = build_gateway_pair_cli_args(
         &flag_path,
         workspace.as_deref(),
+        validated_workspaces.as_deref(),
         approval_mode.as_deref(),
         ca_bundle_for_link.as_deref(),
     );
@@ -1329,8 +1427,8 @@ fn validate_staged_share_filename(raw: &str) -> Result<&str, String> {
 
 /// Read a staged share file created strictly inside `<data_dir>/share-staging/`,
 /// pass its bytes to `op`, and remove the staged file **only if `op` returns `Ok`**.
-/// Enforces flat filename validation, symlink rejection, and a strict byte cap.
-/// Oversized files exceeding `max_bytes` are rejected and deleted immediately.
+/// Enforces flat filename validation, symlink rejection, and a strict byte cap without
+/// prematurely deleting staged files on validation/size failures (explicit discard cleans up).
 pub fn with_staged_share_file<T, F>(
     data_dir: &Path,
     staging_name: &str,
@@ -1356,10 +1454,9 @@ where
         return Err("staged share file escaped staging directory".to_owned());
     }
     if meta.len() > max_bytes as u64 {
-        let _ = std::fs::remove_file(&candidate_canon);
-        return Err(format!(
-            "staged file size ({} bytes) exceeds limit ({max_bytes} bytes)",
-            meta.len()
+        return Err(outbox::format_file_too_large_error(
+            Some(meta.len()),
+            max_bytes as u64,
         ));
     }
 
@@ -1371,10 +1468,7 @@ where
         .read_to_end(&mut bytes)
         .map_err(|_| "failed to read staged share file".to_owned())?;
     if bytes.len() > max_bytes {
-        let _ = std::fs::remove_file(&candidate_canon);
-        return Err(format!(
-            "staged file size exceeds limit ({max_bytes} bytes)"
-        ));
+        return Err(outbox::format_file_too_large_error(None, max_bytes as u64));
     }
     let result = op(bytes)?;
     let _ = std::fs::remove_file(&candidate_canon);
@@ -4071,6 +4165,17 @@ async fn inspect_local_paths_cmd(
 }
 
 #[cfg(not(mobile))]
+fn validate_send_to_mode_for_target(mode: &str, target_id: &str) -> Result<(), String> {
+    if mode.trim() == "extract_index" && target_id.trim() != "local" {
+        return Err(
+            "Extract & Index is only available for your local knowledge base. Choose Convert to Markdown or Attach Original for remote targets."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(mobile))]
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn execute_send_to_cmd(
@@ -4092,6 +4197,7 @@ async fn execute_send_to_cmd(
         .unwrap_or_else(|| "local".to_owned());
 
     let (result, maybe_summaries) = tauri::async_runtime::spawn_blocking(move || {
+        validate_send_to_mode_for_target(&mode, &target_id)?;
         let ws = workspace.trim().to_owned();
         if ws.is_empty() {
             return Err("choose a target knowledge base".to_owned());
@@ -4168,6 +4274,7 @@ async fn execute_send_to_cmd(
                 let data_dir = resolve_data_dir_from_cache(cached_dir)?;
                 let store = OutboxStore::new(data_dir.clone())?;
                 let mut details = Vec::with_capacity(expanded.len());
+                let mut enqueued_ids = Vec::with_capacity(expanded.len());
                 let single = expanded.len() == 1;
 
                 for p in &expanded {
@@ -4187,6 +4294,7 @@ async fn execute_send_to_cmd(
                         label_skill: clean_skill.clone(),
                         conversation: None,
                     })?;
+                    enqueued_ids.push(item.event_id.clone());
                     details.push(serde_json::json!({
                         "event_id": item.event_id,
                         "filename": note.filename,
@@ -4201,7 +4309,10 @@ async fn execute_send_to_cmd(
                 let report = store.flush_with_receipts(&sender, |it| sender.pinned_target(it));
                 let summaries: Vec<OutboxSummary> =
                     store.list()?.iter().map(OutboxSummary::from_item).collect();
-                let delivered = report.sent > 0 && report.failed == 0;
+                let delivered = !enqueued_ids.is_empty()
+                    && enqueued_ids
+                        .iter()
+                        .all(|id| report.delivered.iter().any(|d| d.event_id == *id));
                 let count = details.len();
                 let noun = if count == 1 { "note" } else { "notes" };
                 let summary = if delivered {
@@ -4239,6 +4350,7 @@ async fn execute_send_to_cmd(
                 let data_dir = resolve_data_dir_from_cache(cached_dir)?;
                 let store = OutboxStore::new(data_dir.clone())?;
                 let mut details = Vec::with_capacity(expanded.len());
+                let mut enqueued_ids = Vec::with_capacity(expanded.len());
                 let single = expanded.len() == 1;
 
                 for p in &expanded {
@@ -4251,11 +4363,9 @@ async fn execute_send_to_cmd(
                     let meta = std::fs::metadata(p)
                         .map_err(|e| format!("failed to inspect {}: {e}", p.display()))?;
                     if meta.len() > send_to::MAX_RAW_ATTACH_BYTES {
-                        return Err(format!(
-                            "file {} ({} bytes) exceeds {} byte attachment limit",
-                            p.display(),
-                            meta.len(),
-                            send_to::MAX_RAW_ATTACH_BYTES
+                        return Err(outbox::format_file_too_large_error(
+                            Some(meta.len()),
+                            send_to::MAX_RAW_ATTACH_BYTES,
                         ));
                     }
                     let file = std::fs::File::open(p)
@@ -4282,6 +4392,7 @@ async fn execute_send_to_cmd(
                         clean_skill.clone(),
                         None,
                     )?;
+                    enqueued_ids.push(item.event_id.clone());
                     details.push(serde_json::json!({
                         "event_id": item.event_id,
                         "filename": safe_filename,
@@ -4294,7 +4405,10 @@ async fn execute_send_to_cmd(
                 let report = store.flush_with_receipts(&sender, |it| sender.pinned_target(it));
                 let summaries: Vec<OutboxSummary> =
                     store.list()?.iter().map(OutboxSummary::from_item).collect();
-                let delivered = report.sent > 0 && report.failed == 0;
+                let delivered = !enqueued_ids.is_empty()
+                    && enqueued_ids
+                        .iter()
+                        .all(|id| report.delivered.iter().any(|d| d.event_id == *id));
                 let count = details.len();
                 let noun = if count == 1 { "file" } else { "files" };
                 let summary = if delivered {
@@ -4660,6 +4774,7 @@ pub fn run() {
             poll_pair_status_cmd,
             gateway_status_cmd,
             gateway_set_reachable_cmd,
+            gateway_set_workspaces_cmd,
             gateway_pair_start_cmd,
             gateway_pair_confirm_cmd,
             gateway_pair_cancel_cmd,
@@ -4806,6 +4921,7 @@ mod tests {
         let args = super::build_gateway_pair_cli_args(
             std::path::Path::new("/var/tmp/confirm-1.flag"),
             Some("personal"),
+            None,
             Some("solo-confirm"),
             None,
         );
@@ -4906,7 +5022,16 @@ mod tests {
 
         let big = dir.join("big-file.bin");
         std::fs::write(&big, vec![0u8; 65]).unwrap();
-        assert!(consume_staged_share_file(tmp.path(), "big-file.bin", 64).is_err());
+        let big_err = consume_staged_share_file(tmp.path(), "big-file.bin", 64).unwrap_err();
+        assert!(
+            big_err.starts_with("File is too large"),
+            "unexpected size error: {big_err}"
+        );
+        assert!(
+            big.exists(),
+            "oversized staged file must not be deleted on validation error before explicit discard"
+        );
+        discard_staged_share_file(tmp.path(), "big-file.bin").unwrap();
         assert!(!big.exists());
 
         #[cfg(unix)]
@@ -5616,5 +5741,82 @@ mod tests {
             Some(new_owner_pk.as_str())
         );
         assert_eq!(after.sender_registered_for_gen, Some(2));
+    }
+
+    #[test]
+    fn with_staged_share_file_oversized_returns_plain_english_mb_and_preserves_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(SHARE_STAGING_DIR_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "oversized-staged.bin";
+        let file = dir.join(name);
+        let oversized_len = (14.2 * 1024.0 * 1024.0) as usize;
+        std::fs::write(&file, vec![0u8; oversized_len]).unwrap();
+
+        let err = with_staged_share_file(
+            tmp.path(),
+            name,
+            crate::outbox::DEFAULT_MAX_BLOB_BYTES,
+            |_bytes| Ok(()),
+        )
+        .expect_err("oversized staged file must fail");
+
+        assert_eq!(err, "File is too large (14.2 MB). Maximum size is 11 MB.");
+        assert!(
+            file.exists(),
+            "staged file must NOT be deleted on size/metadata validation failure before explicit discard"
+        );
+    }
+
+    #[cfg(not(mobile))]
+    #[test]
+    fn validate_send_to_mode_for_target_rejects_extract_index_on_remote_targets() {
+        assert!(super::validate_send_to_mode_for_target("extract_index", "local").is_ok());
+        assert!(super::validate_send_to_mode_for_target("convert_markdown", "remote:gw-1").is_ok());
+        assert!(super::validate_send_to_mode_for_target("attach_raw", "remote:gw-1").is_ok());
+
+        let err = super::validate_send_to_mode_for_target("extract_index", "remote:gw-1")
+            .expect_err("extract_index must be rejected for remote targets");
+        assert!(
+            err.contains("local knowledge base"),
+            "unexpected guard error: {err}"
+        );
+    }
+
+    #[cfg(not(mobile))]
+    #[test]
+    fn build_gateway_pair_cli_args_supports_multi_kb_allow_workspaces() {
+        let normalized = super::normalize_gateway_workspaces(&[
+            "personal".to_owned(),
+            "supplier-lead-times".to_owned(),
+            "personal".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            normalized,
+            vec!["personal".to_owned(), "supplier-lead-times".to_owned()]
+        );
+        assert!(super::normalize_gateway_workspaces(&[]).is_err());
+        assert!(super::normalize_gateway_workspaces(&["../escape".to_owned()]).is_err());
+
+        let args = super::build_gateway_pair_cli_args(
+            std::path::Path::new("/var/tmp/confirm-multi.flag"),
+            Some("personal"),
+            Some(&normalized),
+            Some("solo-confirm"),
+            None,
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--allow-workspace", "personal"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--allow-workspace", "supplier-lead-times"])
+        );
+        assert!(
+            !args.iter().any(|a| a == "--workspace"),
+            "explicit multi-KB allowlist should use --allow-workspace rather than single --workspace: {args:?}"
+        );
     }
 }

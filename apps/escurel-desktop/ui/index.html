@@ -1238,12 +1238,15 @@
                   </button>
                 </div>
 
-                <div id="gw-shared-kbs-row" class="pref-row hidden">
+                <div id="gw-shared-kbs-row" class="pref-row gw-shared-kbs-row hidden">
                   <div class="pref-row-text">
                     <div class="pref-row-title">Shared knowledge bases</div>
-                    <div id="gw-shared-kbs-hint" class="pref-row-desc">Available on your phone and connected AI clients. To change this list, unpair and pair again.</div>
+                    <div id="gw-shared-kbs-hint" class="pref-row-desc">Choose which knowledge bases are available on your phone and connected AI clients.</div>
                   </div>
-                  <div id="gw-shared-kbs-list" class="gw-kb-chips"></div>
+                  <div class="gw-kb-controls">
+                    <div id="gw-shared-kbs-list" class="gw-kb-picker" role="group" aria-label="Shared knowledge bases"></div>
+                    <button id="gw-shared-kbs-save-btn" type="button" class="btn btn-sm btn-primary hidden">Save</button>
+                  </div>
                 </div>
 
                 <div id="gw-unpair-confirm" class="gw-confirm-strip hidden" role="alertdialog" aria-label="Confirm unpair">
@@ -2465,7 +2468,7 @@
             <button id="qc-clear-file-btn" type="button" class="btn btn-sm btn-ghost hidden">Clear</button>
           </div>
 
-          <div class="field">
+          <div id="qc-title-field" class="field">
             <label for="qc-title">Title (optional)</label>
             <input id="qc-title" type="text" class="input" placeholder="Short headline" autocomplete="off" />
           </div>
@@ -2485,7 +2488,7 @@
               <label for="qc-workspace">Knowledge base</label>
               <select id="qc-workspace" class="input"></select>
             </div>
-            <div class="field">
+            <div id="qc-skill-field" class="field">
               <label for="qc-skill">Skill (optional)</label>
               <input id="qc-skill" type="text" class="input" list="qc-skill-options" placeholder="Automatic" autocomplete="off" />
               <datalist id="qc-skill-options"></datalist>

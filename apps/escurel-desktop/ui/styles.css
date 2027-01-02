@@ -2407,6 +2407,15 @@ code {
   color: var(--ink);
 }
 
+.seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.seg-btn:disabled:hover {
+  color: var(--ink-muted);
+}
+
 .seg-btn.active {
   background: var(--canvas-bg);
   color: var(--primary);
@@ -2804,6 +2813,41 @@ code {
   flex-wrap: wrap;
   gap: 6px;
   justify-content: flex-end;
+}
+
+.gw-kb-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.gw-kb-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.gw-kb-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--line-strong);
+  background: var(--neutral-soft);
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+}
+
+.gw-kb-check input[type="checkbox"] {
+  accent-color: var(--primary);
+  margin: 0;
 }
 
 .gw-kb-chip {
