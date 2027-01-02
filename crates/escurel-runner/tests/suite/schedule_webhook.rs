@@ -278,13 +278,17 @@ async fn the_signature_covers_the_delivery_and_a_fresh_timestamp() {
         status, 401,
         "a new delivery header under the old signature: {body}"
     );
-    for (ts, why) in [
-        (Some(unix_now() - 301), "stale"),
-        (Some(unix_now() + 301), "from the future"),
+    // Well outside the ±300s skew window (the exact ±300/±301 boundaries are
+    // tested deterministically with an injected clock in `schedule_hook`'s
+    // unit tests); computed inside the loop so a slow iteration cannot push a
+    // future timestamp back into the acceptance window.
+    for (offset, why) in [
+        (Some(-360), "stale"),
+        (Some(360), "from the future"),
         (None, "missing"),
     ] {
         let (status, body) = Delivery {
-            timestamp: ts,
+            timestamp: offset.map(|delta| unix_now() + delta),
             ..Delivery::new("capped", "d-1", "{}")
         }
         .send(&gw)

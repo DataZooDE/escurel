@@ -98,18 +98,18 @@ async fn gateway_signing(signing: bool) -> EscurelProcess {
     .await
 }
 
-/// The body of `run:<run_id>:<suffix>`.
+/// The body of `run:<run_id>:<suffix>`, polled because the runner commits the
+/// durable ledger terminal before emitting `run-finished` (and uploads any
+/// transcript in between).
 async fn run_event(gw: &EscurelProcess, run_id: &str, suffix: &str) -> Value {
-    let found = call(
-        gw,
-        &admin(gw),
-        "list_events",
-        json!({ "event_id": format!("run:{run_id}:{suffix}") }),
-    )
-    .await;
-    let event = &found["events"][0];
-    assert!(event.is_object(), "no run:{run_id}:{suffix}: {found}");
-    crate::support::body_of(event)
+    let token = admin(gw);
+    let event = if suffix == "finished" {
+        crate::support::wait_for_run_finished(gw, &token, run_id).await
+    } else {
+        crate::support::wait_for_run_event_id(gw, &token, run_id, suffix, Duration::from_secs(15))
+            .await
+    };
+    crate::support::body_of(&event)
 }
 
 fn admin(gw: &EscurelProcess) -> String {

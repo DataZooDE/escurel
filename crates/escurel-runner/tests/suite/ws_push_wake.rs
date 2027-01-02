@@ -149,6 +149,34 @@ impl MockGatewayState {
     }
 }
 
+async fn wait_for_ws_state(
+    http: &reqwest::Client,
+    listen: &str,
+    timeout: Duration,
+    desc: &str,
+    pred: impl Fn(&Value) -> bool,
+) -> Value {
+    let url = format!("http://{listen}/debug/ws-state");
+    let deadline = Instant::now() + timeout;
+    let mut last = Value::Null;
+    loop {
+        if let Ok(resp) = http.get(&url).send().await
+            && resp.status().is_success()
+            && let Ok(body) = resp.json::<Value>().await
+        {
+            if pred(&body) {
+                return body;
+            }
+            last = body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {timeout:?} waiting for /debug/ws-state ({desc}); last={last}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn mock_mcp_handler(
     State(st): State<MockGatewayState>,
     headers: HeaderMap,
@@ -337,26 +365,39 @@ async fn ws_push_wakes_all_three_loops_and_stays_silent_while_idle() {
         .env("ESCUREL_RUNNER_DRAIN_TIMEOUT", "10s");
     let mut child = ChildGuard(cmd.spawn().expect("spawn escurel-runner"));
 
-    // Wait for WS subscribe ack and initial catch-up across all 3 loops.
-    st.wait_for_ws_connects(1, Duration::from_secs(10)).await;
-    st.wait_for_tool("list_inbox", None, 1, Duration::from_secs(5))
-        .await;
-    st.wait_for_tool(
-        "list_events",
-        Some("escurel:review"),
-        1,
-        Duration::from_secs(5),
+    let http = reqwest::Client::new();
+
+    // Deterministically wait until the WS subscription is acknowledged AND all
+    // 3 push-driven loops have completed their post-ack catch-up ticks and
+    // quiesced (eliminates fixed boot-settle sleeps that race under CI load).
+    let boot_state = wait_for_ws_state(
+        &http,
+        &listen,
+        Duration::from_secs(15),
+        "initial WS subscribe and post-ack catch-up quiesced",
+        |s| {
+            s["subscribed"] == true
+                && s["ack_count"].as_u64().unwrap_or(0) >= 1
+                && s["quiesced"] == true
+        },
     )
     .await;
-    st.wait_for_tool(
-        "list_events",
-        Some("escurel:run-control"),
-        1,
-        Duration::from_secs(5),
-    )
-    .await;
-    // Allow initial ack catch-up burst to finish settling before asserting silence.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(st.ws_connects.load(Ordering::SeqCst), 1);
+    assert!(
+        st.count_tool("list_inbox", None) >= 1,
+        "expected initial list_inbox catch-up poll: {:?}",
+        st.calls.lock().unwrap()
+    );
+    assert!(
+        st.count_tool("list_events", Some("escurel:review")) >= 1,
+        "expected initial review catch-up poll: {:?}",
+        st.calls.lock().unwrap()
+    );
+    assert!(
+        st.count_tool("list_events", Some("escurel:run-control")) >= 1,
+        "expected initial control catch-up poll: {:?}",
+        st.calls.lock().unwrap()
+    );
 
     // (d) While idle (no WS frames sent) over a 3s window with poll_interval = 30s,
     // ZERO list_inbox or list_events HTTP polls occur.
@@ -370,6 +411,10 @@ async fn ws_push_wakes_all_three_loops_and_stays_silent_while_idle() {
     );
 
     // Self-emitted bookkeeping system events (escurel:run / escurel:runner-status) must not wake polls.
+    let before_sys_frames = boot_state["frames_received"].as_u64().unwrap();
+    let before_inbox_req = boot_state["inbox"]["requested"].as_u64().unwrap();
+    let before_review_req = boot_state["review"]["requested"].as_u64().unwrap();
+    let before_control_req = boot_state["control"]["requested"].as_u64().unwrap();
     let sub_id = st.sub_id();
     st.send_ws(WsControl::Send(json!({
         "type": "event",
@@ -391,7 +436,18 @@ async fn ws_push_wakes_all_three_loops_and_stays_silent_while_idle() {
             "title": "heartbeat"
         }
     })));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after_sys = wait_for_ws_state(
+        &http,
+        &listen,
+        Duration::from_secs(5),
+        "bookkeeping frames received",
+        |s| s["frames_received"].as_u64().unwrap_or(0) >= before_sys_frames + 2,
+    )
+    .await;
+    assert_eq!(after_sys["inbox"]["requested"], before_inbox_req);
+    assert_eq!(after_sys["review"]["requested"], before_review_req);
+    assert_eq!(after_sys["control"]["requested"], before_control_req);
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
         st.count_any_poll(),
         0,
@@ -420,7 +476,25 @@ async fn ws_push_wakes_all_three_loops_and_stays_silent_while_idle() {
         inbox_latency < Duration::from_millis(500),
         "inbox wake took {inbox_latency:?}"
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let after_inbox = wait_for_ws_state(
+        &http,
+        &listen,
+        Duration::from_secs(5),
+        "inbox wake quiesced",
+        |s| {
+            s["inbox"]["completed"].as_u64().unwrap_or(0) > before_inbox_req
+                && s["quiesced"] == true
+        },
+    )
+    .await;
+    assert_eq!(
+        after_inbox["review"]["requested"], before_review_req,
+        "user inbox frame should not wake promotion_tail_loop"
+    );
+    assert_eq!(
+        after_inbox["control"]["requested"], before_control_req,
+        "user inbox frame should not wake control_tail_loop"
+    );
     assert_eq!(
         st.count_tool("list_events", Some("escurel:review")),
         0,
@@ -456,6 +530,17 @@ async fn ws_push_wakes_all_three_loops_and_stays_silent_while_idle() {
         review_latency < Duration::from_millis(500),
         "review wake took {review_latency:?}"
     );
+    wait_for_ws_state(
+        &http,
+        &listen,
+        Duration::from_secs(5),
+        "review wake quiesced",
+        |s| {
+            s["review"]["completed"].as_u64().unwrap_or(0) > before_review_req
+                && s["quiesced"] == true
+        },
+    )
+    .await;
 
     // (c) A pushed escurel:run-control frame wakes control_tail_loop in < 500ms.
     st.clear_calls();
@@ -481,8 +566,20 @@ async fn ws_push_wakes_all_three_loops_and_stays_silent_while_idle() {
         control_latency < Duration::from_millis(500),
         "control wake took {control_latency:?}"
     );
+    let pre_burst = wait_for_ws_state(
+        &http,
+        &listen,
+        Duration::from_secs(5),
+        "control wake quiesced",
+        |s| {
+            s["control"]["completed"].as_u64().unwrap_or(0) > before_control_req
+                && s["quiesced"] == true
+        },
+    )
+    .await;
 
     // Burst coalescing: 20 rapid frames do not spin 20 polls.
+    let pre_burst_inbox_req = pre_burst["inbox"]["requested"].as_u64().unwrap();
     st.clear_calls();
     for i in 0..20 {
         st.send_ws(WsControl::Send(json!({
@@ -496,9 +593,17 @@ async fn ws_push_wakes_all_three_loops_and_stays_silent_while_idle() {
             }
         })));
     }
-    st.wait_for_tool("list_inbox", None, 1, Duration::from_millis(500))
-        .await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_ws_state(
+        &http,
+        &listen,
+        Duration::from_secs(5),
+        "all 20 burst frames processed and quiesced",
+        |s| {
+            s["inbox"]["requested"].as_u64().unwrap_or(0) >= pre_burst_inbox_req + 20
+                && s["quiesced"] == true
+        },
+    )
+    .await;
     let burst_polls = st.count_tool("list_inbox", None);
     assert!(
         (1..=6).contains(&burst_polls),
@@ -515,22 +620,33 @@ async fn ws_push_wakes_all_three_loops_and_stays_silent_while_idle() {
         "expected backoff before WS reconnect, elapsed={:?}",
         drop_at.elapsed()
     );
-    st.wait_for_tool("list_inbox", None, 1, Duration::from_secs(2))
-        .await;
-    st.wait_for_tool(
-        "list_events",
-        Some("escurel:review"),
-        1,
-        Duration::from_secs(2),
+    wait_for_ws_state(
+        &http,
+        &listen,
+        Duration::from_secs(5),
+        "reconnect WS subscribe and post-ack catch-up quiesced",
+        |s| {
+            s["subscribed"] == true
+                && s["ack_count"].as_u64().unwrap_or(0) >= 2
+                && s["quiesced"] == true
+        },
     )
     .await;
-    st.wait_for_tool(
-        "list_events",
-        Some("escurel:run-control"),
-        1,
-        Duration::from_secs(2),
-    )
-    .await;
+    assert!(
+        st.count_tool("list_inbox", None) >= 1,
+        "expected post-reconnect list_inbox catch-up poll: {:?}",
+        st.calls.lock().unwrap()
+    );
+    assert!(
+        st.count_tool("list_events", Some("escurel:review")) >= 1,
+        "expected post-reconnect review catch-up poll: {:?}",
+        st.calls.lock().unwrap()
+    );
+    assert!(
+        st.count_tool("list_events", Some("escurel:run-control")) >= 1,
+        "expected post-reconnect control catch-up poll: {:?}",
+        st.calls.lock().unwrap()
+    );
 
     // Graceful shutdown (SIGTERM) terminates promptly even with poll_interval = 30s.
     #[cfg(unix)]
@@ -588,23 +704,22 @@ async fn real_gateway_ws_push_wakes_runner_with_30s_poll_interval() {
         .env("ESCUREL_RUNNER_POLL_INTERVAL", "30s");
     let _runner = ChildGuard(cmd.spawn().expect("spawn escurel-runner"));
 
+    // Wait until the runner's WS subscriber has received `event_subscribe_ack`
+    // from the real gateway and all post-ack catch-up ticks have quiesced
+    // (eliminates fixed 500ms sleep before `capture_event`).
     let http = reqwest::Client::new();
-    let health_url = format!("http://{listen}/healthz");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if http
-            .get(&health_url)
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "runner never became healthy");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    // Give the runner's WS subscriber a brief beat to subscribe before capturing.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_ws_state(
+        &http,
+        &listen,
+        Duration::from_secs(15),
+        "real gateway WS subscribed and post-ack catch-up quiesced",
+        |s| {
+            s["subscribed"] == true
+                && s["ack_count"].as_u64().unwrap_or(0) >= 1
+                && s["quiesced"] == true
+        },
+    )
+    .await;
 
     let captured = crate::support::call(
         &gw,
@@ -623,7 +738,7 @@ async fn real_gateway_ws_push_wakes_runner_with_30s_poll_interval() {
 
     let started = Instant::now();
     let seen_url = format!("http://{listen}/debug/seen");
-    let deadline = started + Duration::from_secs(3);
+    let deadline = started + Duration::from_secs(5);
     loop {
         if let Ok(resp) = http.get(&seen_url).send().await
             && resp.status().is_success()
@@ -638,7 +753,7 @@ async fn real_gateway_ws_push_wakes_runner_with_30s_poll_interval() {
         }
         assert!(
             Instant::now() < deadline,
-            "runner with 30s poll_interval did not wake via WS push for {event_id} within 3s"
+            "runner with 30s poll_interval did not wake via WS push for {event_id} within 5s"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

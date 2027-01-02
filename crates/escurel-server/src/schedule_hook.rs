@@ -85,6 +85,61 @@ pub(crate) async fn schedule_hook(
     resp
 }
 
+/// Whether an `X-Escurel-Timestamp` value is a valid Unix timestamp within
+/// `±MAX_CLOCK_SKEW_SECS` of `now_unix`.
+fn is_fresh_timestamp(timestamp: &str, now_unix: i64) -> bool {
+    timestamp
+        .parse::<i64>()
+        .is_ok_and(|t| now_unix.abs_diff(t) <= MAX_CLOCK_SKEW_SECS as u64)
+}
+
+/// Authenticate and validate the signed schedule-webhook headers against
+/// `now_unix`. Returns the validated `X-Escurel-Delivery` value on success or
+/// the `(status, code, message)` refusal tuple.
+fn verify_signed_request<'a>(
+    secret: &str,
+    skill: &str,
+    headers: &'a HeaderMap,
+    body: &[u8],
+    now_unix: i64,
+) -> Result<&'a str, (StatusCode, &'static str, &'static str)> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let delivery = header(DELIVERY_HEADER).unwrap_or("");
+    let Some(timestamp) = header(TIMESTAMP_HEADER) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "bad_signature",
+            "X-Escurel-Timestamp (Unix seconds) is required and signed",
+        ));
+    };
+    let message = schedule_message(skill, delivery, timestamp, body);
+    if !escurel_types::webhook_signature::verify(secret, &message, header(SIGNATURE_HEADER)) {
+        tracing::warn!(skill = %skill, "schedule webhook refused: missing or invalid signature");
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "bad_signature",
+            "X-Escurel-Webhook-Signature does not verify over \
+             escurel-schedule-v1\\n<skill>\\n<delivery>\\n<timestamp>\\n<body>",
+        ));
+    }
+    if !is_fresh_timestamp(timestamp, now_unix) {
+        tracing::warn!(skill = %skill, timestamp, "schedule webhook refused: stale timestamp");
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "stale_timestamp",
+            "X-Escurel-Timestamp is more than 5 minutes from the gateway's clock",
+        ));
+    }
+    if !is_delivery_id(delivery) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "bad_delivery",
+            "X-Escurel-Delivery is required: 1-128 of A-Z a-z 0-9 . _ -",
+        ));
+    }
+    Ok(delivery)
+}
+
 async fn handle(state: &AppState, skill: &str, headers: &HeaderMap, body: &[u8]) -> Response {
     let Some(secret) = state.schedule_webhook_secret.as_deref() else {
         return refuse(
@@ -93,43 +148,11 @@ async fn handle(state: &AppState, skill: &str, headers: &HeaderMap, body: &[u8])
             "no schedule webhook here",
         );
     };
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let delivery = header(DELIVERY_HEADER).unwrap_or("");
-    let Some(timestamp) = header(TIMESTAMP_HEADER) else {
-        return refuse(
-            StatusCode::UNAUTHORIZED,
-            "bad_signature",
-            "X-Escurel-Timestamp (Unix seconds) is required and signed",
-        );
+    let delivery = match verify_signed_request(secret, skill, headers, body, Utc::now().timestamp())
+    {
+        Ok(delivery) => delivery,
+        Err((status, code, message)) => return refuse(status, code, message),
     };
-    let message = schedule_message(skill, delivery, timestamp, body);
-    if !escurel_types::webhook_signature::verify(secret, &message, header(SIGNATURE_HEADER)) {
-        tracing::warn!(skill = %skill, "schedule webhook refused: missing or invalid signature");
-        return refuse(
-            StatusCode::UNAUTHORIZED,
-            "bad_signature",
-            "X-Escurel-Webhook-Signature does not verify over \
-             escurel-schedule-v1\\n<skill>\\n<delivery>\\n<timestamp>\\n<body>",
-        );
-    }
-    let fresh = timestamp
-        .parse::<i64>()
-        .is_ok_and(|t| (Utc::now().timestamp() - t).abs() <= MAX_CLOCK_SKEW_SECS);
-    if !fresh {
-        tracing::warn!(skill = %skill, timestamp, "schedule webhook refused: stale timestamp");
-        return refuse(
-            StatusCode::UNAUTHORIZED,
-            "stale_timestamp",
-            "X-Escurel-Timestamp is more than 5 minutes from the gateway's clock",
-        );
-    }
-    if !is_delivery_id(delivery) {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "bad_delivery",
-            "X-Escurel-Delivery is required: 1-128 of A-Z a-z 0-9 . _ -",
-        );
-    }
     let Ok(text) = std::str::from_utf8(body) else {
         return refuse(StatusCode::BAD_REQUEST, "bad_body", "the body is not UTF-8");
     };
@@ -396,4 +419,109 @@ fn skipped_record(info: &SkillInfo, trigger: &str, delivery: &str, reason: &str)
 /// Tell the runner and live subscribers, as `capture_event` does.
 fn announce(state: &AppState, indexer: &Indexer, stored: escurel_index::EventInfo) {
     crate::mcp::announce_captured(state.webhook.as_ref(), &state.events_tx, indexer, stored);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use escurel_types::webhook_signature::sign;
+
+    const TEST_SECRET: &str = "unit-test-schedule-secret";
+    const FIXED_NOW: i64 = 1_700_000_000;
+
+    fn signed_headers(
+        secret: &str,
+        skill: &str,
+        delivery: &str,
+        timestamp: Option<&str>,
+        body: &[u8],
+    ) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(DELIVERY_HEADER, HeaderValue::from_str(delivery).unwrap());
+        if let Some(ts) = timestamp {
+            headers.insert(TIMESTAMP_HEADER, HeaderValue::from_str(ts).unwrap());
+        }
+        let message = schedule_message(skill, delivery, timestamp.unwrap_or(""), body);
+        headers.insert(
+            SIGNATURE_HEADER,
+            HeaderValue::from_str(&sign(secret, &message)).unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn fresh_timestamp_enforces_exact_skew_boundaries_without_overflow() {
+        assert!(is_fresh_timestamp(&FIXED_NOW.to_string(), FIXED_NOW));
+        assert!(is_fresh_timestamp(
+            &(FIXED_NOW - MAX_CLOCK_SKEW_SECS).to_string(),
+            FIXED_NOW
+        ));
+        assert!(is_fresh_timestamp(
+            &(FIXED_NOW + MAX_CLOCK_SKEW_SECS).to_string(),
+            FIXED_NOW
+        ));
+
+        assert!(!is_fresh_timestamp(
+            &(FIXED_NOW - MAX_CLOCK_SKEW_SECS - 1).to_string(),
+            FIXED_NOW
+        ));
+        assert!(!is_fresh_timestamp(
+            &(FIXED_NOW + MAX_CLOCK_SKEW_SECS + 1).to_string(),
+            FIXED_NOW
+        ));
+
+        // Malformed and extreme i64 values are rejected without overflowing.
+        assert!(!is_fresh_timestamp("", FIXED_NOW));
+        assert!(!is_fresh_timestamp("not-a-timestamp", FIXED_NOW));
+        assert!(!is_fresh_timestamp(&i64::MIN.to_string(), FIXED_NOW));
+        assert!(!is_fresh_timestamp(&i64::MAX.to_string(), FIXED_NOW));
+    }
+
+    #[test]
+    fn verify_signed_request_accepts_300s_skew_and_rejects_301s_skew() {
+        let body = b"{}";
+
+        for delta in [0, -MAX_CLOCK_SKEW_SECS, MAX_CLOCK_SKEW_SECS] {
+            let ts = (FIXED_NOW + delta).to_string();
+            let headers = signed_headers(TEST_SECRET, "capped", "d-1", Some(&ts), body);
+            assert_eq!(
+                verify_signed_request(TEST_SECRET, "capped", &headers, body, FIXED_NOW),
+                Ok("d-1"),
+                "delta {delta}s must be accepted"
+            );
+        }
+
+        for delta in [-(MAX_CLOCK_SKEW_SECS + 1), MAX_CLOCK_SKEW_SECS + 1] {
+            let ts = (FIXED_NOW + delta).to_string();
+            let headers = signed_headers(TEST_SECRET, "capped", "d-1", Some(&ts), body);
+            let err = verify_signed_request(TEST_SECRET, "capped", &headers, body, FIXED_NOW)
+                .expect_err("skew beyond ±300s must be rejected");
+            assert_eq!(
+                (err.0, err.1),
+                (StatusCode::UNAUTHORIZED, "stale_timestamp"),
+                "delta {delta}s"
+            );
+        }
+
+        // Missing timestamp is rejected as bad_signature.
+        let missing = signed_headers(TEST_SECRET, "capped", "d-1", None, body);
+        let err = verify_signed_request(TEST_SECRET, "capped", &missing, body, FIXED_NOW)
+            .expect_err("missing timestamp must be rejected");
+        assert_eq!((err.0, err.1), (StatusCode::UNAUTHORIZED, "bad_signature"));
+
+        // Invalid signature is rejected before clock skew is checked.
+        let stale_ts = (FIXED_NOW - MAX_CLOCK_SKEW_SECS - 1).to_string();
+        let bad_sig = signed_headers("wrong-secret", "capped", "d-1", Some(&stale_ts), body);
+        let err = verify_signed_request(TEST_SECRET, "capped", &bad_sig, body, FIXED_NOW)
+            .expect_err("bad signature must be rejected");
+        assert_eq!((err.0, err.1), (StatusCode::UNAUTHORIZED, "bad_signature"));
+
+        // Delivery id charset is validated after signature and freshness pass.
+        let fresh_ts = FIXED_NOW.to_string();
+        let bad_delivery = signed_headers(TEST_SECRET, "capped", "bad id!", Some(&fresh_ts), body);
+        let err = verify_signed_request(TEST_SECRET, "capped", &bad_delivery, body, FIXED_NOW)
+            .expect_err("invalid delivery id must be rejected");
+        assert_eq!((err.0, err.1), (StatusCode::BAD_REQUEST, "bad_delivery"));
+    }
 }
