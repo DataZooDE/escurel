@@ -1,9 +1,18 @@
 //! Governed instruction proposals use the existing run, ledger, draft and event lifecycle.
 //! Provider calls receive only text; orchestration credentials never enter their context.
-use super::*;
-use escurel_client::{CaptureEventRequest, CreateDraftRequest, ExpandRequest, ListEventsRequest};
+
+use escurel_client::{
+    CaptureEventRequest, Client, CreateDraftRequest, ExpandRequest, ListEventsRequest, SecretString,
+};
+use escurel_runner_core::{
+    ConfirmedEffect, ReconcileError, RunnerConfig, TaskContext, Trigger, classify_client_error,
+};
+use escurel_runner_harness::{Harness, Usage};
 use escurel_types::skill_improvement::{EvaluationConfiguration, EvaluationSuite};
 use serde_json::{Value, json};
+
+use crate::harness_select::{build_harness_named, select_model};
+use crate::state::AttemptSink;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -52,7 +61,7 @@ struct RecordedEvaluation {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn execute(
+pub(crate) async fn execute(
     trigger: &Trigger,
     service: &Client,
     config: &RunnerConfig,
