@@ -150,7 +150,7 @@ impl LaneStore for FsStore {
             // Capture OUR version before publication: another writer may replace
             // the destination, or an ingest may promote and delete its inbox copy.
             let version = format_version(tfs::metadata(&tmp).await?.modified()?);
-            tfs::rename(&tmp, &path).await?;
+            rename_with_retry(&tmp, &path).await?;
             Ok(version)
         }
         .await;
@@ -262,7 +262,8 @@ async fn write_temp(path: &Path, body: &[u8]) -> Result<PathBuf> {
         };
         let written = async {
             file.write_all(body).await?;
-            file.flush().await
+            file.flush().await?;
+            file.sync_all().await
         }
         .await;
         drop(file);
@@ -272,6 +273,67 @@ async fn write_temp(path: &Path, body: &[u8]) -> Result<PathBuf> {
         }
         return Ok(tmp);
     }
+}
+
+/// Bounded retry settings for transient Windows sharing/access violations
+/// during atomic `rename` (e.g. antivirus or indexer briefly holding a handle).
+const RENAME_RETRY_MAX_ATTEMPTS: usize = 6;
+const RENAME_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(10);
+const RENAME_RETRY_MAX_DELAY: Duration = Duration::from_millis(200);
+
+/// Returns `true` when `raw_os_error` matches a transient Windows file-sharing
+/// or access violation (`ERROR_ACCESS_DENIED = 5`, `ERROR_SHARING_VIOLATION = 32`,
+/// `ERROR_LOCK_VIOLATION = 33`).
+#[must_use]
+fn is_transient_rename_os_error(raw_os_error: Option<i32>) -> bool {
+    matches!(raw_os_error, Some(5 | 32 | 33))
+}
+
+fn should_retry_rename_error(err: &std::io::Error) -> bool {
+    cfg!(windows)
+        && (err.kind() == std::io::ErrorKind::PermissionDenied
+            || is_transient_rename_os_error(err.raw_os_error()))
+}
+
+async fn retry_rename_with_backoff<F, Fut, P>(
+    max_attempts: usize,
+    initial_delay: Duration,
+    max_delay: Duration,
+    is_retryable: P,
+    mut op: F,
+) -> std::io::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+    P: Fn(&std::io::Error) -> bool,
+{
+    let attempts = max_attempts.max(1);
+    let mut delay = initial_delay;
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(()) => return Ok(()),
+            Err(err) if is_retryable(&err) && attempt + 1 < attempts => {
+                attempt += 1;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                delay = delay.saturating_mul(2).min(max_delay);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    retry_rename_with_backoff(
+        RENAME_RETRY_MAX_ATTEMPTS,
+        RENAME_RETRY_INITIAL_DELAY,
+        RENAME_RETRY_MAX_DELAY,
+        should_retry_rename_error,
+        || tfs::rename(src, dst),
+    )
+    .await
 }
 
 fn format_version(mtime: SystemTime) -> Version {
@@ -679,5 +741,114 @@ mod tests {
             nested.is_empty(),
             "intermediate symlinked markdown/ must not be followed: {nested:?}"
         );
+    }
+
+    #[test]
+    fn transient_rename_os_error_matches_windows_sharing_and_access_codes() {
+        assert!(is_transient_rename_os_error(Some(5))); // ERROR_ACCESS_DENIED
+        assert!(is_transient_rename_os_error(Some(32))); // ERROR_SHARING_VIOLATION
+        assert!(is_transient_rename_os_error(Some(33))); // ERROR_LOCK_VIOLATION
+        assert!(!is_transient_rename_os_error(Some(2))); // ERROR_FILE_NOT_FOUND
+        assert!(!is_transient_rename_os_error(Some(13))); // EACCES / ERROR_INVALID_DATA
+        assert!(!is_transient_rename_os_error(None));
+    }
+
+    #[tokio::test]
+    async fn retry_rename_with_backoff_recovers_from_transient_sharing_violations() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_op = std::sync::Arc::clone(&attempts);
+        retry_rename_with_backoff(
+            5,
+            Duration::from_millis(1),
+            Duration::from_millis(4),
+            |e| is_transient_rename_os_error(e.raw_os_error()),
+            move || {
+                let n = attempts_op.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        Err(std::io::Error::from_raw_os_error(32))
+                    } else if n == 2 {
+                        Err(std::io::Error::from_raw_os_error(5))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await
+        .expect("should succeed on attempt 4 after transient sharing/access errors");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn retry_rename_with_backoff_fails_fast_on_non_transient_and_caps_attempts() {
+        let non_transient_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_op = std::sync::Arc::clone(&non_transient_calls);
+        let err = retry_rename_with_backoff(
+            5,
+            Duration::from_millis(1),
+            Duration::from_millis(4),
+            |e| is_transient_rename_os_error(e.raw_os_error()),
+            move || {
+                calls_op.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")) }
+            },
+        )
+        .await
+        .expect_err("non-transient error must fail immediately");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            non_transient_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let exhausted_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exhausted_op = std::sync::Arc::clone(&exhausted_calls);
+        let err = retry_rename_with_backoff(
+            3,
+            Duration::from_millis(1),
+            Duration::from_millis(4),
+            |e| is_transient_rename_os_error(e.raw_os_error()),
+            move || {
+                exhausted_op.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Err(std::io::Error::from_raw_os_error(32)) }
+            },
+        )
+        .await
+        .expect_err("exhausted retries must return the last error");
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(exhausted_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn fs_store_durable_write_and_overwrite_leaves_no_temp_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = FsStore::new_direct(dir.path());
+        let key = Key::new("personal", "markdown/instances/note/durable.md").unwrap();
+
+        let v1 = store
+            .write(&key, Bytes::from_static(b"v1-body"))
+            .await
+            .unwrap();
+        assert!(!v1.is_empty());
+        assert_eq!(
+            store.read(&key).await.unwrap(),
+            Bytes::from_static(b"v1-body")
+        );
+
+        store
+            .write(&key, Bytes::from_static(b"v2-body-longer"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.read(&key).await.unwrap(),
+            Bytes::from_static(b"v2-body-longer")
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path().join("markdown/instances/note"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["durable.md".to_owned()]);
     }
 }

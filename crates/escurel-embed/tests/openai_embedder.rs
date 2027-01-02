@@ -358,3 +358,83 @@ async fn openai_and_openrouter_presets_embed_german_english_and_validate_dims() 
     );
     srv2.abort();
 }
+
+#[tokio::test]
+async fn openai_embedder_refuses_302_redirect_and_rejects_oversized_response() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let spy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spy_addr = spy.local_addr().unwrap();
+    let spy_hits = Arc::new(AtomicUsize::new(0));
+    let spy_hits_task = Arc::clone(&spy_hits);
+    let spy_handle = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = spy.accept().await {
+            spy_hits_task.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary.local_addr().unwrap();
+    let primary_handle = tokio::spawn(async move {
+        // Request 1: 302 redirect to spy.
+        let (mut sock, _) = primary.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{spy_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+
+        // Request 2: oversized Content-Length (> 16 MiB) without sending body.
+        let (mut sock2, _) = primary.accept().await.unwrap();
+        let _ = sock2.read(&mut buf).await;
+        let _ = sock2
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\n\r\n")
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+
+    let emb = OpenAiEmbedder::new(
+        "openai",
+        &format!("http://{primary_addr}/v1"),
+        KEY,
+        "text-embedding-3-small",
+        8,
+    )
+    .unwrap();
+
+    let err_redir = emb
+        .embed(&["hello"])
+        .await
+        .expect_err("302 redirect must be rejected");
+    assert!(
+        err_redir.to_string().contains("302"),
+        "expected HTTP 302 failure, got: {err_redir}"
+    );
+
+    let err_big = emb
+        .embed(&["hello"])
+        .await
+        .expect_err("oversized response must be rejected");
+    assert!(
+        err_big.to_string().contains("exceeded"),
+        "expected size-cap error, got: {err_big}"
+    );
+
+    primary_handle.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    spy_handle.abort();
+    assert_eq!(
+        spy_hits.load(Ordering::SeqCst),
+        0,
+        "spy server must receive 0 hits on 302 redirect"
+    );
+}

@@ -20,6 +20,7 @@ mod admin_roundtrip;
 mod client_roundtrip;
 mod connect_retry;
 mod contract_parity;
+mod http_hardening;
 mod refusals;
 mod run_correlation;
 mod sql_view_search;

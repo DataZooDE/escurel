@@ -13,6 +13,128 @@ use reqwest::redirect::Policy;
 
 const LOOPBACK_NO_PROXY: &str = "localhost,.localhost,127.0.0.0/8,::1";
 
+/// Default TCP/TLS connect timeout for outbound HTTP clients.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default total per-request timeout for outbound HTTP clients.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default response body size cap (16 MiB) for bounded HTTP reads.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Configuration for [`build_outbound_client`].
+///
+/// Enforces secure-by-default transport settings:
+/// - `redirect_policy`: [`Policy::none()`] (prevents cross-host replay of
+///   `Authorization`, `x-goog-api-key`, and HMAC signature headers on redirects),
+/// - `connect_timeout`: [`DEFAULT_CONNECT_TIMEOUT`] (`10s`),
+/// - `timeout`: `Some(DEFAULT_REQUEST_TIMEOUT)` (`30s`, preventing indefinite hangs),
+/// - `proxy_cfg`: `[network.proxy]` + additive CA bundle settings (preserving
+///   unconditional loopback bypass in `ProxyMode::Automatic`, `Manual`, and `Direct`).
+pub struct OutboundClientOptions {
+    pub proxy_cfg: ProxyConfig,
+    pub timeout: Option<Duration>,
+    pub connect_timeout: Duration,
+    pub redirect_policy: Policy,
+}
+
+impl Default for OutboundClientOptions {
+    fn default() -> Self {
+        Self {
+            proxy_cfg: ProxyConfig::default(),
+            timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            redirect_policy: Policy::none(),
+        }
+    }
+}
+
+impl OutboundClientOptions {
+    /// Construct options with secure defaults (`Policy::none()`, 10s connect
+    /// timeout, 30s request timeout, `ProxyMode::Automatic`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Load `[network.proxy]` from `config_path` (or `ESCUREL_CONFIG` / default
+    /// path) and apply secure timeout + no-redirect defaults.
+    pub fn from_effective_config(config_path: Option<&Path>) -> Result<Self, LinkError> {
+        let proxy_cfg = crate::load_effective_proxy_config(config_path, None, None)?;
+        Ok(Self::new().with_proxy_config(proxy_cfg))
+    }
+
+    /// Load `[network.proxy]` from disk, falling back to `ProxyMode::Automatic`
+    /// defaults if the config file cannot be read or parsed. Intended only for
+    /// infallible constructors that cannot return `Result`.
+    #[must_use]
+    pub fn from_effective_config_or_default(config_path: Option<&Path>) -> Self {
+        Self::from_effective_config(config_path).unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn with_proxy_config(mut self, proxy_cfg: ProxyConfig) -> Self {
+        self.proxy_cfg = proxy_cfg;
+        self
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_redirect_policy(mut self, redirect_policy: Policy) -> Self {
+        self.redirect_policy = redirect_policy;
+        self
+    }
+}
+
+/// Errors produced by [`read_body_limited`], [`read_text_limited`], and
+/// [`read_text_limited_lossy`].
+#[derive(Debug, thiserror::Error)]
+pub enum BodyReadError {
+    /// The response declared a `Content-Length` exceeding `limit`, or streamed
+    /// more than `limit` bytes before completing.
+    #[error(
+        "HTTP response body exceeded limit of {limit} bytes (received at least {actual} bytes)"
+    )]
+    TooLarge { limit: usize, actual: u64 },
+    /// Underlying transport error while streaming response chunks.
+    #[error("failed reading HTTP response body: {0}")]
+    Transport(#[source] reqwest::Error),
+    /// Response bytes were not valid UTF-8 (returned by [`read_text_limited`]).
+    #[error("HTTP response body is not valid UTF-8: {0}")]
+    InvalidUtf8(#[source] std::string::FromUtf8Error),
+}
+
+impl BodyReadError {
+    #[must_use]
+    pub const fn is_too_large(&self) -> bool {
+        matches!(self, Self::TooLarge { .. })
+    }
+
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Transport(e) if e.is_timeout())
+    }
+
+    #[must_use]
+    pub fn transport_ref(&self) -> Option<&reqwest::Error> {
+        match self {
+            Self::Transport(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 /// Unconditional loopback check covering `is_loopback_host_extended` (`127.0.0.0/8`,
 /// short/octal/hex loopback, `::1`, `::ffff:127.0.0.0/104`, `localhost`, `localhost.`)
 /// plus RFC 6761 `*.localhost` subdomains.
@@ -313,6 +435,102 @@ pub fn build_multi_url_reqwest_client(
         .map_err(|e| LinkError::new(ErrorCode::HttpTransport, format!("build HTTP client: {e}")))
 }
 
+/// Build a loopback-only `reqwest::Client` that unconditionally bypasses all proxies
+/// and refuses HTTP redirects (`Policy::none()`).
+pub fn build_loopback_client(timeout: Duration) -> Result<reqwest::Client, LinkError> {
+    build_loopback_reqwest_client(timeout)
+}
+
+/// Build an outbound `reqwest::Client` honoring `[network.proxy]`, additive custom
+/// CA bundles, unconditional loopback bypass (including in `ProxyMode::Automatic`),
+/// explicit connect/request timeouts, and `Policy::none()` by default.
+///
+/// Pass `target_url = Some(url)` to resolve a single-target proxy route (including
+/// OS/PAC/WPAD resolution via `make_effective_proxy_resolver`), or `None` to build
+/// a reusable multi-URL client.
+pub fn build_outbound_client(
+    target_url: Option<&str>,
+    opts: OutboundClientOptions,
+) -> Result<reqwest::Client, LinkError> {
+    match target_url {
+        Some(url) => build_reqwest_client_for_opts(
+            url,
+            &opts.proxy_cfg,
+            opts.timeout,
+            opts.connect_timeout,
+            opts.redirect_policy,
+        ),
+        None => build_multi_url_reqwest_client(
+            &opts.proxy_cfg,
+            opts.timeout,
+            opts.connect_timeout,
+            opts.redirect_policy,
+        ),
+    }
+}
+
+/// Read an HTTP response body into memory while strictly enforcing `max_bytes`.
+///
+/// Rejects both:
+/// - Responses declaring a `Content-Length` greater than `max_bytes` (rejected
+///   immediately before streaming any body bytes), and
+/// - Chunked or indeterminate-length streams that exceed `max_bytes` mid-stream
+///   (rejected as soon as a chunk would push the buffered length past `max_bytes`).
+pub async fn read_body_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    let limit_u64 = max_bytes as u64;
+    if let Some(len) = resp.content_length()
+        && len > limit_u64
+    {
+        return Err(BodyReadError::TooLarge {
+            limit: max_bytes,
+            actual: len,
+        });
+    }
+    let initial_cap = resp
+        .content_length()
+        .map_or(0, |len| usize::try_from(len).unwrap_or(max_bytes))
+        .min(max_bytes)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(BodyReadError::Transport)? {
+        let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+        if next_len > limit_u64 {
+            return Err(BodyReadError::TooLarge {
+                limit: max_bytes,
+                actual: next_len,
+            });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Read a UTF-8 HTTP response body while strictly enforcing `max_bytes`.
+pub async fn read_text_limited(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, BodyReadError> {
+    let bytes = read_body_limited(resp, max_bytes).await?;
+    String::from_utf8(bytes).map_err(BodyReadError::InvalidUtf8)
+}
+
+/// Read an HTTP response body as text while strictly enforcing `max_bytes`,
+/// replacing any invalid UTF-8 byte sequences with U+FFFD (suitable for diagnostic
+/// error bodies where lossy decoding is preferable to dropping the status detail).
+pub async fn read_text_limited_lossy(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, BodyReadError> {
+    let bytes = read_body_limited(resp, max_bytes).await?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
 /// Build a loopback-only `reqwest::Client` that unconditionally bypasses all proxies.
 pub fn build_loopback_reqwest_client(timeout: Duration) -> Result<reqwest::Client, LinkError> {
     reqwest::Client::builder()
@@ -520,6 +738,202 @@ mod tests {
                 Some(&android_v6),
             )
             .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_rejects_oversized_content_length_without_buffering() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            // Advertise 100 KiB Content-Length without sending the full payload.
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 102400\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+
+        let client = build_loopback_client(Duration::from_secs(3)).unwrap();
+        let resp = client
+            .get(format!("http://{addr}/big"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_body_limited(resp, 1024)
+            .await
+            .expect_err("oversized Content-Length must fail immediately");
+        assert!(
+            matches!(
+                err,
+                BodyReadError::TooLarge {
+                    limit: 1024,
+                    actual: 102_400
+                }
+            ),
+            "expected TooLarge(1024, 102400), got {err:?}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_handles_chunked_within_limit_and_rejects_oversized_chunked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                if i == 0 {
+                    // 11 bytes across two chunks: fits inside 16-byte limit.
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                              5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    // 20 bytes across two chunks: exceeds 16-byte limit on chunk 2.
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                              a\r\n0123456789\r\na\r\nabcdefghij\r\n0\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let client = build_loopback_client(Duration::from_secs(3)).unwrap();
+        let ok_resp = client
+            .get(format!("http://{addr}/ok"))
+            .send()
+            .await
+            .unwrap();
+        let text = read_text_limited(ok_resp, 16).await.unwrap();
+        assert_eq!(text, "hello world");
+
+        let big_resp = client
+            .get(format!("http://{addr}/too-big"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_body_limited(big_resp, 16)
+            .await
+            .expect_err("oversized chunked stream must be rejected");
+        assert!(
+            matches!(err, BodyReadError::TooLarge { limit: 16, actual } if actual >= 20),
+            "expected TooLarge(16, >=20), got {err:?}"
+        );
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_text_limited_rejects_invalid_utf8_while_lossy_replaces_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                let mut resp =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".to_vec();
+                resp.extend_from_slice(&[b'o', b'k', 0xff, b'!']);
+                let _ = sock.write_all(&resp).await;
+            }
+        });
+
+        let client = build_loopback_client(Duration::from_secs(3)).unwrap();
+        let resp1 = client.get(format!("http://{addr}/1")).send().await.unwrap();
+        assert!(matches!(
+            read_text_limited(resp1, 64).await,
+            Err(BodyReadError::InvalidUtf8(_))
+        ));
+
+        let resp2 = client.get(format!("http://{addr}/2")).send().await.unwrap();
+        let lossy = read_text_limited_lossy(resp2, 64).await.unwrap();
+        assert_eq!(lossy, "ok\u{fffd}!");
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn build_outbound_client_refuses_302_redirects_without_leaking_auth_headers() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let spy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spy_addr = spy.local_addr().unwrap();
+        let spy_hits = Arc::new(AtomicUsize::new(0));
+        let spy_hits_task = Arc::clone(&spy_hits);
+        let spy_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = spy.accept().await {
+                spy_hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary.local_addr().unwrap();
+        let primary_handle = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = primary.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{spy_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // Both target-scoped and multi-URL outbound clients refuse 302 by default.
+        let url = format!("http://{primary_addr}/secret");
+        let scoped = build_outbound_client(Some(&url), OutboundClientOptions::new()).unwrap();
+        let r1 = scoped
+            .get(&url)
+            .header("authorization", "Bearer SECRET_TOKEN")
+            .header("x-goog-api-key", "SECRET_GEMINI_KEY")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::FOUND);
+
+        let multi = build_outbound_client(None, OutboundClientOptions::new()).unwrap();
+        let r2 = multi
+            .get(&url)
+            .header("authorization", "Bearer SECRET_TOKEN")
+            .header("x-goog-api-key", "SECRET_GEMINI_KEY")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::FOUND);
+
+        primary_handle.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        spy_handle.abort();
+        assert_eq!(
+            spy_hits.load(Ordering::SeqCst),
+            0,
+            "spy server must receive 0 hits (Policy::none() must never forward auth headers)"
         );
     }
 }

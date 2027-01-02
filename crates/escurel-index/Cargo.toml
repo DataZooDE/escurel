@@ -32,9 +32,10 @@ live-ducklake = ["escurel-storage/test-s3-server"]
 # situating context per chunk at ingest. OFF by default — it is a NETWORK path
 # (pulls reqwest), at odds with the deterministic/air-gap default; the default
 # build stays offline and `Llm` mode degrades to `Structural`.
-contextualize-llm = ["dep:reqwest"]
+contextualize-llm = ["dep:escurel-net", "dep:reqwest"]
 
 [dependencies]
+escurel-net = { path = "../escurel-net", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"], optional = true }
 anyhow = "1"
 # Lock-free hot-swap cell backing `snapshot::IndexerHandle` — request

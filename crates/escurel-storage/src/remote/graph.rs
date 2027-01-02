@@ -111,6 +111,10 @@ pub const DEFAULT_LOGIN_URL: &str = "https://login.microsoftonline.com";
 
 /// Upload chunk size: a multiple of 320 KiB, as upload sessions require.
 const CHUNK: usize = 10 * 320 * 1024;
+/// Maximum size of Graph JSON metadata/list/delta replies (16 MiB).
+const MAX_GRAPH_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size of Graph error bodies (1 MiB).
+const MAX_GRAPH_ERROR_BYTES: usize = 1024 * 1024;
 
 /// Where and how the client works.
 #[derive(Debug, Clone)]
@@ -423,16 +427,12 @@ impl GraphStore {
         let graph_origin = url::Url::parse(&graph_url)
             .map(|u| u.origin().ascii_serialization())
             .map_err(|e| other(format!("graph: bad Graph URL: {e}")))?;
-        let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, None)
-            .map_err(|e| other(format!("graph: proxy config: {e}")))?;
-        let http = escurel_net::build_reqwest_client_for_opts(
-            &graph_url,
-            &proxy_cfg,
-            Some(cfg.request_timeout),
-            cfg.connect_timeout,
-            reqwest::redirect::Policy::default(),
-        )
-        .map_err(|e| other(format!("graph: HTTP client: {e}")))?;
+        let opts = escurel_net::OutboundClientOptions::from_effective_config(None)
+            .map_err(|e| other(format!("graph: proxy config: {e}")))?
+            .with_timeout(Some(cfg.request_timeout))
+            .with_connect_timeout(cfg.connect_timeout);
+        let http = escurel_net::build_outbound_client(Some(&graph_url), opts)
+            .map_err(|e| other(format!("graph: HTTP client: {e}")))?;
 
         let auth = match cfg.device_oauth {
             Some(provider) => {
@@ -561,9 +561,22 @@ impl GraphStore {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .map(Duration::from_secs);
-                    match resp.bytes().await {
-                        Ok(body) => Ok((Reply { status, body }, retry_after)),
-                        Err(e) => Err(transport_kind(&e)),
+                    match escurel_net::read_body_limited(resp, MAX_GRAPH_JSON_BYTES).await {
+                        Ok(body) => Ok((
+                            Reply {
+                                status,
+                                body: Bytes::from(body),
+                            },
+                            retry_after,
+                        )),
+                        Err(escurel_net::BodyReadError::TooLarge { limit, actual }) => {
+                            return Err(StoreError::BlobTooLarge {
+                                limit: limit as u64,
+                                actual,
+                            });
+                        }
+                        Err(escurel_net::BodyReadError::Transport(e)) => Err(transport_kind(&e)),
+                        Err(_) => Err("the reply broke off"),
                     }
                 }
                 Err(e) => Err(transport_kind(&e)),
@@ -626,46 +639,70 @@ impl GraphStore {
         self.send(Method::GET, url, true, Retry::Safe, &|r| r).await
     }
 
-    /// Download `url` (following the redirect to the content), at most
-    /// `limit` bytes (more is [`StoreError::BlobTooLarge`]). `Ok(Err(reply))`:
-    /// the store answered a status that is not retried.
+    /// Download `url` (handling Graph's single-hop `302` to a pre-authenticated
+    /// content URL without forwarding the bearer token), at most `limit` bytes
+    /// (more is [`StoreError::BlobTooLarge`]). `Ok(Err(reply))`: the store
+    /// answered a status that is not retried.
     async fn download(&self, url: &str, limit: u64) -> Result<std::result::Result<Bytes, Reply>> {
         let started = Instant::now();
         let mut attempt: u32 = 1;
+        let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
         loop {
             let token = self.auth.token().await?;
             let sent = self.http.get(url).bearer_auth(token.expose()).send().await;
-            let why = match sent {
-                Ok(mut resp) => {
+            let resp = match sent {
+                Ok(resp) if resp.status().is_redirection() => {
                     let status = resp.status();
+                    let Some(location) = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                    else {
+                        return Ok(Err(Reply {
+                            status,
+                            body: Bytes::new(),
+                        }));
+                    };
+                    // Validate redirect target (https or loopback in tests) and
+                    // follow WITHOUT sending `Authorization` to the CDN host.
+                    super::secure_url(&location).map_err(|why| {
+                        other(format!("graph: the content download redirect URL: {why}"))
+                    })?;
+                    self.http.get(&location).send().await
+                }
+                other_resp => other_resp,
+            };
+            let why = match resp {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_redirection() {
+                        return Err(other(
+                            "graph: content download redirected more than once".to_owned(),
+                        ));
+                    }
                     if status.is_success() {
-                        let mut buf = Vec::new();
-                        let mut broke = None;
-                        loop {
-                            match resp.chunk().await {
-                                Ok(Some(c)) => {
-                                    if (buf.len() + c.len()) as u64 > limit {
-                                        return Err(StoreError::BlobTooLarge {
-                                            limit,
-                                            actual: (buf.len() + c.len()) as u64,
-                                        });
-                                    }
-                                    buf.extend_from_slice(&c);
-                                }
-                                Ok(None) => break,
-                                Err(e) => {
-                                    broke = Some(transport_kind(&e).to_owned());
-                                    break;
-                                }
+                        match escurel_net::read_body_limited(resp, limit_usize).await {
+                            Ok(buf) => return Ok(Ok(Bytes::from(buf))),
+                            Err(escurel_net::BodyReadError::TooLarge { limit, actual }) => {
+                                return Err(StoreError::BlobTooLarge {
+                                    limit: limit as u64,
+                                    actual,
+                                });
                             }
-                        }
-                        match broke {
-                            None => return Ok(Ok(Bytes::from(buf))),
-                            Some(w) => w,
+                            Err(escurel_net::BodyReadError::Transport(e)) => {
+                                transport_kind(&e).to_owned()
+                            }
+                            Err(_) => "the reply broke off".to_owned(),
                         }
                     } else {
                         let s = status.as_u16();
-                        let body = resp.bytes().await.unwrap_or_default();
+                        let body = escurel_net::read_body_limited(resp, MAX_GRAPH_ERROR_BYTES)
+                            .await
+                            .map(Bytes::from)
+                            .unwrap_or_default();
                         let reply = Reply { status, body };
                         if s == 401 && attempt == 1 {
                             self.auth.invalidate().await;
@@ -1528,5 +1565,107 @@ impl RemoteStore for GraphStore {
             404 => Err(StoreError::NotFound(file.key.clone())),
             _ => Err(self.unexpected("move the file", &reply)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::remote::device_oauth::{DeviceOAuthConfig, StoredToken};
+
+    #[tokio::test]
+    async fn graph_download_follows_single_302_without_forwarding_bearer_and_api_refuses_302() {
+        // CDN server: verifies ZERO Authorization header on redirected download.
+        let cdn = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn.local_addr().unwrap();
+        let cdn_req = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let cdn_req_task = Arc::clone(&cdn_req);
+        let cdn_handle = tokio::spawn(async move {
+            let (mut sock, _) = cdn.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *cdn_req_task.lock().await = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-graph")
+                .await;
+        });
+
+        // Primary Graph server:
+        // Req 1 (/content): 302 to CDN pre-signed URL.
+        // Req 2 (/items/id): 302 to CDN (must NOT be followed by API `send()`).
+        let graph_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let graph_addr = graph_srv.local_addr().unwrap();
+        let graph_handle = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = graph_srv.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{cdn_addr}/presigned?sig=abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let tok_path = dir.path().join("oauth.json");
+        let stored = StoredToken {
+            access_token: crate::SecretString::new("SECRET_GRAPH_BEARER".to_owned()),
+            refresh_token: None,
+            expires_at_unix: u64::MAX / 2,
+            token_type: Some("Bearer".to_owned()),
+            scope: None,
+        };
+        std::fs::write(&tok_path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let oauth = Arc::new(
+            DeviceOAuthTokenProvider::new(DeviceOAuthConfig::new(
+                format!("http://{graph_addr}/device"),
+                format!("http://{graph_addr}/token"),
+                "cid",
+                vec![],
+                tok_path,
+            ))
+            .unwrap(),
+        );
+        let mut cfg = GraphStoreConfig::personal_onedrive(oauth, "notes");
+        cfg.graph_url = format!("http://{graph_addr}/v1.0");
+        let store = GraphStore::new(cfg).unwrap();
+
+        // 1. Content download follows the single 302 hop WITHOUT Authorization.
+        let dl = store
+            .download(
+                &format!("http://{graph_addr}/v1.0/me/drive/items/i1/content"),
+                1024,
+            )
+            .await
+            .unwrap()
+            .ok()
+            .expect("download succeeds");
+        assert_eq!(dl, Bytes::from_static(b"hello-graph"));
+        cdn_handle.await.unwrap();
+        let raw_cdn_req = cdn_req.lock().await.clone();
+        assert!(
+            !raw_cdn_req.to_ascii_lowercase().contains("authorization:")
+                && !raw_cdn_req.contains("SECRET_GRAPH_BEARER"),
+            "CDN redirect MUST NOT receive Authorization header: {raw_cdn_req}"
+        );
+
+        // 2. Metadata API call refuses 302 (never follows redirects).
+        let api_reply = store
+            .get(&format!("http://{graph_addr}/v1.0/me/drive/items/i1"))
+            .await
+            .unwrap();
+        assert_eq!(api_reply.status, StatusCode::FOUND);
+        graph_handle.await.unwrap();
     }
 }

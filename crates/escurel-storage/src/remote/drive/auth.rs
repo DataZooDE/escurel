@@ -198,7 +198,12 @@ impl ServiceAccount {
             })?;
         let status = reply.status();
         if status.is_success() {
-            let body: TokenReply = reply.json().await.map_err(|_| {
+            let raw = escurel_net::read_body_limited(reply, 1024 * 1024)
+                .await
+                .map_err(|_| {
+                    StoreError::Unavailable("service account sign-in: unreadable reply".to_owned())
+                })?;
+            let body: TokenReply = serde_json::from_slice(&raw).map_err(|_| {
                 StoreError::Unavailable("service account sign-in: unreadable reply".to_owned())
             })?;
             let lifetime = Duration::from_secs(body.expires_in.unwrap_or(3600).max(60));
