@@ -899,22 +899,21 @@ impl Indexer {
         // run-scoped, deterministic page id. The produced skills are often
         // no-owner (admin-write-only below), which would forbid the scoped
         // harness, so a `start_operation` workflow could never write its own
-        // outputs. Allow it precisely when the target is a produced instance
-        // whose RUN BOARD names THIS caller as the requester (`requested_by`,
-        // stamped server-side by `start_operation` — the identity the per-run
-        // token was minted from). Server-verified end to end: the run-board id
-        // is derived from the (server-minted) produced page id, its
-        // `requested_by` was written by the gateway, and the subject comes from
-        // the verified token. A page id that merely looks produced but has no
-        // matching run board falls through — this only ever GRANTS.
+        // outputs. Allow it ONLY when every invariant holds:
+        //   1. `page_id` is under `markdown/instances/<skill>/<stem>.md` where
+        //      `<skill>` matches `parsed.frontmatter.skill` (never `workflow-run`
+        //      or an admin-only skill) and respects `caller.agent_skill`;
+        //   2. an ACTIVE `workflow-run` board matching `<run_slug>` exists and
+        //      names THIS caller as `requested_by`;
+        //   3. the `kind: workflow` skill referenced by `board.wf_skill`
+        //      explicitly declares a phase producing `<skill>` for `<phase>`;
+        //   4. if `page_id` already exists, it is owned by `caller.subject`
+        //      (never overwriting another principal's or pre-existing page).
+        // Anything that fails falls through to normal `may_write_instance`.
         if !caller.subject.is_empty()
-            && let Some(run_board) = workflow_produced_run_board(page_id)
-            && let Some(board) = self.expand(&run_board, None, None).await?
-            && board
-                .frontmatter
-                .get("requested_by")
-                .and_then(Value::as_str)
-                == Some(caller.subject)
+            && self
+                .may_write_workflow_produced(caller, page_id, &parsed)
+                .await?
         {
             return Ok(true);
         }
@@ -1737,6 +1736,181 @@ impl Indexer {
         Ok(shipped_tenant_default())
     }
 
+    /// Strict validation for the workflow-produced instance write shortcut (P1-1).
+    /// Returns `Ok(true)` ONLY when `page_id` + `parsed` is a legitimate step output
+    /// of an active workflow run requested by `caller.subject`, declared in the run's
+    /// `wf_skill` `produces` targets, and does not overwrite a page owned by another
+    /// principal.
+    async fn may_write_workflow_produced(
+        &self,
+        caller: &AclCaller<'_>,
+        page_id: &str,
+        parsed: &escurel_md::Page<'_>,
+    ) -> Result<bool, IndexerError> {
+        const WORKFLOW_RUN_SKILL: &str = "workflow-run";
+
+        let Some((path_skill, stem)) = crate::backend::rows::split_instance_page_id(page_id) else {
+            return Ok(false);
+        };
+        if !escurel_types::is_safe_skill_id(path_skill)
+            || path_skill == WORKFLOW_RUN_SKILL
+            || crate::system_skills::is_admin_only_skill(path_skill)
+        {
+            return Ok(false);
+        }
+        let declared_skill = parsed
+            .frontmatter
+            .fields
+            .get("skill")
+            .and_then(YamlValue::as_str);
+        if declared_skill != Some(path_skill) {
+            return Ok(false);
+        }
+        if caller
+            .agent_skill
+            .is_some_and(|scope| !scope.split(',').any(|allowed| allowed == path_skill))
+        {
+            return Ok(false);
+        }
+
+        let candidates = workflow_produced_candidates(stem);
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+
+        let mut matched_active_plan = false;
+        for (run_slug, phase) in candidates {
+            let run_board = format!("markdown/instances/{WORKFLOW_RUN_SKILL}/{run_slug}.md");
+            let Some(board) = self.expand(&run_board, None, None).await? else {
+                continue;
+            };
+            if board.page.page_kind != PageKind::Instance || board.page.skill != WORKFLOW_RUN_SKILL
+            {
+                continue;
+            }
+            if board
+                .frontmatter
+                .get("requested_by")
+                .and_then(Value::as_str)
+                != Some(caller.subject)
+            {
+                continue;
+            }
+            if !self
+                .is_workflow_run_board_active(&run_board, &board.frontmatter)
+                .await?
+            {
+                continue;
+            }
+            let Some(wf_skill) = board
+                .frontmatter
+                .get("wf_skill")
+                .and_then(Value::as_str)
+                .filter(|s| escurel_types::is_safe_skill_id(s))
+            else {
+                continue;
+            };
+            let Some(plan_page_id) = self
+                .skill_page_ids(wf_skill)
+                .await?
+                .into_iter()
+                .find(|p| escurel_types::defines_skill(p))
+            else {
+                continue;
+            };
+            let Some(plan) = self.expand(&plan_page_id, None, None).await? else {
+                continue;
+            };
+            if plan.page.page_kind != PageKind::Skill
+                || plan
+                    .frontmatter
+                    .get("backend")
+                    .and_then(|b| b.get("kind"))
+                    .and_then(Value::as_str)
+                    != Some("workflow")
+            {
+                continue;
+            }
+            if plan.frontmatter.get("run_skill").and_then(Value::as_str) == Some(path_skill) {
+                continue;
+            }
+            if workflow_plan_produces(&plan.frontmatter, &plan.body, phase, path_skill) {
+                matched_active_plan = true;
+                break;
+            }
+        }
+        if !matched_active_plan {
+            return Ok(false);
+        }
+
+        let owner_field = self
+            .skill_acl(path_skill)
+            .await?
+            .and_then(|(_, owner_field, _)| owner_field);
+        if let Some(existing) = self.expand(page_id, None, None).await? {
+            if existing.page.page_kind != PageKind::Instance || existing.page.skill != path_skill {
+                return Ok(false);
+            }
+            let existing_owner = self
+                .resolve_owner_subject(owner_field.as_deref(), &existing.frontmatter)
+                .await?;
+            let owned_by_caller = match existing_owner.as_deref() {
+                Some(owner) => owner == caller.subject,
+                None if owner_field.is_some() => false,
+                None => existing.last_written_by.as_deref() == Some(caller.subject),
+            };
+            if !owned_by_caller {
+                return Ok(false);
+            }
+        }
+        if owner_field.is_some() {
+            let incoming_fm: Value = serde_json::from_str(&crate::indexer::mapping_to_json(
+                &parsed.frontmatter.fields,
+            )?)?;
+            if let Some(incoming_owner) = self
+                .resolve_owner_subject(owner_field.as_deref(), &incoming_fm)
+                .await?
+                && incoming_owner != caller.subject
+            {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Whether a `workflow-run` board is currently active (eligible to accept
+    /// step outputs). Rejects archived boards, boards with a terminal/non-active
+    /// frontmatter `run_status`/`status` (e.g. `stopped`, `succeeded`, `failed`,
+    /// `cancelled`), and boards whose latest `escurel:run-status` event reports
+    /// a non-active status.
+    async fn is_workflow_run_board_active(
+        &self,
+        run_board: &str,
+        fm: &Value,
+    ) -> Result<bool, IndexerError> {
+        if fm.get("archived").and_then(Value::as_bool) == Some(true) {
+            return Ok(false);
+        }
+        if let Some(status) = fm
+            .get("run_status")
+            .or_else(|| fm.get("status"))
+            .and_then(Value::as_str)
+            && !is_active_workflow_status(status)
+        {
+            return Ok(false);
+        }
+        if let Some(ev) = self
+            .latest_labeled_event(run_board, escurel_types::OPERATION_STATUS_LABEL)
+            .await?
+            && let Some(status) = ev.provenance.get("run_status").and_then(Value::as_str)
+            && !is_active_workflow_status(status)
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Resolve an instance's owning principal (`sub`) from its frontmatter
     /// and the skill's `owner_field`. A direct field value is the owner; a
     /// `[[skill::id]]` wikilink is resolved to the linked instance's
@@ -1807,27 +1981,97 @@ fn intersects(policy: &[String], effective: &HashSet<String>) -> bool {
     policy.iter().any(|g| effective.contains(g))
 }
 
-/// If `page_id` is a workflow step's PRODUCED-instance page id — the
-/// deterministic shape `escurel_runner_workflow::key::step_instance_page_id`
-/// mints, `markdown/instances/<produces>/<run_slug>-<phase>-<hash12>.md` — return
-/// the run board page id (`markdown/instances/workflow-run/<run_slug>.md`) it
-/// belongs to. `None` for anything else.
+/// Candidate `(run_slug, phase)` pairs for a workflow step's produced-instance
+/// filename stem `<run_slug>-<phase>-<hash12>` (`hash12` = 12 ASCII hex chars).
 ///
-/// Parsing peels the trailing `-<phase>-<hash12>` (hash12 = 12 hex chars) off
-/// the filename stem; the remainder (internal `-` kept) is the run slug. A page
-/// id that merely resembles the shape but has no such run board is harmless: the
-/// caller only checks this to GRANT a write, gated on a real run board that
-/// names them as requester.
-fn workflow_produced_run_board(page_id: &str) -> Option<String> {
-    let stem = page_id.strip_suffix(".md")?.rsplit('/').next()?;
-    let mut it = stem.rsplitn(3, '-');
-    let hash12 = it.next()?;
-    let _phase = it.next()?;
-    let run_slug = it.next()?;
-    if hash12.len() != 12 || !hash12.bytes().all(|b| b.is_ascii_hexdigit()) || run_slug.is_empty() {
-        return None;
+/// Iterates right-to-left over `-` boundaries in `<run_slug>-<phase>` (capped
+/// at 6 splits) so both single-segment YAML phases (`scope`) and hyphenated
+/// phases such as prose-dialect `step-1` resolve to their exact run board while
+/// keeping lookups bounded.
+fn workflow_produced_candidates(stem: &str) -> Vec<(&str, &str)> {
+    const MAX_SPLITS: usize = 6;
+    let Some((prefix, hash12)) = stem.rsplit_once('-') else {
+        return Vec::new();
+    };
+    if hash12.len() != 12 || !hash12.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Vec::new();
     }
-    Some(format!("markdown/instances/workflow-run/{run_slug}.md"))
+    let mut out = Vec::new();
+    for (idx, _) in prefix.rmatch_indices('-').take(MAX_SPLITS) {
+        let run_slug = &prefix[..idx];
+        let phase = &prefix[idx + 1..];
+        if !run_slug.is_empty()
+            && !phase.is_empty()
+            && run_slug != "."
+            && run_slug != ".."
+            && !run_slug.contains(['/', '\\'])
+        {
+            out.push((run_slug, phase));
+        }
+    }
+    out
+}
+
+/// Whether `raw` names an active (non-terminal) workflow-run status.
+fn is_active_workflow_status(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "pending" | "running" | "awaiting_human"
+    )
+}
+
+/// Whether a `kind: workflow` skill page explicitly declares a `WriteMode::New`
+/// phase with id `phase` whose `produces` target equals `target_skill`.
+/// Supports both YAML `phases:` frontmatter and the numbered-prose workflow
+/// dialect (`step-1`, `step-2`, ... with `[[skill::<id>]]`).
+fn workflow_plan_produces(
+    plan_fm: &Value,
+    plan_body: &str,
+    phase: &str,
+    target_skill: &str,
+) -> bool {
+    if let Some(phases) = plan_fm.get("phases").and_then(Value::as_array) {
+        return phases.iter().any(|p| {
+            p.get("id").and_then(Value::as_str) == Some(phase)
+                && p.get("produces").and_then(Value::as_str) == Some(target_skill)
+                && p.get("writes").and_then(Value::as_str) != Some("existing")
+        });
+    }
+    let mut step_num = 0usize;
+    for line in plan_body.lines() {
+        let t = line.trim_start();
+        let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || t.as_bytes().get(digits) != Some(&b'.') {
+            continue;
+        }
+        let rest = t[digits + 1..].trim_start();
+        if rest.is_empty() {
+            continue;
+        }
+        let lower = rest.to_ascii_lowercase();
+        if lower.contains("human-in-the-loop")
+            || lower.contains("a human approves")
+            || lower.contains("a human reviews")
+        {
+            return false;
+        }
+        let Some(start) = rest.find("[[skill::") else {
+            return false;
+        };
+        let after = &rest[start + "[[skill::".len()..];
+        let Some(end) = after.find("]]") else {
+            return false;
+        };
+        let skill_id = after[..end].trim();
+        if skill_id.is_empty() {
+            return false;
+        }
+        step_num += 1;
+        if format!("step-{step_num}") == phase && skill_id == target_skill {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether split frontmatter declares `kind: skill`.

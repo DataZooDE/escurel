@@ -174,6 +174,154 @@ impl<'a> MintGuard<'a> {
     }
 }
 
+/// Authorize caller-supplied `root_event_id` on `mint_agent_token` (P2-32).
+/// Non-admin callers may only attach a minted run to an existing event they
+/// may read (`may_read_event`). Absent and forbidden events return the exact
+/// same `event_not_found` error so private event existence is never leaked.
+async fn authorize_mint_root_event(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    root_event_id: &str,
+) -> Result<(), JsonRpcError> {
+    if caller.is_admin {
+        return Ok(());
+    }
+    let allowed = match indexer
+        .get_event(root_event_id)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("mint_agent_token acl: {e}")))?
+    {
+        Some(ev) => indexer
+            .may_read_event(caller, &ev)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("mint_agent_token acl: {e}")))?,
+        None => false,
+    };
+    if !allowed {
+        return Err(JsonRpcError::invalid_params(format!(
+            "mint_agent_token: {}",
+            escurel_index::IndexerError::EventNotFound {
+                event_id: root_event_id.to_owned(),
+            }
+        ))
+        .with_code("event_not_found", false));
+    }
+    Ok(())
+}
+
+/// Authorize caller-supplied `target_page_id` on `mint_agent_token` (P2-32).
+/// Non-admin callers must be able to read the target page AND (when write ACL
+/// is enforced) hold write or `acl.propose` authority on it, preventing
+/// cross-user injection into another principal's private or read-only page run
+/// history. Absent and forbidden pages return the identical refusal (no
+/// existence oracle).
+async fn authorize_mint_target_page(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    write_acl: crate::server::WriteAclMode,
+    page_id: &str,
+) -> Result<(), JsonRpcError> {
+    if caller.is_admin {
+        return Ok(());
+    }
+    let refuse = || {
+        Err(JsonRpcError::forbidden(format!(
+            "mint_agent_token: target page `{page_id}` is not accessible to this caller"
+        ))
+        .with_code("forbidden", false))
+    };
+    if escurel_index::system_skills::is_admin_only_path(page_id) {
+        return refuse();
+    }
+    let Some(expanded) = indexer
+        .expand(page_id, None, None)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("mint_agent_token acl: {e}")))?
+    else {
+        return refuse();
+    };
+    let Some(stored_md) = indexer
+        .read_page_markdown(page_id)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("mint_agent_token acl: {e}")))?
+    else {
+        return refuse();
+    };
+    let effective_write_acl = write_acl.for_page(page_id, &stored_md);
+    match expanded.page.page_kind {
+        escurel_md::PageKind::Instance => {
+            let readable = indexer
+                .may_read_instance(caller, &expanded.page.skill, &expanded.frontmatter)
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("mint_agent_token acl: {e}")))?;
+            if !readable {
+                return refuse();
+            }
+            if effective_write_acl != crate::server::WriteAclMode::Off {
+                let allowed = indexer
+                    .may_write_page(caller, page_id, &stored_md)
+                    .await
+                    .map_err(|e| JsonRpcError::internal(format!("mint_agent_token acl: {e}")))?
+                    || indexer
+                        .may_propose_page(caller, page_id, &stored_md)
+                        .await
+                        .map_err(|e| {
+                            JsonRpcError::internal(format!("mint_agent_token acl: {e}"))
+                        })?;
+                if !allowed {
+                    if effective_write_acl == crate::server::WriteAclMode::Log {
+                        tracing::warn!(
+                            subject = %caller.subject,
+                            page_id,
+                            "mint_agent_token: write-ACL would deny target_page_id (log mode) — allowing"
+                        );
+                    } else {
+                        return refuse();
+                    }
+                }
+            }
+            Ok(())
+        }
+        escurel_md::PageKind::Skill => {
+            let skill_id = expanded
+                .frontmatter
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or(&expanded.page.skill);
+            let entry = indexer
+                .skill(skill_id)
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("mint_agent_token acl: {e}")))?;
+            let readable = !indexer
+                .filter_readable_skills(caller, entry.into_iter().collect())
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("mint_agent_token acl: {e}")))?
+                .is_empty();
+            if !readable {
+                return refuse();
+            }
+            if effective_write_acl != crate::server::WriteAclMode::Off {
+                let allowed = indexer
+                    .may_write_page(caller, page_id, &stored_md)
+                    .await
+                    .map_err(|e| JsonRpcError::internal(format!("mint_agent_token acl: {e}")))?;
+                if !allowed {
+                    if effective_write_acl == crate::server::WriteAclMode::Log {
+                        tracing::warn!(
+                            subject = %caller.subject,
+                            page_id,
+                            "mint_agent_token: write-ACL would deny skill target_page_id (log mode) — allowing"
+                        );
+                    } else {
+                        return refuse();
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(super) async fn tool_mint_agent_token(
     state: &AppState,
     indexer: &Indexer,
@@ -189,10 +337,22 @@ pub(super) async fn tool_mint_agent_token(
     }
     let ttl = guard.ttl(a.ttl_secs, DEFAULT_TTL_SECS, MIN_TTL_SECS..=MAX_TTL_SECS)?;
     let signer = guard.signer;
-    let text = |v: &Option<String>| v.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
+    let text = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     let root_event_id = text(&a.root_event_id);
     let target_page_id = text(&a.target_page_id);
     let trace_id = text(&a.trace_id);
+
+    if let Some(root_id) = root_event_id.as_deref() {
+        authorize_mint_root_event(indexer, &caller, root_id).await?;
+    }
+    if let Some(page_id) = target_page_id.as_deref() {
+        authorize_mint_target_page(indexer, &caller, state.write_acl_for(&caller), page_id).await?;
+    }
 
     let run_id = ulid::Ulid::new().to_string();
     let run = escurel_auth::MintRunClaims {

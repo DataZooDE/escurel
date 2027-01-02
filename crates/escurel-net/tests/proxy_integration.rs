@@ -673,3 +673,335 @@ fn android_system_proxy_bridge_honors_exclusions_loopback_and_pac_guard() {
     }));
     assert!(escurel_net::current_android_system_proxy().is_none());
 }
+
+type ProxyRequestLog = Arc<tokio::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+/// Real local HTTP proxy trap recording every plain HTTP proxy request (and its
+/// `Proxy-Authorization` header) and returning `200 OK {"via":"proxy"}`.
+struct HttpProxyTrap {
+    addr: std::net::SocketAddr,
+    hits: Arc<AtomicUsize>,
+    requests: ProxyRequestLog,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HttpProxyTrap {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn start_http_proxy_trap(bind_addr: &str) -> Option<HttpProxyTrap> {
+    let listener = TcpListener::bind(bind_addr).await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let hits_c = hits.clone();
+    let reqs_c = requests.clone();
+
+    let handle = tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let hits_i = hits_c.clone();
+            let reqs_i = reqs_c.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(client);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut proxy_auth = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("proxy-authorization")
+                    {
+                        proxy_auth = Some(v.trim().to_owned());
+                    }
+                }
+                hits_i.fetch_add(1, Ordering::SeqCst);
+                reqs_i
+                    .lock()
+                    .await
+                    .push((req_line.trim().to_owned(), proxy_auth));
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"via\":\"proxy\"}";
+                let mut client = reader.into_inner();
+                let _ = client.write_all(resp).await;
+                let _ = client.shutdown().await;
+            });
+        }
+    });
+
+    Some(HttpProxyTrap {
+        addr,
+        hits,
+        requests,
+        handle,
+    })
+}
+
+async fn start_direct_echo_server(
+    bind_addr: &str,
+) -> Option<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind(bind_addr).await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    let handle = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"via\":\"direct\"}";
+                let _ = s.write_all(resp).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    Some((addr, handle))
+}
+
+/// Child helper invoked by `multi_url_automatic_bypasses_loopback_and_honors_env_proxy_and_auth`
+/// with real OS `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` environment variables
+/// (zero `unsafe` env mutation in the test process).
+#[tokio::test]
+#[ignore = "invoked as a child process by multi_url_automatic_bypasses_loopback_and_honors_env_proxy_and_auth"]
+async fn multi_url_automatic_child_probe() {
+    use escurel_net::{
+        AndroidSystemProxy, build_multi_url_reqwest_client, set_android_system_proxy,
+    };
+
+    if let Ok(android_addr) = std::env::var("ESCUREL_NET_TEST_ANDROID_PROXY") {
+        let (host, port_s) = android_addr
+            .rsplit_once(':')
+            .expect("host:port for android proxy");
+        set_android_system_proxy(Some(AndroidSystemProxy {
+            host: host.to_owned(),
+            port: port_s.parse().expect("port"),
+            exclusions: vec!["*.excluded.test".to_owned()],
+            is_pac_or_discovered: false,
+        }));
+    } else {
+        set_android_system_proxy(None);
+    }
+
+    let cfg = ProxyConfig {
+        mode: ProxyMode::Automatic,
+        no_proxy: std::env::var("ESCUREL_NET_TEST_CFG_NO_PROXY").ok(),
+        ..Default::default()
+    };
+    let client = build_multi_url_reqwest_client(
+        &cfg,
+        Some(Duration::from_secs(5)),
+        Duration::from_secs(5),
+        Policy::none(),
+    )
+    .expect("build multi-url client");
+
+    for var in [
+        "ESCUREL_NET_TEST_DIRECT_V4",
+        "ESCUREL_NET_TEST_DIRECT_LOCALHOST",
+        "ESCUREL_NET_TEST_DIRECT_V6",
+    ] {
+        if let Ok(url) = std::env::var(var) {
+            let body = client
+                .get(&url)
+                .header("authorization", "Bearer local-admin-secret")
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("{var} ({url}) direct request failed: {e}"))
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(
+                body, r#"{"via":"direct"}"#,
+                "{var} ({url}) MUST reach local server directly, not proxy"
+            );
+        }
+    }
+
+    if let Ok(mcp_url) = std::env::var("ESCUREL_NET_TEST_MCP_URL") {
+        let mut req = client.post(&mcp_url).json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "list_skills", "arguments": {} }
+        }));
+        if let Ok(tok) = std::env::var("ESCUREL_NET_TEST_MCP_TOKEN")
+            && !tok.trim().is_empty()
+        {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("real escurel-server MCP request ({mcp_url}) failed: {e}"));
+        assert_eq!(resp.status(), 200, "escurel-server /mcp status");
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .expect("valid JSON-RPC from escurel-server");
+        assert!(
+            body.get("result").is_some(),
+            "expected JSON-RPC result from real escurel-server, got: {body}"
+        );
+    }
+
+    if let Ok(remote_url) = std::env::var("ESCUREL_NET_TEST_REMOTE") {
+        let body = client
+            .get(&remote_url)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("remote request ({remote_url}) failed: {e}"))
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            body, r#"{"via":"proxy"}"#,
+            "non-loopback URL ({remote_url}) MUST route through proxy"
+        );
+    }
+}
+
+/// P1-3 regression: `build_multi_url_reqwest_client` in `ProxyMode::Automatic`
+/// MUST unconditionally bypass loopback (`127.0.0.1`, `localhost`, `::1`, etc.)
+/// even when `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are set and `NO_PROXY` is
+/// empty, while still routing non-loopback requests through env proxies (with
+/// Basic auth credentials and IPv6 proxy hosts) and falling back to the Android
+/// system proxy bridge when no env proxy applies.
+#[tokio::test]
+async fn multi_url_automatic_bypasses_loopback_and_honors_env_proxy_and_auth() {
+    let exe = std::env::current_exe().expect("locate test binary");
+    let (direct_v4, _h_v4) = start_direct_echo_server("127.0.0.1:0").await.unwrap();
+    let direct_v6 = start_direct_echo_server("[::1]:0").await;
+    let trap = start_http_proxy_trap("127.0.0.1:0").await.unwrap();
+
+    let base_cmd = || {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("multi_url_automatic_child_probe")
+            .arg("--exact")
+            .arg("--ignored")
+            .arg("--nocapture");
+        for k in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "ESCUREL_NET_TEST_DIRECT_V4",
+            "ESCUREL_NET_TEST_DIRECT_LOCALHOST",
+            "ESCUREL_NET_TEST_DIRECT_V6",
+            "ESCUREL_NET_TEST_REMOTE",
+            "ESCUREL_NET_TEST_ANDROID_PROXY",
+            "ESCUREL_NET_TEST_CFG_NO_PROXY",
+        ] {
+            cmd.env_remove(k);
+        }
+        cmd
+    };
+
+    // 1. HTTP_PROXY with Basic auth credentials + HTTPS_PROXY, NO_PROXY empty.
+    let mut cmd = base_cmd();
+    cmd.env(
+        "HTTP_PROXY",
+        format!("http://proxyuser:proxypass@{}", trap.addr),
+    )
+    .env("HTTPS_PROXY", format!("http://{}", trap.addr))
+    .env(
+        "ESCUREL_NET_TEST_DIRECT_V4",
+        format!("http://127.0.0.1:{}/mcp", direct_v4.port()),
+    )
+    .env(
+        "ESCUREL_NET_TEST_DIRECT_LOCALHOST",
+        format!("http://localhost:{}/mcp", direct_v4.port()),
+    )
+    .env(
+        "ESCUREL_NET_TEST_REMOTE",
+        "http://nonloopback.escurel.test:8080/ping",
+    );
+    if let Some((v6_addr, _)) = &direct_v6 {
+        cmd.env(
+            "ESCUREL_NET_TEST_DIRECT_V6",
+            format!("http://[::1]:{}/mcp", v6_addr.port()),
+        );
+    }
+    let out = tokio::task::spawn_blocking(move || cmd.output().expect("spawn child"))
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child scenario 1 failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    // Exactly 1 proxy hit (ONLY the non-loopback request; 0 hits for 127.0.0.1, localhost, [::1]).
+    assert_eq!(
+        trap.hits.load(Ordering::SeqCst),
+        1,
+        "loopback requests MUST NOT hit HTTP_PROXY"
+    );
+    let expected_auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("proxyuser:proxypass")
+    );
+    let seen = trap.requests.lock().await;
+    assert_eq!(
+        seen[0].1.as_deref(),
+        Some(expected_auth.as_str()),
+        "env proxy Basic auth credentials must be sent to proxy"
+    );
+    drop(seen);
+
+    // 2. IPv6 proxy host in ALL_PROXY when HTTP_PROXY/HTTPS_PROXY are unset.
+    if let Some(trap_v6) = start_http_proxy_trap("[::1]:0").await {
+        let mut cmd = base_cmd();
+        cmd.env("ALL_PROXY", format!("http://[::1]:{}", trap_v6.addr.port()))
+            .env(
+                "ESCUREL_NET_TEST_DIRECT_V4",
+                format!("http://127.0.0.1:{}/mcp", direct_v4.port()),
+            )
+            .env(
+                "ESCUREL_NET_TEST_REMOTE",
+                "http://ipv6proxy-target.escurel.test:8080/ping",
+            );
+        let out = tokio::task::spawn_blocking(move || cmd.output().expect("spawn child v6"))
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child scenario 2 (IPv6 ALL_PROXY) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(trap_v6.hits.load(Ordering::SeqCst), 1);
+    }
+
+    // 3. Android system proxy fallback when no env proxy applies (still bypasses loopback).
+    let before = trap.hits.load(Ordering::SeqCst);
+    let mut cmd = base_cmd();
+    cmd.env("ESCUREL_NET_TEST_ANDROID_PROXY", trap.addr.to_string())
+        .env(
+            "ESCUREL_NET_TEST_DIRECT_V4",
+            format!("http://127.0.0.1:{}/mcp", direct_v4.port()),
+        )
+        .env(
+            "ESCUREL_NET_TEST_REMOTE",
+            "http://android-target.escurel.test:8080/ping",
+        );
+    let out = tokio::task::spawn_blocking(move || cmd.output().expect("spawn child android"))
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child scenario 3 (Android fallback) failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(trap.hits.load(Ordering::SeqCst), before + 1);
+}

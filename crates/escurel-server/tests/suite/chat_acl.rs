@@ -476,7 +476,7 @@ async fn a_gateway_minted_run_replies_for_the_person_who_asked_and_no_one_else()
     .await;
     assert_eq!(other["error"]["code"], -32003, "{other}");
 
-    // Bob minting a run on alice's event gains nothing.
+    // Bob cannot mint a run on alice's private event at all (P2-32: root_event_id ACL).
     let bobs = call(
         &p,
         &bob,
@@ -484,18 +484,10 @@ async fn a_gateway_minted_run_replies_for_the_person_who_asked_and_no_one_else()
         json!({"skill": "note-reply", "root_event_id": event}),
     )
     .await;
-    let bobs_token = bobs["result"]["structuredContent"]["token"]
-        .as_str()
-        .expect("token")
-        .to_owned();
-    let spy = call(
-        &p,
-        &bobs_token,
-        "append_message",
-        reply(&group, "assistant", "x"),
-    )
-    .await;
-    assert_eq!(spy["error"]["code"], -32003, "{spy}");
+    assert_eq!(
+        bobs["error"]["data"]["code"], "event_not_found",
+        "bob must not mint a run on alice's event: {bobs}"
+    );
 
     let msgs = messages(&p, &alice, &group).await;
     assert_eq!(msgs.len(), 1, "{msgs:?}");
