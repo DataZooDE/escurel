@@ -50,7 +50,11 @@ use escurel_link_adapter::{
     parse_node_pairing_input,
 };
 use escurel_local::{create_dir_0700, write_secret_0600};
-use escurel_offline_drop::{DropAad, DropInnerPayload, HpkeKeypair};
+use escurel_offline_drop::{
+    DropAad, DropInnerPayload, GATEWAY_BOOTSTRAP_TOOL, HpkeKeypair,
+    canonical_drop_key_descriptor_message, canonical_sender_bootstrap_pop_message,
+    derive_sender_device_id,
+};
 use p256::ecdsa::VerifyingKey;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
@@ -79,7 +83,6 @@ const DROP_LIST_PAGE_LIMIT: usize = 50;
 const DROP_LIST_MAX_PAGES: usize = 20;
 const DRAIN_RETRY_INTERVAL_SECS: u64 = 30;
 const ALLOWED_LINK_CHANNELS: &[&str] = &["mcp", "events", "ingest", "drop"];
-const GATEWAY_BOOTSTRAP_TOOL: &str = "escurel_gateway_bootstrap";
 const MAX_REGISTERED_SENDERS: usize = 64;
 const MAX_REGISTERED_SENDERS_PER_SUBJECT: usize = 16;
 const SENDER_POP_MAX_SKEW_SECS: i64 = 300;
@@ -779,72 +782,6 @@ fn export_owner_signing_pubkey_b64_from_signer(signer: &LocalSigner) -> Result<S
     Ok(b64url_encode(&sec1))
 }
 
-fn normalize_gateway_origin_key(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let (host, path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, ""),
-        };
-        format!(
-            "{}://{}{}",
-            scheme.to_ascii_lowercase(),
-            host.to_ascii_lowercase(),
-            path
-        )
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn canonical_drop_key_descriptor_message(
-    gateway_origin: &str,
-    tenant_id: &str,
-    node_id: &str,
-    enrollment_gen: u64,
-    enc_kid: &str,
-    hpke_public_key_b64url: &str,
-    hpke_alg: &str,
-    owner_signing_pubkey_b64: &str,
-) -> Result<String> {
-    for field in [
-        gateway_origin,
-        tenant_id,
-        node_id,
-        enc_kid,
-        hpke_public_key_b64url,
-        hpke_alg,
-        owner_signing_pubkey_b64,
-    ] {
-        if field.is_empty() || field.chars().any(char::is_control) {
-            bail!("drop-key descriptor field contains invalid control characters or is empty");
-        }
-    }
-    Ok(format!(
-        "escurel-drop-key-descriptor/1\n{gateway_origin}\n{tenant_id}\n{node_id}\n{enrollment_gen}\n{enc_kid}\n{hpke_public_key_b64url}\n{hpke_alg}\n{owner_signing_pubkey_b64}"
-    ))
-}
-
-fn canonical_sender_bootstrap_pop_message(
-    gateway_origin: &str,
-    workspace: &str,
-    device_id: &str,
-    pubkey_sec1_b64: &str,
-    ts: i64,
-    nonce: &str,
-) -> String {
-    let norm_origin = normalize_gateway_origin_key(gateway_origin);
-    format!(
-        "escurel-sender-bootstrap/1\n{norm_origin}\n{workspace}\n{device_id}\n{pubkey_sec1_b64}\n{ts}\n{nonce}"
-    )
-}
-
-fn derive_sender_device_id_from_sec1(raw_sec1: &[u8]) -> String {
-    let pk_b64url = b64url_encode(raw_sec1);
-    format!("device-{}", &sha256_hex(pk_b64url.as_bytes())[..16])
-}
-
 fn build_signed_drop_key_descriptor_json(
     gateway_origin: &str,
     tenant_id: &str,
@@ -1156,7 +1093,7 @@ impl GatewayBootstrapContext {
         }
         let vk = VerifyingKey::from_sec1_bytes(&raw_sec1)
             .map_err(|_| "invalid P-256 sender verifying key".to_owned())?;
-        let expected_device_id = derive_sender_device_id_from_sec1(&raw_sec1);
+        let expected_device_id = derive_sender_device_id(&raw_sec1).map_err(|e| e.to_string())?;
         if device_id != expected_device_id {
             return Err("`sender_device_id` does not match `sender_pubkey_sec1_b64`".to_owned());
         }
@@ -1173,7 +1110,8 @@ impl GatewayBootstrapContext {
             &canonical_std_b64,
             pop_ts,
             pop_nonce,
-        );
+        )
+        .map_err(|e| e.to_string())?;
         if !es256_verify(&vk, pop_msg.as_bytes(), &sig_bytes) {
             return Err("sender proof-of-possession signature verification failed".to_owned());
         }
@@ -3765,7 +3703,7 @@ mod tests {
             .as_bytes()
             .to_vec();
         let phone_pub_std = base64::engine::general_purpose::STANDARD.encode(&phone_sec1);
-        let phone_dev_id = derive_sender_device_id_from_sec1(&phone_sec1);
+        let phone_dev_id = derive_sender_device_id(&phone_sec1).unwrap();
         let ts = now_unix_s();
         let nonce1 = "nonce-boot-0000000001";
         let pop_msg = canonical_sender_bootstrap_pop_message(
@@ -3775,7 +3713,8 @@ mod tests {
             &phone_pub_std,
             ts,
             nonce1,
-        );
+        )
+        .unwrap();
         let pop_sig = b64url_encode(&es256_sign(&phone_sk, pop_msg.as_bytes()));
         let authz_joachim = TrustDecision {
             allowed: true,
@@ -3876,7 +3815,8 @@ mod tests {
             &phone_pub_std,
             ts,
             nonce2,
-        );
+        )
+        .unwrap();
         let pop_sig2 = b64url_encode(&es256_sign(&phone_sk, pop_msg2.as_bytes()));
         let authz_other = TrustDecision {
             allowed: true,
@@ -3933,7 +3873,8 @@ mod tests {
             &phone_pub_std,
             ts,
             nonce4,
-        );
+        )
+        .unwrap();
         let pop_sig4 = b64url_encode(&es256_sign(&phone_sk, pop_msg4.as_bytes()));
         let idem = backend
             .forward(
@@ -3984,7 +3925,7 @@ mod tests {
             .as_bytes()
             .to_vec();
         let phone_pub_std = base64::engine::general_purpose::STANDARD.encode(&phone_sec1);
-        let phone_dev_id = derive_sender_device_id_from_sec1(&phone_sec1);
+        let phone_dev_id = derive_sender_device_id(&phone_sec1).unwrap();
         let ts = now_unix_s();
         let captured_nonce = "nonce-captured-00001";
         let captured_msg = canonical_sender_bootstrap_pop_message(
@@ -3994,7 +3935,8 @@ mod tests {
             &phone_pub_std,
             ts,
             captured_nonce,
-        );
+        )
+        .unwrap();
         let captured_sig = b64url_encode(&es256_sign(&phone_sk, captured_msg.as_bytes()));
         let authz = TrustDecision {
             allowed: true,
@@ -4042,7 +3984,8 @@ mod tests {
             &phone_pub_std,
             ts,
             fresh_nonce,
-        );
+        )
+        .unwrap();
         let fresh_sig = b64url_encode(&es256_sign(&phone_sk, fresh_msg.as_bytes()));
         let r2 = ctx
             .handle_tool_call(
@@ -4586,7 +4529,7 @@ mod tests {
                 .as_bytes()
                 .to_vec();
             let pub_std = base64::engine::general_purpose::STANDARD.encode(&sec1);
-            let dev_id = derive_sender_device_id_from_sec1(&sec1);
+            let dev_id = derive_sender_device_id(&sec1).unwrap();
             let ts = now_unix_s();
             let nonce = format!("nonce-lru-{sub}-{idx:06}")
                 .replace('@', "_")
@@ -4598,7 +4541,8 @@ mod tests {
                 &pub_std,
                 ts,
                 &nonce,
-            );
+            )
+            .unwrap();
             let sig = b64url_encode(&es256_sign(&sk, msg.as_bytes()));
             let authz = TrustDecision {
                 allowed: true,

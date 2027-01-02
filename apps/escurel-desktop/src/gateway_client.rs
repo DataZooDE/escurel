@@ -18,26 +18,57 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
+pub use escurel_offline_drop::GATEWAY_BOOTSTRAP_TOOL;
 use escurel_offline_drop::{
-    DEFAULT_DROP_TTL_SEC, DropAad, DropEnvelope, DropPart, seal_drop, sign_inner_capture_request,
+    DEFAULT_DROP_TTL_SEC, DropAad, DropEnvelope, DropPart, canonical_drop_key_descriptor_message,
+    canonical_sender_bootstrap_pop_message, derive_sender_device_id, normalize_gateway_origin_key,
+    seal_drop, sign_inner_capture_request,
 };
 use p256::PublicKey;
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use p256::ecdsa::{Signature, SigningKey};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
-use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 use crate::http_client::{validate_gateway_url, validate_workspace_segment};
 use crate::outbox::write_atomic_0600;
 
 pub const DEFAULT_OAUTH_SCOPE: &str = "mcp ingest drop";
-pub const GATEWAY_BOOTSTRAP_TOOL: &str = "escurel_gateway_bootstrap";
 const MAX_OAUTH_HEADER_BYTES: usize = 16 * 1024;
+/// Maximum HTTP response body size for small gateway control JSON endpoints
+/// (`/oauth/register`, `/oauth/token`, `/api/me`, `/drop/begin`, `/drop/commit`, `/ingest/begin`, `/ingest/commit`).
+pub const MAX_GATEWAY_CONTROL_BODY_BYTES: usize = 256 * 1024;
+/// Maximum HTTP response body size for diagnostic error text on chunked part uploads.
+pub const MAX_GATEWAY_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Maximum HTTP response body size for gateway MCP JSON-RPC responses (`bootstrap`, `capture_event`).
+pub const MAX_GATEWAY_MCP_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum HTTP response body size for paginated offline-drop receipt polling.
+pub const MAX_GATEWAY_RECEIPTS_BODY_BYTES: usize = 2 * 1024 * 1024;
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
 const CACHED_DROP_EXPIRY_SAFETY_MARGIN_SECS: i64 = 300;
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(sha256_bytes(data))
+}
+
+async fn read_json_limited<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<T, String> {
+    let bytes = escurel_net::read_body_limited(resp, max_bytes)
+        .await
+        .map_err(|e| format!("{context}: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{context}: {e}"))
+}
 
 static DEBUG_DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 
@@ -52,28 +83,14 @@ pub fn set_debug_ca_data_dir(data_dir: PathBuf) {
 /// Normalize a gateway URL by lowercasing scheme + host ONLY while preserving path case.
 #[must_use]
 pub fn normalize_gateway_url_key(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let (host, path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, ""),
-        };
-        format!(
-            "{}://{}{}",
-            scheme.to_ascii_lowercase(),
-            host.to_ascii_lowercase(),
-            path
-        )
-    } else {
-        trimmed.to_owned()
-    }
+    normalize_gateway_origin_key(raw)
 }
 
 /// Deterministic, collision-free profile name scoped by gateway origin + workspace.
 #[must_use]
 pub fn gateway_profile_name(gateway_url: &str, workspace: &str) -> String {
     let norm = normalize_gateway_url_key(gateway_url);
-    let hash = hex::encode(Sha256::digest(norm.as_bytes()));
+    let hash = sha256_hex(norm.as_bytes());
     format!("gw-{}-{workspace}", &hash[..8])
 }
 
@@ -89,7 +106,7 @@ pub fn gateway_profile_name_for_account(
         normalize_gateway_url_key(gateway_url),
         account_sub.trim()
     );
-    let hash = hex::encode(Sha256::digest(norm.as_bytes()));
+    let hash = sha256_hex(norm.as_bytes());
     format!("gw-{}-{workspace}", &hash[..10])
 }
 
@@ -411,7 +428,7 @@ pub fn create_pkce_session(
     raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     raw[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     let code_verifier = URL_SAFE_NO_PAD.encode(raw);
-    let digest = Sha256::digest(code_verifier.as_bytes());
+    let digest = sha256_bytes(code_verifier.as_bytes());
     let code_challenge = URL_SAFE_NO_PAD.encode(digest);
     let state = uuid::Uuid::new_v4().simple().to_string();
     Ok(PkceSession {
@@ -587,8 +604,9 @@ pub fn resolve_profile_ca_bundle_path(data_dir: &Path, profile_name: &str) -> Op
     resolve_debug_ca_bundle_path(Some(data_dir))
 }
 
-/// Build a strict `reqwest::Client` (redirects disabled, TLS verification always enabled,
-/// honoring `[network.proxy]` and OS native roots + additive custom/debug CA).
+/// Build a strict `reqwest::Client` (redirects disabled via `Policy::none()`, TLS verification
+/// always enabled, honoring `[network.proxy]`, unconditional loopback bypass, and OS native roots
+/// + additive custom/debug CA).
 pub fn build_gateway_http_client(
     data_dir: Option<&Path>,
     ca_bundle_override: Option<&Path>,
@@ -598,13 +616,11 @@ pub fn build_gateway_http_client(
         .or_else(|| resolve_debug_ca_bundle_path(data_dir));
     let proxy_cfg = escurel_net::load_effective_proxy_config(None, None, owned_ca.as_deref())
         .map_err(|e| format!("invalid proxy configuration: {e}"))?;
-    escurel_net::build_multi_url_reqwest_client(
-        &proxy_cfg,
-        Some(Duration::from_secs(60)),
-        Duration::from_secs(10),
-        Policy::none(),
-    )
-    .map_err(|e| format!("failed to build gateway HTTP client: {e}"))
+    let opts = escurel_net::OutboundClientOptions::new()
+        .with_proxy_config(proxy_cfg)
+        .with_timeout(Some(Duration::from_secs(60)));
+    escurel_net::build_outbound_client(None, opts)
+        .map_err(|e| format!("failed to build gateway HTTP client: {e}"))
 }
 
 fn format_reqwest_error_chain(prefix: &str, err: &reqwest::Error) -> String {
@@ -640,10 +656,12 @@ pub async fn register_dynamic_client(
         .await
         .map_err(|e| format_reqwest_error_chain("OAuth registration request failed", &e))?;
     let status = resp.status();
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("invalid OAuth registration response: {e}"))?;
+    let val: Value = read_json_limited(
+        resp,
+        MAX_GATEWAY_CONTROL_BODY_BYTES,
+        "invalid OAuth registration response",
+    )
+    .await?;
     if !status.is_success() {
         return Err(format!(
             "OAuth registration rejected (HTTP {status}): {}",
@@ -673,13 +691,16 @@ pub async fn exchange_auth_code(
         pct_encode(&session.client_id),
         pct_encode(&session.code_verifier),
     );
-    // Retry transport-only failures (no HTTP response received) with short backoff:
+    // Retry transport-only failures (no HTTP response received) with bounded exponential backoff:
     // on Android the browser briefly holds foreground when redirecting back to loopback,
     // which can momentarily interrupt the backgrounded app's network socket/DNS lookup.
-    let retry_delays_ms = [400_u64, 800, 1500, 2500];
+    const MAX_TRANSPORT_RETRIES: usize = 4;
+    let mut backoff =
+        escurel_net::BackoffConfig::new(Duration::from_millis(400), Duration::from_millis(2500))
+            .into_state();
     let mut last_err = None;
     let mut resp_opt = None;
-    for attempt in 0..=retry_delays_ms.len() {
+    for attempt in 0..=MAX_TRANSPORT_RETRIES {
         match client
             .post(&url)
             .header(
@@ -696,8 +717,8 @@ pub async fn exchange_auth_code(
             }
             Err(e) => {
                 last_err = Some(e);
-                if attempt < retry_delays_ms.len() {
-                    tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+                if attempt < MAX_TRANSPORT_RETRIES {
+                    tokio::time::sleep(backoff.next_delay()).await;
                 }
             }
         }
@@ -713,10 +734,12 @@ pub async fn exchange_auth_code(
         }
     };
     let status = resp.status();
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("invalid OAuth token response: {e}"))?;
+    let val: Value = read_json_limited(
+        resp,
+        MAX_GATEWAY_CONTROL_BODY_BYTES,
+        "invalid OAuth token response",
+    )
+    .await?;
     if !status.is_success() {
         return Err(format!(
             "OAuth token exchange rejected (HTTP {status}): {}",
@@ -753,10 +776,12 @@ pub async fn refresh_oauth_token(
         .await
         .map_err(|e| format_reqwest_error_chain("OAuth token refresh failed", &e))?;
     let status = resp.status();
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("invalid OAuth refresh response: {e}"))?;
+    let val: Value = read_json_limited(
+        resp,
+        MAX_GATEWAY_CONTROL_BODY_BYTES,
+        "invalid OAuth refresh response",
+    )
+    .await?;
     if !status.is_success() {
         return Err(format!(
             "OAuth token refresh rejected (HTTP {status}): {}",
@@ -943,7 +968,12 @@ pub async fn fetch_account_sub(
         .map_err(|_| "access token contains invalid HTTP header characters".to_owned())?;
     if let Ok(resp) = client.get(&url).header(AUTHORIZATION, bearer).send().await
         && resp.status().is_success()
-        && let Ok(val) = resp.json::<Value>().await
+        && let Ok(val) = read_json_limited::<Value>(
+            resp,
+            MAX_GATEWAY_CONTROL_BODY_BYTES,
+            "invalid /api/me response",
+        )
+        .await
         && let Some(sub) = val
             .get("sub")
             .or_else(|| val.get("user").and_then(|u| u.get("sub")))
@@ -1026,7 +1056,7 @@ pub async fn ensure_fresh_access_token_with_mirror_opts(
 
 fn cache_stem(event_id: &str, enc_kid: &str, enrollment_gen: u64) -> String {
     let key = format!("{event_id}|{enc_kid}|{enrollment_gen}");
-    hex::encode(Sha256::digest(key.as_bytes()))
+    sha256_hex(key.as_bytes())
 }
 
 pub fn has_cached_offline_drop(
@@ -1209,10 +1239,12 @@ pub async fn seal_and_upload_offline_drop_cached(
         .await
         .map_err(|e| format!("offline drop begin failed: {e}"))?;
     let begin_status = begin_resp.status();
-    let begin_json: Value = begin_resp
-        .json()
-        .await
-        .map_err(|e| format!("invalid offline drop begin response: {e}"))?;
+    let begin_json: Value = read_json_limited(
+        begin_resp,
+        MAX_GATEWAY_CONTROL_BODY_BYTES,
+        "invalid offline drop begin response",
+    )
+    .await?;
     if !begin_status.is_success() {
         let code = begin_json
             .get("error")
@@ -1268,7 +1300,14 @@ pub async fn seal_and_upload_offline_drop_cached(
             .map_err(|e| format!("offline drop part {} upload failed: {e}", part.index))?;
         if !resp.status().is_success() {
             let st = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = escurel_net::read_text_limited_lossy(resp, MAX_GATEWAY_ERROR_BODY_BYTES)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "offline drop part {} rejected (HTTP {st}, unreadable body: {e})",
+                        part.index
+                    )
+                })?;
             // Treat explicit "already committed" responses as `on_its_way` so receipt polling
             // completes them; propagate all other `DROP_PART_FAILED` errors cleanly.
             if st.as_u16() == 400
@@ -1302,10 +1341,12 @@ pub async fn seal_and_upload_offline_drop_cached(
         .await
         .map_err(|e| format!("offline drop commit failed: {e}"))?;
     let commit_status = commit_resp.status();
-    let commit_json: Value = commit_resp
-        .json()
-        .await
-        .map_err(|e| format!("invalid offline drop commit response: {e}"))?;
+    let commit_json: Value = read_json_limited(
+        commit_resp,
+        MAX_GATEWAY_CONTROL_BODY_BYTES,
+        "invalid offline drop commit response",
+    )
+    .await?;
     if !commit_status.is_success() {
         return Err(format!(
             "offline drop commit rejected (HTTP {commit_status}): {}",
@@ -1413,36 +1454,6 @@ fn canonical_p256_b64url(raw_b64: &str) -> Result<(p256::ecdsa::VerifyingKey, St
     let vk = crate::device_keys::parse_p256_public_key_b64(raw_b64)?;
     let canon = URL_SAFE_NO_PAD.encode(vk.to_encoded_point(false).as_bytes());
     Ok((vk, canon))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn canonical_drop_key_descriptor_message(
-    gateway_origin: &str,
-    tenant_id: &str,
-    node_id: &str,
-    enrollment_gen: u64,
-    enc_kid: &str,
-    hpke_public_key_b64url: &str,
-    hpke_alg: &str,
-    owner_signing_pubkey_b64: &str,
-) -> String {
-    format!(
-        "escurel-drop-key-descriptor/1\n{gateway_origin}\n{tenant_id}\n{node_id}\n{enrollment_gen}\n{enc_kid}\n{hpke_public_key_b64url}\n{hpke_alg}\n{owner_signing_pubkey_b64}"
-    )
-}
-
-fn canonical_sender_bootstrap_pop_message(
-    gateway_origin: &str,
-    workspace: &str,
-    device_id: &str,
-    pubkey_sec1_b64: &str,
-    ts: i64,
-    nonce: &str,
-) -> String {
-    let norm_origin = normalize_gateway_url_key(gateway_origin);
-    format!(
-        "escurel-sender-bootstrap/1\n{norm_origin}\n{workspace}\n{device_id}\n{pubkey_sec1_b64}\n{ts}\n{nonce}"
-    )
 }
 
 /// Strictly validate a desktop drop-key descriptor JSON object (`gateway_origin` binding,
@@ -1557,7 +1568,8 @@ pub fn parse_and_validate_drop_key_descriptor(
             &hpke_pub_raw,
             &hpke_alg,
             &owner_sig_raw,
-        );
+        )
+        .map_err(|e| format!("invalid drop-key descriptor transcript: {e}"))?;
         let sig_bytes = URL_SAFE_NO_PAD
             .decode(sig_b64)
             .map_err(|_| "desktop security descriptor signature encoding invalid".to_owned())?;
@@ -1716,7 +1728,8 @@ pub async fn bootstrap_drop_key_over_mcp(
         &pub_std_b64,
         ts,
         &nonce,
-    );
+    )
+    .map_err(|e| BootstrapDropKeyError::Other(e.to_string()))?;
     let pop_sig: Signature = sender_signing_key.sign(pop_msg.as_bytes());
     let pop_sig_b64 = URL_SAFE_NO_PAD.encode(pop_sig.to_bytes());
 
@@ -1755,7 +1768,11 @@ pub async fn bootstrap_drop_key_over_mcp(
         Err(_) => return Ok(BootstrapDropKeyOutcome::DesktopOffline),
     };
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
+    let text = escurel_net::read_text_limited_lossy(resp, MAX_GATEWAY_MCP_BODY_BYTES)
+        .await
+        .map_err(|e| {
+            BootstrapDropKeyError::Other(format!("gateway bootstrap response failed: {e}"))
+        })?;
     let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
     let err_code = parsed.get("error").and_then(Value::as_str);
 
@@ -1863,18 +1880,16 @@ pub async fn bootstrap_and_pin_oauth_profile(
     let client =
         build_gateway_http_client(Some(data_dir), ca_path).map_err(BootstrapDropKeyError::Other)?;
     let key_store = crate::device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
-    let kp = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store)
+    let _kp = crate::device_keys::DeviceSigningKeypair::load_or_create(&key_store)
         .map_err(BootstrapDropKeyError::Other)?;
     let sk_bytes = crate::device_keys::DeviceKeyStore::load(&key_store)
         .map_err(BootstrapDropKeyError::Other)?
         .ok_or_else(|| BootstrapDropKeyError::Other("device signing key missing".to_owned()))?;
     let signing_key = SigningKey::from_slice(&sk_bytes)
         .map_err(|e| BootstrapDropKeyError::Other(format!("invalid device signing key: {e}")))?;
-    let pk_b64 = kp.public_key_b64();
-    let sender_device_id = format!(
-        "device-{}",
-        &crate::device_keys::sha256_hex(pk_b64.as_bytes())[..16]
-    );
+    let pub_sec1 = signing_key.verifying_key().to_encoded_point(false);
+    let sender_device_id = derive_sender_device_id(pub_sec1.as_bytes())
+        .map_err(|e| BootstrapDropKeyError::Other(e.to_string()))?;
 
     let access_token = ensure_fresh_access_token_with_mirror(&client, &oauth_path, Some(&tok_path))
         .await
@@ -1974,7 +1989,7 @@ pub async fn send_capture_online_workspace(
     let is_empty_text = req.bytes.is_empty() && req.mime.starts_with("text/");
     if !is_empty_text {
         let begin_url = format!("{clean_gw}/w/{ws_enc}/ingest/begin");
-        let sha_hex = hex::encode(Sha256::digest(&req.bytes));
+        let sha_hex = sha256_hex(&req.bytes);
         let mut begin_body = json!({
             "workspace": workspace,
             "event_id": req.event_id,
@@ -1994,7 +2009,13 @@ pub async fn send_capture_online_workspace(
             .await
             .map_err(|_| OnlineWorkspaceSendError::DesktopOffline)?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let text = escurel_net::read_text_limited_lossy(resp, MAX_GATEWAY_CONTROL_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                OnlineWorkspaceSendError::Other(format!(
+                    "gateway ingest begin response failed: {e}"
+                ))
+            })?;
         if !(200..300).contains(&status) {
             return Err(map_status_err(status, &text));
         }
@@ -2029,7 +2050,7 @@ pub async fn send_capture_online_workspace(
             let start = part_idx * chunk_size;
             let end = (start + chunk_size).min(req.bytes.len());
             let slice = &req.bytes[start..end];
-            let part_sha = hex::encode(Sha256::digest(slice));
+            let part_sha = sha256_hex(slice);
             let part_url = format!(
                 "{clean_gw}/w/{ws_enc}/ingest/{}/part/{part_idx}",
                 pct_encode(upload_id),
@@ -2048,7 +2069,13 @@ pub async fn send_capture_online_workspace(
                 .map_err(|_| OnlineWorkspaceSendError::DesktopOffline)?;
             if !p_resp.status().is_success() {
                 let st = p_resp.status().as_u16();
-                let pt = p_resp.text().await.unwrap_or_default();
+                let pt = escurel_net::read_text_limited_lossy(p_resp, MAX_GATEWAY_ERROR_BODY_BYTES)
+                    .await
+                    .map_err(|e| {
+                        OnlineWorkspaceSendError::Other(format!(
+                            "gateway ingest part {part_idx} response failed: {e}"
+                        ))
+                    })?;
                 return Err(map_status_err(st, &pt));
             }
         }
@@ -2070,7 +2097,13 @@ pub async fn send_capture_online_workspace(
             .await
             .map_err(|_| OnlineWorkspaceSendError::DesktopOffline)?;
         let cs = c_resp.status().as_u16();
-        let ct = c_resp.text().await.unwrap_or_default();
+        let ct = escurel_net::read_text_limited_lossy(c_resp, MAX_GATEWAY_CONTROL_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                OnlineWorkspaceSendError::Other(format!(
+                    "gateway ingest commit response failed: {e}"
+                ))
+            })?;
         if !(200..300).contains(&cs) {
             return Err(map_status_err(cs, &ct));
         }
@@ -2107,7 +2140,11 @@ pub async fn send_capture_online_workspace(
         .await
         .map_err(|_| OnlineWorkspaceSendError::DesktopOffline)?;
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
+    let text = escurel_net::read_text_limited_lossy(resp, MAX_GATEWAY_MCP_BODY_BYTES)
+        .await
+        .map_err(|e| {
+            OnlineWorkspaceSendError::Other(format!("gateway capture response failed: {e}"))
+        })?;
     if !(200..300).contains(&status) {
         return Err(map_status_err(status, &text));
     }
@@ -2165,7 +2202,7 @@ pub async fn send_capture_with_offline_fallback(
             pct_encode(&target.node_id),
             pct_encode(&target.workspace),
         );
-        let sha_hex = hex::encode(Sha256::digest(&req.bytes));
+        let sha_hex = sha256_hex(&req.bytes);
         let mut begin_body = json!({
             "workspace": target.workspace,
             "event_id": req.event_id,
@@ -2185,7 +2222,9 @@ pub async fn send_capture_with_offline_fallback(
             .await
             .map_err(|e| format!("gateway ingest begin failed: {e}"))?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let text = escurel_net::read_text_limited_lossy(resp, MAX_GATEWAY_CONTROL_BODY_BYTES)
+            .await
+            .map_err(|e| format!("gateway ingest begin response failed: {e}"))?;
         let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
         if is_node_offline_error(
             Some(status),
@@ -2234,7 +2273,7 @@ pub async fn send_capture_with_offline_fallback(
             let start = part_idx * chunk_size;
             let end = (start + chunk_size).min(req.bytes.len());
             let slice = &req.bytes[start..end];
-            let part_sha = hex::encode(Sha256::digest(slice));
+            let part_sha = sha256_hex(slice);
             let part_url = format!(
                 "{clean_gw}/n/{}/w/{}/ingest/{}/part/{part_idx}",
                 pct_encode(&target.node_id),
@@ -2255,7 +2294,13 @@ pub async fn send_capture_with_offline_fallback(
                 .map_err(|e| format!("gateway ingest part {part_idx} failed: {e}"))?;
             if !p_resp.status().is_success() {
                 let st = p_resp.status().as_u16();
-                let pt = p_resp.text().await.unwrap_or_default();
+                let pt = escurel_net::read_text_limited_lossy(p_resp, MAX_GATEWAY_ERROR_BODY_BYTES)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "gateway ingest part {part_idx} rejected (HTTP {st}, unreadable body: {e})"
+                        )
+                    })?;
                 if is_node_offline_error(Some(st), None, &pt) {
                     let drop_res = seal_and_upload_offline_drop_cached(
                         client,
@@ -2293,7 +2338,9 @@ pub async fn send_capture_with_offline_fallback(
             .await
             .map_err(|e| format!("gateway ingest commit failed: {e}"))?;
         let cs = c_resp.status().as_u16();
-        let ct = c_resp.text().await.unwrap_or_default();
+        let ct = escurel_net::read_text_limited_lossy(c_resp, MAX_GATEWAY_CONTROL_BODY_BYTES)
+            .await
+            .map_err(|e| format!("gateway ingest commit response failed: {e}"))?;
         if is_node_offline_error(Some(cs), None, &ct) {
             let drop_res = seal_and_upload_offline_drop_cached(
                 client,
@@ -2346,7 +2393,9 @@ pub async fn send_capture_with_offline_fallback(
         .await
         .map_err(|e| format!("gateway capture request failed: {e}"))?;
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
+    let text = escurel_net::read_text_limited_lossy(resp, MAX_GATEWAY_MCP_BODY_BYTES)
+        .await
+        .map_err(|e| format!("gateway capture response failed: {e}"))?;
     let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
     let code = parsed.get("error").and_then(Value::as_str);
     if is_node_offline_error(Some(status), code, &text) {
@@ -2402,9 +2451,12 @@ pub async fn fetch_drop_receipts(
         let st = resp.status();
         return Err(format!("fetch drop receipts rejected (HTTP {st})"));
     }
-    resp.json()
-        .await
-        .map_err(|e| format!("invalid drop receipts JSON: {e}"))
+    read_json_limited(
+        resp,
+        MAX_GATEWAY_RECEIPTS_BODY_BYTES,
+        "invalid drop receipts JSON",
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -3008,5 +3060,231 @@ mod tests {
         let raw_resp = client_task.await.unwrap();
         assert!(raw_resp.starts_with("HTTP/1.1 400 Bad Request"));
         assert!(raw_resp.contains("Sign-in could not be completed"));
+    }
+
+    #[tokio::test]
+    async fn gateway_client_rejects_oversized_responses_over_real_tcp_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for i in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 4096];
+                let _ = sock.read(&mut req).await;
+                if i == 0 {
+                    // 1) register_dynamic_client: oversized Content-Length (> 256 KiB).
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 300000\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let pad = vec![b' '; 300_000];
+                    let _ = sock.write_all(&pad).await;
+                } else if i == 1 {
+                    // 2) bootstrap_drop_key_over_mcp: oversized chunked response (> 1 MiB).
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let chunk = vec![b'a'; 65_536];
+                    let hdr = format!("{:x}\r\n", chunk.len());
+                    for _ in 0..18 {
+                        if sock.write_all(hdr.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if sock.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                        if sock.write_all(b"\r\n").await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                } else if i == 2 {
+                    // 3) send_capture_online_workspace: oversized ingest/begin response (> 256 KiB).
+                    let body = format!(
+                        "{{\"upload_id\":\"u1\",\"pad\":\"{}\"}}",
+                        "x".repeat(300_000)
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                } else {
+                    // 4) fetch_drop_receipts: oversized receipts response (> 2 MiB).
+                    let body = format!("{{\"receipts\":[],\"pad\":\"{}\"}}", "r".repeat(2_200_000));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = build_gateway_http_client(None, None).unwrap();
+        let gw = format!("http://{addr}");
+
+        // 1) register_dynamic_client rejects oversized JSON body.
+        let reg_err = register_dynamic_client(&client, &gw, "Escurel", "http://127.0.0.1:9999/cb")
+            .await
+            .expect_err("oversized OAuth registration body must be rejected");
+        assert!(
+            reg_err.contains("exceeded limit"),
+            "expected bounded-read limit error for register_dynamic_client, got: {reg_err}"
+        );
+
+        // 2) bootstrap_drop_key_over_mcp rejects oversized chunked stream.
+        let sk = SigningKey::random(&mut OsRng);
+        let boot_err = bootstrap_drop_key_over_mcp(
+            &client,
+            &gw,
+            "personal",
+            None,
+            "tok-boot",
+            &sk,
+            "device-0123456789abcdef",
+        )
+        .await
+        .expect_err("oversized chunked bootstrap response must be rejected");
+        assert!(
+            boot_err.to_string().contains("exceeded limit"),
+            "expected bounded-read limit error for bootstrap_drop_key_over_mcp, got: {boot_err}"
+        );
+
+        // 3) send_capture_online_workspace rejects oversized ingest/begin response.
+        let cap_req = OfflineDropRequest {
+            sender_device_id: "device-0123456789abcdef".to_owned(),
+            sender_sub: "alice@acme.test".to_owned(),
+            event_id: "evt-oversize-1".to_owned(),
+            filename: "note.md".to_owned(),
+            mime: "text/markdown".to_owned(),
+            bytes: b"hello".to_vec(),
+            label_skill: None,
+            ttl_sec: 3600,
+        };
+        let cap_err = send_capture_online_workspace(&client, &gw, "personal", "tok-cap", &cap_req)
+            .await
+            .expect_err("oversized ingest/begin body must be rejected");
+        assert!(
+            cap_err.to_string().contains("exceeded limit"),
+            "expected bounded-read limit error for send_capture_online_workspace, got: {cap_err}"
+        );
+
+        // 4) fetch_drop_receipts rejects oversized receipts JSON body.
+        let kp = HpkeKeypair::generate("node-big-1", 1).unwrap();
+        let desc = kp.public_descriptor();
+        let target = OfflineDropTarget {
+            gateway_url: gw,
+            tenant_id: "t_acme".to_owned(),
+            node_id: "node-big-1".to_owned(),
+            enrollment_gen: 1,
+            enc_kid: desc.enc_kid,
+            hpke_public_key_b64url: desc.public_key_b64url,
+            workspace: "personal".to_owned(),
+        };
+        let rec_err = fetch_drop_receipts(&client, "tok-rec", &target, 0)
+            .await
+            .expect_err("oversized receipts JSON must be rejected");
+        assert!(
+            rec_err.contains("exceeded limit"),
+            "expected bounded-read limit error for fetch_drop_receipts, got: {rec_err}"
+        );
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn build_gateway_http_client_enforces_policy_none_without_leaking_bearer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let spy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spy_addr = spy.local_addr().unwrap();
+        let spy_hits = Arc::new(AtomicUsize::new(0));
+        let spy_hits_clone = Arc::clone(&spy_hits);
+        let spy_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = spy.accept().await {
+                spy_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let gw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw.local_addr().unwrap();
+        let gw_srv = tokio::spawn(async move {
+            let (mut sock, _) = gw.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{spy_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let client = build_gateway_http_client(None, None).unwrap();
+        let resp = client
+            .get(format!("http://{gw_addr}/w/personal/mcp"))
+            .header(AUTHORIZATION, "Bearer SUPER_SECRET_OAUTH_TOKEN")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        gw_srv.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        spy_srv.abort();
+        assert_eq!(
+            spy_hits.load(Ordering::SeqCst),
+            0,
+            "Policy::none() must never follow 302 redirects or leak OAuth bearer tokens"
+        );
+    }
+
+    #[test]
+    fn ring_sha256_helpers_match_nist_and_rfc7636_s256_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(sha256_hex(b"abc"), crate::device_keys::sha256_hex(b"abc"));
+
+        // RFC 7636 Appendix B S256 PKCE test vector.
+        let rfc_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(sha256_bytes(rfc_verifier.as_bytes())),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_bootstrap_and_descriptor_enforce_shared_protocol_control_char_checks() {
+        let sk = SigningKey::random(&mut OsRng);
+        let client = build_gateway_http_client(None, None).unwrap();
+        let err = bootstrap_drop_key_over_mcp(
+            &client,
+            "https://gateway.escurel.io",
+            "personal",
+            None,
+            "tok",
+            &sk,
+            "device-bad\ninjected",
+        )
+        .await
+        .expect_err("control characters in sender_device_id must be rejected before signing");
+        assert!(
+            err.to_string().contains("control characters"),
+            "unexpected error: {err}"
+        );
     }
 }

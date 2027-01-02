@@ -4,6 +4,7 @@
 //! Windows SSPI, and additive OS-root CA loading delegate directly to `datazoo-link-node`.
 
 pub mod android;
+pub mod backoff;
 pub mod http;
 pub mod keychain;
 pub mod ws;
@@ -20,6 +21,10 @@ use serde::Serialize;
 pub use android::{
     AndroidSystemProxy, current_android_system_proxy, resolve_android_system_proxy,
     set_android_system_proxy,
+};
+pub use backoff::{
+    BackoffConfig, DEFAULT_JITTER_RATIO, ExponentialBackoff, jittered_backoff_delay,
+    jittered_backoff_delay_with_unit, jittered_delay_with_ratio_and_unit,
 };
 pub use datazoo_link_node::{
     PasswordProvider, ProxyConfig, ProxyMode, ProxyOrigin, ProxyResolution, ProxyResolver,
