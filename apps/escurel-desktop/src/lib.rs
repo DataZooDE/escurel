@@ -103,12 +103,12 @@ fn new_hidden_cli_command(bin: &Path) -> std::process::Command {
 }
 
 #[cfg(not(mobile))]
-fn emit_gateway_status_changed(app: &AppHandle, payload: Value) {
+fn emit_gateway_status_changed<R: tauri::Runtime>(app: &AppHandle<R>, payload: Value) {
     let _ = app.emit(GATEWAY_STATUS_CHANGED_EVENT, payload);
 }
 
 #[cfg(not(mobile))]
-fn desktop_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+fn desktop_data_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     let cached_dir = app
         .state::<LocalDataDirCache>()
         .0
@@ -119,7 +119,10 @@ fn desktop_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 #[cfg(not(mobile))]
-fn update_phone_reachability_state(app: &AppHandle, state: gateway_supervisor::ReachabilityState) {
+fn update_phone_reachability_state<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: gateway_supervisor::ReachabilityState,
+) {
     app.state::<gateway_supervisor::GatewaySupervisorState>()
         .set_state(state.clone());
     let tray_label = gateway_supervisor::format_tray_phone_label(&state);
@@ -210,14 +213,62 @@ fn enrich_gateway_status(app: &AppHandle, mut val: Value) -> Value {
 }
 
 #[cfg(not(mobile))]
-fn stop_gateway_supervisor(app: &AppHandle, next_state: gateway_supervisor::ReachabilityState) {
+async fn stop_gateway_supervisor<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    next_state: gateway_supervisor::ReachabilityState,
+) {
     app.state::<gateway_supervisor::GatewaySupervisorState>()
         .stop_and_kill();
+    if let Ok(data_dir) = desktop_data_dir(app) {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            gateway_supervisor::stop_external_link_pid(&data_dir)
+        })
+        .await;
+    }
     update_phone_reachability_state(app, next_state);
 }
 
+/// Pause the Cloud Gateway relay link while the local daemon is stopped (without modifying
+/// persisted `ReachabilityPrefs`), so mobile clients get `503 NODE_OFFLINE` and seamlessly fall
+/// back to encrypted offline drops instead of hitting a live link with a dead local server.
 #[cfg(not(mobile))]
-fn start_gateway_supervisor(app: &AppHandle, ca_bundle: Option<String>) -> Result<(), String> {
+pub(crate) async fn pause_gateway_link_for_daemon_stop<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let prev = app
+        .state::<gateway_supervisor::GatewaySupervisorState>()
+        .snapshot();
+    let next = if matches!(prev, gateway_supervisor::ReachabilityState::NotPaired) {
+        gateway_supervisor::ReachabilityState::NotPaired
+    } else {
+        gateway_supervisor::ReachabilityState::Off
+    };
+    stop_gateway_supervisor(app, next).await;
+}
+
+/// Resume the supervised Cloud Gateway relay link after the local daemon starts back up,
+/// whenever the computer is paired and `"Reachable from my phone"` is enabled.
+#[cfg(not(mobile))]
+pub(crate) async fn resume_gateway_link_after_daemon_start<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let gw_raw = tauri::async_runtime::spawn_blocking(query_gateway_status_raw)
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let Some(st) = gw_raw else {
+        return;
+    };
+    let paired = st.get("paired").and_then(Value::as_bool).unwrap_or(false);
+    let reachable = desktop_data_dir(app)
+        .map(|d| gateway_supervisor::ReachabilityPrefs::load(&d).reachable_from_phone)
+        .unwrap_or(true);
+    if gateway_supervisor::should_run_link(paired, reachable) {
+        let _ = start_gateway_supervisor(app, None);
+    }
+}
+
+#[cfg(not(mobile))]
+fn start_gateway_supervisor<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    ca_bundle: Option<String>,
+) -> Result<(), String> {
     let bin = gateway_cli_bin()?;
     let sup = app.state::<gateway_supervisor::GatewaySupervisorState>();
     let my_gen = sup.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -233,6 +284,7 @@ fn start_gateway_supervisor(app: &AppHandle, ca_bundle: Option<String>) -> Resul
     let generation = Arc::clone(&sup.generation);
     let child_slot = Arc::clone(&sup.child);
     let app_loop = app.clone();
+    let data_dir_for_takeover = desktop_data_dir(app).ok();
     let ca_clean = ca_bundle
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
@@ -240,6 +292,12 @@ fn start_gateway_supervisor(app: &AppHandle, ca_bundle: Option<String>) -> Resul
     std::thread::spawn(move || {
         use std::io::{BufRead as _, BufReader};
         let mut consecutive_failures: u32 = 0;
+
+        // Cleanly take over any unmanaged external `gateway/link.pid` before starting our
+        // supervised child so `link.lock` is released and crashes auto-recover cleanly.
+        if let Some(ref dd) = data_dir_for_takeover {
+            let _ = gateway_supervisor::stop_external_link_pid(dd);
+        }
 
         loop {
             if stop_flag.load(Ordering::SeqCst) || generation.load(Ordering::SeqCst) != my_gen {
@@ -442,12 +500,22 @@ async fn gateway_set_reachable_cmd(app: AppHandle, enabled: bool) -> Result<Valu
 
     if gateway_supervisor::should_run_link(paired, enabled) {
         start_gateway_supervisor(&app, None)?;
-    } else if paired {
-        stop_gateway_supervisor(&app, gateway_supervisor::ReachabilityState::Off);
+        Ok(enrich_gateway_status(&app, raw))
     } else {
-        stop_gateway_supervisor(&app, gateway_supervisor::ReachabilityState::NotPaired);
+        let next = if paired {
+            gateway_supervisor::ReachabilityState::Off
+        } else {
+            gateway_supervisor::ReachabilityState::NotPaired
+        };
+        stop_gateway_supervisor(&app, next).await;
+        // Re-query status AFTER stopping any supervised or external link.pid so
+        // `link_running` accurately reflects the stopped state!
+        let refreshed = tauri::async_runtime::spawn_blocking(query_gateway_status_raw)
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or(raw);
+        Ok(enrich_gateway_status(&app, refreshed))
     }
-    Ok(enrich_gateway_status(&app, raw))
 }
 
 #[cfg(not(mobile))]
@@ -797,7 +865,7 @@ async fn gateway_pair_cancel_cmd(app: AppHandle) -> Result<Value, String> {
 #[cfg(not(mobile))]
 #[tauri::command]
 async fn gateway_unpair_cmd(app: AppHandle) -> Result<Value, String> {
-    stop_gateway_supervisor(&app, gateway_supervisor::ReachabilityState::NotPaired);
+    stop_gateway_supervisor(&app, gateway_supervisor::ReachabilityState::NotPaired).await;
     let bin = gateway_cli_bin()?;
     let res = tauri::async_runtime::spawn_blocking(move || {
         let out = new_hidden_cli_command(&bin)
@@ -814,6 +882,64 @@ async fn gateway_unpair_cmd(app: AppHandle) -> Result<Value, String> {
     .map_err(|e| e.to_string())??;
     emit_gateway_status_changed(&app, serde_json::json!({ "event": "unpaired", "ok": true }));
     Ok(res)
+}
+
+/// Persist a freshly completed explicit interactive OAuth sign-in, intentionally clearing
+/// stale TOFU drop-key pins (`drop_target`, `owner_signing_pubkey_b64`, `sender_registered_for_gen`
+/// and profile key metadata) while preserving custom `ca_bundle_path`, so users re-signing in
+/// after desktop key rotation are never trapped in a TOFU mismatch loop.
+fn persist_interactive_oauth_signin(
+    dd: &Path,
+    session: &gateway_client::PkceSession,
+    tokens: &gateway_client::OAuthTokenSet,
+    account_sub: &str,
+    ca_override: Option<&Path>,
+    now_s: i64,
+) -> Result<(String, gateway_client::StoredOAuthSession), String> {
+    let profile_name = gateway_client::gateway_profile_name_for_account(
+        &session.gateway_url,
+        account_sub,
+        &session.workspace,
+    );
+    let tok_path = dd.join(format!("token-{profile_name}.txt"));
+    let oauth_path = dd.join(format!("oauth-{profile_name}.json"));
+    let existing = gateway_client::StoredOAuthSession::load(&oauth_path).ok();
+    let mut stored = gateway_client::StoredOAuthSession::from_tokens(session, tokens, now_s);
+    stored.account_sub = Some(account_sub.to_owned());
+    stored.ca_bundle_path = ca_override
+        .map(|p| p.display().to_string())
+        .or_else(|| existing.as_ref().and_then(|e| e.ca_bundle_path.clone()));
+    // Explicitly clear stale TOFU pins on interactive re-sign-in so rotated desktop keys can be pinned fresh.
+    stored.drop_target = None;
+    stored.owner_signing_pubkey_b64 = None;
+    stored.sender_registered_for_gen = None;
+    stored.save_0600(&oauth_path)?;
+    outbox::write_atomic_0600(&tok_path, tokens.access_token.as_bytes())?;
+
+    let store = profiles::ProfileStore::new(dd.to_path_buf());
+    let prev_rec = store
+        .load()
+        .ok()
+        .and_then(|list| list.into_iter().find(|r| r.name == profile_name));
+    let rec = profiles::ProfileRecord {
+        name: profile_name.clone(),
+        url: session.gateway_url.clone(),
+        workspace: Some(session.workspace.clone()),
+        token_file: Some(tok_path.display().to_string()),
+        label: Some(format!(
+            "Cloud Gateway ({}, {account_sub})",
+            session.workspace
+        )),
+        token_id: prev_rec.as_ref().and_then(|r| r.token_id.clone()),
+        owner_node: None,
+        owner_signing_pubkey_b64: None,
+        hpke_public_key_b64: None,
+        hpke_thumbprint: None,
+        expires_at_unix: stored.expires_at_unix.and_then(|v| u64::try_from(v).ok()),
+        refresh_supported: stored.refresh_token.is_some(),
+    };
+    store.upsert(rec)?;
+    Ok((profile_name, stored))
 }
 
 /// Start OAuth 2.1 PKCE login against an `escurel-gateway` using an exact-port RFC 8252
@@ -874,63 +1000,20 @@ async fn gateway_oauth_start_cmd(
             .await?;
             let dd = dd_for_task
                 .ok_or_else(|| "missing app data directory for OAuth token storage".to_owned())?;
-            let profile_name = gateway_client::gateway_profile_name_for_account(
-                &session.gateway_url,
-                &account_sub,
-                &session.workspace,
-            );
-            let tok_path = dd.join(format!("token-{profile_name}.txt"));
-            let oauth_path = dd.join(format!("oauth-{profile_name}.json"));
-            let _oauth_guard = gateway_client::lock_oauth_session().await;
-            let existing = gateway_client::StoredOAuthSession::load(&oauth_path).ok();
             let now_s = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
                 .unwrap_or(0);
-            let mut stored =
-                gateway_client::StoredOAuthSession::from_tokens(&session, &tokens, now_s);
-            stored.account_sub = Some(account_sub.clone());
-            stored.ca_bundle_path = ca_for_task
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .or_else(|| existing.as_ref().and_then(|e| e.ca_bundle_path.clone()));
-            stored.drop_target = existing.as_ref().and_then(|e| e.drop_target.clone());
-            stored.owner_signing_pubkey_b64 = existing
-                .as_ref()
-                .and_then(|e| e.owner_signing_pubkey_b64.clone());
-            stored.sender_registered_for_gen =
-                existing.as_ref().and_then(|e| e.sender_registered_for_gen);
-            stored.save_0600(&oauth_path)?;
-            outbox::write_atomic_0600(&tok_path, tokens.access_token.as_bytes())?;
+            let _oauth_guard = gateway_client::lock_oauth_session().await;
+            let (profile_name, _stored) = persist_interactive_oauth_signin(
+                &dd,
+                &session,
+                &tokens,
+                &account_sub,
+                ca_for_task.as_deref(),
+                now_s,
+            )?;
             drop(_oauth_guard);
-            let store = profiles::ProfileStore::new(dd.clone());
-            let prev_rec = store
-                .load()
-                .ok()
-                .and_then(|list| list.into_iter().find(|r| r.name == profile_name));
-            let rec = profiles::ProfileRecord {
-                name: profile_name.clone(),
-                url: session.gateway_url.clone(),
-                workspace: Some(session.workspace.clone()),
-                token_file: Some(tok_path.display().to_string()),
-                label: Some(format!(
-                    "Cloud Gateway ({}, {account_sub})",
-                    session.workspace
-                )),
-                token_id: prev_rec.as_ref().and_then(|r| r.token_id.clone()),
-                owner_node: prev_rec.as_ref().and_then(|r| r.owner_node.clone()),
-                owner_signing_pubkey_b64: prev_rec
-                    .as_ref()
-                    .and_then(|r| r.owner_signing_pubkey_b64.clone())
-                    .or_else(|| stored.owner_signing_pubkey_b64.clone()),
-                hpke_public_key_b64: prev_rec
-                    .as_ref()
-                    .and_then(|r| r.hpke_public_key_b64.clone()),
-                hpke_thumbprint: prev_rec.as_ref().and_then(|r| r.hpke_thumbprint.clone()),
-                expires_at_unix: stored.expires_at_unix.and_then(|v| u64::try_from(v).ok()),
-                refresh_supported: stored.refresh_token.is_some(),
-            };
-            store.upsert(rec)?;
             if let Ok(mut target_guard) = app_for_task.state::<ActiveTargetState>().0.lock() {
                 *target_guard = format!("remote:{profile_name}");
             }
@@ -1500,13 +1583,32 @@ async fn clear_remote_gateway_cmd(
         .ok()
         .map(|g| g.clone())
         .unwrap_or_else(|| "local".to_owned());
+    let clean_name = name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref target_name) = clean_name {
+        profiles::validate_profile_name(target_name)?;
+    }
+    let data_dir_for_revoke = resolve_data_dir_from_cache(cached_dir.clone())?;
+    let sessions_to_revoke =
+        gateway_client::load_oauth_sessions_for_revoke(&data_dir_for_revoke, clean_name.as_deref());
+    if !sessions_to_revoke.is_empty() {
+        let revoke_futs = sessions_to_revoke.iter().map(|sess| {
+            gateway_client::revoke_oauth_session_best_effort(
+                &data_dir_for_revoke,
+                sess,
+                Duration::from_secs(3),
+            )
+        });
+        let _ = futures_util::future::join_all(revoke_futs).await;
+    }
+
     let (meta, next_target) = tauri::async_runtime::spawn_blocking(move || {
         let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-        let remaining = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(target_name) => {
-                profiles::validate_profile_name(target_name)?;
-                cli_bridge::remove_remote_gateway(&data_dir, target_name)?
-            }
+        let remaining = match clean_name.as_deref() {
+            Some(target_name) => cli_bridge::remove_remote_gateway_local(&data_dir, target_name)?,
             None => {
                 let store_lock = profiles::profile_store_lock(&data_dir);
                 let _sguard = store_lock
@@ -2775,13 +2877,15 @@ async fn run_init_cmd(
 
 #[cfg(not(mobile))]
 #[tauri::command]
-async fn run_up_cmd() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn run_up_cmd(app: AppHandle) -> Result<Value, String> {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let bin = resolve_bin()?;
         cli_bridge::run_up(&bin).map_err(|e| e.message)
     })
     .await
-    .map_err(|e| format!("background task failed: {e}"))?
+    .map_err(|e| format!("background task failed: {e}"))??;
+    resume_gateway_link_after_daemon_start(&app).await;
+    Ok(res)
 }
 
 #[cfg(not(mobile))]
@@ -2791,6 +2895,7 @@ async fn run_down_cmd(app: AppHandle) -> Result<Value, String> {
         nm.mark_user_stop();
     }
     stop_ws_push_subscription(&app);
+    pause_gateway_link_for_daemon_stop(&app).await;
     tauri::async_runtime::spawn_blocking(move || {
         let bin = resolve_bin()?;
         cli_bridge::run_down(&bin).map_err(|e| e.message)
@@ -4403,25 +4508,39 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let autostart_enabled = handle.autolaunch().is_enabled().unwrap_or(false);
                 let exe_dir = current_exe_dir();
-                let maybe_started = tauri::async_runtime::spawn_blocking(move || {
-                    let bin = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref())?;
-                    let st = cli_bridge::run_status(&bin).ok()?;
-                    if cli_bridge::should_autostart_daemon(Some(&st), autostart_enabled) {
-                        let _ = cli_bridge::run_up(&bin);
-                        return Some(true);
-                    }
-                    Some(false)
-                })
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(false);
+                let (maybe_started, status_data_dir) =
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let bin = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref())?;
+                        let st = cli_bridge::run_status(&bin).ok()?;
+                        let dd = st
+                            .data_dir
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|raw| cli_bridge::expand_tilde(raw, &ProcessEnv));
+                        if cli_bridge::should_autostart_daemon(Some(&st), autostart_enabled) {
+                            let _ = cli_bridge::run_up(&bin);
+                            return Some((true, dd));
+                        }
+                        Some((false, dd))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or((false, None));
+                if let Some(dd) = status_data_dir
+                    && let Ok(mut guard) = handle.state::<LocalDataDirCache>().0.lock()
+                {
+                    *guard = Some(dd);
+                }
                 tray::refresh_tray_from_cli(&handle).await;
                 if maybe_started {
                     let _ = handle.emit("escurel://status-updated", ());
                 }
 
                 // Auto-connect to Cloud Gateway when paired and "Reachable from my phone" is on.
+                // If an unmanaged external `gateway/link.pid` is running while reachable == true,
+                // cleanly take it over under supervision so crashes auto-recover and toggling OFF stops it!
                 let gw_raw = tauri::async_runtime::spawn_blocking(query_gateway_status_raw)
                     .await
                     .ok()
@@ -4437,23 +4556,35 @@ pub fn run() {
                             gateway_supervisor::ReachabilityPrefs::load(&d).reachable_from_phone
                         })
                         .unwrap_or(true);
-                    if !paired {
-                        update_phone_reachability_state(
-                            &handle,
-                            gateway_supervisor::ReachabilityState::NotPaired,
-                        );
-                    } else if !reachable {
-                        update_phone_reachability_state(
-                            &handle,
-                            gateway_supervisor::ReachabilityState::Off,
-                        );
-                    } else if cli_running {
-                        update_phone_reachability_state(
-                            &handle,
-                            gateway_supervisor::ReachabilityState::Connected,
-                        );
-                    } else {
-                        let _ = start_gateway_supervisor(&handle, None);
+                    match gateway_supervisor::plan_startup_reachability(
+                        paired,
+                        reachable,
+                        cli_running,
+                    ) {
+                        gateway_supervisor::StartupReachabilityAction::NotPaired => {
+                            update_phone_reachability_state(
+                                &handle,
+                                gateway_supervisor::ReachabilityState::NotPaired,
+                            );
+                        }
+                        gateway_supervisor::StartupReachabilityAction::Off => {
+                            stop_gateway_supervisor(
+                                &handle,
+                                gateway_supervisor::ReachabilityState::Off,
+                            )
+                            .await;
+                        }
+                        gateway_supervisor::StartupReachabilityAction::StartSupervised {
+                            take_over_external,
+                        } => {
+                            if take_over_external && let Ok(dd) = desktop_data_dir(&handle) {
+                                let _ = tauri::async_runtime::spawn_blocking(move || {
+                                    gateway_supervisor::stop_external_link_pid(&dd)
+                                })
+                                .await;
+                            }
+                            let _ = start_gateway_supervisor(&handle, None);
+                        }
                     }
                 }
             });
@@ -5327,5 +5458,163 @@ mod tests {
             err.contains("invalid gateway profile name"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn interactive_oauth_resignin_clears_stale_tofu_pin_and_allows_rotated_desktop_key() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use escurel_offline_drop::HpkeKeypair;
+        use p256::ecdsa::SigningKey;
+        use p256::elliptic_curve::rand_core::OsRng;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path();
+        let gw_url = "https://gw.escurel.test";
+        let account_sub = "u_alice_123";
+        let workspace = "personal";
+        let profile_name =
+            crate::gateway_client::gateway_profile_name_for_account(gw_url, account_sub, workspace);
+
+        // 1) Seed an existing OAuth session & profile pinned to OLD desktop keys (gen=1) + custom CA.
+        let old_hpke = HpkeKeypair::generate("node-old", 1).unwrap();
+        let old_desc = old_hpke.public_descriptor();
+        let old_owner_sk = SigningKey::random(&mut OsRng);
+        let old_owner_pk = URL_SAFE_NO_PAD.encode(
+            old_owner_sk
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes(),
+        );
+        let old_target = crate::gateway_client::OfflineDropTarget {
+            gateway_url: gw_url.to_owned(),
+            tenant_id: "t_acme".to_owned(),
+            node_id: "node-old".to_owned(),
+            enrollment_gen: 1,
+            enc_kid: old_desc.enc_kid.clone(),
+            hpke_public_key_b64url: old_desc.public_key_b64url.clone(),
+            workspace: workspace.to_owned(),
+        };
+        let old_session = crate::gateway_client::StoredOAuthSession {
+            gateway_url: gw_url.to_owned(),
+            workspace: workspace.to_owned(),
+            client_id: "old-client".to_owned(),
+            access_token: "old-access".to_owned(),
+            refresh_token: Some("old-refresh".to_owned()),
+            expires_at_unix: Some(4_102_444_800),
+            ca_bundle_path: Some("/custom/ca.pem".to_owned()),
+            drop_target: Some(old_target),
+            owner_signing_pubkey_b64: Some(old_owner_pk.clone()),
+            account_sub: Some(account_sub.to_owned()),
+            sender_registered_for_gen: Some(1),
+        };
+        let oauth_path = dd.join(format!("oauth-{profile_name}.json"));
+        old_session.save_0600(&oauth_path).unwrap();
+        let store = crate::profiles::ProfileStore::new(dd.to_path_buf());
+        store
+            .upsert(crate::profiles::ProfileRecord {
+                name: profile_name.clone(),
+                url: gw_url.to_owned(),
+                workspace: Some(workspace.to_owned()),
+                token_file: None,
+                label: Some("Old".to_owned()),
+                token_id: None,
+                owner_node: Some("node-old".to_owned()),
+                owner_signing_pubkey_b64: Some(old_owner_pk),
+                hpke_public_key_b64: Some(old_desc.public_key_b64url),
+                hpke_thumbprint: Some(old_desc.enc_kid),
+                expires_at_unix: None,
+                refresh_supported: true,
+            })
+            .unwrap();
+
+        // 2) Perform explicit interactive OAuth re-sign-in.
+        let pkce = crate::gateway_client::create_pkce_session(
+            gw_url,
+            workspace,
+            "new-client",
+            "http://127.0.0.1:45555/callback",
+        )
+        .unwrap();
+        let new_tokens = crate::gateway_client::OAuthTokenSet {
+            access_token: "new-access".to_owned(),
+            refresh_token: Some("new-refresh".to_owned()),
+            expires_in: Some(3600),
+            scope: Some("mcp ingest drop".to_owned()),
+            token_type: Some("Bearer".to_owned()),
+        };
+        let (saved_name, saved_session) = super::persist_interactive_oauth_signin(
+            dd,
+            &pkce,
+            &new_tokens,
+            account_sub,
+            None,
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(saved_name, profile_name);
+        assert_eq!(
+            saved_session.ca_bundle_path.as_deref(),
+            Some("/custom/ca.pem"),
+            "custom CA bundle path must be preserved across re-sign-in"
+        );
+        assert!(
+            saved_session.drop_target.is_none(),
+            "stale drop_target MUST be cleared on interactive OAuth re-sign-in"
+        );
+        assert!(
+            saved_session.owner_signing_pubkey_b64.is_none(),
+            "stale owner_signing_pubkey_b64 MUST be cleared on interactive OAuth re-sign-in"
+        );
+        assert!(
+            saved_session.sender_registered_for_gen.is_none(),
+            "stale sender_registered_for_gen MUST be cleared on interactive OAuth re-sign-in"
+        );
+
+        let rec = store
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == profile_name)
+            .unwrap();
+        assert!(rec.owner_node.is_none());
+        assert!(rec.owner_signing_pubkey_b64.is_none());
+        assert!(rec.hpke_public_key_b64.is_none());
+        assert!(rec.hpke_thumbprint.is_none());
+
+        // 3) Pinning rotated NEW desktop keys (gen=2) MUST succeed cleanly (no TOFU mismatch loop!).
+        let new_hpke = HpkeKeypair::generate("node-new", 2).unwrap();
+        let new_desc = new_hpke.public_descriptor();
+        let new_owner_sk = SigningKey::random(&mut OsRng);
+        let new_owner_pk = URL_SAFE_NO_PAD.encode(
+            new_owner_sk
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes(),
+        );
+        let rotated = crate::gateway_client::ValidatedDropKeyDescriptor {
+            drop_target: crate::gateway_client::OfflineDropTarget {
+                gateway_url: gw_url.to_owned(),
+                tenant_id: "t_acme".to_owned(),
+                node_id: "node-new".to_owned(),
+                enrollment_gen: 2,
+                enc_kid: new_desc.enc_kid,
+                hpke_public_key_b64url: new_desc.public_key_b64url,
+                workspace: workspace.to_owned(),
+            },
+            owner_signing_pubkey_b64: new_owner_pk.clone(),
+            sender_registered: true,
+        };
+        crate::gateway_client::tofu_pin_drop_key(dd, &profile_name, &rotated)
+            .await
+            .expect("TOFU pin after interactive OAuth re-sign-in must accept rotated desktop keys");
+        let after = crate::gateway_client::StoredOAuthSession::load(&oauth_path).unwrap();
+        assert_eq!(after.drop_target.as_ref().unwrap().node_id, "node-new");
+        assert_eq!(after.drop_target.as_ref().unwrap().enrollment_gen, 2);
+        assert_eq!(
+            after.owner_signing_pubkey_b64.as_deref(),
+            Some(new_owner_pk.as_str())
+        );
+        assert_eq!(after.sender_registered_for_gen, Some(2));
     }
 }

@@ -388,6 +388,9 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
                 let _ = app.emit("escurel://navigate", "health");
             }
             tauri::async_runtime::spawn(async move {
+                if action == "down" {
+                    crate::pause_gateway_link_for_daemon_stop(&app_clone).await;
+                }
                 let exe_dir = current_exe_dir();
                 let action_clone = action.clone();
                 let res = tauri::async_runtime::spawn_blocking(move || {
@@ -402,6 +405,9 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
                     }
                 })
                 .await;
+                if action == "up" && matches!(res, Ok(Ok(_))) {
+                    crate::resume_gateway_link_after_daemon_start(&app_clone).await;
+                }
                 if matches!(action.as_str(), "doctor" | "backup") {
                     let payload = match res {
                         Ok(Ok(data)) => serde_json::json!({

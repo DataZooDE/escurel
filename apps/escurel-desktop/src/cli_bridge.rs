@@ -3534,7 +3534,17 @@ pub fn run_doctor(bin: &Path) -> Result<Value, CliError> {
         .map_err(|e| CliError::new(format!("invalid JSON from `escurel doctor`: {e}")))
 }
 
-/// Build CLI arguments for `escurel [--workspace <ws>] mobile pair [--url <url>] [--label <label>]`.
+/// Build CLI arguments for `escurel mobile status --json`.
+#[must_use]
+pub fn build_mobile_status_args() -> Vec<String> {
+    vec![
+        "mobile".to_owned(),
+        "status".to_owned(),
+        "--json".to_owned(),
+    ]
+}
+
+/// Build CLI arguments for `escurel [--workspace <ws>] mobile pair [--url <url>] [--label <label>] --json`.
 pub fn build_mobile_pair_args(
     workspace: &str,
     url: Option<&str>,
@@ -3560,10 +3570,11 @@ pub fn build_mobile_pair_args(
         args.push("--label".to_owned());
         args.push(l.to_owned());
     }
+    args.push("--json".to_owned());
     Ok(args)
 }
 
-/// Build CLI arguments for `escurel mobile unpair (<id> | --all)`.
+/// Build CLI arguments for `escurel mobile unpair (<id> | --all) --json`.
 pub fn build_mobile_unpair_args(id: Option<&str>, all: bool) -> Result<Vec<String>, String> {
     let clean_id = id.map(str::trim).filter(|s| !s.is_empty());
     match (clean_id, all) {
@@ -3573,6 +3584,7 @@ pub fn build_mobile_unpair_args(id: Option<&str>, all: bool) -> Result<Vec<Strin
             "mobile".to_owned(),
             "unpair".to_owned(),
             "--all".to_owned(),
+            "--json".to_owned(),
         ]),
         (Some(tok_id), false) => {
             if tok_id.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -3587,6 +3599,7 @@ pub fn build_mobile_unpair_args(id: Option<&str>, all: bool) -> Result<Vec<Strin
                 "mobile".to_owned(),
                 "unpair".to_owned(),
                 tok_id.to_owned(),
+                "--json".to_owned(),
             ])
         }
     }
@@ -3594,7 +3607,7 @@ pub fn build_mobile_unpair_args(id: Option<&str>, all: bool) -> Result<Vec<Strin
 
 /// Invoke `escurel mobile status --json`.
 pub fn run_mobile_status(bin: &Path) -> Result<Value, CliError> {
-    run_cli_json_value(bin, &["mobile".to_owned(), "status".to_owned()])
+    run_cli_json_value(bin, &build_mobile_status_args())
 }
 
 /// Invoke `escurel [--workspace <ws>] mobile pair [--url <url>] [--label <label>] --json`.
@@ -4395,9 +4408,9 @@ pub fn upsert_remote_gateway(
     load_remote_gateways(data_dir)
 }
 
-/// Remove a named remote gateway profile from `<data_dir>/remote_gateways.json`,
-/// preserving all Phase 1 metadata on remaining paired profiles.
-pub fn remove_remote_gateway(
+/// Remove a named remote gateway profile locally (without performing network revocation;
+/// used by async callers that already ran best-effort `POST /oauth/revoke`).
+pub(crate) fn remove_remote_gateway_local(
     data_dir: &Path,
     name: &str,
 ) -> Result<Vec<RemoteGatewayProfile>, String> {
@@ -4422,6 +4435,27 @@ pub fn remove_remote_gateway(
         let _ = std::fs::remove_file(data_dir.join(format!("token-{trimmed}.txt")));
     }
     load_remote_gateways(data_dir)
+}
+
+/// Remove a named remote gateway profile from `<data_dir>/remote_gateways.json`,
+/// performing best-effort bounded `POST /oauth/revoke` before deleting local OAuth tokens
+/// while preserving all Phase 1 metadata on remaining paired profiles.
+pub fn remove_remote_gateway(
+    data_dir: &Path,
+    name: &str,
+) -> Result<Vec<RemoteGatewayProfile>, String> {
+    let trimmed = name.trim();
+    if crate::profiles::validate_profile_name(trimmed).is_ok() {
+        let oauth_path = data_dir.join(format!("oauth-{trimmed}.json"));
+        if let Ok(session) = crate::gateway_client::StoredOAuthSession::load(&oauth_path) {
+            let _ = crate::gateway_client::revoke_oauth_session_best_effort_blocking(
+                data_dir,
+                &session,
+                Duration::from_secs(3),
+            );
+        }
+    }
+    remove_remote_gateway_local(data_dir, trimmed)
 }
 
 /// Resolve a target identifier (`"local"`, `"remote:<name>"`, or `"<name>"`).
@@ -10265,6 +10299,11 @@ echo "{\"args\":\"$*\"}"
         assert!(decode_base64_bounded("abc", 10).is_err());
         assert!(decode_base64_bounded("AA==AAAA", 10).is_err());
 
+        assert_eq!(
+            build_mobile_status_args(),
+            vec!["mobile", "status", "--json"]
+        );
+
         let pair_args =
             build_mobile_pair_args("personal", Some("https://box.ts.net/"), Some("iPhone 16"))
                 .unwrap();
@@ -10278,7 +10317,8 @@ echo "{\"args\":\"$*\"}"
                 "--url",
                 "https://box.ts.net",
                 "--label",
-                "iPhone 16"
+                "iPhone 16",
+                "--json"
             ]
         );
         assert!(build_mobile_pair_args("../bad", None, None).is_err());
@@ -10287,11 +10327,11 @@ echo "{\"args\":\"$*\"}"
 
         assert_eq!(
             build_mobile_unpair_args(Some("tok_123"), false).unwrap(),
-            vec!["mobile", "unpair", "tok_123"]
+            vec!["mobile", "unpair", "tok_123", "--json"]
         );
         assert_eq!(
             build_mobile_unpair_args(None, true).unwrap(),
-            vec!["mobile", "unpair", "--all"]
+            vec!["mobile", "unpair", "--all", "--json"]
         );
         assert!(build_mobile_unpair_args(Some("tok_123"), true).is_err());
         assert!(build_mobile_unpair_args(None, false).is_err());
@@ -13519,6 +13559,92 @@ sleep 30\n",
         assert!(
             crate::outbox::humanize_outbox_error("owner receipt ES256 verification failed")
                 .contains("security key changed")
+        );
+    }
+
+    #[test]
+    fn remove_remote_gateway_revokes_oauth_token_best_effort_before_deleting() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().to_path_buf();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cap_clone = std::sync::Arc::clone(&captured);
+        let srv = std::thread::spawn(move || {
+            listener.set_nonblocking(false).unwrap();
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                cap_clone
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+
+        let gw_url = format!("http://{addr}");
+        let tok_path = data_dir.join("token-gw-revoke.txt");
+        let oauth_path = data_dir.join("oauth-gw-revoke.json");
+        std::fs::write(&tok_path, "acc-tok-1").unwrap();
+        let session = crate::gateway_client::StoredOAuthSession {
+            gateway_url: gw_url.clone(),
+            workspace: "personal".to_owned(),
+            client_id: "cli-revoke-1".to_owned(),
+            access_token: "acc-tok-1".to_owned(),
+            refresh_token: Some("t1.fam1.secretrefresh".to_owned()),
+            expires_at_unix: Some(4_102_444_800),
+            ca_bundle_path: None,
+            drop_target: None,
+            owner_signing_pubkey_b64: None,
+            account_sub: Some("u_alice".to_owned()),
+            sender_registered_for_gen: None,
+        };
+        session.save_0600(&oauth_path).unwrap();
+        upsert_remote_gateway(
+            &data_dir,
+            RemoteGatewayProfile {
+                name: "gw-revoke".to_owned(),
+                url: gw_url,
+                workspace: Some("personal".to_owned()),
+                token_file: Some(tok_path.display().to_string()),
+            },
+        )
+        .unwrap();
+
+        let remaining = remove_remote_gateway(&data_dir, "gw-revoke").unwrap();
+        assert!(remaining.is_empty());
+        assert!(!oauth_path.exists());
+        assert!(!tok_path.exists());
+
+        // Poke listener if remove_remote_gateway didn't connect (so RED test doesn't hang!).
+        if captured.lock().unwrap().is_empty() {
+            let _ = std::net::TcpStream::connect(addr);
+        }
+        srv.join().unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "remove_remote_gateway must call POST /oauth/revoke before deleting local OAuth session"
+        );
+        assert!(
+            reqs[0].starts_with("POST /oauth/revoke "),
+            "expected POST /oauth/revoke, got: {}",
+            reqs[0]
+        );
+        assert!(
+            reqs[0].contains("token=t1.fam1.secretrefresh")
+                && reqs[0].contains("client_id=cli-revoke-1"),
+            "expected RFC 7009 token & client_id form params, got: {}",
+            reqs[0]
         );
     }
 }

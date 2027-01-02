@@ -91,6 +91,242 @@ pub fn should_run_link(paired: bool, reachable_from_phone: bool) -> bool {
     paired && reachable_from_phone
 }
 
+/// Action Desktop startup should take to synchronize reachability and supervision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupReachabilityAction {
+    NotPaired,
+    Off,
+    /// Start Desktop's supervised `escurel gateway link`, first stopping any unmanaged
+    /// external `gateway/link.pid` when `take_over_external == true`.
+    StartSupervised {
+        take_over_external: bool,
+    },
+}
+
+/// Plan Desktop startup supervision so an unmanaged external `escurel gateway link`
+/// is cleanly taken over under Desktop supervision when `reachable_from_phone == true`.
+#[must_use]
+pub fn plan_startup_reachability(
+    paired: bool,
+    reachable_from_phone: bool,
+    external_link_running: bool,
+) -> StartupReachabilityAction {
+    if !paired {
+        StartupReachabilityAction::NotPaired
+    } else if !reachable_from_phone {
+        StartupReachabilityAction::Off
+    } else {
+        StartupReachabilityAction::StartSupervised {
+            take_over_external: external_link_running,
+        }
+    }
+}
+
+/// Verify strictly that a process argv belongs to `escurel gateway link` so we never
+/// signal an unrelated recycled PID recorded in a stale `gateway/link.pid`.
+#[cfg(not(mobile))]
+#[must_use]
+pub fn cmdline_is_gateway_link(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let base = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    let exe_is_escurel = stem == "escurel" || stem.starts_with("escurel-");
+    let has_gateway_link = argv.windows(2).any(|w| w[0] == "gateway" && w[1] == "link");
+    exe_is_escurel && has_gateway_link
+}
+
+#[cfg(not(mobile))]
+fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest)
+            && matches!(after_comm.split_whitespace().next(), Some("Z" | "X"))
+        {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        let needle = format!(",\"{pid}\",");
+        let mut cmd = std::process::Command::new("tasklist");
+        crate::cli_bridge::configure_no_window(&mut cmd);
+        cmd.args(["/FI", &filter, "/NH", "/FO", "CSV"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains(&needle)
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[cfg(not(mobile))]
+fn process_is_verified_gateway_link(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let argv: Vec<String> = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        cmdline_is_gateway_link(&argv)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        let argv: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        cmdline_is_gateway_link(&argv)
+    }
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        let mut cmd = std::process::Command::new("tasklist");
+        crate::cli_bridge::configure_no_window(&mut cmd);
+        let Ok(out) = cmd
+            .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        let needle = format!(",\"{pid}\",");
+        text.contains(&needle) && text.contains("\"escurel.exe\"")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[cfg(not(mobile))]
+fn remove_pid_file_if_matches(pid_file: &Path, expected_pid: u32) {
+    if let Ok(raw) = std::fs::read_to_string(pid_file)
+        && raw.trim().parse::<u32>().ok() == Some(expected_pid)
+    {
+        let _ = std::fs::remove_file(pid_file);
+    }
+}
+
+/// Safely terminate any live unmanaged `escurel gateway link` process recorded in
+/// `<data_dir>/gateway/link.pid`, verifying process identity first so an unrelated
+/// recycled PID is never signalled.
+#[cfg(not(mobile))]
+pub fn stop_external_link_pid(data_dir: &Path) -> bool {
+    let pid_file = data_dir.join("gateway").join("link.pid");
+    stop_external_link_pid_file(&pid_file)
+}
+
+/// Lower-level helper for [`stop_external_link_pid`] operating on an explicit `link.pid` path.
+#[cfg(not(mobile))]
+pub fn stop_external_link_pid_file(pid_file: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(pid_file) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        let _ = std::fs::remove_file(pid_file);
+        return false;
+    };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    if !pid_is_alive(pid) {
+        remove_pid_file_if_matches(pid_file, pid);
+        return false;
+    }
+    if !process_is_verified_gateway_link(pid) {
+        // Stale pid file pointing at a recycled unrelated process: refuse to kill it!
+        remove_pid_file_if_matches(pid_file, pid);
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        for _ in 0..40 {
+            if !pid_is_alive(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if pid_is_alive(pid) && process_is_verified_gateway_link(pid) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            for _ in 0..10 {
+                if !pid_is_alive(pid) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("taskkill");
+        crate::cli_bridge::configure_no_window(&mut cmd);
+        let _ = cmd
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        for _ in 0..40 {
+            if !pid_is_alive(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    remove_pid_file_if_matches(pid_file, pid);
+    true
+}
+
 /// Exponential reconnect delay (`1s → 2s → 4s → 8s → 16s → 30s` cap).
 #[must_use]
 pub fn reconnect_delay(consecutive_failures: u32) -> Duration {
@@ -332,5 +568,109 @@ mod tests {
         assert!(tray.starts_with("Error: "));
         assert!(!tray.to_lowercase().contains("relay"));
         assert!(tray.chars().count() <= "Error: ".len() + MAX_TRAY_ERROR_CHARS);
+    }
+
+    #[test]
+    fn startup_reachability_plan_takes_over_unmanaged_external_link_when_reachable() {
+        assert_eq!(
+            plan_startup_reachability(false, true, true),
+            StartupReachabilityAction::NotPaired
+        );
+        assert_eq!(
+            plan_startup_reachability(true, false, true),
+            StartupReachabilityAction::Off
+        );
+        assert_eq!(
+            plan_startup_reachability(true, true, false),
+            StartupReachabilityAction::StartSupervised {
+                take_over_external: false
+            }
+        );
+        assert_eq!(
+            plan_startup_reachability(true, true, true),
+            StartupReachabilityAction::StartSupervised {
+                take_over_external: true
+            }
+        );
+    }
+
+    #[cfg(not(mobile))]
+    #[test]
+    fn cmdline_is_gateway_link_strictly_matches_escurel_gateway_link() {
+        let ok1 = vec![
+            "/usr/local/bin/escurel".to_owned(),
+            "gateway".to_owned(),
+            "link".to_owned(),
+        ];
+        assert!(cmdline_is_gateway_link(&ok1));
+
+        let ok2 = vec![
+            "escurel.exe".to_owned(),
+            "--config".to_owned(),
+            "C:\\cfg.toml".to_owned(),
+            "gateway".to_owned(),
+            "link".to_owned(),
+            "--ca-bundle".to_owned(),
+            "ca.pem".to_owned(),
+        ];
+        assert!(cmdline_is_gateway_link(&ok2));
+
+        let bad_sleep = vec!["/bin/sleep".to_owned(), "30".to_owned()];
+        assert!(!cmdline_is_gateway_link(&bad_sleep));
+
+        let bad_editor = vec![
+            "/usr/bin/vim".to_owned(),
+            "escurel".to_owned(),
+            "gateway".to_owned(),
+            "link".to_owned(),
+        ];
+        assert!(!cmdline_is_gateway_link(&bad_editor));
+
+        let bad_other_subcmd = vec!["/usr/local/bin/escurel".to_owned(), "status".to_owned()];
+        assert!(!cmdline_is_gateway_link(&bad_other_subcmd));
+    }
+
+    #[cfg(all(unix, not(mobile)))]
+    #[test]
+    fn stop_external_link_pid_file_refuses_unrelated_pid_and_stops_verified_link() {
+        use std::os::unix::process::CommandExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("link.pid");
+
+        // 1) Unrelated `sleep 30` process MUST NOT be killed (recycled PID safety!).
+        let mut unrelated = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        std::fs::write(&pid_file, unrelated.id().to_string()).unwrap();
+        let stopped_unrelated = stop_external_link_pid_file(&pid_file);
+        assert!(
+            !stopped_unrelated,
+            "must refuse to kill an unrelated process whose cmdline is not escurel gateway link"
+        );
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "unrelated process must still be alive"
+        );
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+
+        // 2) Verified `escurel gateway link` process MUST be stopped cleanly!
+        // Use `sleep 30; true` so dash/sh does not implicitly `exec sleep 30` and overwrite argv[0].
+        let mut fake_link = std::process::Command::new("sh")
+            .arg0("escurel")
+            .args(["-c", "sleep 30; true", "escurel", "gateway", "link"])
+            .spawn()
+            .expect("spawn verified escurel gateway link");
+        std::fs::write(&pid_file, fake_link.id().to_string()).unwrap();
+        let stopped_link = stop_external_link_pid_file(&pid_file);
+        assert!(
+            stopped_link,
+            "must terminate verified external escurel gateway link PID"
+        );
+        let exit_status = fake_link.wait().expect("reap stopped link child");
+        assert!(!exit_status.success() || !pid_file.exists());
+        assert!(!pid_file.exists(), "link.pid must be cleaned up after stop");
     }
 }

@@ -490,18 +490,28 @@ async fn realistic_e2e_pixel10_online_autopin_offline_hpke_and_offline_bootstrap
         .env("XDG_DATA_HOME", desktop_home.join(".local/share"))
         .env("XDG_CONFIG_HOME", desktop_home.join(".config"))
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn escurel gateway pair");
 
-    let pair_stdout = pair_proc.stdout.take().unwrap();
-    let mut reader = BufReader::new(pair_stdout);
+    let pair_stderr = pair_proc.stderr.take().unwrap();
+    let mut err_reader = BufReader::new(pair_stderr);
     let mut sas_line = String::new();
-    reader
-        .read_line(&mut sas_line)
-        .expect("read sas_ready JSON");
-    let sas_val: Value = serde_json::from_str(&sas_line).expect("parse sas_ready JSON");
-    assert_eq!(sas_val["event"], "sas_ready");
+    let sas_val: Value = loop {
+        sas_line.clear();
+        let n = err_reader
+            .read_line(&mut sas_line)
+            .expect("read sas_ready JSON from stderr");
+        assert!(
+            n > 0,
+            "escurel gateway pair exited before emitting sas_ready on stderr"
+        );
+        if let Ok(v) = serde_json::from_str::<Value>(sas_line.trim())
+            && v.get("event").and_then(Value::as_str) == Some("sas_ready")
+        {
+            break v;
+        }
+    };
     let pairing_id = sas_val["pairing_id"].as_str().unwrap().to_owned();
     let sas = sas_val["sas"].as_str().unwrap().to_owned();
 
@@ -520,15 +530,16 @@ async fn realistic_e2e_pixel10_online_autopin_offline_hpke_and_offline_bootstrap
         confirm_resp.status()
     );
 
-    let mut paired_line = String::new();
-    reader
-        .read_line(&mut paired_line)
-        .expect("read paired JSON line");
-    let paired_val: Value = serde_json::from_str(&paired_line).expect("parse paired JSON");
+    let output = pair_proc.wait_with_output().expect("wait pair exit");
+    assert!(
+        output.status.success(),
+        "escurel gateway pair failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let paired_val: Value = serde_json::from_slice(&output.stdout)
+        .expect("escurel gateway pair --json must emit exactly one valid JSON object on stdout");
     assert_eq!(paired_val["event"], "paired");
     let paired_node_id = paired_val["node_id"].as_str().unwrap().to_owned();
-    let pair_status = pair_proc.wait().expect("wait pair exit");
-    assert!(pair_status.success(), "escurel gateway pair failed");
 
     // 4) Start real `escurel gateway link` and wait until gateway reports desktop Online.
     let mut link_guard = spawn_gateway_link(&cli_bin, &desktop_home, &config_path);

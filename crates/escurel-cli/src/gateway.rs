@@ -21,7 +21,7 @@
 //!   without touching local knowledge base files.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead as _, Write as _};
+use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -81,6 +81,7 @@ const DRAIN_RETRY_INTERVAL_SECS: u64 = 30;
 const ALLOWED_LINK_CHANNELS: &[&str] = &["mcp", "events", "ingest", "drop"];
 const GATEWAY_BOOTSTRAP_TOOL: &str = "escurel_gateway_bootstrap";
 const MAX_REGISTERED_SENDERS: usize = 64;
+const MAX_REGISTERED_SENDERS_PER_SUBJECT: usize = 16;
 const SENDER_POP_MAX_SKEW_SECS: i64 = 300;
 const MAX_SEEN_BOOTSTRAP_NONCES: usize = 1024;
 
@@ -240,6 +241,8 @@ struct SenderDeviceEntry {
     device_id: String,
     public_key_sec1_b64: String,
     owner_sub: String,
+    #[serde(default)]
+    last_seen_unix: i64,
 }
 
 struct GatewayPaths {
@@ -467,6 +470,75 @@ fn is_reserved_identity(raw: &str) -> bool {
         || lower.starts_with("group:")
 }
 
+fn validate_mcp_profile_value(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "personal" => Some("personal"),
+        "knowledge" => Some("knowledge"),
+        "agent" => Some("agent"),
+        "full" => Some("full"),
+        _ => None,
+    }
+}
+
+fn mcp_profile_rank(canonical: &str) -> u8 {
+    match canonical {
+        "personal" => 0,
+        "knowledge" => 1,
+        "agent" => 2,
+        _ => 3,
+    }
+}
+
+/// Extract and validate any `?profile=<value>` query parameter(s) from a relayed MCP path.
+/// Untrusted query parameters are stripped; invalid `profile` values fail closed with Err.
+/// Multiple valid `profile=` parameters narrow to the strictest profile (`personal < knowledge < agent < full`).
+fn extract_validated_query_profile(
+    req_path: &str,
+) -> std::result::Result<Option<&'static str>, &'static str> {
+    let Some((_, raw_query)) = req_path.split_once('?') else {
+        return Ok(None);
+    };
+    let mut selected: Option<&'static str> = None;
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v_opt) = match pair.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (pair, None),
+        };
+        let key_decoded = datazoo_link_core::url_decode(k);
+        if key_decoded == "profile" {
+            let raw_val = v_opt.ok_or("ESC-INVALID-PROFILE")?;
+            let val_decoded = datazoo_link_core::url_decode(raw_val);
+            let canonical =
+                validate_mcp_profile_value(&val_decoded).ok_or("ESC-INVALID-PROFILE")?;
+            selected = Some(match selected {
+                Some(prev) if mcp_profile_rank(prev) <= mcp_profile_rank(canonical) => prev,
+                _ => canonical,
+            });
+        }
+    }
+    Ok(selected)
+}
+
+fn node_offline_mcp_response(detail: &str) -> McpForwardResponse {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "error": "NODE_OFFLINE",
+        "error_code": "NODE_OFFLINE",
+        "message": "Local Escurel daemon is offline.",
+        "detail": detail,
+    }))
+    .unwrap_or_else(|_| br#"{"error":"NODE_OFFLINE"}"#.to_vec());
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    McpForwardResponse {
+        status: 503,
+        headers,
+        body,
+    }
+}
+
 fn build_local_mcp_headers(
     local_token: Option<&str>,
     authz: &TrustDecision,
@@ -480,9 +552,18 @@ fn build_local_mcp_headers(
         out.insert(AUTHORIZATION, val);
     }
     // Forward only safe MCP protocol headers — never caller Authorization or x-escurel-gateway-*.
+    // Validate and allowlist `x-escurel-profile` (personal|knowledge|agent|full, lowercased).
     for (k, v) in src_headers {
         let lower = k.to_ascii_lowercase();
-        if matches!(
+        if lower == "x-escurel-profile" {
+            let Some(canonical) = validate_mcp_profile_value(v) else {
+                bail!("ESC-INVALID-PROFILE: invalid X-Escurel-Profile value");
+            };
+            out.insert(
+                HeaderName::from_static("x-escurel-profile"),
+                HeaderValue::from_static(canonical),
+            );
+        } else if matches!(
             lower.as_str(),
             "mcp-session-id" | "mcp-protocol-version" | "content-type" | "accept"
         ) && let (Ok(name), Ok(val)) = (
@@ -589,7 +670,11 @@ async fn ingest_to_local_server(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| AdapterError::StorageError(format!("local ingest upload POST {url}: {e}")))?;
+        .map_err(|e| {
+            AdapterError::UpstreamError(format!(
+                "NODE_OFFLINE: local ingest upload POST {url}: {e}"
+            ))
+        })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = read_bounded_bytes(resp, 4096).await.unwrap_or_default();
@@ -601,6 +686,7 @@ async fn ingest_to_local_server(
             403 => Err(AdapterError::Forbidden(msg)),
             413 => Err(AdapterError::PayloadTooLarge(msg)),
             400 | 404 | 405 | 409 | 415 | 422 => Err(AdapterError::InvalidRequest(msg)),
+            502..=504 => Err(AdapterError::UpstreamError(format!("NODE_OFFLINE: {msg}"))),
             _ => Err(AdapterError::StorageError(msg)),
         };
     }
@@ -845,8 +931,7 @@ fn stop_running_link(pid_file: &Path) -> bool {
 
 struct LinkInstanceGuard {
     pid_path: PathBuf,
-    lock_path: PathBuf,
-    _lock_file: std::fs::File,
+    lock_file: std::fs::File,
 }
 
 impl LinkInstanceGuard {
@@ -880,16 +965,19 @@ impl LinkInstanceGuard {
         let _ = write_secret_0600(&pid_path, &std::process::id().to_string());
         Ok(Self {
             pid_path,
-            lock_path,
-            _lock_file: lock_file,
+            lock_file,
         })
     }
 }
 
 impl Drop for LinkInstanceGuard {
     fn drop(&mut self) {
+        // Remove link.pid while still holding the exclusive OS lock, then unlock.
+        // Intentionally keep `link.lock` on disk (matching `escurel-local/src/lock.rs`):
+        // unlinking a Unix flock file opens an acquire race where two concurrent link
+        // starts can lock different inodes simultaneously.
         let _ = std::fs::remove_file(&self.pid_path);
-        let _ = std::fs::remove_file(&self.lock_path);
+        let _ = self.lock_file.unlock();
     }
 }
 
@@ -1081,22 +1169,64 @@ impl GatewayBootstrapContext {
         let mut entries = read_json_opt::<Vec<SenderDeviceEntry>>(&self.sender_devices_path)
             .map_err(|e| format!("failed to read sender devices store: {e}"))?
             .unwrap_or_default();
-        if let Some(existing) = entries.iter().find(|e| e.device_id == device_id) {
+        if let Some(existing) = entries.iter_mut().find(|e| e.device_id == device_id) {
             if existing.public_key_sec1_b64 == canonical_std_b64 && existing.owner_sub == owner_sub
             {
+                existing.last_seen_unix = now_s;
+                write_json_0600(&self.sender_devices_path, &entries)
+                    .map_err(|e| format!("failed to persist sender device activity: {e}"))?;
                 return Ok(());
             }
             return Err(
                 "sender device is already registered with a different key or account".to_owned(),
             );
         }
-        if entries.len() >= MAX_REGISTERED_SENDERS {
-            return Err("maximum number of registered sender devices reached".to_owned());
+        // Enforce per-subject cap first via LRU eviction (oldest `last_seen_unix`, registration-order tie-break)
+        // so one churning user cannot exhaust the node's global sender slots or evict other members.
+        while entries.iter().filter(|e| e.owner_sub == owner_sub).count()
+            >= MAX_REGISTERED_SENDERS_PER_SUBJECT
+        {
+            if let Some((evict_idx, _)) = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.owner_sub == owner_sub)
+                .min_by_key(|(idx, e)| (e.last_seen_unix, *idx))
+            {
+                entries.remove(evict_idx);
+            } else {
+                break;
+            }
+        }
+        // Enforce global cap via LRU eviction (preferring subjects holding >1 device before evicting
+        // a single-device member, so legitimate re-registrations are never permanently DoSed).
+        while entries.len() >= MAX_REGISTERED_SENDERS {
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for e in &entries {
+                *counts.entry(e.owner_sub.as_str()).or_insert(0) += 1;
+            }
+            let evict_idx = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| counts.get(e.owner_sub.as_str()).copied().unwrap_or(0) > 1)
+                .min_by_key(|(idx, e)| (e.last_seen_unix, *idx))
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(idx, e)| (e.last_seen_unix, *idx))
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = evict_idx {
+                entries.remove(idx);
+            } else {
+                break;
+            }
         }
         entries.push(SenderDeviceEntry {
             device_id: device_id.to_owned(),
             public_key_sec1_b64: canonical_std_b64,
             owner_sub: owner_sub.to_owned(),
+            last_seen_unix: now_s,
         });
         write_json_0600(&self.sender_devices_path, &entries)
             .map_err(|e| format!("failed to persist sender device: {e}"))?;
@@ -1151,20 +1281,36 @@ impl McpBackend for LocalMcpBackend {
             Ok(info) => (info.base_url.trim_end_matches('/').to_owned(), info.token),
             Err(_) => (self.fallback_url.clone(), self.fallback_token.clone()),
         };
-        let url = format!("{local_url}/w/{}/mcp", req.workspace);
+        let query_profile =
+            extract_validated_query_profile(&req.path).map_err(|code| (400, code.to_owned()))?;
         let headers =
             build_local_mcp_headers(local_token.as_deref(), authz, &self.tenant_id, &req.headers)
-                .map_err(|e| (500, e.to_string()))?;
+                .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("ESC-INVALID-PROFILE") {
+                    (400, "ESC-INVALID-PROFILE".to_owned())
+                } else {
+                    (500, msg)
+                }
+            })?;
+        let url = match query_profile {
+            Some(prof) => format!("{local_url}/w/{}/mcp?profile={prof}", req.workspace),
+            None => format!("{local_url}/w/{}/mcp", req.workspace),
+        };
 
         let builder = match req.method.as_str() {
             "POST" => self.client.post(&url).headers(headers).body(req.body),
             "DELETE" => self.client.delete(&url).headers(headers),
             _ => return Err((405, "EPL-AUTH-METHOD-DENIED".to_owned())),
         };
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| (502, format!("local escurel-server unreachable: {e}")))?;
+        let resp = match builder.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(node_offline_mcp_response(&format!(
+                    "local escurel-server unreachable: {e}"
+                )));
+            }
+        };
         let status = resp.status().as_u16();
         let mut resp_headers = BTreeMap::new();
         for (k, v) in resp.headers() {
@@ -1245,7 +1391,9 @@ impl LocalEndpointResolver {
             self.cli_config.as_deref(),
         )
         .map(|info| (info.base_url.trim_end_matches('/').to_owned(), info.token))
-        .map_err(|e| AdapterError::StorageError(format!("resolve live local server: {e}")))
+        .map_err(|e| {
+            AdapterError::UpstreamError(format!("NODE_OFFLINE: resolve live local server: {e}"))
+        })
     }
 }
 
@@ -2153,6 +2301,7 @@ fn cmd_add_sender(paths: &GatewayPaths, args: AddSenderArgs, json_output: bool) 
         device_id: dev_id.to_owned(),
         public_key_sec1_b64: args.pubkey_sec1_b64.trim().to_owned(),
         owner_sub: owner_sub.to_owned(),
+        last_seen_unix: now_unix_s(),
     });
     write_json_0600(&paths.sender_devices(), &entries)?;
 
@@ -2224,6 +2373,56 @@ fn format_pairing_claim_error(err: &dyn std::fmt::Display) -> anyhow::Error {
     }
 }
 
+enum SasConfirmSource {
+    NoneNeeded,
+    Stdin,
+    Tty(io::BufReader<std::fs::File>),
+}
+
+fn open_controlling_tty() -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        std::fs::OpenOptions::new().read(true).open("/dev/tty")
+    }
+    #[cfg(windows)]
+    {
+        std::fs::OpenOptions::new().read(true).open("CONIN$")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "interactive controlling terminal not supported on this platform",
+        ))
+    }
+}
+
+/// Verify BEFORE calling `client.claim(&req)` that interactive SAS confirmation can actually
+/// be collected so a single-use pairing code is NEVER burned when stdin is piped/non-interactive
+/// without a controlling TTY.
+fn prepare_sas_confirmation_source<F>(
+    needs_interactive: bool,
+    stdin_used_for_uri: bool,
+    stdin_is_tty: bool,
+    open_tty: F,
+) -> Result<SasConfirmSource>
+where
+    F: FnOnce() -> io::Result<std::fs::File>,
+{
+    if !needs_interactive {
+        return Ok(SasConfirmSource::NoneNeeded);
+    }
+    if !stdin_used_for_uri && stdin_is_tty {
+        return Ok(SasConfirmSource::Stdin);
+    }
+    match open_tty() {
+        Ok(file) if file.is_terminal() => Ok(SasConfirmSource::Tty(io::BufReader::new(file))),
+        _ => bail!(
+            "cannot prompt for interactive SAS confirmation without a TTY (stdin is piped or non-interactive and no controlling terminal is available); pass `--yes` after verifying the 6-digit SAS code in the Console, or run from an interactive terminal — pairing code was not consumed"
+        ),
+    }
+}
+
 async fn cmd_pair(
     args: PairArgs,
     cli_workspace: Option<&str>,
@@ -2238,6 +2437,14 @@ async fn cmd_pair(
         .to_pairing_client_string()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let workspaces = resolve_workspaces(&args.allow_workspaces, cli_workspace, cfg)?;
+    // Fail BEFORE calling `client.claim(&req)` if interactive SAS confirmation is needed
+    // and neither stdin nor a controlling TTY (/dev/tty / CONIN$) can be read.
+    let mut confirm_source = prepare_sas_confirmation_source(
+        !args.yes && args.confirm_flag.is_none(),
+        args.stdin,
+        io::stdin().is_terminal(),
+        open_controlling_tty,
+    )?;
     create_dir_0700(&paths.root)?;
     // Fail closed unconditionally (even when `--confirm-flag` is passed by Desktop UI)
     // if an existing/corrupt enrollment or orphaned/corrupt HPKE key exists BEFORE consuming
@@ -2340,29 +2547,43 @@ async fn cmd_pair(
     };
     write_json_0600(&paths.pending(), &sas_file)?;
 
-    if json_output || args.confirm_flag.is_some() {
-        println!(
-            "{}",
-            serde_json::json!({
-                "event": "sas_ready",
-                "pairing_id": pending.pairing_id,
-                "gateway_origin": pending.gateway_origin,
-                "display_host": parsed_input.display_host,
-                "tenant_id": pending.tenant_id,
-                "org_name": pending.org_name,
-                "admin_display": pending.admin_display,
-                "sas": pending.sas,
-                "trust_root_thumbprint": pending.trust_root_thumbprint,
-            })
-        );
+    let sas_ready_json = serde_json::json!({
+        "event": "sas_ready",
+        "pairing_id": pending.pairing_id,
+        "gateway_origin": pending.gateway_origin,
+        "display_host": parsed_input.display_host,
+        "tenant_id": pending.tenant_id,
+        "org_name": pending.org_name,
+        "admin_display": pending.admin_display,
+        "sas": pending.sas,
+        "trust_root_thumbprint": pending.trust_root_thumbprint,
+    });
+    if args.confirm_flag.is_some() {
+        // Desktop UI `--confirm-flag` handshake reads `sas_ready` then `paired` NDJSON on stdout.
+        println!("{sas_ready_json}");
         let _ = io::stdout().flush();
+    } else if json_output {
+        // CLI `--json` emits intermediate `sas_ready` progress on stderr so stdout stays a
+        // single valid JSON object (`event: "paired"`).
+        let _ = writeln!(io::stderr(), "{sas_ready_json}");
+        let _ = io::stderr().flush();
     } else {
-        println!("Gateway host: {}", parsed_input.display_host);
-        println!("Gateway URL:  {}", pending.gateway_origin);
-        println!("Organization: {} ({})", pending.org_name, pending.tenant_id);
-        println!("Trust key:    {}", pending.trust_root_thumbprint);
-        println!("SAS verification code: {}", pending.sas);
-        println!("Confirm that this exact 6-digit code matches the gateway Console.");
+        // Always write interactive SAS details and confirmation prompt to stderr (never stdout).
+        let mut err = io::stderr();
+        let _ = writeln!(err, "Gateway host: {}", parsed_input.display_host);
+        let _ = writeln!(err, "Gateway URL:  {}", pending.gateway_origin);
+        let _ = writeln!(
+            err,
+            "Organization: {} ({})",
+            pending.org_name, pending.tenant_id
+        );
+        let _ = writeln!(err, "Trust key:    {}", pending.trust_root_thumbprint);
+        let _ = writeln!(err, "SAS verification code: {}", pending.sas);
+        let _ = writeln!(
+            err,
+            "Confirm that this exact 6-digit code matches the gateway Console."
+        );
+        let _ = err.flush();
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(args.timeout_secs);
@@ -2376,14 +2597,21 @@ async fn cmd_pair(
         }
         let _ = std::fs::remove_file(flag_path);
     } else if !args.yes {
-        print!("Does the 6-digit code match your Console? [y/N]: ");
-        io::stdout().flush()?;
+        write!(
+            io::stderr(),
+            "Does the 6-digit code match your Console? [y/N]: "
+        )?;
+        io::stderr().flush()?;
         let mut line = String::new();
-        let read_n = io::stdin().lock().read_line(&mut line)?;
+        let read_n = match &mut confirm_source {
+            SasConfirmSource::Stdin => io::stdin().lock().read_line(&mut line)?,
+            SasConfirmSource::Tty(reader) => reader.read_line(&mut line)?,
+            SasConfirmSource::NoneNeeded => 0,
+        };
         if read_n == 0 {
             let _ = std::fs::remove_file(paths.pending());
             bail!(
-                "stdin reached EOF before SAS confirmation; re-run interactively or pass --yes after verifying the 6-digit code"
+                "input reached EOF before SAS confirmation; re-run interactively or pass --yes after verifying the 6-digit code"
             );
         }
         if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
@@ -2454,8 +2682,10 @@ async fn cmd_pair(
         "hpke_public_key_b64url": desc.public_key_b64url,
         "owner_signing_pubkey_b64": owner_pk_b64,
     });
-    if json_output || args.confirm_flag.is_some() {
+    if args.confirm_flag.is_some() {
         println!("{}", serde_json::to_string(&out)?);
+    } else if json_output {
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!("Paired successfully!");
         println!("  Node ID:    {}", enrollment.outpost_id);
@@ -2943,6 +3173,9 @@ fn cmd_unpair(paths: &GatewayPaths, json_output: bool) -> Result<()> {
         paths.replay(),
         paths.hpke_key(),
         paths.pending(),
+        paths.sender_devices(),
+        paths.revocations(),
+        paths.drop_ledger(),
         paths.link_pid(),
         paths.link_lock(),
     ] {
@@ -3788,5 +4021,666 @@ mod tests {
                 .unwrap_or("")
                 .contains("replayed")
         );
+    }
+
+    #[tokio::test]
+    async fn local_mcp_backend_returns_503_node_offline_when_server_unreachable() {
+        // Bind then drop an ephemeral port so loopback connect fails immediately with ECONNREFUSED.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let backend = LocalMcpBackend {
+            client: build_loopback_reqwest_client(Duration::from_secs(2)).unwrap(),
+            cli_server: Some(format!("http://{closed_addr}")),
+            cli_workspace: Some("personal".to_owned()),
+            cli_config: None,
+            fallback_url: format!("http://{closed_addr}"),
+            fallback_token: None,
+            tenant_id: "t_acme".to_owned(),
+            bootstrap: None,
+        };
+        let authz = TrustDecision {
+            allowed: true,
+            effective_subject: "alice@acme.test".to_owned(),
+            ..Default::default()
+        };
+        let req = McpForwardRequest {
+            workspace: "personal".to_owned(),
+            method: "POST".to_owned(),
+            path: "/w/personal/mcp".to_owned(),
+            headers: BTreeMap::new(),
+            body: br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec(),
+        };
+        let resp = backend
+            .forward(req, &authz)
+            .await
+            .expect("unreachable local server should return structured 503 NODE_OFFLINE response");
+        assert_eq!(resp.status, 503);
+        let body_str = String::from_utf8_lossy(&resp.body);
+        assert!(
+            body_str.contains("NODE_OFFLINE"),
+            "expected NODE_OFFLINE in 503 body, got: {body_str}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ingest_to_local_server_maps_unreachable_to_503_upstream_node_offline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = build_loopback_reqwest_client(Duration::from_secs(2)).unwrap();
+        let err = ingest_to_local_server(
+            &client,
+            &format!("http://{closed_addr}"),
+            None,
+            "t_acme",
+            "personal",
+            "alice@acme.test",
+            "evt-offline-1",
+            "note.md",
+            "text/markdown",
+            None,
+            b"hello",
+        )
+        .await
+        .expect_err("unreachable local server must fail");
+        assert_eq!(
+            err.http_status(),
+            503,
+            "expected 503 UpstreamError for offline local server, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("NODE_OFFLINE"),
+            "expected NODE_OFFLINE marker in error: {err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cmd_unpair_wipes_revocations_drop_ledger_and_sender_devices_for_fresh_seq0_drain() {
+        use escurel_offline_drop::{DropPart, seal_drop, sign_inner_capture_request};
+        use p256::PublicKey;
+        use p256::ecdsa::SigningKey;
+        use p256::elliptic_curve::rand_core::OsRng;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = GatewayPaths::new(tmp.path());
+        create_dir_0700(&paths.root).unwrap();
+
+        // Seed stale state from an old gateway enrollment with revocation_seq = 9 + old sender.
+        write_secret_0600(&paths.enrollment(), r#"{"stub":true}"#).unwrap();
+        write_secret_0600(&paths.config(), r#"{"stub":true}"#).unwrap();
+        let _old_hpke = load_or_create_hpke_keypair(&paths, "node-old", 1).unwrap();
+        let old_rev = FileRevocationStore::open(paths.revocations()).unwrap();
+        old_rev
+            .apply_delta(&RevocationDelta {
+                revocation_seq: 9,
+                revoked_device_ids: vec!["dev-old-revoked".to_owned()],
+                revoked_subs: vec![],
+            })
+            .unwrap();
+        write_secret_0600(
+            &paths.drop_ledger(),
+            r#"{"revisions":{"personal":4},"pending_acks":{},"committed":{}}"#,
+        )
+        .unwrap();
+        let old_phone_sk = SigningKey::random(&mut OsRng);
+        let old_phone_pub = base64::engine::general_purpose::STANDARD.encode(
+            old_phone_sk
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes(),
+        );
+        cmd_add_sender(
+            &paths,
+            AddSenderArgs {
+                device_id: "old-phone".to_owned(),
+                pubkey_sec1_b64: old_phone_pub,
+                owner_sub: "old@acme.test".to_owned(),
+            },
+            true,
+        )
+        .unwrap();
+
+        // Unpair must wipe revocations.json, drop_ledger.json, and sender_devices.json.
+        cmd_unpair(&paths, true).unwrap();
+        assert!(
+            !paths.revocations().exists(),
+            "revocations.json must be deleted on unpair"
+        );
+        assert!(
+            !paths.drop_ledger().exists(),
+            "drop_ledger.json must be deleted on unpair"
+        );
+        assert!(
+            !paths.sender_devices().exists(),
+            "sender_devices.json must be deleted on unpair"
+        );
+        let senders_after = load_sender_keys(&paths).unwrap();
+        assert!(
+            senders_after
+                .lookup_device("t_fresh", "old-phone")
+                .unwrap()
+                .is_none(),
+            "previous sender_devices.json keys must not remain trusted after unpair"
+        );
+
+        // Fresh re-pair to a new gateway with revocation_seq = 0 drains drops cleanly.
+        let fresh_rev = Arc::new(FileRevocationStore::open(paths.revocations()).unwrap());
+        assert_eq!(fresh_rev.current_seq(), 0);
+        fresh_rev
+            .apply_delta(&RevocationDelta {
+                revocation_seq: 0,
+                revoked_device_ids: vec![],
+                revoked_subs: vec![],
+            })
+            .expect("fresh revocation_seq=0 must not be rejected as rollback after unpair");
+
+        let new_hpke = Arc::new(load_or_create_hpke_keypair(&paths, "node-fresh", 1).unwrap());
+        let new_signer = Arc::new(LocalSigner::generate().unwrap());
+        let new_phone_sk = SigningKey::random(&mut OsRng);
+        let new_phone_sec1 = new_phone_sk
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec();
+        cmd_add_sender(
+            &paths,
+            AddSenderArgs {
+                device_id: "new-phone".to_owned(),
+                pubkey_sec1_b64: base64::engine::general_purpose::STANDARD.encode(&new_phone_sec1),
+                owner_sub: "alice@fresh.test".to_owned(),
+            },
+            true,
+        )
+        .unwrap();
+
+        let now_s = now_unix_s();
+        let desc = new_hpke.public_descriptor();
+        let pub_bytes = b64url_decode(&desc.public_key_b64url).unwrap();
+        let recipient_pub = PublicKey::from_sec1_bytes(&pub_bytes).unwrap();
+        let aad = DropAad {
+            tenant: "t_fresh".to_owned(),
+            target_node_id: "node-fresh".to_owned(),
+            enc_kid: desc.enc_kid.clone(),
+            enrollment_gen: 1,
+            workspace: "personal".to_owned(),
+            sender_device_id: "new-phone".to_owned(),
+            event_id: "evt-fresh-1".to_owned(),
+            expires_at_unix: now_s + 3600,
+        };
+        let body = b"fresh note after unpair";
+        let inner = sign_inner_capture_request(
+            &new_phone_sk,
+            &aad,
+            "new-phone",
+            "alice@fresh.test",
+            "personal",
+            "evt-fresh-1",
+            now_s,
+            body,
+            "note.md",
+            "text/markdown",
+            None,
+        )
+        .unwrap();
+        let (envelope, parts) =
+            seal_drop(&recipient_pub, &desc.enc_kid, aad, &inner, body, now_s).unwrap();
+
+        struct SeqZeroMockGateway {
+            envelope: escurel_offline_drop::DropEnvelope,
+            parts: Vec<DropPart>,
+            acked: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl DropGatewayClient for SeqZeroMockGateway {
+            async fn sync_revocations(
+                &self,
+                _since_seq: u64,
+            ) -> escurel_link_adapter::Result<RevocationDelta> {
+                Ok(RevocationDelta {
+                    revocation_seq: 0,
+                    revoked_device_ids: vec![],
+                    revoked_subs: vec![],
+                })
+            }
+            async fn list_drops(&self) -> escurel_link_adapter::Result<Vec<PendingDropSummary>> {
+                Ok(vec![PendingDropSummary {
+                    drop_id: "drop-fresh-1".to_owned(),
+                    envelope: self.envelope.clone(),
+                }])
+            }
+            async fn fetch_part(
+                &self,
+                _drop_id: &str,
+                part_index: u32,
+            ) -> escurel_link_adapter::Result<Vec<u8>> {
+                Ok(self.parts[part_index as usize].bytes.clone())
+            }
+            async fn ack_drop(
+                &self,
+                drop_id: &str,
+                _event_id: &str,
+                _receipt: &OwnerReceipt,
+            ) -> escurel_link_adapter::Result<()> {
+                self.acked.lock().unwrap().push(drop_id.to_owned());
+                Ok(())
+            }
+            async fn nack_drop(
+                &self,
+                _drop_id: &str,
+                _event_id: &str,
+                reason: NackReason,
+            ) -> escurel_link_adapter::Result<()> {
+                Err(AdapterError::StorageError(format!(
+                    "unexpected nack: {reason:?}"
+                )))
+            }
+        }
+
+        // Local HTTP sink accepting /w/personal/ingest/upload
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            let _ = sock.write_all(resp).await;
+        });
+
+        let gw = Arc::new(SeqZeroMockGateway {
+            envelope,
+            parts,
+            acked: Mutex::new(Vec::new()),
+        });
+        let commit_sink = Arc::new(
+            FileDropCommitSink::open(
+                paths.drop_ledger(),
+                build_loopback_reqwest_client(Duration::from_secs(5)).unwrap(),
+                None,
+                format!("http://{addr}"),
+                None,
+                "t_fresh".to_owned(),
+            )
+            .unwrap(),
+        );
+        let mut allowed = BTreeSet::new();
+        allowed.insert("personal".to_owned());
+        let drainer = OfflineDropDrainer::new(
+            "t_fresh".to_owned(),
+            "node-fresh".to_owned(),
+            new_hpke,
+            new_signer,
+            gw.clone(),
+            fresh_rev,
+            Arc::new(ReloadingSenderDirectory {
+                path: paths.sender_devices(),
+            }),
+            Arc::new(LocalAclChecker { allowed }),
+            commit_sink,
+            escurel_link_adapter::DEFAULT_MAX_OFFLINE_AGE_SEC,
+        );
+        let summary = drainer
+            .drain_once(now_s)
+            .await
+            .expect("seq=0 drain after unpair must succeed");
+        srv.await.unwrap();
+        assert_eq!(summary.revocation_seq, 0);
+        assert_eq!(gw.acked.lock().unwrap().as_slice(), &["drop-fresh-1"]);
+    }
+
+    #[tokio::test]
+    async fn local_mcp_backend_forwards_validated_profile_header_and_query_and_rejects_invalid() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = captured.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break buf.len();
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                cap_clone.lock().unwrap().push(head);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let backend = LocalMcpBackend {
+            client: build_loopback_reqwest_client(Duration::from_secs(5)).unwrap(),
+            cli_server: Some(format!("http://{addr}")),
+            cli_workspace: Some("personal".to_owned()),
+            cli_config: None,
+            fallback_url: format!("http://{addr}"),
+            fallback_token: None,
+            tenant_id: "t_acme".to_owned(),
+            bootstrap: None,
+        };
+        let authz = TrustDecision {
+            allowed: true,
+            effective_subject: "alice@acme.test".to_owned(),
+            ..Default::default()
+        };
+
+        // 1) Valid X-Escurel-Profile header + ?profile= query forwarded (lowercased, extra query dropped).
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("X-Escurel-Profile".to_owned(), "  Personal ".to_owned());
+        let r1 = backend
+            .forward(
+                McpForwardRequest {
+                    workspace: "personal".to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/w/personal/mcp?profile=KnOwLeDgE&untrusted=evil".to_owned(),
+                    headers: hdrs,
+                    body: br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec(),
+                },
+                &authz,
+            )
+            .await
+            .expect("valid profile request must forward");
+        assert_eq!(r1.status, 200);
+
+        // 2) Bare path without profile stays clean /w/personal/mcp with no profile header.
+        let r2 = backend
+            .forward(
+                McpForwardRequest {
+                    workspace: "personal".to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/w/personal/mcp".to_owned(),
+                    headers: BTreeMap::new(),
+                    body: br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.to_vec(),
+                },
+                &authz,
+            )
+            .await
+            .expect("bare request must forward");
+        assert_eq!(r2.status, 200);
+
+        // 3) Invalid profile values in header or query MUST fail closed with 400 (never reach local server).
+        let mut bad_hdrs = BTreeMap::new();
+        bad_hdrs.insert("x-escurel-profile".to_owned(), "superadmin".to_owned());
+        let bad1 = backend
+            .forward(
+                McpForwardRequest {
+                    workspace: "personal".to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/w/personal/mcp".to_owned(),
+                    headers: bad_hdrs,
+                    body: br#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#.to_vec(),
+                },
+                &authz,
+            )
+            .await
+            .expect_err("invalid X-Escurel-Profile must fail closed");
+        assert_eq!(bad1.0, 400);
+
+        let bad2 = backend
+            .forward(
+                McpForwardRequest {
+                    workspace: "personal".to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/w/personal/mcp?profile=invalid".to_owned(),
+                    headers: BTreeMap::new(),
+                    body: br#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#.to_vec(),
+                },
+                &authz,
+            )
+            .await
+            .expect_err("invalid ?profile= must fail closed");
+        assert_eq!(bad2.0, 400);
+
+        srv.await.unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let first_line = reqs[0].lines().next().unwrap_or("");
+        assert!(
+            first_line.starts_with("POST /w/personal/mcp?profile=knowledge "),
+            "expected validated ?profile=knowledge without untrusted params, got: {first_line}"
+        );
+        assert!(
+            reqs[0]
+                .to_ascii_lowercase()
+                .contains("x-escurel-profile: personal"),
+            "expected lowercased x-escurel-profile: personal header, got:\n{}",
+            reqs[0]
+        );
+        assert!(
+            reqs[1]
+                .lines()
+                .next()
+                .unwrap_or("")
+                .starts_with("POST /w/personal/mcp "),
+            "bare path should stay bare"
+        );
+        assert!(
+            !reqs[1].to_ascii_lowercase().contains("x-escurel-profile:"),
+            "bare request must not synthesize x-escurel-profile"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_bootstrap_enforces_per_subject_quota_and_lru_eviction() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = GatewayPaths::new(tmp.path());
+        create_dir_0700(&paths.root).unwrap();
+        let node_signer = Arc::new(LocalSigner::generate().unwrap());
+        let hpke = Arc::new(HpkeKeypair::generate("node-lru-1", 1).unwrap());
+        let ctx = Arc::new(GatewayBootstrapContext {
+            gateway_origin: "https://gateway.escurel.io".to_owned(),
+            tenant_id: "t_lru".to_owned(),
+            node_id: "node-lru-1".to_owned(),
+            enrollment_gen: 1,
+            signer: node_signer,
+            hpke,
+            sender_devices_path: paths.sender_devices(),
+            sender_lock: Arc::new(Mutex::new(())),
+            seen_nonces: Arc::new(Mutex::new(BTreeMap::new())),
+            drain_notify: None,
+        });
+
+        let register_new = |sub: &str, idx: usize| -> String {
+            let sk = p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+            let sec1 = sk
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec();
+            let pub_std = base64::engine::general_purpose::STANDARD.encode(&sec1);
+            let dev_id = derive_sender_device_id_from_sec1(&sec1);
+            let ts = now_unix_s();
+            let nonce = format!("nonce-lru-{sub}-{idx:06}")
+                .replace('@', "_")
+                .replace('.', "_");
+            let msg = canonical_sender_bootstrap_pop_message(
+                "https://gateway.escurel.io",
+                "personal",
+                &dev_id,
+                &pub_std,
+                ts,
+                &nonce,
+            );
+            let sig = b64url_encode(&es256_sign(&sk, msg.as_bytes()));
+            let authz = TrustDecision {
+                allowed: true,
+                effective_subject: sub.to_owned(),
+                ..Default::default()
+            };
+            let resp = ctx
+                .handle_tool_call(
+                    "personal",
+                    &authz,
+                    serde_json::json!(idx),
+                    &serde_json::json!({
+                        "sender_device_id": dev_id,
+                        "sender_pubkey_sec1_b64": pub_std,
+                        "sender_pop_ts": ts,
+                        "sender_pop_nonce": nonce,
+                        "sender_pop_sig": sig,
+                    }),
+                )
+                .expect("bootstrap call must not fail transport");
+            let val: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_ne!(
+                val.pointer("/result/isError"),
+                Some(&serde_json::json!(true)),
+                "bootstrap registration #{idx} for {sub} should succeed via LRU eviction, got: {val}"
+            );
+            dev_id
+        };
+
+        // 1) Bob registers 1 device first.
+        let bob_dev = register_new("bob@acme.test", 0);
+
+        // 2) Alice registers 20 devices (> per-subject cap) -> must NOT evict Bob, must evict Alice's oldest!
+        let mut alice_devs = Vec::new();
+        for i in 1..=20 {
+            alice_devs.push(register_new("alice@acme.test", i));
+        }
+        let entries_after_alice = read_json_opt::<Vec<SenderDeviceEntry>>(&paths.sender_devices())
+            .unwrap()
+            .unwrap();
+        assert!(
+            entries_after_alice.iter().any(|e| e.device_id == bob_dev),
+            "Alice's churn must never evict Bob's device"
+        );
+        let alice_count = entries_after_alice
+            .iter()
+            .filter(|e| e.owner_sub == "alice@acme.test")
+            .count();
+        assert!(
+            alice_count < 20,
+            "per-subject cap should evict Alice's oldest devices (got {alice_count})"
+        );
+        assert!(
+            !entries_after_alice
+                .iter()
+                .any(|e| e.device_id == alice_devs[0]),
+            "Alice's oldest device should have been evicted first"
+        );
+        assert!(
+            entries_after_alice
+                .iter()
+                .any(|e| e.device_id == *alice_devs.last().unwrap()),
+            "Alice's newest device must remain registered"
+        );
+
+        // 3) Fill across subjects past MAX_REGISTERED_SENDERS (64) -> 65th+ legitimate registration
+        //    must succeed via LRU eviction rather than permanently DoSing the node!
+        for subj_idx in 0..8 {
+            let sub = format!("user{subj_idx}@acme.test");
+            for dev_idx in 0..10 {
+                let _ = register_new(&sub, 1000 + subj_idx * 100 + dev_idx);
+            }
+        }
+        let final_entries = read_json_opt::<Vec<SenderDeviceEntry>>(&paths.sender_devices())
+            .unwrap()
+            .unwrap();
+        assert!(
+            final_entries.len() <= MAX_REGISTERED_SENDERS,
+            "global cap MAX_REGISTERED_SENDERS={MAX_REGISTERED_SENDERS} must never be exceeded (got {})",
+            final_entries.len()
+        );
+    }
+
+    #[test]
+    fn link_instance_guard_keeps_lock_file_on_disk_after_drop() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pid_path = tmp.path().join("link.pid");
+        let lock_path = tmp.path().join("link.lock");
+
+        let guard1 = LinkInstanceGuard::acquire(pid_path.clone(), lock_path.clone()).unwrap();
+        assert!(pid_path.exists());
+        assert!(lock_path.exists());
+        assert!(
+            LinkInstanceGuard::acquire(pid_path.clone(), lock_path.clone()).is_err(),
+            "concurrent acquire must fail while lock is held"
+        );
+        #[cfg(unix)]
+        let ino1 = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(&lock_path).unwrap().ino()
+        };
+
+        drop(guard1);
+        assert!(!pid_path.exists(), "link.pid should be removed on drop");
+        assert!(
+            lock_path.exists(),
+            "link.lock MUST remain on disk on drop to prevent Unix flock-unlink inode races"
+        );
+
+        let guard2 = LinkInstanceGuard::acquire(pid_path.clone(), lock_path.clone()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let ino2 = std::fs::metadata(&lock_path).unwrap().ino();
+            assert_eq!(ino1, ino2, "re-acquiring must lock the exact same inode");
+        }
+        drop(guard2);
+    }
+
+    #[test]
+    fn prepare_sas_confirmation_requires_tty_before_claim_when_stdin_non_tty() {
+        // 1) --yes or --confirm-flag does not require a TTY.
+        assert!(matches!(
+            prepare_sas_confirmation_source(false, true, false, || {
+                Err(io::Error::new(io::ErrorKind::NotFound, "no tty"))
+            })
+            .unwrap(),
+            SasConfirmSource::NoneNeeded
+        ));
+
+        // 2) Non-stdin interactive terminal uses stdin directly.
+        assert!(matches!(
+            prepare_sas_confirmation_source(true, false, true, || {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "should not be called",
+                ))
+            })
+            .unwrap(),
+            SasConfirmSource::Stdin
+        ));
+
+        // 3) --stdin piped without controlling TTY fails BEFORE claiming token.
+        let err = match prepare_sas_confirmation_source(true, true, false, || {
+            Err(io::Error::new(io::ErrorKind::NotFound, "ENXIO"))
+        }) {
+            Ok(_) => panic!("piped --stdin with no /dev/tty must fail before claim"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("pairing code was not consumed"),
+            "unexpected error: {err}"
+        );
+
+        // 4) Non-TTY controlling file (e.g., regular file returned instead of real TTY) also fails closed.
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let err2 = match prepare_sas_confirmation_source(true, true, false, || {
+            std::fs::File::open(tmp.path())
+        }) {
+            Ok(_) => panic!("regular non-TTY file must not satisfy TTY check"),
+            Err(e) => e,
+        };
+        assert!(err2.to_string().contains("--yes"));
     }
 }
