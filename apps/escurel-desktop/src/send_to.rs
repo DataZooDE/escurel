@@ -288,15 +288,14 @@ impl StagingDirGuard {
 
         let unique = generate_random_staging_name()?;
         let dir = effective_root.join(unique);
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let create_res = {
             use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&dir)
-            .map_err(|e| format!("failed to create staging directory: {e}"))?;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let create_res = std::fs::DirBuilder::new().create(&dir);
+        create_res.map_err(|e| format!("failed to create staging directory: {e}"))?;
         let meta = std::fs::symlink_metadata(&dir)
             .map_err(|e| format!("failed to inspect staging directory: {e}"))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
