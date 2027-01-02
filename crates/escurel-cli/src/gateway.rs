@@ -97,6 +97,8 @@ pub enum GatewayCmd {
     Link(LinkArgs),
     /// Export this desktop's HPKE public key and owner receipt-signing key descriptor.
     ExportDropKey,
+    /// Update the local knowledge bases exposed through this desktop's Cloud Gateway link.
+    SetWorkspaces(SetWorkspacesArgs),
     /// Register an authorized sender device public key for offline HPKE drop verification.
     AddSender(AddSenderArgs),
     /// Show current cloud gateway pairing, HPKE key descriptor, and relay status.
@@ -137,8 +139,12 @@ pub struct PairArgs {
     /// Friendly hostname shown in the gateway Console.
     #[arg(long)]
     pub host: Option<String>,
-    /// Workspace names permitted through this relay (repeatable; defaults to single default workspace).
-    #[arg(long = "allow-workspace")]
+    /// Workspace names permitted through this relay (repeatable or comma-separated; defaults to single default workspace).
+    #[arg(
+        long = "allow-workspace",
+        visible_alias = "workspaces",
+        value_delimiter = ','
+    )]
     pub allow_workspaces: Vec<String>,
     /// Local approval policy (`solo-confirm` or `team-four-eyes`). Never overridden by gateway.
     #[arg(long, value_enum, default_value_t = CliApprovalMode::SoloConfirm)]
@@ -171,8 +177,12 @@ pub struct LinkArgs {
     /// Optional outbound HTTP CONNECT proxy URL.
     #[arg(long)]
     pub proxy: Option<String>,
-    /// Override allowed workspaces for this link session (repeatable).
-    #[arg(long = "allow-workspace")]
+    /// Override allowed workspaces for this link session (repeatable or comma-separated).
+    #[arg(
+        long = "allow-workspace",
+        visible_alias = "workspaces",
+        value_delimiter = ','
+    )]
     pub allow_workspaces: Vec<String>,
     /// Run a single offline-drop drain cycle (revocation-first barrier) and exit.
     #[arg(long)]
@@ -186,6 +196,18 @@ pub struct LinkArgs {
     /// Allow plain `http://`/`ws://` on loopback hosts ONLY (testing).
     #[arg(long, hide = true)]
     pub allow_insecure_loopback: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SetWorkspacesArgs {
+    /// Workspace names permitted through this relay (repeatable or comma-separated).
+    #[arg(
+        long = "allow-workspace",
+        visible_alias = "workspaces",
+        value_delimiter = ',',
+        required = true
+    )]
+    pub allow_workspaces: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -366,6 +388,19 @@ fn resolve_workspaces(
         out.insert("personal".to_owned());
     }
     Ok(out.into_iter().collect())
+}
+
+fn resolve_link_workspaces(
+    explicit: &[String],
+    cli_workspace: Option<&str>,
+    gw_cfg: &GatewayConfigFile,
+    cfg: Option<&local::LocalConfig>,
+) -> Result<Vec<String>> {
+    if explicit.is_empty() && cli_workspace.is_none() && !gw_cfg.allowed_workspaces.is_empty() {
+        resolve_workspaces(&gw_cfg.allowed_workspaces, None, None)
+    } else {
+        resolve_workspaces(explicit, cli_workspace, cfg)
+    }
 }
 
 /// Resolve the effective outbound [`ProxyConfig`] for gateway commands.
@@ -2246,6 +2281,7 @@ pub async fn cmd_gateway(
             .await
         }
         GatewayCmd::ExportDropKey => cmd_export_drop_key(&paths, json_output),
+        GatewayCmd::SetWorkspaces(args) => cmd_set_workspaces(args, &paths, json_output),
         GatewayCmd::AddSender(args) => cmd_add_sender(&paths, args, json_output),
         GatewayCmd::Status => cmd_status(&paths, json_output),
         GatewayCmd::Unpair => cmd_unpair(&paths, json_output),
@@ -2754,11 +2790,7 @@ async fn cmd_link(
     )?;
     let proxy_resolver = make_proxy_resolver(&proxy_cfg);
     let proxy_auths = make_proxy_auths(&proxy_cfg);
-    let workspaces = if args.allow_workspaces.is_empty() && cli_workspace.is_none() {
-        gw_cfg.allowed_workspaces.clone()
-    } else {
-        resolve_workspaces(&args.allow_workspaces, cli_workspace, cfg)?
-    };
+    let workspaces = resolve_link_workspaces(&args.allow_workspaces, cli_workspace, &gw_cfg, cfg)?;
     let allowed_ws: BTreeSet<String> = workspaces.iter().cloned().collect();
 
     // Reuse `local::resolve_local_info` so we follow live `server.lock` fallback ports and ONLY
@@ -3103,6 +3135,49 @@ async fn cmd_link(
     Ok(())
 }
 
+fn cmd_set_workspaces(
+    args: SetWorkspacesArgs,
+    paths: &GatewayPaths,
+    json_output: bool,
+) -> Result<()> {
+    if args.allow_workspaces.is_empty() {
+        bail!("at least one workspace must be specified");
+    }
+    let workspaces = resolve_workspaces(&args.allow_workspaces, None, None)?;
+    let enr_store = FileEnrollmentStore::new(paths.enrollment(), true);
+    let Some(_enrollment) = enr_store
+        .load()
+        .map_err(|e| anyhow::anyhow!("load enrollment: {e}"))?
+    else {
+        bail!("not paired with any escurel-gateway; run `escurel gateway pair <uri>` first");
+    };
+    let mut gw_cfg =
+        read_json_opt::<GatewayConfigFile>(&paths.config())?.unwrap_or(GatewayConfigFile {
+            allowed_workspaces: workspaces.clone(),
+            approval_mode: CliApprovalMode::SoloConfirm,
+            ca_bundle_path: None,
+            proxy_url: None,
+            hpke_enc_kid: None,
+            hpke_public_key_b64url: None,
+            hpke_alg: None,
+            allow_insecure_loopback: false,
+            last_connected_unix: None,
+            last_drain_unix: None,
+        });
+    gw_cfg.allowed_workspaces = workspaces.clone();
+    write_json_0600(&paths.config(), &gw_cfg)?;
+    let out = serde_json::json!({
+        "ok": true,
+        "workspaces": workspaces,
+    });
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("Updated shared workspaces: {}", workspaces.join(", "));
+    }
+    Ok(())
+}
+
 fn cmd_status(paths: &GatewayPaths, json_output: bool) -> Result<()> {
     let enr_store = FileEnrollmentStore::new(paths.enrollment(), true);
     let enrollment = enr_store.load().ok().flatten();
@@ -3151,6 +3226,11 @@ fn cmd_status(paths: &GatewayPaths, json_output: bool) -> Result<()> {
         println!("  Origin:  {}", enr.gateway_origin);
         println!("  Node ID: {}", enr.outpost_id);
         println!("  Tenant:  {}", enr.tenant_id);
+        if let Some(ref cfg) = gw_cfg
+            && !cfg.allowed_workspaces.is_empty()
+        {
+            println!("  Workspaces: {}", cfg.allowed_workspaces.join(", "));
+        }
         println!(
             "  Relay:   {}",
             if link_pid.is_some() {
@@ -4682,5 +4762,160 @@ mod tests {
             Err(e) => e,
         };
         assert!(err2.to_string().contains("--yes"));
+    }
+
+    #[test]
+    fn gateway_multi_kb_workspaces_cli_flags_and_set_workspaces_roundtrip() {
+        use clap::Parser as _;
+        use datazoo_link_core::CoreSigner as _;
+
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(subcommand)]
+            cmd: GatewayCmd,
+        }
+
+        // 1) Comma-separated `--workspaces` alias parses identically for pair, link, and set-workspaces.
+        let parsed_pair = Harness::try_parse_from([
+            "gateway",
+            "pair",
+            "--stdin",
+            "--workspaces",
+            "personal,supplier-lead-times",
+        ])
+        .expect("parse pair --workspaces");
+        match parsed_pair.cmd {
+            GatewayCmd::Pair(a) => {
+                assert_eq!(a.allow_workspaces, vec!["personal", "supplier-lead-times"]);
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let parsed_link = Harness::try_parse_from([
+            "gateway",
+            "link",
+            "--workspaces",
+            "personal,supplier-lead-times",
+        ])
+        .expect("parse link --workspaces");
+        match parsed_link.cmd {
+            GatewayCmd::Link(a) => {
+                assert_eq!(a.allow_workspaces, vec!["personal", "supplier-lead-times"]);
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let parsed_set = Harness::try_parse_from([
+            "gateway",
+            "set-workspaces",
+            "--allow-workspace",
+            "personal",
+            "--allow-workspace",
+            "supplier-lead-times",
+        ])
+        .expect("parse set-workspaces repeatable");
+        let set_args = match parsed_set.cmd {
+            GatewayCmd::SetWorkspaces(a) => a,
+            other => panic!("unexpected cmd: {other:?}"),
+        };
+        assert_eq!(
+            set_args.allow_workspaces,
+            vec!["personal", "supplier-lead-times"]
+        );
+
+        // 2) Unpaired `cmd_set_workspaces` fails closed.
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = GatewayPaths::new(tmp.path());
+        create_dir_0700(&paths.root).expect("create gateway dir");
+        assert!(
+            cmd_set_workspaces(
+                SetWorkspacesArgs {
+                    allow_workspaces: vec!["personal".to_owned(), "supplier-lead-times".to_owned()],
+                },
+                &paths,
+                true,
+            )
+            .is_err()
+        );
+
+        // 3) Paired node can update allowed_workspaces cleanly without unpairing; invalid names fail closed.
+        let root_signer = datazoo_link_core::LocalSigner::generate().unwrap();
+        let online_signer = datazoo_link_core::LocalSigner::generate().unwrap();
+        let node_pem =
+            datazoo_link_core::ec_private_pem(&datazoo_link_core::ec_generate()).unwrap();
+        let enrollment = CloudEnrollment {
+            gateway_origin: "https://gateway.escurel.io".to_owned(),
+            link_url: "wss://gateway.escurel.io/datazoo-link/v1/link".to_owned(),
+            tenant_id: "t_multi".to_owned(),
+            org_name: "Multi".to_owned(),
+            outpost_id: "node_multi".to_owned(),
+            enrollment_gen: 1,
+            account_issuer: "https://gateway.escurel.io".to_owned(),
+            owner_sub: "u_owner".to_owned(),
+            outpost_privkey_pem: node_pem,
+            trust_bundle: datazoo_link_core::TrustBundle {
+                issuer: "https://gateway.escurel.io".to_owned(),
+                tenant_id: "t_multi".to_owned(),
+                bundle_version: 1,
+                issued_at: 1_700_000_000,
+                not_after: 1_900_000_000,
+                root_keys: root_signer.public_keys(),
+                keys: online_signer.public_keys(),
+                revoked_kids: vec![],
+            },
+            active: true,
+        };
+        FileEnrollmentStore::new(paths.enrollment(), false)
+            .save_atomic(&enrollment)
+            .expect("save enrollment");
+        let initial_cfg = GatewayConfigFile {
+            allowed_workspaces: vec!["personal".to_owned()],
+            approval_mode: CliApprovalMode::SoloConfirm,
+            ca_bundle_path: None,
+            proxy_url: None,
+            hpke_enc_kid: Some("kid-1".to_owned()),
+            hpke_public_key_b64url: Some("pk-1".to_owned()),
+            hpke_alg: Some("hpke-v1".to_owned()),
+            allow_insecure_loopback: false,
+            last_connected_unix: Some(1_700_000_123),
+            last_drain_unix: None,
+        };
+        write_json_0600(&paths.config(), &initial_cfg).unwrap();
+
+        assert!(
+            cmd_set_workspaces(
+                SetWorkspacesArgs {
+                    allow_workspaces: vec!["personal".to_owned(), "../evil".to_owned()],
+                },
+                &paths,
+                true,
+            )
+            .is_err(),
+            "path traversal workspace name must be rejected"
+        );
+
+        cmd_set_workspaces(set_args, &paths, true).expect("set-workspaces succeeds");
+        let reloaded = read_json_opt::<GatewayConfigFile>(&paths.config())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reloaded.allowed_workspaces,
+            vec!["personal".to_owned(), "supplier-lead-times".to_owned()]
+        );
+        // Must preserve existing HPKE / metadata fields!
+        assert_eq!(reloaded.hpke_enc_kid.as_deref(), Some("kid-1"));
+        assert_eq!(reloaded.last_connected_unix, Some(1_700_000_123));
+
+        // `resolve_link_workspaces` uses persisted multi-KB list when CLI flags omitted,
+        // and honors explicit `--workspaces` override when supplied.
+        assert_eq!(
+            resolve_link_workspaces(&[], None, &reloaded, None).unwrap(),
+            vec!["personal".to_owned(), "supplier-lead-times".to_owned()]
+        );
+        assert_eq!(
+            resolve_link_workspaces(&["supplier-lead-times".to_owned()], None, &reloaded, None)
+                .unwrap(),
+            vec!["supplier-lead-times".to_owned()]
+        );
     }
 }

@@ -291,6 +291,23 @@ pub async fn bind_loopback_oauth_listener() -> Result<(tokio::net::TcpListener, 
     Ok((listener, format!("http://127.0.0.1:{port}/callback")))
 }
 
+pub(crate) fn render_oauth_callback_html(ok: bool, is_android: bool) -> &'static str {
+    match (ok, is_android) {
+        (true, true) => {
+            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta http-equiv=refresh content='0;url=escurel://oauth-done'><title>Escurel</title><body style='margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#F0F4F8;color:#091D2E;font-family:system-ui,-apple-system,sans-serif'><div style='max-width:420px;width:100%;background:#FFFFFF;border:1px solid rgba(9,29,46,.12);border-radius:12px;padding:24px;box-sizing:border-box'><h1 style='margin:0 0 8px;font-size:18px'>Signed in to Escurel</h1><p style='margin:0 0 16px;color:#42586B;font-size:14px;line-height:1.45'>Returning to Escurel now. If nothing happens, tap below.</p><a href='escurel://oauth-done' style='display:inline-block;padding:10px 16px;border-radius:8px;background:#0B5D56;color:#FFFFFF;text-decoration:none;font-weight:600;font-size:14px'>Open Escurel</a></div></body>"
+        }
+        (true, false) => {
+            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Escurel</title><p style='font-family:system-ui,-apple-system,sans-serif;padding:24px;color:#091D2E'>Signed in to Escurel Cloud Gateway. You can close this tab and return to Escurel.</p>"
+        }
+        (false, true) => {
+            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Escurel</title><body style='margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#F0F4F8;color:#091D2E;font-family:system-ui,-apple-system,sans-serif'><div style='max-width:420px;width:100%;background:#FFFFFF;border:1px solid rgba(9,29,46,.12);border-radius:12px;padding:24px;box-sizing:border-box'><h1 style='margin:0 0 8px;font-size:18px'>Sign-in could not be completed</h1><p style='margin:0 0 16px;color:#42586B;font-size:14px;line-height:1.45'>Return to Escurel to see what happened and try again.</p><a href='escurel://oauth-done' style='display:inline-block;padding:10px 16px;border-radius:8px;background:#0B5D56;color:#FFFFFF;text-decoration:none;font-weight:600;font-size:14px'>Open Escurel</a></div></body>"
+        }
+        (false, false) => {
+            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Escurel</title><p style='font-family:system-ui,-apple-system,sans-serif;padding:24px;color:#091D2E'>Sign-in could not be completed. Return to Escurel and try again.</p>"
+        }
+    }
+}
+
 /// Loop accepting loopback HTTP connections until a `GET /callback?code=...&state=...`
 /// arrives (surviving empty browser preconnects, `/favicon.ico`, and chunked header reads).
 pub async fn await_loopback_oauth_callback(
@@ -360,20 +377,12 @@ pub async fn await_loopback_oauth_callback(
                 .await;
             continue;
         }
-        let (status, html) = match &code_res {
-            Ok(_) => (
-                "200 OK",
-                if cfg!(target_os = "android") {
-                    "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta http-equiv=refresh content='0;url=escurel://oauth-done'><title>Escurel</title><body style='margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#F0F4F8;color:#091D2E;font-family:system-ui,-apple-system,sans-serif'><div style='max-width:420px;width:100%;background:#FFFFFF;border:1px solid rgba(9,29,46,.12);border-radius:12px;padding:24px;box-sizing:border-box'><h1 style='margin:0 0 8px;font-size:18px'>Signed in to Escurel</h1><p style='margin:0 0 16px;color:#42586B;font-size:14px;line-height:1.45'>Returning to Escurel now. If nothing happens, tap below.</p><a href='escurel://oauth-done' style='display:inline-block;padding:10px 16px;border-radius:8px;background:#0B5D56;color:#FFFFFF;text-decoration:none;font-weight:600;font-size:14px'>Open Escurel</a></div></body>"
-                } else {
-                    "<!doctype html><meta charset=utf-8><title>Escurel</title><p style='font-family:system-ui;padding:24px'>Signed in to Escurel Cloud Gateway. You can close this tab and return to Escurel.</p>"
-                },
-            ),
-            Err(_) => (
-                "400 Bad Request",
-                "<!doctype html><meta charset=utf-8><title>Escurel</title><p style='font-family:system-ui;padding:24px'>Sign-in could not be completed. Return to Escurel and try again.</p>",
-            ),
+        let status = if code_res.is_ok() {
+            "200 OK"
+        } else {
+            "400 Bad Request"
         };
+        let html = render_oauth_callback_html(code_res.is_ok(), cfg!(target_os = "android"));
         let resp = format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
             html.len()
@@ -417,9 +426,13 @@ pub fn create_pkce_session(
 }
 
 /// Build the `GET /oauth/authorize` URL for an initialized [`PkceSession`].
+///
+/// Requests the root `{gateway_url}/mcp` resource audience so the issued OAuth token
+/// authorizes multi-KB switching across all exposed workspaces as well as full-node
+/// offline-drop operations.
 #[must_use]
 pub fn build_authorize_url(session: &PkceSession) -> String {
-    let resource = format!("{}/w/{}/mcp", session.gateway_url, session.workspace);
+    let resource = format!("{}/mcp", session.gateway_url);
     format!(
         "{}/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&resource={}&state={}&code_challenge={}&code_challenge_method=S256",
         session.gateway_url,
@@ -2416,9 +2429,7 @@ mod tests {
         let url = build_authorize_url(&s);
         assert!(url.starts_with("https://gateway.escurel.sim:18443/oauth/authorize?"));
         assert!(url.contains("code_challenge_method=S256"));
-        assert!(url.contains(&pct_encode(
-            "https://gateway.escurel.sim:18443/w/team-ops/mcp"
-        )));
+        assert!(url.contains(&pct_encode("https://gateway.escurel.sim:18443/mcp")));
 
         let p1 = gateway_profile_name("https://a.example", "personal");
         let p2 = gateway_profile_name("https://b.example", "personal");
@@ -2930,5 +2941,72 @@ mod tests {
         )
         .await;
         assert!(!offline_ok);
+    }
+
+    #[test]
+    fn build_authorize_url_requests_root_mcp_resource_for_multi_kb() {
+        let s = create_pkce_session(
+            "https://gateway.escurel.io",
+            "personal",
+            "cli-multi-kb",
+            "http://127.0.0.1:41234/callback",
+        )
+        .unwrap();
+        let url = build_authorize_url(&s);
+        assert!(
+            url.contains(&format!(
+                "resource={}",
+                pct_encode("https://gateway.escurel.io/mcp")
+            )),
+            "OAuth authorize URL must request root {{gw}}/mcp resource for multi-KB switching, got: {url}"
+        );
+        assert!(
+            !url.contains(&pct_encode("https://gateway.escurel.io/w/personal/mcp")),
+            "OAuth authorize URL must NOT hardcode single-workspace /w/{{ws}}/mcp resource, got: {url}"
+        );
+    }
+
+    #[test]
+    fn render_oauth_callback_html_android_error_has_styled_open_escurel_button() {
+        let android_err = render_oauth_callback_html(false, true);
+        assert!(android_err.contains("name=viewport"));
+        assert!(android_err.contains("Sign-in could not be completed"));
+        assert!(android_err.contains("href='escurel://oauth-done'"));
+        assert!(android_err.contains(">Open Escurel<"));
+        assert!(android_err.contains("background:#0B5D56"));
+
+        let android_ok = render_oauth_callback_html(true, true);
+        assert!(android_ok.contains("Signed in to Escurel"));
+        assert!(android_ok.contains("href='escurel://oauth-done'"));
+        assert!(android_ok.contains(">Open Escurel<"));
+
+        let desktop_err = render_oauth_callback_html(false, false);
+        assert!(desktop_err.contains("Sign-in could not be completed"));
+        assert!(!desktop_err.contains("escurel://oauth-done"));
+    }
+
+    #[tokio::test]
+    async fn loopback_oauth_listener_serves_400_error_page_on_access_denied() {
+        let (listener, _redirect_uri) = bind_loopback_oauth_listener().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_task = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(
+                b"GET /callback?error=access_denied&state=state-xyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp).await;
+            resp
+        });
+
+        let err = await_loopback_oauth_callback(listener, "state-xyz", Duration::from_secs(5))
+            .await
+            .expect_err("OAuth error callback must return Err");
+        assert!(err.contains("access_denied"), "unexpected error: {err}");
+        let raw_resp = client_task.await.unwrap();
+        assert!(raw_resp.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(raw_resp.contains("Sign-in could not be completed"));
     }
 }
