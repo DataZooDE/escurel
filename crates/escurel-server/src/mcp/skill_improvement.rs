@@ -1,5 +1,7 @@
 //! Gateway binding for the instruction-only improvement workflow. The model
 //! proposes text; it never chooses the baseline, acceptance suite or authority.
+use std::collections::{HashMap, HashSet};
+
 use escurel_index::{AclCaller, EventInfo, EventKind, Indexer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -170,7 +172,12 @@ pub(super) async fn request_for_draft(
     event_id: Option<&str>,
     root_id: Option<&str>,
 ) -> Result<Option<EventInfo>, JsonRpcError> {
+    let mut seen: Option<&str> = None;
     for id in [root_id, event_id].into_iter().flatten() {
+        if seen == Some(id) {
+            continue;
+        }
+        seen = Some(id);
         if let Some(event) = indexer.get_event(id).await.map_err(internal)? {
             if event.label_skill == REQUEST_LABEL {
                 return Ok(Some(event));
@@ -184,6 +191,102 @@ pub(super) async fn request_for_draft(
         }
     }
     Ok(None)
+}
+
+/// Prefetch every event needed to answer [`request_for_draft_in`] (and
+/// `may_read_event_in` on any matched improvement request) across a batch of
+/// `(event_id, root_event_id)` pairs using O(1) batched `IN (...)` queries.
+pub(super) async fn prefetch_request_events<'a>(
+    indexer: &Indexer,
+    refs: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
+) -> Result<(HashMap<String, EventInfo>, HashSet<String>), JsonRpcError> {
+    let mut queried: HashSet<String> = HashSet::new();
+    let mut round1: Vec<String> = Vec::new();
+    for (event_id, root_id) in refs {
+        for id in [root_id, event_id].into_iter().flatten() {
+            if queried.insert(id.to_owned()) {
+                round1.push(id.to_owned());
+            }
+        }
+    }
+    if round1.is_empty() {
+        return Ok((HashMap::new(), queried));
+    }
+    let r1_refs: Vec<&str> = round1.iter().map(String::as_str).collect();
+    let mut events = indexer
+        .get_events_by_ids(&r1_refs)
+        .await
+        .map_err(internal)?;
+
+    // Round 2: any secondary `event.root_event_id` referenced by a fetched event
+    // that was not already queried in round 1.
+    let mut round2: Vec<String> = Vec::new();
+    for ev in events.values() {
+        if let Some(root) = ev.root_event_id.as_deref().filter(|r| *r != ev.event_id)
+            && queried.insert(root.to_owned())
+        {
+            round2.push(root.to_owned());
+        }
+    }
+    if !round2.is_empty() {
+        let r2_refs: Vec<&str> = round2.iter().map(String::as_str).collect();
+        let more = indexer
+            .get_events_by_ids(&r2_refs)
+            .await
+            .map_err(internal)?;
+        events.extend(more);
+
+        // Rare 3-hop edge case: a round-2 improvement request whose own
+        // `root_event_id` names another event not yet queried.
+        let mut round3: Vec<String> = Vec::new();
+        for id in &round2 {
+            if let Some(ev) = events.get(id)
+                && ev.label_skill == REQUEST_LABEL
+                && let Some(root) = ev.root_event_id.as_deref().filter(|r| *r != ev.event_id)
+                && queried.insert(root.to_owned())
+            {
+                round3.push(root.to_owned());
+            }
+        }
+        if !round3.is_empty() {
+            let r3_refs: Vec<&str> = round3.iter().map(String::as_str).collect();
+            let extra = indexer
+                .get_events_by_ids(&r3_refs)
+                .await
+                .map_err(internal)?;
+            events.extend(extra);
+        }
+    }
+    Ok((events, queried))
+}
+
+/// Pure in-memory equivalent of [`request_for_draft`] evaluated against a map
+/// produced by [`prefetch_request_events`]. Preserves exact lookup precedence
+/// (`root_id` before `event_id`, 2-hop root resolution).
+pub(super) fn request_for_draft_in<'a>(
+    events: &'a HashMap<String, EventInfo>,
+    event_id: Option<&str>,
+    root_id: Option<&str>,
+) -> Option<&'a EventInfo> {
+    let mut seen: Option<&str> = None;
+    for id in [root_id, event_id].into_iter().flatten() {
+        if seen == Some(id) {
+            continue;
+        }
+        seen = Some(id);
+        if let Some(event) = events.get(id) {
+            if event.label_skill == REQUEST_LABEL {
+                return Some(event);
+            }
+            if let Some(root) = event.root_event_id.as_deref().filter(|r| *r != id)
+                && let Some(root_event) = events.get(root)
+                && root_event.label_skill == REQUEST_LABEL
+            {
+                return Some(root_event);
+            }
+        }
+    }
+    None
 }
 
 pub(super) async fn candidate_refusal(

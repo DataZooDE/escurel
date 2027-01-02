@@ -122,7 +122,15 @@ impl StoreDirectory {
 #[async_trait::async_trait]
 impl MembershipDirectory for StoreDirectory {
     async fn members(&self, identities: &[String]) -> Result<HashMap<String, bool>, String> {
-        let token = read_token(&self.token_file)?;
+        let token_file = self.token_file.clone();
+        let token = tokio::task::spawn_blocking(move || read_token(&token_file))
+            .await
+            .map_err(|_| {
+                format!(
+                    "the identity directory's token file {} cannot be read",
+                    self.token_file.display()
+                )
+            })??;
         let call = async {
             let mut resp = self
                 .client
@@ -236,5 +244,62 @@ mod tests {
         std::fs::write(&path, "  \n").unwrap();
         let e = StoreDirectory::new("https://d.example/m", &path).unwrap_err();
         assert!(e.contains("empty"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn members_reads_token_off_async_worker_and_enforces_mode_and_auth() {
+        use std::os::unix::fs::PermissionsExt;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/members"))
+            .and(header("authorization", "Bearer live-secret-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "members": {
+                    "alice@example.com": true,
+                    "outsider@example.com": false
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("token");
+        std::fs::write(&token_path, "live-secret-token\n").unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let directory =
+            StoreDirectory::new(&format!("{}/members", server.uri()), &token_path).unwrap();
+        let res = directory
+            .members(&[
+                "alice@example.com".to_owned(),
+                "outsider@example.com".to_owned(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(res.get("alice@example.com"), Some(&true));
+        assert_eq!(res.get("outsider@example.com"), Some(&false));
+
+        // Changing permissions after construction still fails closed on the next async call.
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = directory
+            .members(&["alice@example.com".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("mode 600") && !err.contains("live-secret"),
+            "{err}"
+        );
+
+        // Removing the token file fails closed with a clear message.
+        std::fs::remove_file(&token_path).unwrap();
+        let err = directory
+            .members(&["alice@example.com".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(!err.contains("live-secret"), "{err}");
     }
 }

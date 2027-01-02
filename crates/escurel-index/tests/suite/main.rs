@@ -10,6 +10,7 @@
 //! warns you about it.
 
 mod acl;
+mod acl_batch_perf;
 mod append_lake_compaction;
 mod append_lake_probe;
 mod as_of;
