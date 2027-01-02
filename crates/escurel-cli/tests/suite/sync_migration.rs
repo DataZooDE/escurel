@@ -2001,3 +2001,494 @@ async fn gdrive_sync_login_sends_client_secret_saves_0600_and_never_leaks() {
     assert_eq!(status_json["oauth"]["client_secret_configured"], true);
     assert_eq!(status_json["oauth"]["client_secret_source"], "secret_file");
 }
+
+#[test]
+fn p0_1_move_with_prefer_remote_preserves_differing_source_files_and_reports_them() {
+    let cli = IsolatedSyncCli::new();
+    cli.init_local("personal");
+
+    // Seed workspace into local_folder `SrcFolder` first.
+    let src_folder = cli.root.path().join("SrcFolder");
+    std::fs::create_dir_all(src_folder.join("markdown/instances/note")).unwrap();
+    std::fs::create_dir_all(src_folder.join("markdown/instances/supplier")).unwrap();
+    std::fs::create_dir_all(src_folder.join("data/sub")).unwrap();
+
+    // Differing files (MUST survive intact in SrcFolder under Move + PreferRemote!)
+    let src_conflict_note =
+        b"---\nkind: instance\nskill: note\nid: conflict\n---\n# Source Conflict\n";
+    let src_conflict_data = b"supplier_id,lead_days\nSUP-04,19\n";
+    let src_conflict_user = b"important unbacked-up source user file\n";
+    std::fs::write(
+        src_folder.join("markdown/instances/note/conflict.md"),
+        src_conflict_note,
+    )
+    .unwrap();
+    std::fs::write(src_folder.join("data/sub/metrics.csv"), src_conflict_data).unwrap();
+    std::fs::write(src_folder.join("scratch-notes.txt"), src_conflict_user).unwrap();
+
+    // Identical files (MUST move cleanly: removed from SrcFolder, intact in DstFolder)
+    let identical_note = b"---\nkind: instance\nskill: note\nid: same\n---\n# Identical\n";
+    let identical_data = b"k,v\n1,2\n";
+    let identical_user = b"identical user readme\n";
+    std::fs::write(
+        src_folder.join("markdown/instances/note/same.md"),
+        identical_note,
+    )
+    .unwrap();
+    std::fs::write(src_folder.join("data/same.csv"), identical_data).unwrap();
+    std::fs::write(src_folder.join("same-user.txt"), identical_user).unwrap();
+
+    // Source-only files (MUST move cleanly: copied + verified in DstFolder, removed from SrcFolder)
+    let src_only_supplier = b"---\nkind: instance\nskill: supplier\nid: sup-01\n---\n# SUP-01\n";
+    let src_only_user = b"source-only user attachment\n";
+    std::fs::write(
+        src_folder.join("markdown/instances/supplier/sup-01.md"),
+        src_only_supplier,
+    )
+    .unwrap();
+    std::fs::write(src_folder.join("only-src.txt"), src_only_user).unwrap();
+
+    // Point workspace config to SrcFolder.
+    let mut cfg_txt = std::fs::read_to_string(cli.config_path()).unwrap();
+    cfg_txt.push_str(&format!(
+        "\n[workspaces.personal.sync]\nkind = \"local_folder\"\npath = {}\n",
+        toml::Value::String(src_folder.display().to_string())
+    ));
+    std::fs::write(cli.config_path(), cfg_txt).unwrap();
+
+    // Prepare DstFolder with conflicting + identical files.
+    let dst_folder = cli.root.path().join("DstFolder");
+    std::fs::create_dir_all(dst_folder.join("markdown/instances/note")).unwrap();
+    std::fs::create_dir_all(dst_folder.join("data/sub")).unwrap();
+
+    let dst_conflict_note =
+        b"---\nkind: instance\nskill: note\nid: conflict\n---\n# Destination Wins\n";
+    let dst_conflict_data = b"supplier_id,lead_days\nSUP-04,12\n";
+    let dst_conflict_user = b"destination user file wins\n";
+    std::fs::write(
+        dst_folder.join("markdown/instances/note/conflict.md"),
+        dst_conflict_note,
+    )
+    .unwrap();
+    std::fs::write(dst_folder.join("data/sub/metrics.csv"), dst_conflict_data).unwrap();
+    std::fs::write(dst_folder.join("scratch-notes.txt"), dst_conflict_user).unwrap();
+
+    std::fs::write(
+        dst_folder.join("markdown/instances/note/same.md"),
+        identical_note,
+    )
+    .unwrap();
+    std::fs::write(dst_folder.join("data/same.csv"), identical_data).unwrap();
+    std::fs::write(dst_folder.join("same-user.txt"), identical_user).unwrap();
+
+    // Migrate `SrcFolder -> DstFolder` with `--source-policy move --conflict-policy prefer-remote`.
+    let mig_json = cli.run_json(&[
+        "sync",
+        "set",
+        "--workspace",
+        "personal",
+        "--kind",
+        "local_folder",
+        "--path",
+        dst_folder.to_str().unwrap(),
+        "--source-policy",
+        "move",
+        "--conflict-policy",
+        "prefer-remote",
+        "--json",
+    ]);
+    assert_eq!(mig_json["status"], "migrated");
+
+    // 1. Destination differing files remain untouched (PreferRemote).
+    assert_eq!(
+        std::fs::read(dst_folder.join("markdown/instances/note/conflict.md")).unwrap(),
+        dst_conflict_note
+    );
+    assert_eq!(
+        std::fs::read(dst_folder.join("data/sub/metrics.csv")).unwrap(),
+        dst_conflict_data
+    );
+    assert_eq!(
+        std::fs::read(dst_folder.join("scratch-notes.txt")).unwrap(),
+        dst_conflict_user
+    );
+
+    // 2. CRITICAL P0-1 ASSERTION: Differing source files MUST survive intact with exact SHA-256!
+    assert_eq!(
+        sha256_hex(
+            &std::fs::read(src_folder.join("markdown/instances/note/conflict.md"))
+                .expect("differing canonical source file must NOT be deleted")
+        ),
+        sha256_hex(src_conflict_note)
+    );
+    assert_eq!(
+        sha256_hex(
+            &std::fs::read(src_folder.join("data/sub/metrics.csv"))
+                .expect("differing data/** source file must NOT be deleted")
+        ),
+        sha256_hex(src_conflict_data)
+    );
+    assert_eq!(
+        sha256_hex(
+            &std::fs::read(src_folder.join("scratch-notes.txt"))
+                .expect("differing non-canonical user file must NOT be deleted")
+        ),
+        sha256_hex(src_conflict_user)
+    );
+
+    // 3. Identical and newly-copied files moved cleanly out of SrcFolder into DstFolder.
+    assert!(!src_folder.join("markdown/instances/note/same.md").exists());
+    assert!(!src_folder.join("data/same.csv").exists());
+    assert!(!src_folder.join("same-user.txt").exists());
+    assert!(
+        !src_folder
+            .join("markdown/instances/supplier/sup-01.md")
+            .exists()
+    );
+    assert!(!src_folder.join("only-src.txt").exists());
+    assert_eq!(
+        sha256_hex(
+            &std::fs::read(dst_folder.join("markdown/instances/supplier/sup-01.md")).unwrap()
+        ),
+        sha256_hex(src_only_supplier)
+    );
+    assert_eq!(
+        sha256_hex(&std::fs::read(dst_folder.join("only-src.txt")).unwrap()),
+        sha256_hex(src_only_user)
+    );
+
+    // 4. Migration summary JSON clearly lists all preserved differing source files.
+    let preserved: Vec<String> = mig_json["source_files_preserved"]
+        .as_array()
+        .expect("expected source_files_preserved array in migration JSON")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        preserved,
+        vec![
+            "data/sub/metrics.csv".to_owned(),
+            "markdown/instances/note/conflict.md".to_owned(),
+            "scratch-notes.txt".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_13_cloud_sync_mirrors_custom_skills_by_default_and_surfaces_exclusions() {
+    let state = Arc::new(Mutex::new(MockCloudState {
+        expected_token: "custom-skills-tok".to_owned(),
+        ..Default::default()
+    }));
+    // Pre-populate a remote custom skill page `adr/001-sync.md` to verify pull without local skill file.
+    let remote_adr = b"---\nkind: instance\nskill: adr\nid: 001-sync\n---\n# ADR 001\n".to_vec();
+    state.lock().unwrap().od_items.insert(
+        "Escurel/personal/adr/001-sync.md".to_owned(),
+        ("od-adr-1".to_owned(), remote_adr.clone(), 1),
+    );
+    // Pre-populate a system folder file on remote that must NOT be pulled by default.
+    state.lock().unwrap().od_items.insert(
+        "Escurel/personal/workflow-run/remote-run.md".to_owned(),
+        ("od-wfr-1".to_owned(), b"# run\n".to_vec(), 1),
+    );
+
+    let (origin, task) = spawn_mock_cloud_server(Arc::clone(&state)).await;
+    let cli = IsolatedSyncCli::new();
+    cli.init_local("personal");
+    cli.seed_oauth_token("personal", "onedrive", "custom-skills-tok");
+
+    let tenant = cli.internal_tenant_root("personal");
+    std::fs::create_dir_all(tenant.join("markdown/skills")).unwrap();
+    std::fs::create_dir_all(tenant.join("markdown/instances/note")).unwrap();
+    std::fs::create_dir_all(tenant.join("markdown/instances/supplier")).unwrap();
+    std::fs::create_dir_all(tenant.join("markdown/instances/invoice")).unwrap();
+    std::fs::create_dir_all(tenant.join("markdown/instances/workflow-run")).unwrap();
+    std::fs::create_dir_all(tenant.join("markdown/instances/inbox")).unwrap();
+    std::fs::create_dir_all(tenant.join("markdown/instances/escurel-agent")).unwrap();
+    std::fs::create_dir_all(tenant.join("markdown/instances/erp_order")).unwrap();
+
+    std::fs::write(
+        tenant.join("markdown/skills/supplier.md"),
+        "---\nkind: skill\nid: supplier\nbackend:\n  kind: sql_view\n  instances: rows\n  linked: true\n---\n# supplier\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tenant.join("markdown/skills/invoice.md"),
+        "---\nkind: skill\nid: invoice\n---\n# invoice\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tenant.join("markdown/skills/erp_order.md"),
+        "---\nkind: skill\nid: erp_order\nbackend:\n  kind: sql_view\n  source:\n    connector: json_dir\n    relation: orders\n---\n# erp_order\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tenant.join("markdown/skills/escurel-agent.md"),
+        "---\nkind: skill\nid: escurel-agent\n---\n# escurel-agent\n",
+    )
+    .unwrap();
+
+    let note_body = "---\nkind: instance\nskill: note\nid: n1\n---\n# N1\n";
+    let supplier_body = "---\nkind: instance\nskill: supplier\nid: acme\n---\n# Acme\n";
+    let invoice_body = "---\nkind: instance\nskill: invoice\nid: inv-2027-01\n---\n# INV 1\n";
+    std::fs::write(tenant.join("markdown/instances/note/n1.md"), note_body).unwrap();
+    std::fs::write(
+        tenant.join("markdown/instances/supplier/acme.md"),
+        supplier_body,
+    )
+    .unwrap();
+    std::fs::write(
+        tenant.join("markdown/instances/invoice/inv-2027-01.md"),
+        invoice_body,
+    )
+    .unwrap();
+    std::fs::write(
+        tenant.join("markdown/instances/workflow-run/r1.md"),
+        "# Run 1\n",
+    )
+    .unwrap();
+    std::fs::write(tenant.join("markdown/instances/inbox/raw.md"), "# Inbox\n").unwrap();
+    std::fs::write(
+        tenant.join("markdown/instances/escurel-agent/a1.md"),
+        "# Agent\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tenant.join("markdown/instances/erp_order/so1.md"),
+        "# SO1\n",
+    )
+    .unwrap();
+
+    // 1. Dry-run preflight without `sync.kinds` includes custom skills and surfaces system/read-only exclusions.
+    let dry = cli.run_json(&[
+        "sync",
+        "set",
+        "--workspace",
+        "personal",
+        "--kind",
+        "onedrive",
+        "--folder",
+        "Escurel/personal",
+        "--client-id",
+        "cid-custom",
+        "--device-code-url",
+        &format!("{origin}/devicecode"),
+        "--token-url",
+        &format!("{origin}/token"),
+        "--api-base",
+        &origin,
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(dry["kinds_mode"], "auto", "expected auto kinds_mode: {dry}");
+    let mirrored: Vec<&str> = dry["mirrored_kinds"]
+        .as_array()
+        .expect("mirrored_kinds in preflight")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(mirrored.contains(&"supplier"), "{mirrored:?}");
+    assert!(mirrored.contains(&"invoice"), "{mirrored:?}");
+    assert!(!mirrored.contains(&"workflow-run"), "{mirrored:?}");
+    assert!(!mirrored.contains(&"inbox"), "{mirrored:?}");
+    assert!(!mirrored.contains(&"escurel-agent"), "{mirrored:?}");
+    assert!(!mirrored.contains(&"erp_order"), "{mirrored:?}");
+    let excluded = dry["excluded_kinds"]
+        .as_array()
+        .expect("excluded_kinds in preflight");
+    assert!(
+        excluded
+            .iter()
+            .any(|e| e["kind"] == "workflow-run" && e["reason"] == "system_skill"),
+        "{excluded:?}"
+    );
+    assert!(
+        excluded
+            .iter()
+            .any(|e| e["kind"] == "erp_order" && e["reason"] == "read_only_backend"),
+        "{excluded:?}"
+    );
+
+    // 2. Live migration to OneDrive pushes custom skills (supplier + invoice) and pulls remote custom skill (adr),
+    //    while skipping system & read-only folders!
+    let mig = cli.run_json(&[
+        "sync",
+        "set",
+        "--workspace",
+        "personal",
+        "--kind",
+        "onedrive",
+        "--folder",
+        "Escurel/personal",
+        "--client-id",
+        "cid-custom",
+        "--device-code-url",
+        &format!("{origin}/devicecode"),
+        "--token-url",
+        &format!("{origin}/token"),
+        "--api-base",
+        &origin,
+        "--json",
+    ]);
+    assert_eq!(mig["status"], "migrated");
+    {
+        let s = state.lock().unwrap();
+        assert!(
+            s.od_items.contains_key("Escurel/personal/supplier/acme.md"),
+            "custom supplier skill must be mirrored: {:?}",
+            s.od_items.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            s.od_items
+                .contains_key("Escurel/personal/invoice/inv-2027-01.md"),
+            "custom invoice skill must be mirrored: {:?}",
+            s.od_items.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !s.od_items
+                .contains_key("Escurel/personal/workflow-run/r1.md"),
+            "workflow-run must not be pushed"
+        );
+        assert!(
+            !s.od_items.contains_key("Escurel/personal/inbox/raw.md"),
+            "inbox must not be pushed"
+        );
+        assert!(
+            !s.od_items
+                .contains_key("Escurel/personal/escurel-agent/a1.md"),
+            "escurel-agent must not be pushed"
+        );
+        assert!(
+            !s.od_items.contains_key("Escurel/personal/erp_order/so1.md"),
+            "read-only erp_order must not be pushed"
+        );
+    }
+    assert_eq!(
+        std::fs::read(tenant.join("markdown/instances/adr/001-sync.md")).unwrap(),
+        remote_adr,
+        "remote custom skill adr/001-sync.md must be pulled when sync.kinds is omitted"
+    );
+    assert!(
+        !tenant
+            .join("markdown/instances/workflow-run/remote-run.md")
+            .exists(),
+        "remote workflow-run must not be pulled"
+    );
+
+    // 3. Explicit `sync.kinds = ["note"]` allowlist is respected and surfaces excluded custom skills in status + preflight!
+    let mut cfg = escurel_local::LocalConfig::from_toml_str(
+        &std::fs::read_to_string(cli.config_path()).unwrap(),
+    )
+    .unwrap();
+    cfg.workspaces
+        .get_mut("personal")
+        .unwrap()
+        .sync
+        .as_mut()
+        .unwrap()
+        .kinds = Some(vec!["note".to_owned()]);
+    std::fs::write(cli.config_path(), cfg.to_toml_pretty().unwrap()).unwrap();
+
+    let st_json = cli.run_json(&["sync", "status", "--workspace", "personal", "--json"]);
+    assert_eq!(st_json["sync_health"]["kinds_mode"], "explicit");
+    assert_eq!(st_json["sync_health"]["mirrored_kinds"], json!(["note"]));
+    let st_excl = st_json["sync_health"]["excluded_kinds"]
+        .as_array()
+        .expect("excluded_kinds in sync status");
+    assert!(
+        st_excl
+            .iter()
+            .any(|e| e["kind"] == "supplier" && e["reason"] == "not_in_allowlist"),
+        "{st_excl:?}"
+    );
+    assert!(
+        st_excl
+            .iter()
+            .any(|e| e["kind"] == "invoice" && e["reason"] == "not_in_allowlist"),
+        "{st_excl:?}"
+    );
+
+    let st_human = cli.cmd(&["sync", "status", "--workspace", "personal"]);
+    assert!(st_human.status.success());
+    let st_txt = String::from_utf8_lossy(&st_human.stdout);
+    assert!(
+        st_txt.contains("supplier") && st_txt.contains("invoice"),
+        "human sync status must surface excluded custom skills:\n{st_txt}"
+    );
+    assert!(
+        st_json["sync_health"]["notices"]
+            .as_array()
+            .is_some_and(|n| n.iter().any(|v| v == "peer_kinds_excluded")),
+        "explicit allowlist excluding user skills must emit peer_kinds_excluded notice: {st_json}"
+    );
+
+    // Explicit `sync.kinds` dry-run preflight also surfaces excluded skills and warning.
+    let dry_explicit = cli.run_json(&[
+        "sync",
+        "set",
+        "--workspace",
+        "personal",
+        "--kind",
+        "onedrive",
+        "--folder",
+        "Escurel/personal-v2",
+        "--client-id",
+        "cid-custom",
+        "--device-code-url",
+        &format!("{origin}/devicecode"),
+        "--token-url",
+        &format!("{origin}/token"),
+        "--api-base",
+        &origin,
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(dry_explicit["kinds_mode"], "explicit");
+    assert_eq!(dry_explicit["mirrored_kinds"], json!(["note"]));
+    assert!(
+        dry_explicit["warnings"].as_array().is_some_and(|w| w
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("supplier")))),
+        "explicit allowlist preflight must warn about excluded skills: {dry_explicit}"
+    );
+
+    task.abort();
+}
+
+#[test]
+fn sync_set_rejects_overlapping_source_and_target_local_folders() {
+    let cli = IsolatedSyncCli::new();
+    cli.init_local("personal");
+
+    let src_folder = cli.root.path().join("SyncRoot");
+    std::fs::create_dir_all(&src_folder).unwrap();
+    let mut cfg_txt = std::fs::read_to_string(cli.config_path()).unwrap();
+    cfg_txt.push_str(&format!(
+        "\n[workspaces.personal.sync]\nkind = \"local_folder\"\npath = {}\n",
+        toml::Value::String(src_folder.display().to_string())
+    ));
+    std::fs::write(cli.config_path(), cfg_txt).unwrap();
+
+    let nested_target = src_folder.join("nonexistent-nested-target");
+    let out = cli.cmd(&[
+        "sync",
+        "set",
+        "--workspace",
+        "personal",
+        "--kind",
+        "local_folder",
+        "--path",
+        nested_target.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert!(
+        !out.status.success(),
+        "nested local_folder target overlapping source must be rejected"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.to_ascii_lowercase().contains("overlap"),
+        "expected overlap error, got: {err}"
+    );
+}

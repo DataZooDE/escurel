@@ -24,6 +24,13 @@ impl TargetOs {
             Self::Linux
         }
     }
+
+    /// Return `true` on platforms whose default filesystems are case-insensitive
+    /// (`Windows` and `macOS`).
+    #[must_use]
+    pub const fn is_case_insensitive_fs(self) -> bool {
+        matches!(self, Self::MacOs | Self::Windows)
+    }
 }
 
 /// Environment lookup abstraction so path resolution can run against the real
@@ -257,12 +264,196 @@ fn normalize_for_overlap(path: &Path) -> PathBuf {
     base
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OverlapComponent {
+    Prefix(String),
+    RootDir,
+    ParentDir,
+    NormalFolded(String),
+    NormalRaw(std::ffi::OsString),
+}
+
+fn push_lexical_segment(out: &mut Vec<OverlapComponent>, seg: &str, case_insensitive: bool) {
+    if seg.is_empty() || seg == "." {
+        return;
+    }
+    if seg == ".." {
+        if matches!(
+            out.last(),
+            Some(OverlapComponent::NormalFolded(_) | OverlapComponent::NormalRaw(_))
+        ) {
+            out.pop();
+        } else if !matches!(
+            out.last(),
+            Some(OverlapComponent::RootDir | OverlapComponent::Prefix(_))
+        ) {
+            out.push(OverlapComponent::ParentDir);
+        }
+        return;
+    }
+    if case_insensitive {
+        out.push(OverlapComponent::NormalFolded(seg.to_lowercase()));
+    } else {
+        out.push(OverlapComponent::NormalRaw(std::ffi::OsString::from(seg)));
+    }
+}
+
+fn normalize_windows_str_components(raw: &str) -> Vec<OverlapComponent> {
+    let mut out = Vec::new();
+    let rest = if let Some(after_unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        let mut parts = after_unc.split(['\\', '/']).filter(|s| !s.is_empty());
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            out.push(OverlapComponent::Prefix(
+                format!(r"\\{server}\{share}").to_lowercase(),
+            ));
+            out.push(OverlapComponent::RootDir);
+            for seg in parts {
+                push_lexical_segment(&mut out, seg, true);
+            }
+            return out;
+        }
+        after_unc
+    } else if let Some(after_verbatim) = raw.strip_prefix(r"\\?\") {
+        after_verbatim
+    } else if let Some(after_unc) = raw.strip_prefix(r"\\") {
+        let mut parts = after_unc.split(['\\', '/']).filter(|s| !s.is_empty());
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            out.push(OverlapComponent::Prefix(
+                format!(r"\\{server}\{share}").to_lowercase(),
+            ));
+            out.push(OverlapComponent::RootDir);
+            for seg in parts {
+                push_lexical_segment(&mut out, seg, true);
+            }
+            return out;
+        }
+        after_unc
+    } else {
+        raw
+    };
+
+    let bytes = rest.as_bytes();
+    let tail = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        out.push(OverlapComponent::Prefix(rest[..2].to_ascii_lowercase()));
+        let after_drive = &rest[2..];
+        if let Some(after_sep) = after_drive
+            .strip_prefix('\\')
+            .or_else(|| after_drive.strip_prefix('/'))
+        {
+            out.push(OverlapComponent::RootDir);
+            after_sep
+        } else {
+            after_drive
+        }
+    } else if let Some(after_sep) = rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\')) {
+        out.push(OverlapComponent::RootDir);
+        after_sep
+    } else {
+        rest
+    };
+
+    for seg in tail.split(['\\', '/']) {
+        push_lexical_segment(&mut out, seg, true);
+    }
+    out
+}
+
+fn normalize_prefix_for_overlap(prefix: &std::ffi::OsStr, case_insensitive: bool) -> String {
+    let raw = prefix.to_string_lossy();
+    let stripped = if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{unc}")
+    } else if let Some(verbatim) = raw.strip_prefix(r"\\?\") {
+        verbatim.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    if case_insensitive {
+        stripped.to_lowercase()
+    } else {
+        stripped
+    }
+}
+
+fn overlap_components(path: &Path, os: TargetOs) -> Vec<OverlapComponent> {
+    if os == TargetOs::Windows
+        && let Some(raw) = path.to_str()
+    {
+        return normalize_windows_str_components(raw);
+    }
+    let ci = os.is_case_insensitive_fs();
+    let mut out = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                out.push(OverlapComponent::Prefix(normalize_prefix_for_overlap(
+                    p.as_os_str(),
+                    ci,
+                )));
+            }
+            Component::RootDir => out.push(OverlapComponent::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    out.last(),
+                    Some(OverlapComponent::NormalFolded(_) | OverlapComponent::NormalRaw(_))
+                ) {
+                    out.pop();
+                } else if !matches!(
+                    out.last(),
+                    Some(OverlapComponent::RootDir | OverlapComponent::Prefix(_))
+                ) {
+                    out.push(OverlapComponent::ParentDir);
+                }
+            }
+            Component::Normal(seg) => {
+                if ci {
+                    if let Some(s) = seg.to_str() {
+                        out.push(OverlapComponent::NormalFolded(s.to_lowercase()));
+                    } else {
+                        out.push(OverlapComponent::NormalRaw(seg.to_os_string()));
+                    }
+                } else {
+                    out.push(OverlapComponent::NormalRaw(seg.to_os_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pure platform-agnostic overlap check on already-resolved or lexical paths.
+///
+/// Handles `.` / `..` lexical normalization and, when `os` has case-insensitive
+/// filesystem semantics ([`TargetOs::Windows`] or [`TargetOs::MacOs`]), folds
+/// component and prefix case consistently so non-existent tail components cannot
+/// bypass overlap checks.
+#[must_use]
+pub fn normalized_paths_overlap_for(a: &Path, b: &Path, os: TargetOs) -> bool {
+    let ca = overlap_components(a, os);
+    let cb = overlap_components(b, os);
+    ca.starts_with(&cb) || cb.starts_with(&ca)
+}
+
+/// Return `true` if `a` and `b` are identical or one is an ancestor of the other
+/// under the path semantics of `os` (canonicalizing deepest existing ancestors on
+/// the host filesystem, then applying lexical and case-sensitivity rules for `os`).
+#[must_use]
+pub fn paths_overlap_for(a: &Path, b: &Path, os: TargetOs) -> bool {
+    let na = normalize_for_overlap(a);
+    let nb = normalize_for_overlap(b);
+    normalized_paths_overlap_for(&na, &nb, os)
+}
+
 /// Return `true` if `a` and `b` are identical or one is an ancestor of the other.
 #[must_use]
 pub fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let na = normalize_for_overlap(a);
-    let nb = normalize_for_overlap(b);
-    na.starts_with(&nb) || nb.starts_with(&na)
+    paths_overlap_for(a, b, TargetOs::current())
 }
 
 /// Validate a local workspace name (`1-64` lowercase ASCII letters, digits, `-`, or `_`).
@@ -1063,5 +1254,118 @@ mod tests {
             sync_migration_journal_path(Path::new("/tmp/escurel-data"), "work"),
             PathBuf::from("/tmp/escurel-data/workspaces/work/sync-migration.journal.json")
         );
+    }
+
+    #[test]
+    fn paths_overlap_for_folds_case_on_windows_and_macos_for_nonexistent_tails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_sub = dir
+            .path()
+            .join("EscurelData")
+            .join("Workspaces")
+            .join("Personal");
+        let sync_sub = dir
+            .path()
+            .join("escureldata")
+            .join("workspaces")
+            .join("personal")
+            .join("nested");
+
+        assert!(
+            paths_overlap_for(&data_sub, &sync_sub, TargetOs::Windows),
+            "Windows must detect case-variant overlap on non-existent tails"
+        );
+        assert!(
+            paths_overlap_for(&data_sub, &sync_sub, TargetOs::MacOs),
+            "macOS must detect case-variant overlap on non-existent tails"
+        );
+        assert!(
+            !paths_overlap_for(&data_sub, &sync_sub, TargetOs::Linux),
+            "Linux remains case-sensitive for distinct non-existent tails"
+        );
+
+        // Distinct sibling prefix must NOT falsely overlap even under case folding.
+        let sibling = dir.path().join("escureldata2").join("workspaces");
+        assert!(!paths_overlap_for(&data_sub, &sibling, TargetOs::Windows));
+        assert!(!paths_overlap_for(&data_sub, &sibling, TargetOs::MacOs));
+
+        // Lexical `..` normalization combined with case-variant tails.
+        let parent_traversal = dir
+            .path()
+            .join("Other")
+            .join("..")
+            .join("escureldata")
+            .join("WORKSPACES")
+            .join("personal");
+        assert!(paths_overlap_for(
+            &data_sub,
+            &parent_traversal,
+            TargetOs::Windows
+        ));
+        assert!(paths_overlap_for(
+            &data_sub,
+            &parent_traversal,
+            TargetOs::MacOs
+        ));
+    }
+
+    #[test]
+    fn normalized_paths_overlap_for_handles_windows_drives_verbatim_unc_and_unicode() {
+        // Windows drive letters + verbatim prefix (`\\?\C:` vs `c:`) + mixed separators.
+        assert!(normalized_paths_overlap_for(
+            Path::new(r"\\?\C:\Users\Alice\AppData\Local\Escurel"),
+            Path::new(r"c:/users/alice/appdata/local/escurel/Workspaces/Personal"),
+            TargetOs::Windows,
+        ));
+        assert!(!normalized_paths_overlap_for(
+            Path::new(r"C:\Users\Alice\Escurel"),
+            Path::new(r"C:\Users\Alice\EscurelBackup"),
+            TargetOs::Windows,
+        ));
+        assert!(!normalized_paths_overlap_for(
+            Path::new(r"C:\Escurel"),
+            Path::new(r"D:\escurel"),
+            TargetOs::Windows,
+        ));
+
+        // Windows UNC paths (`\\?\UNC\...` vs `\\server\share\...`).
+        assert!(normalized_paths_overlap_for(
+            Path::new(r"\\?\UNC\FileSrv\Share\Escurel"),
+            Path::new(r"\\filesrv\share\escurel\SubDir"),
+            TargetOs::Windows,
+        ));
+
+        // Unicode case folding on macOS & Windows (German umlauts), case-sensitive on Linux.
+        assert!(normalized_paths_overlap_for(
+            Path::new("/Users/Alice/Übersicht/Data"),
+            Path::new("/Users/alice/übersicht/data/sub"),
+            TargetOs::MacOs,
+        ));
+        assert!(normalized_paths_overlap_for(
+            Path::new(r"C:\Users\Alice\Übersicht\Data"),
+            Path::new(r"c:\users\alice\übersicht\data\sub"),
+            TargetOs::Windows,
+        ));
+        assert!(!normalized_paths_overlap_for(
+            Path::new("/home/alice/Übersicht/Data"),
+            Path::new("/home/alice/übersicht/data/sub"),
+            TargetOs::Linux,
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_overlap_for_catches_symlink_ancestor_with_case_variant_tail() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let a = real.join("Escurel").join("Sub");
+        let b = link.join("escurel").join("sub").join("deep");
+        assert!(paths_overlap_for(&a, &b, TargetOs::MacOs));
+        assert!(paths_overlap_for(&a, &b, TargetOs::Windows));
+        assert!(!paths_overlap_for(&a, &b, TargetOs::Linux));
     }
 }
