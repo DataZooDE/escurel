@@ -250,7 +250,8 @@ describe('Wave 3C Desktop UX, Contrast, Accessibility & Modal Contracts', () => 
   it('P1-20: ignores Cmd/Ctrl+I, Cmd/Ctrl+O, Cmd/Ctrl+R inside Shadow DOM editors and when defaultPrevented, while firing outside', async () => {
     await openDesktop();
 
-    // Mount a REAL <escurel-markdown-editor> (already registered by index.html's vendor/escurel-explorer.js)
+    // Lazily load and mount a REAL <escurel-markdown-editor> via the code-split Desktop bundle (P1-26d)
+    await page.evaluate("import('/vendor/escurel-explorer.js').then((m) => m.loadMarkdownEditor())");
     await page.evaluate(async () => {
       await customElements.whenDefined('escurel-markdown-editor');
       const editor = document.createElement('escurel-markdown-editor') as any;

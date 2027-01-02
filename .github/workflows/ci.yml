@@ -359,6 +359,9 @@ jobs:
       - name: Verify headless exit
         run: env -u DISPLAY -u WAYLAND_DISPLAY ./apps/escurel-desktop/target/debug/escurel-desktop
 
+      - name: Desktop UI unit & packaging tests
+        run: node --test apps/escurel-desktop/tests/ui/*.test.mjs
+
   # Windows Solo smoke gate: validates packaging launchers plus escurel-local,
   # escurel-runner-harness (proving static bundled DuckDB compiles/links with no
   # duckdb.dll), and escurel-desktop unit tests on windows-latest.

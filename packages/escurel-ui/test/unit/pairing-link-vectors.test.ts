@@ -10,6 +10,8 @@ import {
   PAIRING_LINK_V3_NODE_ON_PHONE_MESSAGE,
   PAIRING_LINK_V3_UPDATE_MESSAGE,
   parsePairingLinkV3,
+  validateHttpsOrigin,
+  validateHttpsOriginInfo,
 } from '../../src/shared/pairingLink';
 
 interface VectorExpectOk {
@@ -194,6 +196,62 @@ describe('universal handling matrix & share-sheet interception', () => {
       'escurel-pair://v2?origin=https%3A%2F%2Fgateway.escurel.io&TOKEN=perm_tok',
     ]) {
       expect(classifyDesktopPairInput(badLegacyNode).kind).toBe('invalid');
+    }
+  });
+});
+
+describe('validateHttpsOriginInfo (P2-36 prep parity with pair-link.js)', () => {
+  it('normalizes valid https origins and preserves punycode displayHost + non-default ports', () => {
+    expect(validateHttpsOriginInfo('https://gateway.escurel.io/')).toEqual({
+      origin: 'https://gateway.escurel.io',
+      displayHost: 'gateway.escurel.io',
+    });
+    expect(validateHttpsOriginInfo('  HTTPS://Gateway.Escurel.IO:443/  ')).toEqual({
+      origin: 'https://gateway.escurel.io',
+      displayHost: 'gateway.escurel.io',
+    });
+    expect(validateHttpsOriginInfo('https://xn--bcher-kva.example:8443')).toEqual({
+      origin: 'https://xn--bcher-kva.example:8443',
+      displayHost: 'xn--bcher-kva.example:8443',
+    });
+    expect(validateHttpsOriginInfo('https://[2001:DB8::1]:8443/')).toEqual({
+      origin: 'https://[2001:db8::1]:8443',
+      displayHost: '[2001:db8::1]:8443',
+    });
+    expect(validateHttpsOriginInfo('https://[2001:db8::1]:443')).toEqual({
+      origin: 'https://[2001:db8::1]',
+      displayHost: '[2001:db8::1]',
+    });
+    expect(validateHttpsOriginInfo('https://127.0.0.1:9443')).toEqual({
+      origin: 'https://127.0.0.1:9443',
+      displayHost: '127.0.0.1:9443',
+    });
+    // Backwards-compatible alias keeps identical behavior.
+    expect(validateHttpsOrigin('https://gateway.escurel.io:8443/')).toEqual(
+      validateHttpsOriginInfo('https://gateway.escurel.io:8443/'),
+    );
+  });
+
+  it('rejects insecure schemes, paths, queries, fragments, userinfo, backslashes, non-ASCII, and invalid ports', () => {
+    for (const bad of [
+      '',
+      '   ',
+      'http://gateway.escurel.io',
+      'https://user:pass@gateway.escurel.io',
+      'https://gateway.escurel.io/extra',
+      'https://gateway.escurel.io?foo=1',
+      'https://gateway.escurel.io#frag',
+      'https://gateway.escurel.io\\evil',
+      'https://bücher.example',
+      'https://gateway.escurel.io:0',
+      'https://gateway.escurel.io:65536',
+      'https://gateway.escurel.io:0443',
+      'https://gateway.escurel.io\n',
+      'https://[fe80::1%eth0]',
+      'https://[2001:db8::1]extra',
+      'https://0127.0.0.1',
+    ]) {
+      expect(validateHttpsOriginInfo(bad), `expected null for ${JSON.stringify(bad)}`).toBeNull();
     }
   });
 });

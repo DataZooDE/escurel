@@ -1,10 +1,11 @@
 // Builds @escurel/ui into three targets:
 // 1. dist/esm/*               — ESM modules consumed by editors/vscode/ and JS hosts
-// 2. dist/desktop/*           — Single self-contained ESM bundle + Nidorel Light CSS for Tauri Desktop
+// 2. dist/desktop/*           — Code-split ESM bundle + lazy CodeMirror chunk + Nidorel Light CSS for Tauri Desktop
 // 3. dist/mcp-apps/*.html     — Self-contained single-file SEP-1865 MCP App HTML bundles
 import * as esbuild from 'esbuild';
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { buildDesktopBundle, extractNidorelLightCss } from './desktop-build.mjs';
 
 const production = process.argv.includes('--production');
 rmSync('dist', { recursive: true, force: true });
@@ -37,34 +38,16 @@ await esbuild.build({
 });
 
 // Extract Nidorel Light CSS string from src/theme/nidorel-light.css.ts via esbuild bundling.
-const nidorelCssBuild = await esbuild.build({
-  entryPoints: ['src/theme/nidorel-light.css.ts'],
-  bundle: true,
-  platform: 'node',
-  format: 'esm',
-  target: 'es2022',
-  write: false,
-  tsconfig: 'tsconfig.json',
-});
-const nidorelCssMod = await import(
-  'data:text/javascript;base64,' + Buffer.from(nidorelCssBuild.outputFiles[0].text).toString('base64')
-);
-const nidorelLightCss = String(nidorelCssMod.NIDOREL_LIGHT_CSS);
+const nidorelLightCss = await extractNidorelLightCss();
 
-// 2. Desktop self-contained ESM bundle + stylesheet (zero external URLs, strict CSP safe).
-await esbuild.build({
-  entryPoints: ['src/desktop-entry.ts'],
-  bundle: true,
-  platform: 'browser',
-  format: 'esm',
-  target: 'es2022',
-  outfile: 'dist/desktop/escurel-explorer.js',
-  tsconfig: 'tsconfig.json',
-  minify: production,
-  sourcemap: false,
+// 2. Desktop self-contained code-split ESM bundle + stylesheet (zero external URLs, strict CSP safe).
+await buildDesktopBundle({
+  production,
+  outdir: 'dist/desktop',
+  write: true,
+  nidorelLightCss,
   logLevel: 'info',
 });
-writeFileSync('dist/desktop/escurel-explorer.css', nidorelLightCss + '\n', 'utf8');
 
 // 3. MCP App single-file HTML bundles (zero external <script>, <link>, or http(s):// references).
 const mcpApps = [
@@ -98,7 +81,7 @@ for (const app of mcpApps) {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>${app.title}</title>
 <style>
-${nidorelLightCss}
+${nidorelLightCss.trimEnd()}
 html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-editor-background, #FFFFFF); color: var(--vscode-foreground, #0F172A); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); font-size: var(--vscode-font-size, 13px); }
 #app { height: 100%; min-height: 540px; display: flex; flex-direction: column; }
 #app > * { flex: 1; min-height: 0; }
@@ -114,11 +97,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
 }
 
 // Report sizes for visibility.
-for (const target of [
-  'dist/desktop/escurel-explorer.js',
-  'dist/desktop/escurel-explorer.css',
-  ...mcpApps.map((a) => `dist/mcp-apps/${a.name}.html`),
-]) {
+const desktopTargets = readdirSync('dist/desktop')
+  .sort()
+  .map((f) => `dist/desktop/${f}`);
+for (const target of [...desktopTargets, ...mcpApps.map((a) => `dist/mcp-apps/${a.name}.html`)]) {
   const bytes = statSync(target).size;
   console.log(`${target}: ${(bytes / 1024).toFixed(1)} KiB`);
 }
