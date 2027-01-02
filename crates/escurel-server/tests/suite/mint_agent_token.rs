@@ -423,3 +423,242 @@ async fn an_operator_issued_runner_credential_mints_and_its_child_cannot() {
         "a run token cannot claim: {err}"
     );
 }
+
+/// P2-32 regression: `mint_agent_token` must authorize caller-supplied
+/// `root_event_id` (via `may_read_event`) and `target_page_id` (read + write or
+/// propose ACL), preventing non-admin members from injecting runs into another
+/// user's private event lineage or private/read-only page run history, without
+/// leaking existence of private events/pages.
+#[tokio::test]
+async fn mint_agent_token_authorizes_root_event_id_and_target_page_id() {
+    use escurel_server::{EventAclMode, WriteAclMode};
+
+    const NOTE_SKILL: &str =
+        "---\nkind: skill\nid: note\nvisibility: owner\nowner_field: owner\n---\n# note\n";
+    const PROPOSE_SKILL: &str = "---\nkind: skill\nid: proposal\nacl:\n  read: [public]\n  update: [approvers]\n  propose: [editors]\n---\n# proposal\n";
+    const ALICE_NOTE_PAGE: &str = "markdown/instances/note/alice-1.md";
+    const ALICE_NOTE_BODY: &str =
+        "---\nkind: instance\nskill: note\nid: alice-1\nowner: \"alice\"\n---\n# Alice Note\n";
+    const PROPOSAL_PAGE: &str = "markdown/instances/proposal/p1.md";
+    const PROPOSAL_BODY: &str = "---\nkind: instance\nskill: proposal\nid: p1\n---\n# Proposal 1\n";
+
+    let p = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        config_overrides: ConfigOverrides {
+            signing: true,
+            write_acl: Some(WriteAclMode::Enforce),
+            event_acl: Some(EventAclMode::Enforce),
+            ..Default::default()
+        },
+        fixtures: Some(
+            FixtureBuilder::new()
+                .tenant(TENANT)
+                .skill("renewal", SKILL)
+                .skill("note", NOTE_SKILL)
+                .skill("proposal", PROPOSE_SKILL)
+                .instance("renewal", "c1", PAGE_BODY)
+                .instance("note", "alice-1", ALICE_NOTE_BODY)
+                .instance("proposal", "p1", PROPOSAL_BODY)
+                .done(),
+        ),
+    })
+    .await;
+
+    let alice = p.mint_token_with_sub(TENANT, Role::Agent, "alice");
+    let bob = p.mint_token_with_sub(TENANT, Role::Agent, "bob");
+    let editor = p.mint_token_with_groups(TENANT, "carol", &["editors"], false);
+    let admin = p.mint_token_with_sub(TENANT, Role::Admin, "ops:jo");
+
+    // Alice captures a private unassigned event.
+    let ev = call(
+        &p,
+        &alice,
+        "capture_event",
+        json!({
+            "source": "workbench",
+            "label_skill": "note",
+            "title": "alice private event",
+            "body": "secret details",
+        }),
+    )
+    .await;
+    let alice_event_id = ev["event_id"].as_str().expect("event_id").to_owned();
+
+    // 1. Cross-user `root_event_id`: Bob cannot attach a run to Alice's private event.
+    let bob_foreign_ev = rpc(
+        &p,
+        &bob,
+        "mint_agent_token",
+        json!({ "skill": "note", "root_event_id": alice_event_id }),
+    )
+    .await;
+    assert_eq!(
+        bob_foreign_ev["error"]["data"]["code"], "event_not_found",
+        "foreign root_event_id must be rejected without leaking existence: {bob_foreign_ev}"
+    );
+    let bob_missing_ev = rpc(
+        &p,
+        &bob,
+        "mint_agent_token",
+        json!({ "skill": "note", "root_event_id": "no-such-event-999" }),
+    )
+    .await;
+    assert_eq!(
+        bob_foreign_ev["error"]["code"], bob_missing_ev["error"]["code"],
+        "foreign and non-existent root_event_id must return identical error codes"
+    );
+    assert_eq!(
+        bob_foreign_ev["error"]["data"]["code"], bob_missing_ev["error"]["data"]["code"],
+        "foreign and non-existent root_event_id must return identical structured codes"
+    );
+
+    // Confirm zero run-started events were injected into Alice's lineage.
+    let lineage = call(
+        &p,
+        &admin,
+        "list_events",
+        json!({ "root_event_id": alice_event_id }),
+    )
+    .await;
+    assert!(
+        !lineage["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["title"] == "run-started"),
+        "rejected mint must not write run-started into foreign lineage: {lineage}"
+    );
+
+    // 2. Cross-user `target_page_id`: Bob cannot attach a run to Alice's private page.
+    let bob_foreign_page = rpc(
+        &p,
+        &bob,
+        "mint_agent_token",
+        json!({ "skill": "note", "target_page_id": ALICE_NOTE_PAGE }),
+    )
+    .await;
+    assert_eq!(
+        bob_foreign_page["error"]["code"], -32003,
+        "foreign target_page_id must be forbidden: {bob_foreign_page}"
+    );
+    let bob_missing_page = rpc(
+        &p,
+        &bob,
+        "mint_agent_token",
+        json!({ "skill": "note", "target_page_id": "markdown/instances/note/no-such.md" }),
+    )
+    .await;
+    assert_eq!(
+        bob_foreign_page["error"]["code"], bob_missing_page["error"]["code"],
+        "foreign and non-existent target_page_id must return identical error codes"
+    );
+    assert_eq!(
+        bob_foreign_page["error"]["data"]["code"], bob_missing_page["error"]["data"]["code"],
+        "foreign and non-existent target_page_id must return identical structured codes"
+    );
+
+    // 3. Public-read but admin-write-only page (no write/propose grant for Bob) is also rejected.
+    let bob_readonly_page = rpc(
+        &p,
+        &bob,
+        "mint_agent_token",
+        json!({ "skill": "renewal", "target_page_id": PAGE }),
+    )
+    .await;
+    assert_eq!(
+        bob_readonly_page["error"]["code"], -32003,
+        "non-writable target_page_id must be rejected under write ACL enforce: {bob_readonly_page}"
+    );
+
+    // Confirm zero run-started events were injected into Alice's page history.
+    let page_events = call(
+        &p,
+        &admin,
+        "list_events",
+        json!({ "instance_page_id": ALICE_NOTE_PAGE }),
+    )
+    .await;
+    assert!(
+        page_events["events"].as_array().unwrap().is_empty(),
+        "rejected mint must not write run-started into foreign page history: {page_events}"
+    );
+
+    // 4. Legitimate callers succeed:
+    // (a) Owner Alice targeting her own event & page.
+    let alice_ok = call(
+        &p,
+        &alice,
+        "mint_agent_token",
+        json!({
+            "skill": "note",
+            "root_event_id": alice_event_id,
+            "target_page_id": ALICE_NOTE_PAGE,
+        }),
+    )
+    .await;
+    assert_eq!(alice_ok["root_event_id"], alice_event_id, "{alice_ok}");
+
+    // (b) Editor with `acl.propose` targeting a proposal page.
+    let editor_ok = call(
+        &p,
+        &editor,
+        "mint_agent_token",
+        json!({ "skill": "proposal", "target_page_id": PROPOSAL_PAGE }),
+    )
+    .await;
+    assert!(editor_ok["token"].is_string(), "{editor_ok}");
+
+    // (c) Admin targeting any event & page.
+    let admin_ok = call(
+        &p,
+        &admin,
+        "mint_agent_token",
+        json!({
+            "skill": "note",
+            "root_event_id": alice_event_id,
+            "target_page_id": ALICE_NOTE_PAGE,
+        }),
+    )
+    .await;
+    assert!(admin_ok["token"].is_string(), "{admin_ok}");
+
+    // 5. Even when write_acl and event_acl are Off, private events and owner-private
+    //    pages remain protected on mint_agent_token (no cross-user private injection).
+    let p_off = start(true).await;
+    let alice_off = p_off.mint_token_with_sub(TENANT, Role::Agent, "alice");
+    let bob_off = p_off.mint_token_with_sub(TENANT, Role::Agent, "bob");
+    let alice_ev_off = call(
+        &p_off,
+        &alice_off,
+        "capture_event",
+        json!({
+            "source": "workbench",
+            "label_skill": "renewal",
+            "title": "alice private off-mode event",
+            "body": "private",
+        }),
+    )
+    .await["event_id"]
+        .as_str()
+        .expect("event_id")
+        .to_owned();
+    let bob_ev_err = rpc(
+        &p_off,
+        &bob_off,
+        "mint_agent_token",
+        json!({ "skill": "renewal", "root_event_id": alice_ev_off }),
+    )
+    .await;
+    assert_eq!(
+        bob_ev_err["error"]["data"]["code"], "event_not_found",
+        "{bob_ev_err}"
+    );
+    let bob_vault_err = rpc(
+        &p_off,
+        &bob_off,
+        "mint_agent_token",
+        json!({ "skill": "vault", "target_page_id": VAULT_PAGE }),
+    )
+    .await;
+    assert_eq!(bob_vault_err["error"]["code"], -32003, "{bob_vault_err}");
+}

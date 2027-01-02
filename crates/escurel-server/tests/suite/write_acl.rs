@@ -234,3 +234,168 @@ fn an_unset_or_unknown_env_value_means_enforce() {
     assert_eq!(WriteAclMode::parse("off"), WriteAclMode::Off);
     assert_eq!(WriteAclMode::parse(" LOG "), WriteAclMode::Log);
 }
+
+/// P1-1 end-to-end over real HTTP `/mcp` in team mode (`WriteAclMode::Enforce`):
+/// Alice starts a real workflow operation (`start_operation`) whose plan produces
+/// `supplier-watch`. Over real HTTP `/mcp`:
+/// 1. Cross-skill attack into `secret-ledger` using Alice's `<run_slug>-scope-<12hex>.md`
+///    is rejected (`forbidden`).
+/// 2. Attack targeting `workflow-run` using `<run_slug>-scope-<12hex>.md` is rejected.
+/// 3. Legitimate workflow-produced write into `supplier-watch` succeeds (`ok: true`).
+/// 4. Foreign user Bob cannot overwrite Alice's produced page (`forbidden`).
+/// 5. Once the run board records terminal status `succeeded`, Alice can no longer use
+///    the workflow shortcut to write new produced pages under that run (`forbidden`).
+#[tokio::test]
+async fn workflow_produced_write_acl_enforced_over_http_mcp() {
+    const WF_RUN_SKILL: &str = "---\nkind: skill\nid: workflow-run\ndescription: run board.\n\
+        visibility: owner\nowner_field: requested_by\n\
+        optional_frontmatter: [wf_skill, run_status, requested_by, requester_groups, idempotency_key, input]\n---\n# workflow-run\n";
+    const WF_PLAN_SKILL: &str = "---\nkind: skill\nid: supplier-flow\ndescription: plan.\n\
+        backend: {kind: workflow}\nrun_skill: workflow-run\n\
+        phases: [{id: scope, produces: supplier-watch, fan_out: 1}]\n---\n# supplier-flow\n";
+    const SUPPLIER_SKILL: &str = "---\nkind: skill\nid: supplier-watch\ndescription: produced output.\n---\n# supplier-watch\n";
+    const SECRET_SKILL: &str = "---\nkind: skill\nid: secret-ledger\ndescription: admin-only target.\n---\n# secret-ledger\n";
+
+    let p = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        config_overrides: ConfigOverrides {
+            write_acl: Some(WriteAclMode::Enforce),
+            ..Default::default()
+        },
+        fixtures: Some(
+            FixtureBuilder::new()
+                .tenant(TENANT)
+                .skill("workflow-run", WF_RUN_SKILL)
+                .skill("supplier-flow", WF_PLAN_SKILL)
+                .skill("supplier-watch", SUPPLIER_SKILL)
+                .skill("secret-ledger", SECRET_SKILL)
+                .done(),
+        ),
+    })
+    .await;
+
+    let alice = p.mint_token_with_sub(TENANT, Role::Agent, ALICE);
+    let bob = p.mint_token_with_sub(TENANT, Role::Agent, BOB);
+    let admin = p.mint_token(TENANT, Role::Admin);
+
+    let mcp_call = |token: &str, name: &str, args: Value| {
+        let url = p.mcp_url();
+        let token = token.to_owned();
+        let name = name.to_owned();
+        async move {
+            let resp = reqwest::Client::new()
+                .post(&url)
+                .header("authorization", format!("Bearer {token}"))
+                .json(&json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                }))
+                .send()
+                .await
+                .expect("post");
+            assert_eq!(resp.status(), 200);
+            let body: Value = resp.json().await.unwrap();
+            assert!(body.get("error").is_none(), "{name}: {body}");
+            body["result"]["structuredContent"].clone()
+        }
+    };
+
+    // Alice starts a real workflow operation -> server creates her active run board.
+    let started = mcp_call(
+        &alice,
+        "start_operation",
+        json!({ "wf_skill": "supplier-flow", "input": "Check tier-1 suppliers" }),
+    )
+    .await;
+    let op_id = started["operation_id"]
+        .as_str()
+        .expect("operation_id")
+        .to_owned();
+    let run_slug = op_id
+        .strip_prefix("markdown/instances/workflow-run/")
+        .and_then(|s| s.strip_suffix(".md"))
+        .expect("operation_id shape");
+
+    // 1. Cross-skill attack write into `secret-ledger` -> REJECTED (`forbidden`).
+    let cross_page = format!("markdown/instances/secret-ledger/{run_slug}-scope-0123456789ab.md");
+    let cross_md = format!(
+        "---\nkind: instance\nskill: secret-ledger\nid: {run_slug}-scope-0123456789ab\n---\n# hijacked\n"
+    );
+    let r_cross = update(&p, &alice, &cross_page, &cross_md).await;
+    assert_eq!(r_cross["ok"], json!(false), "cross-skill attack: {r_cross}");
+    assert_eq!(
+        r_cross["issues"][0]["code"],
+        json!("forbidden"),
+        "{r_cross}"
+    );
+
+    // 2. Attack write targeting `workflow-run` -> REJECTED (`forbidden`).
+    let wfrun_page = format!("markdown/instances/workflow-run/{run_slug}-scope-0123456789ab.md");
+    let wfrun_md = format!(
+        "---\nkind: instance\nskill: workflow-run\nid: {run_slug}-scope-0123456789ab\n\
+         requested_by: \"{BOB}\"\n---\n# forged board\n"
+    );
+    let r_wfrun = update(&p, &alice, &wfrun_page, &wfrun_md).await;
+    assert_eq!(
+        r_wfrun["ok"],
+        json!(false),
+        "workflow-run attack: {r_wfrun}"
+    );
+    assert_eq!(
+        r_wfrun["issues"][0]["code"],
+        json!("forbidden"),
+        "{r_wfrun}"
+    );
+
+    // 3. Legitimate produced write into declared `supplier-watch` -> SUCCEEDS.
+    let good_page = format!("markdown/instances/supplier-watch/{run_slug}-scope-0123456789ab.md");
+    let good_md = format!(
+        "---\nkind: instance\nskill: supplier-watch\nid: {run_slug}-scope-0123456789ab\n---\n# watch\n"
+    );
+    let r_good = update(&p, &alice, &good_page, &good_md).await;
+    assert_eq!(
+        r_good["ok"],
+        json!(true),
+        "legitimate produced write: {r_good}"
+    );
+
+    // 4. Bob cannot overwrite Alice's produced page -> REJECTED (`forbidden`).
+    let r_bob = update(&p, &bob, &good_page, &good_md).await;
+    assert_eq!(r_bob["ok"], json!(false), "bob overwrite: {r_bob}");
+    assert_eq!(r_bob["issues"][0]["code"], json!("forbidden"), "{r_bob}");
+
+    // 5. Runner/admin marks the operation `succeeded` via `escurel:run-status`.
+    let status_ev = mcp_call(
+        &admin,
+        "capture_event",
+        json!({
+            "source": "escurel-runner",
+            "label_skill": escurel_types::OPERATION_STATUS_LABEL,
+            "instance_page_id": op_id,
+            "title": "status: succeeded",
+            "body": "",
+            "provenance": { "run_status": "succeeded" },
+        }),
+    )
+    .await;
+    let status_ev_id = status_ev["event_id"].as_str().expect("status event_id");
+    mcp_call(
+        &admin,
+        "assign_event",
+        json!({ "event_id": status_ev_id, "instance_page_id": op_id }),
+    )
+    .await;
+
+    // Post-completion produced write attempt by Alice -> REJECTED (`forbidden`).
+    let post_page = format!("markdown/instances/supplier-watch/{run_slug}-scope-abcdef012345.md");
+    let post_md = format!(
+        "---\nkind: instance\nskill: supplier-watch\nid: {run_slug}-scope-abcdef012345\n---\n# stale\n"
+    );
+    let r_post = update(&p, &alice, &post_page, &post_md).await;
+    assert_eq!(
+        r_post["ok"],
+        json!(false),
+        "post-completion workflow write must be rejected: {r_post}"
+    );
+    assert_eq!(r_post["issues"][0]["code"], json!("forbidden"), "{r_post}");
+}

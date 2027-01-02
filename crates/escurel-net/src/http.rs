@@ -7,11 +7,116 @@ use std::time::Duration;
 use datazoo_link_core::{ErrorCode, LinkError, parse_url};
 use datazoo_link_node::{
     ProxyConfig, ProxyMode, ProxyOrigin, ProxyRoute, is_loopback_host_extended, parse_proxy_url,
-    validate_ca_bundle_file,
+    proxy_bypass, validate_ca_bundle_file,
 };
 use reqwest::redirect::Policy;
 
-const LOOPBACK_NO_PROXY: &str = "localhost,127.0.0.0/8,::1";
+const LOOPBACK_NO_PROXY: &str = "localhost,.localhost,127.0.0.0/8,::1";
+
+/// Unconditional loopback check covering `is_loopback_host_extended` (`127.0.0.0/8`,
+/// short/octal/hex loopback, `::1`, `::ffff:127.0.0.0/104`, `localhost`, `localhost.`)
+/// plus RFC 6761 `*.localhost` subdomains.
+fn is_loopback_host(host: &str) -> bool {
+    if is_loopback_host_extended(host) {
+        return true;
+    }
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    bare.ends_with(".localhost")
+}
+
+fn first_non_empty_env(primary: &str, secondary: &str) -> Option<String> {
+    for key in [primary, secondary] {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_env_proxy_url(raw: &str) -> Option<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        reqwest::Url::parse(trimmed).ok()
+    } else {
+        reqwest::Url::parse(&format!("http://{trimmed}")).ok()
+    }
+}
+
+fn format_android_proxy_url(host: &str, port: u16) -> Option<reqwest::Url> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || port == 0 {
+        return None;
+    }
+    let formatted = if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("http://[{trimmed}]:{port}")
+    } else {
+        format!("http://{trimmed}:{port}")
+    };
+    reqwest::Url::parse(&formatted).ok()
+}
+
+/// Pure proxy route decision for `ProxyMode::Automatic` in `build_multi_url_reqwest_client`:
+/// 1. Unconditionally returns `None` for any loopback host (`127.0.0.0/8`, `::1`,
+///    `localhost`, `*.localhost`, etc.).
+/// 2. Returns `None` when `cfg_no_proxy` or `env_no_proxy` matches.
+/// 3. Applies env proxy precedence respecting scheme (`HTTPS_PROXY`/`https_proxy` for
+///    `https`/`wss`, `HTTP_PROXY`/`http_proxy` for `http`/`ws`, falling back to
+///    `ALL_PROXY`/`all_proxy`), preserving Basic auth userinfo and IPv6 proxy hosts.
+/// 4. Falls back to Android's system proxy snapshot when no env proxy applies (honoring
+///    its exclusion list).
+fn resolve_automatic_proxy_url(
+    url: &reqwest::Url,
+    cfg_no_proxy: Option<&str>,
+    env_no_proxy: Option<&str>,
+    env_http_proxy: Option<&str>,
+    env_https_proxy: Option<&str>,
+    env_all_proxy: Option<&str>,
+    android_proxy: Option<&crate::AndroidSystemProxy>,
+) -> Option<reqwest::Url> {
+    let host = url.host_str()?;
+    let port = url.port_or_known_default().unwrap_or(0);
+
+    if is_loopback_host(host) {
+        return None;
+    }
+    if cfg_no_proxy.is_some_and(|np| !np.trim().is_empty() && proxy_bypass(host, port, np)) {
+        return None;
+    }
+    if env_no_proxy.is_some_and(|np| !np.trim().is_empty() && proxy_bypass(host, port, np)) {
+        return None;
+    }
+
+    let env_proxy = match url.scheme() {
+        "https" | "wss" => env_https_proxy.or(env_all_proxy),
+        "http" | "ws" => env_http_proxy.or(env_all_proxy),
+        _ => env_all_proxy,
+    };
+    if let Some(raw) = env_proxy {
+        return parse_env_proxy_url(raw);
+    }
+
+    if let Some(android_snap) = android_proxy {
+        let excl_csv = android_snap.exclusions.join(",");
+        if !excl_csv.is_empty() && proxy_bypass(host, port, &excl_csv) {
+            return None;
+        }
+        return format_android_proxy_url(&android_snap.host, android_snap.port);
+    }
+
+    None
+}
 
 fn merge_no_proxy(extra: Option<&str>) -> String {
     let mut parts = vec![LOOPBACK_NO_PROXY.to_owned()];
@@ -71,7 +176,7 @@ pub fn build_reqwest_client_for_opts(
     }
 
     let is_loopback = parse_url(target_url)
-        .map(|u| is_loopback_host_extended(&u.host))
+        .map(|u| is_loopback_host(&u.host))
         .unwrap_or(false);
 
     if is_loopback {
@@ -179,31 +284,27 @@ pub fn build_multi_url_reqwest_client(
             {
                 proxy = proxy.basic_auth(user, pw.as_str());
             }
-            builder = builder.proxy(proxy);
+            builder = builder.no_proxy().proxy(proxy);
         }
         ProxyMode::Automatic => {
-            let has_env_https = std::env::var("HTTPS_PROXY")
-                .or_else(|_| std::env::var("https_proxy"))
-                .is_ok_and(|v| !v.trim().is_empty());
-            if !has_env_https && let Some(android_snap) = crate::current_android_system_proxy() {
-                let mut excl = android_snap.exclusions.join(",");
-                if !excl.is_empty() {
-                    excl.push(',');
-                }
-                excl.push_str(LOOPBACK_NO_PROXY);
-                let proxy = reqwest::Proxy::all(format!(
-                    "http://{}:{}",
-                    android_snap.host, android_snap.port
-                ))
-                .map_err(|e| {
-                    LinkError::new(
-                        ErrorCode::ProxyInvalid,
-                        format!("configure Android proxy: {e}"),
-                    )
-                })?
-                .no_proxy(reqwest::NoProxy::from_string(&excl));
-                builder = builder.proxy(proxy);
-            }
+            let cfg_no_proxy = proxy_cfg.no_proxy.clone();
+            let env_no_proxy = first_non_empty_env("NO_PROXY", "no_proxy");
+            let env_http_proxy = first_non_empty_env("HTTP_PROXY", "http_proxy");
+            let env_https_proxy = first_non_empty_env("HTTPS_PROXY", "https_proxy");
+            let env_all_proxy = first_non_empty_env("ALL_PROXY", "all_proxy");
+            let custom = reqwest::Proxy::custom(move |url| {
+                let android_snap = crate::current_android_system_proxy();
+                resolve_automatic_proxy_url(
+                    url,
+                    cfg_no_proxy.as_deref(),
+                    env_no_proxy.as_deref(),
+                    env_http_proxy.as_deref(),
+                    env_https_proxy.as_deref(),
+                    env_all_proxy.as_deref(),
+                    android_snap.as_ref(),
+                )
+            });
+            builder = builder.no_proxy().proxy(custom);
         }
     }
 
@@ -259,4 +360,166 @@ fn append_ca_bundle(
         builder = builder.add_root_certificate(cert);
     }
     Ok(builder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AndroidSystemProxy;
+
+    #[test]
+    fn automatic_resolver_unconditionally_bypasses_all_loopback_forms() {
+        let android = AndroidSystemProxy {
+            host: "android.proxy.corp".to_owned(),
+            port: 3128,
+            exclusions: Vec::new(),
+            is_pac_or_discovered: false,
+        };
+        for target in [
+            "http://127.0.0.1:8080/mcp",
+            "http://127.0.0.2:8080/mcp",
+            "http://127.255.255.254:8080/mcp",
+            "http://localhost:8080/mcp",
+            "http://LOCALHOST.:8080/mcp",
+            "http://app.localhost:8080/mcp",
+            "http://a.b.localhost.:8080/mcp",
+            "http://[::1]:8080/mcp",
+            "https://[::1]:8443/mcp",
+            "http://[::ffff:127.0.0.1]:8080/mcp",
+        ] {
+            let url = reqwest::Url::parse(target).unwrap();
+            let got = resolve_automatic_proxy_url(
+                &url,
+                None,
+                None,
+                Some("http://corp-http:8080"),
+                Some("http://corp-https:8443"),
+                Some("http://corp-all:1080"),
+                Some(&android),
+            );
+            assert!(
+                got.is_none(),
+                "loopback URL `{target}` must bypass all proxies, got {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_resolver_honors_scheme_priority_auth_ipv6_no_proxy_and_android() {
+        let http_target = reqwest::Url::parse("http://api.example.com/v1").unwrap();
+        let https_target = reqwest::Url::parse("https://api.example.com/v1").unwrap();
+        let ipv6_target = reqwest::Url::parse("http://[2001:db8::2]:8080/v1").unwrap();
+
+        // Scheme-specific env priority + userinfo preservation.
+        let got_http = resolve_automatic_proxy_url(
+            &http_target,
+            None,
+            None,
+            Some("http://alice:p%40ss@proxy-http.corp:8080"),
+            Some("http://proxy-https.corp:8443"),
+            Some("http://proxy-all.corp:1080"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            got_http.as_str(),
+            "http://alice:p%40ss@proxy-http.corp:8080/"
+        );
+
+        let got_https = resolve_automatic_proxy_url(
+            &https_target,
+            None,
+            None,
+            Some("http://proxy-http.corp:8080"),
+            Some("http://proxy-https.corp:8443"),
+            Some("http://proxy-all.corp:1080"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(got_https.as_str(), "http://proxy-https.corp:8443/");
+
+        // ALL_PROXY fallback with IPv6 proxy host + credentials (and bare host:port).
+        let got_all = resolve_automatic_proxy_url(
+            &ipv6_target,
+            None,
+            None,
+            None,
+            None,
+            Some("http://user:pw@[2001:db8::1]:3128"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(got_all.as_str(), "http://user:pw@[2001:db8::1]:3128/");
+
+        let got_bare = resolve_automatic_proxy_url(
+            &http_target,
+            None,
+            None,
+            Some("proxy.corp:8080"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(got_bare.as_str(), "http://proxy.corp:8080/");
+
+        // Config and env NO_PROXY bypass.
+        assert!(
+            resolve_automatic_proxy_url(
+                &https_target,
+                Some("*.example.com"),
+                None,
+                None,
+                Some("http://proxy-https.corp:8443"),
+                None,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_automatic_proxy_url(
+                &https_target,
+                None,
+                Some("example.com"),
+                None,
+                Some("http://proxy-https.corp:8443"),
+                None,
+                None,
+            )
+            .is_none()
+        );
+
+        // Android fallback (with bare IPv6 host and exclusions) when no env proxy applies.
+        let android_v6 = AndroidSystemProxy {
+            host: "fd00::1".to_owned(),
+            port: 3128,
+            exclusions: vec!["*.internal.test".to_owned()],
+            is_pac_or_discovered: false,
+        };
+        let got_android = resolve_automatic_proxy_url(
+            &https_target,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&android_v6),
+        )
+        .unwrap();
+        assert_eq!(got_android.as_str(), "http://[fd00::1]:3128/");
+
+        let excl_target = reqwest::Url::parse("https://svc.internal.test/api").unwrap();
+        assert!(
+            resolve_automatic_proxy_url(
+                &excl_target,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&android_v6),
+            )
+            .is_none()
+        );
+    }
 }

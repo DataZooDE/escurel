@@ -439,7 +439,20 @@ const SKILL_WORKFLOW_RUN: (&str, &str) = (
     "markdown/skills/workflow-run.md",
     "---\nkind: skill\nid: workflow-run\ndescription: run board.\n\
      visibility: owner\nowner_field: requested_by\n\
-     optional_frontmatter: [requested_by]\n---\n# workflow-run\n",
+     optional_frontmatter: [wf_skill, run_status, status, requested_by]\n---\n# workflow-run\n",
+);
+const SKILL_WORKFLOW_PLAN: (&str, &str) = (
+    "markdown/skills/supplier-flow.md",
+    "---\nkind: skill\nid: supplier-flow\ndescription: workflow plan.\n\
+     backend: {kind: workflow}\nrun_skill: workflow-run\n\
+     phases: [{id: scope, produces: supplier-watch, fan_out: 1}]\n---\n# supplier-flow\n",
+);
+const SKILL_PROSE_PLAN: (&str, &str) = (
+    "markdown/skills/prose-flow.md",
+    "---\nkind: skill\nid: prose-flow\ndescription: prose workflow plan.\n\
+     backend: {kind: workflow}\nrun_skill: workflow-run\n---\n# prose-flow\n\n\
+     1. Gather supplier signals with [[skill::supplier-watch]].\n   \
+     on failure: retry once, then ask a human.\n",
 );
 // A PRODUCED skill with NO owner_field — public/no-owner, i.e. admin-write-only
 // by the base rule. This is the shape the supplier-risk demo skills have, and
@@ -448,10 +461,14 @@ const SKILL_SUPPLIER_WATCH: (&str, &str) = (
     "markdown/skills/supplier-watch.md",
     "---\nkind: skill\nid: supplier-watch\ndescription: produced by a step.\n---\n# supplier-watch\n",
 );
+const SKILL_OTHER_ADMIN_ONLY: (&str, &str) = (
+    "markdown/skills/secret-ledger.md",
+    "---\nkind: skill\nid: secret-ledger\ndescription: NOT produced by supplier-flow.\n---\n# secret-ledger\n",
+);
 // The run board `start_operation` created, owned by ALICE (its requester).
 const RUN_BOARD_ALICE: (&str, &str) = (
     "markdown/instances/workflow-run/op-abc.md",
-    "---\nkind: instance\nskill: workflow-run\nid: op-abc\n\
+    "---\nkind: instance\nskill: workflow-run\nid: op-abc\nwf_skill: supplier-flow\n\
      requested_by: \"whatsapp:111\"\n---\n# operation\n",
 );
 // The produced-instance page id a scope step mints (…/<run_slug>-<phase>-<hash12>.md).
@@ -468,7 +485,12 @@ async fn workflow_requester_may_write_its_produced_instance() {
     let h = fresh_harness();
     seed(
         &h,
-        &[SKILL_WORKFLOW_RUN, SKILL_SUPPLIER_WATCH, RUN_BOARD_ALICE],
+        &[
+            SKILL_WORKFLOW_RUN,
+            SKILL_WORKFLOW_PLAN,
+            SKILL_SUPPLIER_WATCH,
+            RUN_BOARD_ALICE,
+        ],
     )
     .await;
 
@@ -486,6 +508,330 @@ async fn workflow_requester_may_write_its_produced_instance() {
             .await
             .unwrap(),
         "a non-requester must NOT write another operation's produced instance"
+    );
+}
+
+/// P1-1 regression: the workflow-produced shortcut must NOT allow cross-skill
+/// writes, `workflow-run` writes, path/frontmatter mismatches, or unqualified
+/// paths — even when the caller owns an active run board matching `<run_slug>`.
+#[tokio::test]
+async fn workflow_shortcut_rejects_cross_skill_and_mismatched_paths() {
+    let h = fresh_harness();
+    seed(
+        &h,
+        &[
+            SKILL_WORKFLOW_RUN,
+            SKILL_WORKFLOW_PLAN,
+            SKILL_SUPPLIER_WATCH,
+            SKILL_OTHER_ADMIN_ONLY,
+            RUN_BOARD_ALICE,
+        ],
+    )
+    .await;
+
+    // 1. Cross-skill write: secret-ledger is NOT in supplier-flow's `produces`.
+    let cross_page = "markdown/instances/secret-ledger/op-abc-scope-0123456789ab.md";
+    let cross_content = "---\nkind: instance\nskill: secret-ledger\n\
+        id: op-abc-scope-0123456789ab\n---\n# forged\n";
+    assert!(
+        !h.indexer
+            .may_write_page(&member(ALICE), cross_page, cross_content)
+            .await
+            .unwrap(),
+        "skill not declared in wf_skill's produces must be rejected"
+    );
+
+    // 2. Writing into workflow-run itself via the shortcut must be rejected.
+    let wf_run_page = "markdown/instances/workflow-run/op-abc-scope-0123456789ab.md";
+    let wf_run_content = "---\nkind: instance\nskill: workflow-run\n\
+        id: op-abc-scope-0123456789ab\nrequested_by: \"whatsapp:222\"\n---\n# forged board\n";
+    assert!(
+        !h.indexer
+            .may_write_page(&member(ALICE), wf_run_page, wf_run_content)
+            .await
+            .unwrap(),
+        "workflow-run target must be rejected"
+    );
+
+    // 3. Path skill vs declared frontmatter skill mismatch.
+    let mismatched_content = "---\nkind: instance\nskill: secret-ledger\n\
+        id: op-abc-scope-0123456789ab\n---\n# mismatched\n";
+    assert!(
+        !h.indexer
+            .may_write_page(&member(ALICE), PRODUCED_PAGE, mismatched_content)
+            .await
+            .unwrap(),
+        "mismatched declared skill vs path skill must be rejected"
+    );
+
+    // 4. Unqualified path (not under markdown/instances/<skill>/).
+    assert!(
+        !h.indexer
+            .may_write_page(
+                &member(ALICE),
+                "op-abc-scope-0123456789ab.md",
+                PRODUCED_CONTENT
+            )
+            .await
+            .unwrap(),
+        "unqualified page_id must be rejected"
+    );
+
+    // 5. Phase mismatch: supplier-flow declares phase `scope`, not `hijack`.
+    let wrong_phase_page = "markdown/instances/supplier-watch/op-abc-hijack-0123456789ab.md";
+    let wrong_phase_content = "---\nkind: instance\nskill: supplier-watch\n\
+        id: op-abc-hijack-0123456789ab\n---\n# wrong phase\n";
+    assert!(
+        !h.indexer
+            .may_write_page(&member(ALICE), wrong_phase_page, wrong_phase_content)
+            .await
+            .unwrap(),
+        "undeclared phase must be rejected"
+    );
+
+    // 6. Run board missing `wf_skill` must be rejected.
+    seed(
+        &h,
+        &[(
+            "markdown/instances/workflow-run/op-nowf.md",
+            "---\nkind: instance\nskill: workflow-run\nid: op-nowf\n\
+             requested_by: \"whatsapp:111\"\n---\n# no wf_skill\n",
+        )],
+    )
+    .await;
+    assert!(
+        !h.indexer
+            .may_write_page(
+                &member(ALICE),
+                "markdown/instances/supplier-watch/op-nowf-scope-0123456789ab.md",
+                PRODUCED_CONTENT,
+            )
+            .await
+            .unwrap(),
+        "run board without wf_skill must be rejected"
+    );
+}
+
+/// P1-1 regression: finished, failed, stopped, cancelled, or archived run boards
+/// cannot be abused after completion, while active (`pending`/`running`/`awaiting_human`)
+/// boards continue working.
+#[tokio::test]
+async fn workflow_shortcut_rejects_inactive_run_boards() {
+    let h = fresh_harness();
+    seed(
+        &h,
+        &[
+            SKILL_WORKFLOW_RUN,
+            SKILL_WORKFLOW_PLAN,
+            SKILL_SUPPLIER_WATCH,
+        ],
+    )
+    .await;
+
+    for (slug, extra, expect_allowed) in [
+        ("op-pending", "run_status: pending\n", true),
+        ("op-running", "run_status: running\n", true),
+        ("op-await", "run_status: awaiting_human\n", true),
+        ("op-stopped", "run_status: stopped\n", false),
+        ("op-done", "run_status: succeeded\n", false),
+        ("op-failed", "run_status: failed\n", false),
+        ("op-cancelled", "run_status: cancelled\n", false),
+        ("op-legacy-stop", "status: stopped\n", false),
+        ("op-archived", "archived: true\n", false),
+    ] {
+        let board_id = format!("markdown/instances/workflow-run/{slug}.md");
+        let board_md = format!(
+            "---\nkind: instance\nskill: workflow-run\nid: {slug}\nwf_skill: supplier-flow\n\
+             requested_by: \"whatsapp:111\"\n{extra}---\n# op\n"
+        );
+        h.indexer.update_page(&board_id, &board_md).await.unwrap();
+        let target = format!("markdown/instances/supplier-watch/{slug}-scope-0123456789ab.md");
+        let got = h
+            .indexer
+            .may_write_page(&member(ALICE), &target, PRODUCED_CONTENT)
+            .await
+            .unwrap();
+        assert_eq!(
+            got, expect_allowed,
+            "board `{slug}` ({extra:?}) expected allowed={expect_allowed}, got {got}"
+        );
+    }
+
+    // Also test append-only `escurel:run-status` lifecycle events (the real
+    // `start_operation` mechanism where the board frontmatter has no status key).
+    let ev_board = "markdown/instances/workflow-run/op-ev.md";
+    h.indexer
+        .update_page(
+            ev_board,
+            "---\nkind: instance\nskill: workflow-run\nid: op-ev\nwf_skill: supplier-flow\n\
+             requested_by: \"whatsapp:111\"\n---\n# op\n",
+        )
+        .await
+        .unwrap();
+    let ev_target = "markdown/instances/supplier-watch/op-ev-scope-0123456789ab.md";
+    assert!(
+        h.indexer
+            .may_write_page(&member(ALICE), ev_target, PRODUCED_CONTENT)
+            .await
+            .unwrap(),
+        "fresh board with no status events is pending/active"
+    );
+    h.indexer
+        .capture_event(escurel_index::NewEvent {
+            event_id: Some("ev-status-running".to_owned()),
+            at: Some("2026-01-01 00:00:01.000000".to_owned()),
+            source: "escurel-runner".to_owned(),
+            mime: "text/plain".to_owned(),
+            label_skill: escurel_types::OPERATION_STATUS_LABEL.to_owned(),
+            instance_page_id: Some(ev_board.to_owned()),
+            title: "status: running".to_owned(),
+            body: String::new(),
+            provenance: Some(serde_json::json!({ "run_status": "running" })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.indexer
+        .assign_event("ev-status-running", ev_board)
+        .await
+        .unwrap();
+    assert!(
+        h.indexer
+            .may_write_page(&member(ALICE), ev_target, PRODUCED_CONTENT)
+            .await
+            .unwrap(),
+        "running board stays active"
+    );
+    h.indexer
+        .capture_event(escurel_index::NewEvent {
+            event_id: Some("ev-status-succeeded".to_owned()),
+            at: Some("2026-01-01 00:00:02.000000".to_owned()),
+            source: "escurel-runner".to_owned(),
+            mime: "text/plain".to_owned(),
+            label_skill: escurel_types::OPERATION_STATUS_LABEL.to_owned(),
+            instance_page_id: Some(ev_board.to_owned()),
+            title: "status: succeeded".to_owned(),
+            body: String::new(),
+            provenance: Some(serde_json::json!({ "run_status": "succeeded" })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.indexer
+        .assign_event("ev-status-succeeded", ev_board)
+        .await
+        .unwrap();
+    assert!(
+        !h.indexer
+            .may_write_page(&member(ALICE), ev_target, PRODUCED_CONTENT)
+            .await
+            .unwrap(),
+        "succeeded board (via escurel:run-status event) must no longer allow produced writes"
+    );
+}
+
+/// P1-1 regression: an existing page owned/written by another principal (or
+/// pre-existing without caller ownership) must NOT be overwritten via the
+/// workflow-produced shortcut, while the requester's own step retry succeeds.
+#[tokio::test]
+async fn workflow_shortcut_forbids_overwriting_other_principals_page() {
+    let h = fresh_harness();
+    seed(
+        &h,
+        &[
+            SKILL_WORKFLOW_RUN,
+            SKILL_WORKFLOW_PLAN,
+            SKILL_SUPPLIER_WATCH,
+            RUN_BOARD_ALICE,
+        ],
+    )
+    .await;
+
+    // 1. Existing page written by BOB → ALICE cannot overwrite it.
+    let bob_target = "markdown/instances/supplier-watch/op-abc-scope-111111111111.md";
+    h.indexer
+        .update_page_as(bob_target, PRODUCED_CONTENT, Some(BOB))
+        .await
+        .unwrap();
+    assert!(
+        !h.indexer
+            .may_write_page(&member(ALICE), bob_target, PRODUCED_CONTENT)
+            .await
+            .unwrap(),
+        "must NOT overwrite a page last written by another principal"
+    );
+
+    // 2. Existing pre-seeded/admin page with no writer stamp → ALICE cannot overwrite it.
+    let unowned_target = "markdown/instances/supplier-watch/op-abc-scope-222222222222.md";
+    h.indexer
+        .update_page(unowned_target, PRODUCED_CONTENT)
+        .await
+        .unwrap();
+    assert!(
+        !h.indexer
+            .may_write_page(&member(ALICE), unowned_target, PRODUCED_CONTENT)
+            .await
+            .unwrap(),
+        "must NOT overwrite a pre-existing page not owned by the caller"
+    );
+
+    // 3. Existing page written by ALICE herself (step retry) → ALLOWED.
+    let alice_retry = "markdown/instances/supplier-watch/op-abc-scope-333333333333.md";
+    h.indexer
+        .update_page_as(alice_retry, PRODUCED_CONTENT, Some(ALICE))
+        .await
+        .unwrap();
+    assert!(
+        h.indexer
+            .may_write_page(&member(ALICE), alice_retry, PRODUCED_CONTENT)
+            .await
+            .unwrap(),
+        "step retry overwriting caller's own produced page must succeed"
+    );
+}
+
+/// P1-1 positive test for prose-dialect workflow plans (phase id `step-1`
+/// contains a hyphen, exercising multi-segment phase parsing).
+#[tokio::test]
+async fn workflow_shortcut_supports_prose_dialect_workflow_plans() {
+    let h = fresh_harness();
+    seed(
+        &h,
+        &[
+            SKILL_WORKFLOW_RUN,
+            SKILL_PROSE_PLAN,
+            SKILL_SUPPLIER_WATCH,
+            SKILL_OTHER_ADMIN_ONLY,
+            (
+                "markdown/instances/workflow-run/op-prose.md",
+                "---\nkind: instance\nskill: workflow-run\nid: op-prose\nwf_skill: prose-flow\n\
+                 requested_by: \"whatsapp:111\"\n---\n# prose op\n",
+            ),
+        ],
+    )
+    .await;
+
+    assert!(
+        h.indexer
+            .may_write_page(
+                &member(ALICE),
+                "markdown/instances/supplier-watch/op-prose-step-1-0123456789ab.md",
+                PRODUCED_CONTENT,
+            )
+            .await
+            .unwrap(),
+        "prose dialect step-1 producing supplier-watch must be allowed"
+    );
+    assert!(
+        !h.indexer
+            .may_write_page(
+                &member(ALICE),
+                "markdown/instances/secret-ledger/op-prose-step-1-0123456789ab.md",
+                "---\nkind: instance\nskill: secret-ledger\nid: op-prose-step-1-0123456789ab\n---\n# x\n",
+            )
+            .await
+            .unwrap(),
+        "prose dialect must still reject undeclared skills"
     );
 }
 
