@@ -469,7 +469,9 @@ describe('built MCP Apps in a host (UI-13, UI-17, UI-18)', function () {
     });
     expect(dlg!.open).to.equal(false);
 
-    // Unified draft edit + approve works over McpAppTransport
+    // Unified draft edit + approve works over McpAppTransport (routes through undo snackbar then commits)
+    const inboxPanelEl = h.doc().querySelector('escurel-inbox-panel') as HTMLElement & { holdMs: number };
+    inboxPanelEl.holdMs = 20;
     root.querySelector<HTMLButtonElement>('button[data-inbox-filter="approvals"]')!.click();
     await new Promise((r) => setTimeout(r, 80));
     const reviewEl = root.querySelector('escurel-draft-review')!;

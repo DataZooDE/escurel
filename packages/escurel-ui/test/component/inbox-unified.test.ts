@@ -128,7 +128,7 @@ describe('<escurel-inbox-panel> Phase 1 Unified Inbox', () => {
     const transport = createUnifiedTransport({ drafts: [d1], events: [e1, e2] });
 
     const counts: Array<Record<string, number>> = [];
-    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel .holdMs=${20}></escurel-inbox-panel>`);
     el.addEventListener('escurel-counts-changed', (ev) => {
       counts.push((ev as CustomEvent<Record<string, number>>).detail);
     });
@@ -341,7 +341,7 @@ describe('<escurel-inbox-panel> Phase 1 Unified Inbox', () => {
       issues: [{ severity: 'error', code: 'conflict', location: 'draft', message: 'Target changed (CAS conflict)' }],
     });
 
-    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel .holdMs=${20}></escurel-inbox-panel>`);
     el.transport = transport;
     await el.refresh();
     await wait();
@@ -349,7 +349,7 @@ describe('<escurel-inbox-panel> Phase 1 Unified Inbox', () => {
 
     const reviewEl = el.shadowRoot!.querySelector('escurel-draft-review')!;
     reviewEl.shadowRoot!.querySelector<HTMLButtonElement>('button.draft-approve')!.click();
-    await wait();
+    await wait(60);
     await el.updateComplete;
 
     expect(el.shadowRoot!.textContent).to.include('Target changed (CAS conflict)');
@@ -382,7 +382,7 @@ describe('<escurel-inbox-panel> Phase 1 Unified Inbox', () => {
     const transport = createUnifiedTransport({ drafts: [d1], events: [unassigned, assigned] });
 
     const counts: Array<Record<string, number>> = [];
-    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel .holdMs=${20}></escurel-inbox-panel>`);
     el.addEventListener('escurel-counts-changed', (ev) => {
       counts.push((ev as CustomEvent<Record<string, number>>).detail);
     });

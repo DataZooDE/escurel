@@ -1850,6 +1850,12 @@ export class EscurelRunsPanel extends LitElement {
                 : '';
             let origBody = '';
             let origPageId: string | undefined;
+            let origHarness: string | undefined;
+            let origModel: string | undefined;
+            let origThinking: 'low' | 'medium' | 'high' | 'max' | undefined;
+            let origRunnerId: string | undefined;
+            let origRequiresHarness: string | undefined;
+            let origRequiresLabels: string[] | undefined;
             if (triggerEventId && this.transport.listEvents) {
               const origRes = await this.transport
                 .listEvents({ event_id: triggerEventId })
@@ -1859,6 +1865,37 @@ export class EscurelRunsPanel extends LitElement {
                 if (origEv.title?.trim()) origTitle = origEv.title.trim();
                 if (origEv.body?.trim()) origBody = origEv.body.trim();
                 if (origEv.instance_page_id?.trim()) origPageId = origEv.instance_page_id.trim();
+                const origManual =
+                  origEv.provenance?.manual && typeof origEv.provenance.manual === 'object'
+                    ? (origEv.provenance.manual as Record<string, unknown>)
+                    : undefined;
+                const origRequires =
+                  origEv.provenance?.requires && typeof origEv.provenance.requires === 'object'
+                    ? (origEv.provenance.requires as Record<string, unknown>)
+                    : undefined;
+                const trimStr = (v: unknown): string | undefined =>
+                  typeof v === 'string' && v.trim() ? v.trim() : undefined;
+                origHarness = trimStr(origManual?.harness);
+                origModel = trimStr(origManual?.model);
+                const rawThinking = trimStr(origManual?.thinking)?.toLowerCase();
+                if (
+                  rawThinking === 'low' ||
+                  rawThinking === 'medium' ||
+                  rawThinking === 'high' ||
+                  rawThinking === 'max'
+                ) {
+                  origThinking = rawThinking;
+                }
+                origRequiresHarness = trimStr(origRequires?.harness);
+                if (Array.isArray(origRequires?.labels)) {
+                  const labels = origRequires.labels
+                    .map((item) => trimStr(item))
+                    .filter((item): item is string => Boolean(item));
+                  if (labels.length > 0) origRequiresLabels = labels;
+                }
+                if (!origRequiresLabels?.some((l) => l.startsWith('runner:'))) {
+                  origRunnerId = trimStr(origManual?.runner_id) ?? trimStr(origManual?.runner);
+                }
               }
             }
             const targetPageId =
@@ -1871,11 +1908,17 @@ export class EscurelRunsPanel extends LitElement {
                 ? origTitle
                 : `Approve: ${origTitle}`
               : undefined;
+            const resolvedHarness = origHarness || origRequiresHarness || this.runView?.harness;
             const payload = buildApprovalEvent({
               skill,
               ...(targetPageId ? { pageId: targetPageId } : {}),
               planRunId: runId,
-              ...(this.runView?.harness ? { harness: this.runView.harness } : {}),
+              ...(resolvedHarness ? { harness: resolvedHarness } : {}),
+              ...(origModel ? { model: origModel } : {}),
+              ...(origThinking ? { thinking: origThinking } : {}),
+              ...(origRunnerId ? { runnerId: origRunnerId } : {}),
+              ...(origRequiresLabels ? { requiresLabels: origRequiresLabels } : {}),
+              ...(origRequiresHarness ? { requiresHarness: origRequiresHarness } : {}),
               ...(approvalTitle ? { title: approvalTitle } : {}),
               ...(origBody ? { body: origBody } : {}),
             });
