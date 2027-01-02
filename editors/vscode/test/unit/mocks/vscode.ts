@@ -39,12 +39,45 @@ export enum ColorThemeKind {
   HighContrastLight = 4,
 }
 
+export enum ViewColumn {
+  Active = -1,
+  Beside = -2,
+  One = 1,
+  Two = 2,
+}
+
 export const quickPicks: FakeQuickPick[] = [];
 let windowStateListener: ((e: { focused: boolean }) => void) | undefined;
 const colorThemeListeners = new Set<(e: { kind: ColorThemeKind }) => void>();
 export const window = {
   activeColorTheme: { kind: ColorThemeKind.Light },
   createOutputChannel: () => ({ info() {}, warn() {}, error() {}, debug() {}, trace() {} }),
+  createWebviewPanel: () => {
+    let onMessage: ((m: unknown) => void) | undefined;
+    let onDispose: (() => void) | undefined;
+    return {
+      webview: {
+        options: {},
+        html: '',
+        cspSource: 'vscode-webview:',
+        asWebviewUri: (u: Uri) => u,
+        postMessage: () => Promise.resolve(true),
+        onDidReceiveMessage: (listener: (m: unknown) => void) => {
+          onMessage = listener;
+          return { dispose() {} };
+        },
+        _fireMessage: (m: unknown) => onMessage?.(m),
+      },
+      title: '',
+      reveal() {},
+      dispose: () => onDispose?.(),
+      onDidDispose: (listener: () => void) => {
+        onDispose = listener;
+        return { dispose() {} };
+      },
+    };
+  },
+  setStatusBarMessage: () => ({ dispose() {} }),
   showInformationMessage: () => Promise.resolve(undefined),
   showWarningMessage: () => Promise.resolve(undefined),
   showErrorMessage: () => Promise.resolve(undefined),

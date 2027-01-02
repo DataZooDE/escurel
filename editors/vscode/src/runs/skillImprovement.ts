@@ -37,7 +37,7 @@ export function evaluationSections(value: unknown): AugmentSectionData[] {
   const evaluation = object(envelope?.result) ?? envelope;
   const binding = object(envelope?.binding);
   const status = text(info.status) ?? 'unavailable';
-  const blocks: AugmentSectionData['blocks'] = [{ type: 'text', text: `${status}: ${text(info.reason) ?? (status === 'passed' ? 'The tested candidate is ready for an independent review; it is not active yet.' : 'The candidate cannot be promoted until its evaluation passes.')}` }];
+  const blocks: AugmentSectionData['blocks'] = [{ type: 'text', text: `${status}: ${text(info.reason) ?? (status === 'passed' ? 'The tested candidate is ready for an independent review; it is not active yet.' : 'The candidate cannot be approved until its evaluation passes.')}` }];
   if (evaluation) {
     const usage = object(evaluation.usage);
     blocks.push({ type: 'facts', rows: [

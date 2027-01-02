@@ -346,13 +346,13 @@
       },
       {
         "command": "escurel.promote",
-        "title": "Promote",
+        "title": "Approve",
         "category": "Escurel",
         "icon": "$(check)"
       },
       {
         "command": "escurel.discard",
-        "title": "Discard",
+        "title": "Reject",
         "category": "Escurel",
         "icon": "$(trash)"
       },

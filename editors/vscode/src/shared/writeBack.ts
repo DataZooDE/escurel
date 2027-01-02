@@ -131,8 +131,8 @@ export function writeBackLine(s: WriteBackStatus): string {
       return `Last change sent to the source at ${t}: applied.`;
     case 'failed':
       if (s.attempts === 0)
-        return `Last change to the source at ${t} did not go through: the source could not be reached, so nothing was sent. Promote it again from Awaiting You to retry.`;
-      return `Last change to the source at ${t} could not be sent after ${s.attempts} attempts. Promote it again from Awaiting You to retry.`;
+        return `Last change to the source at ${t} did not go through: the source could not be reached, so nothing was sent. Approve it again from Awaiting you to retry.`;
+      return `Last change to the source at ${t} could not be sent after ${s.attempts} attempts. Approve it again from Awaiting you to retry.`;
     case 'rejected':
       return `Last change to the source at ${t} was rejected by it. Propose it again with a different value.`;
     case 'conflict':
@@ -146,11 +146,11 @@ export function describeWriteBackRefusal(code: string, message: string): string 
     case 'write_back_conflict':
       return 'The row has changed upstream since this change was proposed. Read it again and propose again.';
     case 'write_back_failed':
-      return `Write-back failed: ${message} The draft stays open; promote it again to retry.`;
+      return `Write-back failed: ${message} The draft stays open; approve it again to retry.`;
     case 'write_back_rejected':
       return `Write-back was rejected by the source: ${message}`;
     case 'write_back_unknown_outcome':
-      return 'An earlier attempt may have reached the source and its outcome is unknown. It is not repeated automatically: check the source, then discard the draft and propose again.';
+      return 'An earlier attempt may have reached the source and its outcome is unknown. It is not repeated automatically: check the source, then reject the draft and propose again.';
     case 'backend_read_only_field':
       return `${message} Only the columns the skill marks writable can be changed in the source.`;
     default:

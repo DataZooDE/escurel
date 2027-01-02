@@ -138,12 +138,22 @@ describe('review decision hooks in the controller', () => {
     expect(seen).toEqual([{ decision: 'rejected', note: 'wrong customer' }]);
   });
 
-  it('a reject keeps its optional reason box when no hook asks for more', async () => {
+  it('a reject keeps its optional reason box with unified Reject wording when no hook asks for more', async () => {
     const input = vi.spyOn(vscode.window, 'showInputBox').mockResolvedValue('');
     const { controller, calls } = setup();
     await controller.discard({ draftId: 'd1' });
-    expect(input.mock.calls[0]![0]!.prompt).toMatch(/optional/);
+    expect(input.mock.calls[0]![0]!.prompt).toBe('Reason for rejecting draft (optional)');
+    expect(input.mock.calls[0]![0]!.placeHolder).toBe('Optional rejection reason');
     expect(calls).toEqual([['discardDraft', { draft_id: 'd1', reason: undefined }]]);
+  });
+
+  it('uses unified Approve / Reject wording when invoked without an active review target', async () => {
+    const err = vi.spyOn(vscode.window, 'showErrorMessage');
+    const { controller } = setup();
+    await controller.promote();
+    await controller.discard();
+    expect(err).toHaveBeenNthCalledWith(1, 'Open a change from Awaiting you first, then approve it.');
+    expect(err).toHaveBeenNthCalledWith(2, 'Open a change from Awaiting you first, then reject it.');
   });
 
   it('a changeset accept tells after about the drafts that were applied now, not the already applied', async () => {

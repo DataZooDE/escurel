@@ -218,7 +218,7 @@ test('work that waits on a person stands out: a Needs-you changeset with its dra
     'placeholder',
     'Review 2 changes from agent:supplier-risk',
   );
-  await expect(picker).toContainText('Apply all changes');
+  await expect(picker).toContainText('Approve all changes');
   await expect(picker).not.toContainText(/[0-9A-Z]{26}/);
   await stack.shot('02c-review-picker');
   await page.keyboard.press('Escape');
@@ -1103,7 +1103,7 @@ test('journey: Knowledge and Awaiting You rows lead to threads, runs and skills'
   const aw = pane(page, 'Awaiting You').getByRole('treeitem').first();
   await aw.click({ button: 'right' });
   const awaitingMenu = await menuItems(page);
-  for (const want of ['Open thread', 'Open run', 'View skill', 'Promote', 'Discard']) {
+  for (const want of ['Open thread', 'Open run', 'View skill', 'Approve', 'Reject']) {
     expect(awaitingMenu).toContain(want);
   }
   await page.keyboard.press('Escape');

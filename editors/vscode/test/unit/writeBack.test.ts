@@ -116,7 +116,7 @@ describe('writeBackLine', () => {
       'Last change sent to the source at 12:05 UTC: applied.',
     );
     expect(writeBackLine({ outcome: 'failed', at, draftId: 'd', attempts: 3 })).toBe(
-      'Last change to the source at 12:05 UTC could not be sent after 3 attempts. Promote it again from Awaiting You to retry.',
+      'Last change to the source at 12:05 UTC could not be sent after 3 attempts. Approve it again from Awaiting you to retry.',
     );
     expect(writeBackLine({ outcome: 'rejected', at, draftId: 'd', attempts: 1 })).toBe(
       'Last change to the source at 12:05 UTC was rejected by it. Propose it again with a different value.',
@@ -134,11 +134,11 @@ describe('describeWriteBackRefusal', () => {
   it('turns the gateway codes into plain advice', () => {
     expect(describeWriteBackRefusal('write_back_conflict', 'x')).toMatch(/changed upstream/i);
     expect(describeWriteBackRefusal('write_back_failed', 'could not be reached')).toMatch(
-      /Write-back failed/,
+      /Write-back failed.*approve it again to retry/,
     );
     expect(describeWriteBackRefusal('write_back_rejected', 'rejected')).toMatch(/rejected/);
     expect(describeWriteBackRefusal('write_back_unknown_outcome', 'x')).toMatch(
-      /not repeated|operator|check the source/i,
+      /reject the draft and propose again/,
     );
     expect(
       describeWriteBackRefusal(
@@ -161,7 +161,7 @@ describe('writeBackLine when nothing was sent', () => {
     expect(line).toMatch(/did not go through/);
     expect(line).toMatch(/could not be reached/);
     expect(line).not.toMatch(/0 attempts/);
-    expect(line).toMatch(/Promote it again/);
+    expect(line).toMatch(/Approve it again from Awaiting you/);
   });
 });
 

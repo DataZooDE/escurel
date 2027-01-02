@@ -78,7 +78,7 @@ export function checkBaseMoved(diff: Pick<DiffDraftResponse, 'base_moved'>): Bas
   }
   return {
     baseMoved: true,
-    warning: 'Target page moved under draft; promoting will conflict. Re-draft to resolve.',
+    warning: 'Target page moved under draft; approving will conflict. Re-draft to resolve.',
     hint: 'Re-draft',
   };
 }
@@ -130,8 +130,8 @@ export function buildChangesetQuickPickItems(
   const items: ChangesetQuickPickItem[] = [
     {
       action: 'promote_all',
-      label: '$(check) Apply all changes',
-      description: n === 1 ? `Apply the change: ${pages}` : `Apply all ${n} changes: ${pages}`,
+      label: '$(check) Approve all changes',
+      description: n === 1 ? `Approve the change: ${pages}` : `Approve all ${n} changes: ${pages}`,
     },
     {
       action: 'discard_all',

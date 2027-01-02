@@ -212,7 +212,7 @@ export class EscurelFileSystem implements vscode.FileSystemProvider, vscode.Disp
         // same draft would be noise.
         if (res.created) {
           void vscode.window.showInformationMessage(
-            `Held as draft ${res.draftId} — it is in "Awaiting you" until you promote it`,
+            `Held as draft ${res.draftId} — it is in "Awaiting you" until you approve it`,
           );
         }
         this.refreshAwaiting?.();

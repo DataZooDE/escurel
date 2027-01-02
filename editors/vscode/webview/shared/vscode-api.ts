@@ -9,9 +9,11 @@ export type InboxWebviewToHost =
   | { type: 'escurel-open-page'; pageId: string }
   | { type: 'escurel-open-run'; detail?: { runId?: string; eventId?: string } }
   | { type: 'escurel-start-runner' }
+  | { type: 'escurel-wikilink'; wikilink: string }
+  | { type: 'escurel-quick-capture' }
   | { type: 'escurel-inbox-ready' };
 
-interface VsCodeApi {
+export interface VsCodeApi {
   postMessage(
     message:
       | WebviewToHost
