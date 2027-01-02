@@ -26,4 +26,5 @@ zeroize = { version = "1.8", features = ["derive"] }
 libc = "0.2"
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3.27"
