@@ -167,10 +167,11 @@ pub enum PackCmd {
     },
     /// The subscribed skill packs and their pinned versions.
     List {
-        /// Kept for symmetry with the other pack commands; the gateway
-        /// is single-tenant, so the value is not sent anywhere.
+        /// Optional and ignored: kept for symmetry with the other pack
+        /// commands; the gateway is single-tenant, so the value is not sent
+        /// anywhere.
         #[arg(long)]
-        tenant: String,
+        tenant: Option<String>,
     },
     /// Propose a scrubbed pack candidate from this node's promotable
     /// skills (the L2→L3 harvest); writes the candidate tarball + its

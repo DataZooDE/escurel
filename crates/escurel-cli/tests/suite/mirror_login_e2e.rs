@@ -502,12 +502,17 @@ async fn mirror_login_onedrive_and_gdrive_run_live_device_flow_resolve_folder_an
     let doc_gd = cli.run_json(&["doctor"]);
     assert_eq!(doc_gd["ok"], json!(true), "doctor failed: {doc_gd}");
 
-    // 4. `doctor` flags insecure 0644 OAuth token and unsupported sync.kind!
+    // 4. `doctor` flags insecure 0644 OAuth token and unsupported sync.kind (exiting non-zero)!
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&gd_token, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let doc_bad_perm = cli.run_json(&["doctor"]);
+        let bad_perm_out = cli.cmd(&["doctor"]);
+        assert!(
+            !bad_perm_out.status.success(),
+            "0644 OAuth token must exit doctor non-zero"
+        );
+        let doc_bad_perm: Value = serde_json::from_slice(&bad_perm_out.stdout).unwrap();
         assert_eq!(
             doc_bad_perm["ok"],
             json!(false),
@@ -523,11 +528,141 @@ async fn mirror_login_onedrive_and_gdrive_run_live_device_flow_resolve_folder_an
             .replace("kind = \"gdrive\"", "kind = \"dropbox\""),
     )
     .unwrap();
-    let doc_bad_kind = cli.run_json(&["doctor"]);
+    let bad_kind_out = cli.cmd(&["doctor"]);
+    assert!(
+        !bad_kind_out.status.success(),
+        "unknown sync.kind must exit doctor non-zero"
+    );
+    let doc_bad_kind: Value = serde_json::from_slice(&bad_kind_out.stdout).unwrap();
     assert_eq!(
         doc_bad_kind["ok"],
         json!(false),
         "unknown sync.kind must fail doctor: {doc_bad_kind}"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mirror_login_gdrive_reads_client_secret_file_and_never_leaks_it() {
+    let seen_token_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_clone = Arc::clone(&seen_token_bodies);
+    let state = Arc::new(Mutex::new(OAuthAndDriveState {
+        expected_access_token: "live-secret-access-token".to_owned(),
+        ..Default::default()
+    }));
+    let st = Arc::clone(&state);
+    let (addr, server_task) = spawn_http_server(move |req| {
+        let mut s = st.lock().unwrap();
+        if req.method == "POST" && req.path == "/devicecode" {
+            return HttpResponse::json(
+                200,
+                json!({
+                    "device_code": "dev-code-secret",
+                    "user_code": "SEC-1234",
+                    "verification_uri": "https://verify.example.invalid/device",
+                    "expires_in": 300,
+                    "interval": 0
+                }),
+            );
+        }
+        if req.method == "POST" && req.path == "/token" {
+            bodies_clone
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&req.body).into_owned());
+            return HttpResponse::json(
+                200,
+                json!({
+                    "access_token": s.expected_access_token,
+                    "refresh_token": "live-refresh-secret",
+                    "expires_in": 3600,
+                    "token_type": "Bearer"
+                }),
+            );
+        }
+        if req.path == "/drive/v3/files" {
+            if req.method == "GET" {
+                return HttpResponse::json(200, json!({ "files": [] }));
+            }
+            if req.method == "POST" {
+                let meta: Value = serde_json::from_slice(&req.body).unwrap();
+                s.next_folder_id += 1;
+                let id = format!("gd-secret-folder-{}", s.next_folder_id);
+                let name = meta["name"].as_str().unwrap().to_owned();
+                let parent = meta["parents"][0].as_str().unwrap().to_owned();
+                s.folders.push((id.clone(), name, parent));
+                return HttpResponse::json(200, json!({ "id": id }));
+            }
+        }
+        HttpResponse::json(404, json!({}))
+    })
+    .await;
+
+    let cli = IsolatedCli::new();
+    cli.run_json(&[
+        "init",
+        "--workspace",
+        "acme",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+
+    let secret_value = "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65";
+    let secret_file = cli.root.path().join("gdrive-client-secret.txt");
+    std::fs::write(&secret_file, format!("{secret_value}\r\n")).unwrap();
+
+    let device_url = format!("http://{addr}/devicecode");
+    let token_url = format!("http://{addr}/token");
+    let api_base = format!("http://{addr}");
+
+    let out = cli.cmd(&[
+        "mirror",
+        "login",
+        "gdrive",
+        "--workspace",
+        "acme",
+        "--folder",
+        "Acme/SecretKB",
+        "--client-id",
+        "cid-gdrive-secret",
+        "--client-secret-file",
+        secret_file.to_str().unwrap(),
+        "--device-code-url",
+        &device_url,
+        "--token-url",
+        &token_url,
+        "--api-base",
+        &api_base,
+    ]);
+    assert!(
+        out.status.success(),
+        "mirror login --client-secret-file failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout_str.contains(secret_value) && !stderr_str.contains(secret_value),
+        "mirror login output must never leak client_secret"
+    );
+    let bodies = seen_token_bodies.lock().unwrap();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains(&format!("client_secret={secret_value}"))),
+        "token endpoint must receive client_secret from --client-secret-file, got: {bodies:?}"
+    );
+    let persisted_secret = cli.data_dir().join("oauth/acme-gdrive.client-secret");
+    assert_0600_file(&persisted_secret);
+    assert_eq!(
+        std::fs::read_to_string(&persisted_secret).unwrap().trim(),
+        secret_value
     );
 
     server_task.abort();

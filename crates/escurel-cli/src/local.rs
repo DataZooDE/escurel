@@ -173,6 +173,9 @@ pub struct MirrorLoginArgs {
     /// OAuth 2.0 public client ID.
     #[arg(long)]
     pub client_id: Option<String>,
+    /// Path to a file containing the OAuth 2.0 client secret (Google Drive desktop OAuth; keeps secrets off argv).
+    #[arg(long)]
+    pub client_secret_file: Option<PathBuf>,
     /// Optional human device label used in conflict copy filenames.
     #[arg(long)]
     pub device_name: Option<String>,
@@ -4007,7 +4010,7 @@ async fn cmd_mirror_login(
         crate::sync::SyncLoginArgs {
             provider: args.provider,
             client_id: args.client_id,
-            client_secret_file: None,
+            client_secret_file: args.client_secret_file,
             folder: args.folder,
             device_name: args.device_name,
             sync_secs: args.sync_secs,
@@ -4303,6 +4306,7 @@ ignore = [".obsidian/**", "*.tmp"]
                 provider: MirrorProviderArg::Onedrive,
                 folder: Some("Escurel/Acme".to_owned()),
                 client_id: None,
+                client_secret_file: None,
                 device_name: None,
                 sync_secs: None,
                 device_code_url: None,

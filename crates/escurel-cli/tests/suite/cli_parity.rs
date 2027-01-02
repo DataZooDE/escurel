@@ -69,7 +69,6 @@ const COVERAGE: &[(&str, Coverage)] = &[
     ("list_events", Agent(&["event", "list"])),
     ("list_snapshots", Agent(&["page", "snapshots"])),
     ("list_op_authors", Agent(&["page", "op-authors"])),
-    ("list_op_authors", Agent(&["page", "op-authors"])),
     ("assign_event", Agent(&["event", "assign"])),
     (
         "dismiss_event",
@@ -352,6 +351,11 @@ async fn every_server_tool_is_covered_by_the_cli() {
         .collect();
     let table: std::collections::BTreeSet<String> =
         COVERAGE.iter().map(|(name, _)| name.to_string()).collect();
+    assert_eq!(
+        COVERAGE.len(),
+        table.len(),
+        "COVERAGE contains duplicate tool entries — deduplicate cli_parity.rs"
+    );
 
     // 1. No unmapped server tool: a new tool must be classified here.
     let unmapped: Vec<&String> = live.difference(&table).collect();

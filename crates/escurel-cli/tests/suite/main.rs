@@ -20,6 +20,7 @@ mod backup_restore;
 mod cli_admin_e2e;
 mod cli_agent_token_e2e;
 mod cli_e2e;
+mod cli_ergo;
 mod cli_ingest_e2e;
 mod cli_kindfix_e2e;
 mod cli_parity;
