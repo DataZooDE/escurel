@@ -7,6 +7,7 @@ export const PERSONAL_PROFILE_TOOL_NAMES = [
   'search',
   'resolve',
   'expand',
+  'export_page',
   'neighbours',
   'update_page',
   'delete_page',

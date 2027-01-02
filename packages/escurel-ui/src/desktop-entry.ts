@@ -2,6 +2,8 @@
 // Zero tokens ever enter JS: TauriTransport delegates every call to Rust's `mcp_call_cmd`.
 export * from './shared/toolProfiles';
 export * from './shared/pairingLink';
+export { groupInboxEvents, type InboxGroup } from './shared/inboxGrouping';
+export { extractTriageParentId } from './shared/inboxCandidates';
 export * from './theme/theme.css';
 export * from './theme/nidorel-light.css';
 export * from './transport/tauri';

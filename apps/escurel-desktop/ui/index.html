@@ -102,8 +102,8 @@
         <div id="wizard-step-2" class="wizard-step hidden">
           <h1 class="onboarding-title">Name your knowledge base</h1>
           <p class="onboarding-desc">
-            Escurel creates your local knowledge base, seeds starter templates, and starts its private
-            loopback daemon.
+            Escurel creates your local knowledge base, adds starter templates, and starts its private
+            background service on this computer.
           </p>
           <div class="field">
             <label for="wizard-workspace-input">Knowledge base name</label>
@@ -124,7 +124,7 @@
                 data-pack="personal-kb"
                 aria-pressed="true"
               >
-                <div class="choice-card-title">personal-kb</div>
+                <div class="choice-card-title">Personal Knowledge Base</div>
                 <div class="choice-card-desc">Notes, projects, decisions, people, and documents</div>
               </button>
               <button
@@ -133,7 +133,7 @@
                 data-pack="project-memory"
                 aria-pressed="false"
               >
-                <div class="choice-card-title">project-memory</div>
+                <div class="choice-card-title">Project Memory</div>
                 <div class="choice-card-desc">Engineering specs, ADRs, and architecture notes</div>
               </button>
             </div>
@@ -145,7 +145,7 @@
             </div>
             <div class="summary-cell">
               <div class="summary-label">Starter pack</div>
-              <div id="wizard-summary-pack" class="summary-value">personal-kb</div>
+              <div id="wizard-summary-pack" class="summary-value">Personal Knowledge Base</div>
             </div>
             <div class="summary-cell summary-cell-wide">
               <div class="summary-label">Folder</div>
@@ -169,7 +169,7 @@
           </p>
           <div id="wizard-connectors" class="client-mini-grid"></div>
           <div class="inset-panel ob-prompts-panel">
-            <div class="inset-panel-label">Try asking Claude</div>
+            <div class="inset-panel-label">Try asking your AI assistant</div>
             <div id="wizard-starter-prompts" class="prompt-list"></div>
           </div>
           <div class="onboarding-actions">
@@ -357,10 +357,11 @@
           </button>
         </div>
       </aside>
+      <div id="sidebar-drawer-backdrop" class="sidebar-drawer-backdrop" aria-hidden="true"></div>
 
       <!-- Right Detail Pane -->
       <main class="detail-pane">
-        <!-- Mobile Compact Top Bar (shown on Android / <=767px) -->
+        <!-- Mobile Compact Top Bar (shown strictly on mobile shell) -->
         <header id="mobile-topbar" class="mobile-topbar">
           <div class="mobile-topbar-brand">
             <button id="mobile-topbar-back-btn" type="button" class="icon-btn mobile-topbar-back-btn hidden" aria-label="Back to Inbox list" title="Back">
@@ -702,7 +703,7 @@
                 <h2 id="explore-stopped-title" class="explore-empty-title">Start Escurel to browse your knowledge base</h2>
                 <p id="explore-stopped-desc" class="explore-empty-desc">
                   The local background daemon is stopped. Start it to browse skills, pages, links,
-                  and pending drafts for your active workspace.
+                  and pending drafts for your active knowledge base.
                 </p>
                 <div class="explore-empty-actions">
                   <button id="explore-start-daemon-btn" type="button" class="btn btn-primary">
@@ -880,7 +881,7 @@
                   <span class="chip">keyword only</span>
                 </div>
                 <p class="mode-card-desc">
-                  Fast local BM25 ranking inside DuckDB. Requires no API keys and keeps all text on
+                  Fast local full-text search. Requires no API keys and keeps all text on
                   this computer.
                 </p>
               </button>
@@ -960,7 +961,7 @@
                   </button>
                 </div>
                 <p id="embedding-key-hint" class="field-hint">
-                  Saved strictly inside OS app data with owner-only permissions (<code>0600</code>).
+                  Saved privately in your app settings folder, readable only by your user account.
                   Keys are never written into <code>~/Escurel/</code>.
                 </p>
               </div>
@@ -1256,10 +1257,10 @@
                 <div id="gw-pair-row" class="pref-row gw-pair-row">
                   <div class="pref-row-text">
                     <div class="pref-row-title">Pairing link</div>
-                    <div class="pref-row-desc">In the gateway Console, choose <strong>Pair Desktop</strong> and paste the pairing link here.</div>
+                    <div class="pref-row-desc">In the gateway Console, choose <strong>Pair a computer</strong> and paste the pairing link here.</div>
                   </div>
                   <div class="gw-pair-controls">
-                    <input id="gw-pair-uri-input" type="text" class="input gw-pair-input" placeholder="https://gateway.escurel.io/pair#v=3&amp;… or escurel-pair://v2?…" autocomplete="off" spellcheck="false" />
+                    <input id="gw-pair-uri-input" type="text" class="input gw-pair-input" placeholder="https://gateway.escurel.io/pair#v=3&amp;…" autocomplete="off" spellcheck="false" />
                     <button id="gw-pair-start-btn" type="button" class="btn btn-sm btn-primary gw-pair-btn">Pair</button>
                   </div>
                 </div>
@@ -1293,9 +1294,9 @@
                     <div id="net-proxy-mode-desc" class="pref-row-desc">Recommended for most people. Uses your computer's internet settings.</div>
                   </div>
                   <div id="net-proxy-mode-seg" class="inline-actions net-proxy-seg" role="radiogroup" aria-label="Proxy mode">
-                    <button type="button" class="btn btn-sm btn-primary" data-proxy-mode="automatic" aria-checked="true">Automatic</button>
-                    <button type="button" class="btn btn-sm" data-proxy-mode="manual" aria-checked="false">Manual</button>
-                    <button type="button" class="btn btn-sm" data-proxy-mode="direct" aria-checked="false">None</button>
+                    <button type="button" class="btn btn-sm btn-primary" role="radio" tabindex="0" data-proxy-mode="automatic" aria-checked="true">Automatic</button>
+                    <button type="button" class="btn btn-sm" role="radio" tabindex="-1" data-proxy-mode="manual" aria-checked="false">Manual</button>
+                    <button type="button" class="btn btn-sm" role="radio" tabindex="-1" data-proxy-mode="direct" aria-checked="false">None</button>
                   </div>
                 </div>
 
@@ -1431,7 +1432,7 @@
                       </span>
                     </div>
                     <div id="runner-status-desc" class="pref-row-desc">
-                      Runs local agent CLIs against captured events in this knowledge base. Stays off by default and binds strictly to loopback.
+                      Runs local agent CLIs against captured events in this knowledge base. Stays off by default and stays private on this computer.
                     </div>
                   </div>
                   <div class="header-btn-group">
@@ -1619,7 +1620,7 @@
                         spellcheck="false"
                       />
                       <p class="field-hint">
-                        Requires <code>https://</code> (or loopback <code>http://</code> for local testing).
+                        Requires <code>https://</code> (or local <code>http://</code> on this computer for testing).
                       </p>
                     </div>
                     <div class="field">
@@ -1634,7 +1635,7 @@
                         </button>
                       </div>
                       <p class="field-hint">
-                        Read strictly inside Rust; tokens never enter the WebView.
+                        Stored securely on this computer and never exposed to web views.
                       </p>
                     </div>
                     <div class="gw-form-actions">
@@ -1661,7 +1662,7 @@
                       </span>
                     </div>
                     <div id="mobile-companion-desc" class="pref-row-desc">
-                      Pair Escurel Mobile over Tailscale HTTPS with revocable, hashed companion tokens.
+                      Pair Escurel Mobile over a private Tailscale connection with revocable device access.
                     </div>
                   </div>
                   <button id="mobile-status-refresh-btn" type="button" class="btn btn-sm">
@@ -2007,7 +2008,7 @@
         </div>
       </main>
 
-      <!-- Mobile Bottom Navigation Bar (shown on Android / <=767px) -->
+      <!-- Mobile Bottom Navigation Bar (shown strictly on mobile shell) -->
       <nav id="mobile-bottom-nav" class="mobile-bottom-nav" aria-label="Mobile navigation">
         <button type="button" class="mobile-nav-tab" data-mobile-view="inbox" aria-label="Inbox">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2061,11 +2062,11 @@
             <label>Starter pack</label>
             <div id="add-ws-pack-cards" class="choice-card-grid">
               <button type="button" class="choice-card selected" data-pack="personal-kb" aria-pressed="true">
-                <div class="choice-card-title">personal-kb</div>
+                <div class="choice-card-title">Personal Knowledge Base</div>
                 <div class="choice-card-desc">Notes, decisions, docs</div>
               </button>
               <button type="button" class="choice-card" data-pack="project-memory" aria-pressed="false">
-                <div class="choice-card-title">project-memory</div>
+                <div class="choice-card-title">Project Memory</div>
                 <div class="choice-card-desc">Specs &amp; ADRs</div>
               </button>
             </div>
@@ -2264,7 +2265,7 @@
                   <button id="sync-client-secret-toggle" type="button" class="btn btn-sm btn-ghost">Show</button>
                 </div>
                 <p class="field-hint">
-                  Stored privately in OS app data (<code>0600</code>) — never in <code>config.toml</code> or your knowledge base.
+                  Stored privately in your app settings folder — never in your configuration file or knowledge base.
                 </p>
               </div>
 
@@ -2399,7 +2400,12 @@
             <h2 id="qc-modal-title" class="modal-title">Quick Capture</h2>
             <span class="chip chip-muted qc-shortcut-chip">⌘/Ctrl+⇧+N</span>
           </div>
-          <button id="qc-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
+          <button id="qc-close-btn" type="button" class="icon-btn" aria-label="Close">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
         </div>
 
         <div id="qc-form-body" class="modal-body qc-body">
@@ -2517,7 +2523,12 @@
       <div class="modal-sheet mobile-settings-sheet">
         <div class="modal-header">
           <h2 id="mobile-settings-title" class="modal-title">Settings</h2>
-          <button id="mobile-settings-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
+          <button id="mobile-settings-close-btn" type="button" class="icon-btn" aria-label="Close">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
         </div>
         <div class="modal-body mobile-settings-body">
           <div class="mobile-settings-section">
@@ -2571,10 +2582,19 @@
       <div class="modal-sheet mobile-connect-sheet">
         <div class="modal-header">
           <div class="mobile-connect-head-left">
-            <button id="mobile-pair-back-btn" type="button" class="icon-btn hidden" aria-label="Back">←</button>
+            <button id="mobile-pair-back-btn" type="button" class="icon-btn hidden" aria-label="Back">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m15 18-6-6 6-6" />
+              </svg>
+            </button>
             <h2 id="mobile-pair-sheet-title" class="modal-title">How do you want to connect?</h2>
           </div>
-          <button id="mobile-pair-sheet-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
+          <button id="mobile-pair-sheet-close-btn" type="button" class="icon-btn" aria-label="Close">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
         </div>
 
         <div class="modal-body qc-body">
