@@ -1,9 +1,9 @@
 ---
 name: escurel-knowledge
 description: >
-  Token-efficient reading, searching, linking, and writing in an Escurel knowledge
-  base via MCP tools (`search`, `resolve`, `expand`, `neighbours`, `list_skills`,
-  `list_instances`, `update_page`, `delete_page`, `provenance_ancestry`, `validate`,
+  Token-efficient reading, searching, exporting, linking, and writing in an Escurel knowledge
+  base via MCP tools (`search`, `resolve`, `expand`, `export_page`, `neighbours`, `list_skills`,
+  `list_instances`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry`, `validate`,
   `capture_event`, `list_events`, `list_inbox`, `assign_event`, `dismiss_event`, `query_instance`,
   `fetch_blob`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft`) and
   the `escurel` CLI. Use whenever recalling context, saving notes/decisions/projects/people,
@@ -28,14 +28,14 @@ user-invocable: false
 
 | Profile | Tools | Schema size | When to use |
 |---|---|---|---|
-| `personal` (default) | 10: `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry` | `< 8 KB` | Daily Claude Code & Claude Desktop use |
-| `knowledge` | 22 (`personal` + `fetch_blob`, `validate`, `capture_event`, `list_events`, `list_inbox`, `assign_event`, `dismiss_event`, `query_instance`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft`) | Compact | Workflows needing validation, events, inbox triage, blobs, stored queries, or draft review |
+| `personal` (default) | 19: `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `export_page`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry`, `capture_event`, `list_inbox`, `assign_event`, `dismiss_event`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft` | `< 16 KB` | Daily Claude Code & Claude Desktop use (KB CRUD, export, inbox triage, draft review) |
+| `knowledge` | 23 (`personal` + `fetch_blob`, `validate`, `list_events`, `query_instance`) | Compact | Workflows needing original blobs, validation, event history, or stored queries |
 | `agent` | All non-admin agent tools | Larger | Team agents using drafts (`create_draft`), sessions, or chat |
 | `full` | All tools including admin | Largest | Server operators & administrators |
 
 Per-request narrowing (`?profile=` or `X-Escurel-Profile`) can only narrow — never widen — the server's configured profile.
 
-**Held writes in `personal`:** when `list_skills` returns `open_draft_count`, that many visible drafts await review (the field is omitted when the count is zero). `personal` has no draft tools, so tell the user to review them with `escurel draft list` or by reconnecting with `?profile=knowledge`.
+**Held writes in `personal`:** when `list_skills` returns `open_draft_count`, that many visible drafts await review (the field is omitted when the count is zero). Inspect them directly with `list_drafts` / `diff_draft` and promote or reject them with `promote_draft` / `discard_draft` (or `escurel draft list`).
 
 ## Recall loop
 
