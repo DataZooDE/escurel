@@ -221,6 +221,8 @@ pub struct Indexer {
     pub(crate) workspace_data_root: std::sync::RwLock<Option<std::path::PathBuf>>,
     /// Who may write a skill page (`ESCUREL_SKILL_ADMIN_GROUPS`); the server installs it.
     pub(crate) skill_write_policy: std::sync::RwLock<crate::skill_pages::SkillWritePolicy>,
+    /// Lightweight atomic counters for ACL lookup/query instrumentation (P1-23).
+    pub(crate) acl_metrics: crate::acl::AclQueryMetrics,
 }
 
 /// Which physical tables [`Indexer::list_snapshots`] /
@@ -580,6 +582,7 @@ impl Indexer {
             credential_resolver: std::sync::RwLock::new(None),
             workspace_data_root: std::sync::RwLock::new(None),
             skill_write_policy: std::sync::RwLock::new(Default::default()),
+            acl_metrics: crate::acl::AclQueryMetrics::default(),
         })
     }
 

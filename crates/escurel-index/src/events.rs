@@ -1990,6 +1990,9 @@ impl Indexer {
     /// Deliberately NOT filtered by status — the caller distinguishes "still
     /// in the inbox" from "assigned to X", and both answers are useful.
     pub async fn get_event(&self, event_id: &str) -> Result<Option<EventInfo>, IndexerError> {
+        self.acl_metrics
+            .event_lookup_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let table = self.events_table();
         let tenant = self.events_tenant_scope().map(str::to_owned);
         let mut where_clauses = vec!["event_id = ?".to_owned()];
@@ -2006,6 +2009,69 @@ impl Indexer {
             .await?
             .into_iter()
             .next())
+    }
+
+    /// Fetch multiple events by `event_id` in batched `IN (...)` queries
+    /// (chunked to stay comfortably below SQL parameter limits), returning
+    /// every matching row keyed by `event_id`.
+    ///
+    /// Empty input performs zero DuckDB queries. Works identically across all
+    /// [`EventsBackend`] variants (`Local`, `AttachedLake`, `AttachedPostgres`)
+    /// and runs on a cloned read connection inside `blocking_section` so it
+    /// never holds `self.conn` or stalls Tokio worker threads.
+    pub async fn get_events_by_ids(
+        &self,
+        event_ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, EventInfo>, IndexerError> {
+        const BATCH_SIZE: usize = 500;
+        if event_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut seen = std::collections::HashSet::with_capacity(event_ids.len());
+        let unique: Vec<String> = event_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .map(str::to_owned)
+            .collect();
+        if unique.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let table = self.events_table();
+        let tenant = self.events_tenant_scope().map(str::to_owned);
+        let cols = select_cols(&table);
+        let conn = self.read_conn().await?;
+        crate::backend::blocking_section(|| -> Result<_, IndexerError> {
+            let mut out = std::collections::HashMap::with_capacity(unique.len());
+            for chunk in unique.chunks(BATCH_SIZE) {
+                self.acl_metrics
+                    .event_lookup_queries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let tenant_clause = if tenant.is_some() {
+                    " AND tenant = ?"
+                } else {
+                    ""
+                };
+                let sql = format!("{cols} WHERE event_id IN ({placeholders}){tenant_clause}");
+                let mut stmt = conn.prepare(&sql)?;
+                let mut bindings: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                if let Some(t) = tenant.as_deref() {
+                    bindings.push(t);
+                }
+                let rows: Vec<EventRow> = stmt
+                    .query_map(
+                        duckdb::params_from_iter(bindings.iter()),
+                        event_row_from_row,
+                    )?
+                    .collect::<duckdb::Result<Vec<_>>>()?;
+                for row in rows {
+                    let ev = event_from_row(row)?;
+                    out.insert(ev.event_id.clone(), ev);
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// The event's position in this tenant's capture sequence (`seq`, assigned

@@ -19,6 +19,7 @@
 //! the linked instance's `credential`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use escurel_md::{PageKind, YamlValue, parse};
 use serde_json::Value;
@@ -383,7 +384,7 @@ impl Indexer {
             return Ok(true);
         }
         let skills: Vec<crate::SkillInfo> = self.skill(skill).await?.into_iter().collect();
-        let ctx = self.acl_context(caller, &skills).await?;
+        let ctx = self.acl_context_inner(caller, &skills, false).await?;
         self.may_read_instance_in(&ctx, caller, skill, fm).await
     }
 
@@ -401,9 +402,21 @@ impl Indexer {
         caller: &AclCaller<'_>,
         skills: &[crate::SkillInfo],
     ) -> Result<AclContext, IndexerError> {
+        self.acl_context_inner(caller, skills, true).await
+    }
+
+    async fn acl_context_inner(
+        &self,
+        caller: &AclCaller<'_>,
+        skills: &[crate::SkillInfo],
+        all_skills_loaded: bool,
+    ) -> Result<AclContext, IndexerError> {
         if caller.is_admin {
             return Ok(AclContext::default());
         }
+        self.acl_metrics
+            .acl_context_builds
+            .fetch_add(1, Ordering::Relaxed);
         Ok(AclContext {
             // Reversed, so that the first entry of an id wins, as in `Indexer::skill`.
             skills: skills
@@ -423,6 +436,7 @@ impl Indexer {
             defaults: self.tenant_acl_defaults().await?,
             groups: self.caller_groups(caller).await?,
             owners: tokio::sync::Mutex::new(HashMap::new()),
+            all_skills_loaded,
         })
     }
 
@@ -483,36 +497,12 @@ impl Indexer {
         {
             return Ok(true);
         }
-        self.read_by_reference(
+        self.read_by_reference_with(
+            ctx,
             caller,
             skill,
             acl.as_ref(),
             owner_field.as_deref(),
-            instance_acl_disabled,
-            fm,
-        )
-        .await
-    }
-
-    /// The ordinary read decision: the instance's own block, then the skill's, then the tenant
-    /// default, with the structural `owner` group.
-    async fn read_by_policy(
-        &self,
-        caller: &AclCaller<'_>,
-        acl: Option<&AclPolicy>,
-        owner_field: Option<&str>,
-        instance_acl_disabled: bool,
-        fm: &Value,
-    ) -> Result<bool, IndexerError> {
-        let defaults = self.tenant_acl_defaults().await?;
-        let groups = self.caller_groups(caller).await?;
-        self.read_by_policy_with(
-            &defaults,
-            &groups,
-            None,
-            caller,
-            acl,
-            owner_field,
             instance_acl_disabled,
             fm,
         )
@@ -582,8 +572,10 @@ impl Indexer {
     /// and that event's capturer may read the instance by the ordinary rules (so a requester cannot
     /// name somebody else's attachment). The capturer is judged by subject and stored membership:
     /// their token groups are not known after the fact.
-    async fn read_by_reference(
+    #[allow(clippy::too_many_arguments)]
+    async fn read_by_reference_with(
         &self,
+        ctx: &AclContext,
         caller: &AclCaller<'_>,
         skill: &str,
         acl: Option<&AclPolicy>,
@@ -594,7 +586,7 @@ impl Indexer {
         let Some(granted) = acl.and_then(|a| a.read_referenced.as_ref()) else {
             return Ok(false);
         };
-        if !intersects(granted, &self.caller_groups(caller).await?) {
+        if !intersects(granted, &ctx.groups) {
             return Ok(false);
         }
         let Some(id) = fm
@@ -612,7 +604,11 @@ impl Indexer {
             let links = escurel_md::wikilink::parse_wikilinks(&event.body)
                 .into_iter()
                 .any(|wl| wl.skill.as_deref() == Some(skill) && wl.id.as_deref() == Some(id));
-            if !links || !self.may_read_event_by_grant(caller, &event).await? {
+            if !links
+                || !self
+                    .may_read_event_by_grant_with(Some(ctx), caller, &event)
+                    .await?
+            {
                 continue;
             }
             let Some(capturer) = captured_by(&event.provenance) else {
@@ -622,8 +618,18 @@ impl Indexer {
                 subject: capturer,
                 ..AclCaller::default()
             };
+            let cap_groups = self.caller_groups(&as_capturer).await?;
             if self
-                .read_by_policy(&as_capturer, acl, owner_field, instance_acl_disabled, fm)
+                .read_by_policy_with(
+                    &ctx.defaults,
+                    &cap_groups,
+                    None,
+                    &as_capturer,
+                    acl,
+                    owner_field,
+                    instance_acl_disabled,
+                    fm,
+                )
                 .await?
             {
                 return Ok(true);
@@ -639,6 +645,33 @@ impl Indexer {
         caller: &AclCaller<'_>,
         event: &crate::EventInfo,
     ) -> Result<bool, IndexerError> {
+        self.may_read_event_by_grant_with(None, caller, event).await
+    }
+
+    async fn may_read_event_by_grant_with(
+        &self,
+        ctx: Option<&AclContext>,
+        caller: &AclCaller<'_>,
+        event: &crate::EventInfo,
+    ) -> Result<bool, IndexerError> {
+        if let Some(ctx) = ctx {
+            if let Some((acl, _, _)) = ctx.skills.get(&event.label_skill) {
+                let Some(granted) = acl.as_ref().and_then(|a| a.read_events.as_ref()) else {
+                    return Ok(false);
+                };
+                return Ok(intersects(granted, &ctx.groups));
+            }
+            if ctx.all_skills_loaded {
+                return Ok(false);
+            }
+            let Some((Some(acl), _, _)) = self.skill_acl(&event.label_skill).await? else {
+                return Ok(false);
+            };
+            let Some(granted) = acl.read_events.as_ref() else {
+                return Ok(false);
+            };
+            return Ok(intersects(granted, &ctx.groups));
+        }
         let Some((Some(acl), _, _)) = self.skill_acl(&event.label_skill).await? else {
             return Ok(false);
         };
@@ -1155,6 +1188,78 @@ impl Indexer {
         self.may_review_kind(caller, path_skill).await
     }
 
+    /// [`Self::may_review_kind`] evaluated against a hoisted [`AclContext`]
+    /// with zero DuckDB queries.
+    #[must_use]
+    pub fn may_review_kind_in(
+        &self,
+        ctx: &AclContext,
+        caller: &AclCaller<'_>,
+        skill: &str,
+    ) -> bool {
+        if caller.is_admin {
+            return true;
+        }
+        if skill.is_empty()
+            || caller.agent.is_some()
+            || caller.agent_skill.is_some()
+            || crate::system_skills::is_admin_only_skill(skill)
+        {
+            return false;
+        }
+        let Some((acl, _, _)) = ctx.skills.get(skill) else {
+            return false;
+        };
+        let update = resolve_policy_with(&[None, acl.clone()], Verb::Update, &ctx.defaults);
+        let create = resolve_policy_with(&[None, acl.clone()], Verb::Create, &ctx.defaults);
+        let matches = |policy: &[String]| {
+            policy
+                .iter()
+                .any(|g| g != "owner" && ctx.groups.contains(g))
+        };
+        matches(&update) && matches(&create)
+    }
+
+    /// [`Self::may_review_new_page`] evaluated against a hoisted [`AclContext`]
+    /// with zero DuckDB queries.
+    #[must_use]
+    pub fn may_review_new_page_in(
+        &self,
+        ctx: &AclContext,
+        caller: &AclCaller<'_>,
+        page_id: &str,
+        content: &str,
+    ) -> bool {
+        if caller.agent_write_denied(page_id) {
+            return false;
+        }
+        if caller.is_admin {
+            return true;
+        }
+        let Ok(parsed) = parse(content) else {
+            return false;
+        };
+        if parsed.frontmatter.page_kind != PageKind::Instance
+            || crate::system_skills::is_admin_only_path(page_id)
+            || crate::system_skills::declares_admin_only(&parsed.frontmatter)
+        {
+            return false;
+        }
+        let Some((path_skill, _)) = crate::backend::rows::split_instance_page_id(page_id) else {
+            return false;
+        };
+        let declared = parsed
+            .frontmatter
+            .fields
+            .get("skill")
+            .and_then(YamlValue::as_str)
+            .unwrap_or("");
+        if declared != path_skill {
+            return false;
+        }
+        self.may_review_kind_in(ctx, caller, path_skill)
+    }
+
     /// Whether `caller` may read/append a chat group's history. The chat is
     /// owned by the [`CHAT_OWNER_SKILL`] instance whose id == `chat_group_id`
     /// (its `owner_field` value, e.g. `community_member.credential`). Admin
@@ -1195,14 +1300,25 @@ impl Indexer {
         &self,
         event: &crate::EventInfo,
     ) -> Result<bool, IndexerError> {
+        self.requires_private_event_acl_in(&EventAclContext::default(), event)
+            .await
+    }
+
+    /// [`Self::requires_private_event_acl`] evaluated against a hoisted [`EventAclContext`].
+    pub async fn requires_private_event_acl_in(
+        &self,
+        ctx: &EventAclContext,
+        event: &crate::EventInfo,
+    ) -> Result<bool, IndexerError> {
         if event.requires_private_event_acl() {
             return Ok(true);
         }
-        Ok(self.improvement_root(event).await?.is_some())
+        Ok(self.improvement_root_in(ctx, event).await?.is_some())
     }
 
-    async fn improvement_root(
+    async fn improvement_root_in(
         &self,
+        ctx: &EventAclContext,
         event: &crate::EventInfo,
     ) -> Result<Option<crate::EventInfo>, IndexerError> {
         let Some(root_id) = event
@@ -1213,9 +1329,230 @@ impl Indexer {
             return Ok(None);
         };
         Ok(self
-            .get_event(root_id)
+            .lookup_event_in(ctx, root_id)
             .await?
             .filter(|root| root.label_skill == "escurel-skill-improvement"))
+    }
+
+    /// Build a hoisted [`EventAclContext`] for evaluating [`Self::requires_private_event_acl_in`]
+    /// and [`Self::may_read_event_in`] across `events` in O(1) DuckDB queries.
+    ///
+    /// When `full_acl` is `false` (e.g. `EventAclMode::Off`), only related events needed
+    /// for private-lineage protection are batched — no `AclContext` or target pages are
+    /// loaded. Admins and runners short-circuit with zero DuckDB queries.
+    pub async fn event_acl_context_for_mode(
+        &self,
+        caller: &AclCaller<'_>,
+        events: &[crate::EventInfo],
+        full_acl: bool,
+        existing_skills: Option<&[crate::SkillInfo]>,
+    ) -> Result<EventAclContext, IndexerError> {
+        if events.is_empty() || caller.is_admin || caller.may_keep_books() {
+            return Ok(EventAclContext::default());
+        }
+
+        // 1. Collect all unique related event IDs referenced by `events` (1-hop).
+        let mut prefetched_event_ids: HashSet<String> = HashSet::new();
+        let mut event_ids_vec: Vec<String> = Vec::new();
+        let mut push_event_id = |id: &str| {
+            if prefetched_event_ids.insert(id.to_owned()) {
+                event_ids_vec.push(id.to_owned());
+            }
+        };
+        for e in events {
+            if let Some(root_id) = e.root_event_id.as_deref()
+                && (root_id != e.event_id
+                    || e.label_skill == "escurel:skill-evaluation"
+                    || e.is_private_evolve_event())
+            {
+                push_event_id(root_id);
+            }
+            if full_acl
+                && e.kind == crate::EventKind::System
+                && e.label_skill == "escurel:run"
+                && e.instance_page_id.is_none()
+                && let Some(run_id) = e.run_id.as_deref().filter(|r| !r.is_empty())
+                && let Some(root_id) = e.root_event_id.as_deref().filter(|r| !r.is_empty())
+                && root_id != e.event_id
+            {
+                let started_id = format!("run:{run_id}:started");
+                push_event_id(&started_id);
+                push_event_id(root_id);
+            }
+        }
+        let prefetched_events = if event_ids_vec.is_empty() {
+            HashMap::new()
+        } else {
+            let refs: Vec<&str> = event_ids_vec.iter().map(String::as_str).collect();
+            self.get_events_by_ids(&refs).await?
+        };
+
+        if !full_acl {
+            return Ok(EventAclContext {
+                acl: None,
+                events: prefetched_events,
+                prefetched_event_ids,
+                pages: HashMap::new(),
+                prefetched_page_ids: HashSet::new(),
+            });
+        }
+
+        // 2. Build ONE `AclContext` for the whole batch.
+        let owned_skills;
+        let skills_slice = match existing_skills {
+            Some(s) => s,
+            None => {
+                owned_skills = self.list_skills().await?;
+                &owned_skills
+            }
+        };
+        let acl = self.acl_context(caller, skills_slice).await?;
+
+        // 3. Collect unique `instance_page_id` targets for events that will actually
+        //    consult their filed instance page (skipping private-lineage and
+        //    `acl.read_events`-granted rows that short-circuit earlier).
+        let mut prefetched_page_ids: HashSet<String> = HashSet::new();
+        let mut page_ids_vec: Vec<String> = Vec::new();
+        for e in events {
+            let Some(page_id) = e.instance_page_id.as_deref() else {
+                continue;
+            };
+            let is_improvement_descendant = e
+                .root_event_id
+                .as_deref()
+                .filter(|r| *r != e.event_id)
+                .and_then(|r| prefetched_events.get(r))
+                .is_some_and(|root| root.label_skill == "escurel-skill-improvement");
+            if e.requires_private_event_acl() || is_improvement_descendant {
+                continue;
+            }
+            if let Some((Some(skill_acl), _, _)) = acl.skills.get(&e.label_skill)
+                && let Some(granted) = skill_acl.read_events.as_ref()
+                && intersects(granted, &acl.groups)
+            {
+                continue;
+            }
+            if prefetched_page_ids.insert(page_id.to_owned()) {
+                page_ids_vec.push(page_id.to_owned());
+            }
+        }
+        let prefetched_pages = if page_ids_vec.is_empty() {
+            HashMap::new()
+        } else {
+            let refs: Vec<&str> = page_ids_vec.iter().map(String::as_str).collect();
+            self.page_acl_targets_by_ids(&refs).await?
+        };
+
+        Ok(EventAclContext {
+            acl: Some(acl),
+            events: prefetched_events,
+            prefetched_event_ids,
+            pages: prefetched_pages,
+            prefetched_page_ids,
+        })
+    }
+
+    /// Convenience wrapper for [`Self::event_acl_context_for_mode`] with `full_acl = true`.
+    pub async fn event_acl_context(
+        &self,
+        caller: &AclCaller<'_>,
+        events: &[crate::EventInfo],
+    ) -> Result<EventAclContext, IndexerError> {
+        self.event_acl_context_for_mode(caller, events, true, None)
+            .await
+    }
+
+    async fn lookup_event_in(
+        &self,
+        ctx: &EventAclContext,
+        event_id: &str,
+    ) -> Result<Option<crate::EventInfo>, IndexerError> {
+        if ctx.prefetched_event_ids.contains(event_id) {
+            return Ok(ctx.events.get(event_id).cloned());
+        }
+        self.get_event(event_id).await
+    }
+
+    async fn lookup_page_acl_in(
+        &self,
+        ctx: &EventAclContext,
+        page_id: &str,
+    ) -> Result<Option<(String, Value)>, IndexerError> {
+        if ctx.prefetched_page_ids.contains(page_id) {
+            return Ok(ctx.pages.get(page_id).cloned());
+        }
+        self.page_acl_target(page_id).await
+    }
+
+    async fn page_acl_target(
+        &self,
+        page_id: &str,
+    ) -> Result<Option<(String, Value)>, IndexerError> {
+        let mut map = self.page_acl_targets_by_ids(&[page_id]).await?;
+        Ok(map.remove(page_id))
+    }
+
+    async fn page_acl_targets_by_ids(
+        &self,
+        page_ids: &[&str],
+    ) -> Result<HashMap<String, (String, Value)>, IndexerError> {
+        const BATCH_SIZE: usize = 500;
+        if page_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut seen = HashSet::with_capacity(page_ids.len());
+        let unique: Vec<String> = page_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .map(str::to_owned)
+            .collect();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.read_conn().await?;
+        crate::backend::blocking_section(|| -> Result<_, IndexerError> {
+            let mut out = HashMap::with_capacity(unique.len());
+            for chunk in unique.chunks(BATCH_SIZE) {
+                self.acl_metrics
+                    .page_acl_queries
+                    .fetch_add(1, Ordering::Relaxed);
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT page_id, skill, frontmatter::VARCHAR \
+                     FROM pages WHERE scenario IS NULL AND page_id IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let bindings: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                let rows = stmt
+                    .query_map(duckdb::params_from_iter(bindings.iter()), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<duckdb::Result<Vec<_>>>()?;
+                for (pid, skill, fm_json) in rows {
+                    let fm: Value = serde_json::from_str(&fm_json)?;
+                    out.insert(pid, (skill, fm));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    async fn may_read_instance_with(
+        &self,
+        acl: Option<&AclContext>,
+        caller: &AclCaller<'_>,
+        skill: &str,
+        fm: &Value,
+    ) -> Result<bool, IndexerError> {
+        match acl {
+            Some(ctx) => self.may_read_instance_in(ctx, caller, skill, fm).await,
+            None => self.may_read_instance(caller, skill, fm).await,
+        }
     }
 
     /// Whether `caller` may see event `event`.
@@ -1256,13 +1593,24 @@ impl Indexer {
         caller: &AclCaller<'_>,
         event: &crate::EventInfo,
     ) -> Result<bool, IndexerError> {
+        self.may_read_event_in(&EventAclContext::default(), caller, event)
+            .await
+    }
+
+    /// [`Self::may_read_event`] evaluated against a hoisted [`EventAclContext`].
+    pub async fn may_read_event_in(
+        &self,
+        ctx: &EventAclContext,
+        caller: &AclCaller<'_>,
+        event: &crate::EventInfo,
+    ) -> Result<bool, IndexerError> {
         // A runner reads every event: it must see what it may claim (#828).
         if caller.is_admin || caller.may_keep_books() {
             return Ok(true);
         }
         // A private request remains the boundary for every output in its lineage,
         // including ordinary run/review labels filed against a public skill page.
-        if let Some(root) = self.improvement_root(event).await? {
+        if let Some(root) = self.improvement_root_in(ctx, event).await? {
             return Ok(root.provenance["captured_by"].as_str() == Some(caller.subject));
         }
         if event.label_skill == "escurel-skill-improvement" {
@@ -1272,7 +1620,7 @@ impl Indexer {
             let Some(id) = event.root_event_id.as_deref() else {
                 return Ok(false);
             };
-            let Some(root) = self.get_event(id).await? else {
+            let Some(root) = self.lookup_event_in(ctx, id).await? else {
                 return Ok(false);
             };
             return Ok(root.label_skill == "escurel-skill-improvement"
@@ -1290,7 +1638,7 @@ impl Indexer {
             let Some(root_id) = event.root_event_id.as_deref() else {
                 return Ok(false);
             };
-            let Some(root) = self.get_event(root_id).await? else {
+            let Some(root) = self.lookup_event_in(ctx, root_id).await? else {
                 return Ok(false);
             };
             let expected_root =
@@ -1301,7 +1649,10 @@ impl Indexer {
         }
         // The `acl.read_events` grant: the label's skill opens every event under it to the listed
         // groups, objectless or filed (a service worker draining one request label).
-        if self.may_read_event_by_grant(caller, event).await? {
+        if self
+            .may_read_event_by_grant_with(ctx.acl.as_ref(), caller, event)
+            .await?
+        {
             return Ok(true);
         }
         // Narrow rule for `escurel:run` system events: never fall back to
@@ -1311,10 +1662,10 @@ impl Indexer {
         // captured by this exact authenticated subject in this same workspace.
         if event.kind == crate::EventKind::System && event.label_skill == "escurel:run" {
             return match event.instance_page_id.as_deref() {
-                None => self.may_read_own_run_event(caller, event).await,
-                Some(page_id) => match self.expand(page_id, None, None).await? {
-                    Some(expanded) => {
-                        self.may_read_instance(caller, &expanded.page.skill, &expanded.frontmatter)
+                None => self.may_read_own_run_event_in(ctx, caller, event).await,
+                Some(page_id) => match self.lookup_page_acl_in(ctx, page_id).await? {
+                    Some((skill, fm)) => {
+                        self.may_read_instance_with(ctx.acl.as_ref(), caller, &skill, &fm)
                             .await
                     }
                     None => Ok(false),
@@ -1325,9 +1676,9 @@ impl Indexer {
         // page that does not exist falls through rather than deciding on a
         // dangling pointer.
         let ordinary = if let Some(page_id) = event.instance_page_id.as_deref()
-            && let Some(expanded) = self.expand(page_id, None, None).await?
+            && let Some((skill, fm)) = self.lookup_page_acl_in(ctx, page_id).await?
         {
-            self.may_read_instance(caller, &expanded.page.skill, &expanded.frontmatter)
+            self.may_read_instance_with(ctx.acl.as_ref(), caller, &skill, &fm)
                 .await?
         } else {
             // (3)/(4) Un-triaged → the capturing subject, or ungated when none
@@ -1347,15 +1698,16 @@ impl Indexer {
         if event.kind != crate::EventKind::User {
             return Ok(false);
         }
-        self.captured_the_root_of(caller, event).await
+        self.captured_the_root_of_in(ctx, caller, event).await
     }
 
     /// Narrow check for unfiled `escurel:run` system events: ignores
     /// `event.provenance["captured_by"]` and requires both a matching
     /// server-stored `run:<run_id>:started` anchor and a genuine `user`
     /// lineage root captured by `caller.subject` in this workspace/tenant.
-    async fn may_read_own_run_event(
+    async fn may_read_own_run_event_in(
         &self,
+        ctx: &EventAclContext,
         caller: &AclCaller<'_>,
         event: &crate::EventInfo,
     ) -> Result<bool, IndexerError> {
@@ -1369,7 +1721,7 @@ impl Indexer {
             return Ok(false);
         }
         let started_id = format!("run:{run_id}:started");
-        let Some(started) = self.get_event(&started_id).await? else {
+        let Some(started) = self.lookup_event_in(ctx, &started_id).await? else {
             return Ok(false);
         };
         if started.kind != crate::EventKind::System
@@ -1381,7 +1733,7 @@ impl Indexer {
         {
             return Ok(false);
         }
-        let Some(root) = self.get_event(root_id).await? else {
+        let Some(root) = self.lookup_event_in(ctx, root_id).await? else {
             return Ok(false);
         };
         let is_root = root
@@ -1396,8 +1748,9 @@ impl Indexer {
     /// Whether `caller` captured the root of the lineage `event` belongs to (`root_event_id`,
     /// set from `provenance.runner|review.root_event_id` at capture). A root names itself or no
     /// root; an event that is its own root is not a reply.
-    async fn captured_the_root_of(
+    async fn captured_the_root_of_in(
         &self,
+        ctx: &EventAclContext,
         caller: &AclCaller<'_>,
         event: &crate::EventInfo,
     ) -> Result<bool, IndexerError> {
@@ -1408,7 +1761,7 @@ impl Indexer {
         else {
             return Ok(false);
         };
-        let Some(root) = self.get_event(root_id).await? else {
+        let Some(root) = self.lookup_event_in(ctx, root_id).await? else {
             return Ok(false);
         };
         let is_root = root
@@ -1566,6 +1919,9 @@ impl Indexer {
         &self,
         skill: &str,
     ) -> Result<Option<(Option<AclPolicy>, Option<String>, bool)>, IndexerError> {
+        self.acl_metrics
+            .skill_acl_queries
+            .fetch_add(1, Ordering::Relaxed);
         Ok(self
             .skill(skill)
             .await?
@@ -1672,6 +2028,9 @@ impl Indexer {
         &self,
         caller: &AclCaller<'_>,
     ) -> Result<HashSet<String>, IndexerError> {
+        self.acl_metrics
+            .caller_groups_queries
+            .fetch_add(1, Ordering::Relaxed);
         let mut groups = HashSet::new();
         groups.insert("public".to_owned());
         for g in caller.token_groups {
@@ -1718,6 +2077,9 @@ impl Indexer {
     /// Read fresh on each decision (no caching) so a meta-skill edit takes
     /// effect immediately; a single indexed row lookup.
     pub(crate) async fn tenant_acl_defaults(&self) -> Result<AclPolicy, IndexerError> {
+        self.acl_metrics
+            .tenant_defaults_queries
+            .fetch_add(1, Ordering::Relaxed);
         let conn = self.conn.lock().await;
         let fm_json: Option<String> = conn
             .query_row(
@@ -1946,6 +2308,61 @@ impl Indexer {
         // Direct value (e.g. community_member.credential) is the owner sub.
         Ok(Some(raw.to_owned()))
     }
+    /// Snapshot of ACL-related DuckDB lookup counters since construction or the
+    /// last [`Self::reset_acl_query_metrics`] call.
+    #[must_use]
+    pub fn acl_query_metrics(&self) -> AclQuerySnapshot {
+        self.acl_metrics.snapshot()
+    }
+
+    /// Zero all ACL-related lookup counters (used by perf/N+1 regression tests).
+    pub fn reset_acl_query_metrics(&self) {
+        self.acl_metrics.reset();
+    }
+}
+
+/// Atomic counters tracking DuckDB lookups performed on ACL read/filter paths.
+#[derive(Default)]
+pub(crate) struct AclQueryMetrics {
+    pub(crate) acl_context_builds: AtomicU64,
+    pub(crate) tenant_defaults_queries: AtomicU64,
+    pub(crate) caller_groups_queries: AtomicU64,
+    pub(crate) skill_acl_queries: AtomicU64,
+    pub(crate) event_lookup_queries: AtomicU64,
+    pub(crate) page_acl_queries: AtomicU64,
+}
+
+impl AclQueryMetrics {
+    fn snapshot(&self) -> AclQuerySnapshot {
+        AclQuerySnapshot {
+            acl_context_builds: self.acl_context_builds.load(Ordering::Relaxed),
+            tenant_defaults_queries: self.tenant_defaults_queries.load(Ordering::Relaxed),
+            caller_groups_queries: self.caller_groups_queries.load(Ordering::Relaxed),
+            skill_acl_queries: self.skill_acl_queries.load(Ordering::Relaxed),
+            event_lookup_queries: self.event_lookup_queries.load(Ordering::Relaxed),
+            page_acl_queries: self.page_acl_queries.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset(&self) {
+        self.acl_context_builds.store(0, Ordering::Relaxed);
+        self.tenant_defaults_queries.store(0, Ordering::Relaxed);
+        self.caller_groups_queries.store(0, Ordering::Relaxed);
+        self.skill_acl_queries.store(0, Ordering::Relaxed);
+        self.event_lookup_queries.store(0, Ordering::Relaxed);
+        self.page_acl_queries.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Point-in-time snapshot of ACL DuckDB lookup counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AclQuerySnapshot {
+    pub acl_context_builds: u64,
+    pub tenant_defaults_queries: u64,
+    pub caller_groups_queries: u64,
+    pub skill_acl_queries: u64,
+    pub event_lookup_queries: u64,
+    pub page_acl_queries: u64,
 }
 
 type OwnerMemo = tokio::sync::Mutex<HashMap<String, Option<String>>>;
@@ -1958,6 +2375,43 @@ pub struct AclContext {
     defaults: AclPolicy,
     groups: HashSet<String>,
     owners: OwnerMemo,
+    all_skills_loaded: bool,
+}
+
+/// A per-batch ACL snapshot for evaluating [`Indexer::requires_private_event_acl_in`]
+/// and [`Indexer::may_read_event_in`] over a slice of events in O(1) DuckDB queries.
+#[derive(Default)]
+pub struct EventAclContext {
+    acl: Option<AclContext>,
+    events: HashMap<String, crate::EventInfo>,
+    prefetched_event_ids: HashSet<String>,
+    pages: HashMap<String, (String, Value)>,
+    prefetched_page_ids: HashSet<String>,
+}
+
+impl EventAclContext {
+    /// Wrap an already-prefetched map of events (e.g. from batched draft
+    /// improvement-request resolution) so [`Indexer::may_read_event_in`]
+    /// reuses them with zero extra event lookups.
+    #[must_use]
+    pub fn from_prefetched_events(
+        events: HashMap<String, crate::EventInfo>,
+        prefetched_event_ids: HashSet<String>,
+    ) -> Self {
+        Self {
+            acl: None,
+            events,
+            prefetched_event_ids,
+            pages: HashMap::new(),
+            prefetched_page_ids: HashSet::new(),
+        }
+    }
+
+    /// Borrow the prefetched events map.
+    #[must_use]
+    pub fn prefetched_events(&self) -> &HashMap<String, crate::EventInfo> {
+        &self.events
+    }
 }
 
 /// The `acl:` block an INSTANCE declares in its own frontmatter (#351),

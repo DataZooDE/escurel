@@ -269,6 +269,10 @@ pub(super) async fn may_see(
     caller: &AclCaller<'_>,
     draft: &escurel_index::drafts::DraftInfo,
 ) -> Result<bool, JsonRpcError> {
+    // Admin bypasses both `may_read_event` (for improvement requests) and instance ACLs.
+    if caller.is_admin {
+        return Ok(true);
+    }
     if let Some(request) = super::skill_improvement::request_for_draft(
         indexer,
         draft.event_id.as_deref(),
@@ -282,7 +286,7 @@ pub(super) async fn may_see(
             .map_err(|e| JsonRpcError::internal(format!("improvement draft ACL: {e}")));
     }
     // The person's own draft (under any of their subjects): they already have the bytes.
-    if caller.is_admin || caller.is_same_person(&draft.author) {
+    if caller.is_same_person(&draft.author) {
         return Ok(true);
     }
     // A store proposal is an edit made outside escurel: who may see it is
@@ -324,6 +328,135 @@ pub(super) async fn may_see(
         .may_read_instance(caller, &skill, &fm)
         .await
         .map_err(|e| JsonRpcError::internal(format!("draft acl: {e}")))
+}
+
+/// Per-batch visibility context for evaluating [`may_see`] across many drafts
+/// (`open_draft_count`, `collect_pending_drafts_for_caller`, `tool_list_changesets`,
+/// `changeset_members`) in O(1) DuckDB queries:
+/// - Batched `IN (...)` lookup for `skill_improvement::request_for_draft`
+/// - At most ONE lazily-built [`escurel_index::AclContext`] (preserving `OwnerMemo`
+///   and reusing preloaded `skills` from `list_skills` when available).
+struct DraftVisibilityContext<'s> {
+    event_acl: escurel_index::acl::EventAclContext,
+    acl: Option<escurel_index::AclContext>,
+    preloaded_skills: Option<&'s [escurel_index::SkillInfo]>,
+}
+
+impl<'s> DraftVisibilityContext<'s> {
+    async fn prepare(
+        indexer: &Indexer,
+        caller: &AclCaller<'_>,
+        drafts: &[&DraftInfo],
+        preloaded_skills: Option<&'s [escurel_index::SkillInfo]>,
+    ) -> Result<Self, JsonRpcError> {
+        if caller.is_admin || drafts.is_empty() {
+            return Ok(Self {
+                event_acl: escurel_index::acl::EventAclContext::default(),
+                acl: None,
+                preloaded_skills,
+            });
+        }
+        let (events, queried) = super::skill_improvement::prefetch_request_events(
+            indexer,
+            drafts
+                .iter()
+                .map(|d| (d.event_id.as_deref(), d.root_event_id.as_deref())),
+        )
+        .await?;
+        Ok(Self {
+            event_acl: escurel_index::acl::EventAclContext::from_prefetched_events(events, queried),
+            acl: None,
+            preloaded_skills,
+        })
+    }
+
+    async fn ensure_acl(
+        &mut self,
+        indexer: &Indexer,
+        caller: &AclCaller<'_>,
+    ) -> Result<&escurel_index::AclContext, JsonRpcError> {
+        if self.acl.is_none() {
+            let owned_skills;
+            let skills_slice = match self.preloaded_skills {
+                Some(s) => s,
+                None => {
+                    owned_skills = indexer
+                        .list_skills()
+                        .await
+                        .map_err(|e| JsonRpcError::internal(format!("draft acl skills: {e}")))?;
+                    &owned_skills
+                }
+            };
+            let ctx = indexer
+                .acl_context(caller, skills_slice)
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("draft acl context: {e}")))?;
+            self.acl = Some(ctx);
+        }
+        Ok(self.acl.as_ref().expect("initialized above"))
+    }
+
+    async fn may_see(
+        &mut self,
+        indexer: &Indexer,
+        caller: &AclCaller<'_>,
+        draft: &DraftInfo,
+    ) -> Result<bool, JsonRpcError> {
+        if caller.is_admin {
+            return Ok(true);
+        }
+        if let Some(request) = super::skill_improvement::request_for_draft_in(
+            self.event_acl.prefetched_events(),
+            draft.event_id.as_deref(),
+            draft.root_event_id.as_deref(),
+        ) {
+            return indexer
+                .may_read_event_in(&self.event_acl, caller, request)
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("improvement draft ACL: {e}")));
+        }
+        if caller.is_same_person(&draft.author) {
+            return Ok(true);
+        }
+        let accepted;
+        let judged = if draft.is_store_proposal() {
+            accepted = indexer
+                .read_page_markdown(&draft.target_page_id)
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("draft acl: {e}")))?;
+            match accepted.as_deref() {
+                Some(page) => page,
+                None if draft.is_new_object_proposal() => {
+                    let acl = self.ensure_acl(indexer, caller).await?;
+                    return Ok(indexer.may_review_new_page_in(
+                        acl,
+                        caller,
+                        &draft.target_page_id,
+                        &draft.content,
+                    ));
+                }
+                None => return Ok(false),
+            }
+        } else {
+            draft.content.as_str()
+        };
+        let Ok(parsed) = escurel_md::parse(judged) else {
+            return Ok(false);
+        };
+        let skill = parsed
+            .frontmatter
+            .fields
+            .get("skill")
+            .and_then(escurel_md::YamlValue::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let fm = serde_json::to_value(&parsed.frontmatter.fields).unwrap_or_else(|_| json!({}));
+        let acl = self.ensure_acl(indexer, caller).await?;
+        indexer
+            .may_read_instance_in(acl, caller, &skill, &fm)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("draft acl: {e}")))
+    }
 }
 
 pub(super) fn draft_to_json(d: &escurel_index::drafts::DraftInfo) -> Value {
@@ -1096,13 +1229,28 @@ pub(super) async fn tool_create_draft(
 
 /// Count open drafts visible to `caller` (best-effort summary hint for
 /// `list_skills`, so even narrow tool profiles surface pending held drafts).
-pub(super) async fn open_draft_count(indexer: &Indexer, caller: &AclCaller<'_>) -> usize {
+/// Accepts `preloaded_skills` when the caller already fetched `list_skills()`,
+/// avoiding a duplicate catalogue query.
+pub(super) async fn open_draft_count(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    preloaded_skills: Option<&[escurel_index::SkillInfo]>,
+) -> usize {
     let Ok(drafts) = indexer.list_drafts(None).await else {
         return 0;
     };
+    if drafts.is_empty() || caller.is_admin {
+        return drafts.len();
+    }
+    let refs: Vec<&DraftInfo> = drafts.iter().collect();
+    let Ok(mut vis) =
+        DraftVisibilityContext::prepare(indexer, caller, &refs, preloaded_skills).await
+    else {
+        return 0;
+    };
     let mut count = 0usize;
-    for d in drafts {
-        if may_see(indexer, caller, &d).await.unwrap_or(false) {
+    for d in &drafts {
+        if vis.may_see(indexer, caller, d).await.unwrap_or(false) {
             count += 1;
         }
     }
@@ -1127,17 +1275,25 @@ pub(super) async fn collect_pending_drafts_for_caller(
         .list_drafts(None)
         .await
         .map_err(|e| JsonRpcError::internal(format!("list_drafts: {e}")))?;
-    let mut visible = Vec::new();
-    for d in drafts {
-        if let Some(bound) = since_ts {
-            let Ok(created) = chrono::DateTime::parse_from_rfc3339(&d.created_at) else {
-                continue;
-            };
-            if created.with_timezone(&chrono::Utc) < bound {
-                continue;
-            }
-        }
-        if may_see(indexer, caller, &d).await? {
+    let candidates: Vec<DraftInfo> = if let Some(bound) = since_ts {
+        drafts
+            .into_iter()
+            .filter(|d| {
+                chrono::DateTime::parse_from_rfc3339(&d.created_at)
+                    .is_ok_and(|created| created.with_timezone(&chrono::Utc) >= bound)
+            })
+            .collect()
+    } else {
+        drafts
+    };
+    if candidates.is_empty() || caller.is_admin {
+        return Ok(candidates);
+    }
+    let refs: Vec<&DraftInfo> = candidates.iter().collect();
+    let mut vis = DraftVisibilityContext::prepare(indexer, caller, &refs, None).await?;
+    let mut visible = Vec::with_capacity(candidates.len());
+    for d in candidates {
+        if vis.may_see(indexer, caller, &d).await? {
             visible.push(d);
         }
     }
@@ -2408,20 +2564,30 @@ pub(super) async fn tool_list_changesets(
         .list_changesets(None)
         .await
         .map_err(|e| JsonRpcError::internal(format!("list_changesets: {e}")))?;
-    let mut out: Vec<(String, Value)> = Vec::new();
+    let mut row_members: Vec<(escurel_index::drafts::ChangesetInfo, Vec<DraftInfo>)> =
+        Vec::with_capacity(rows.len());
     for row in rows {
+        let members = indexer
+            .drafts_in_changeset(&row.changeset_id)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("list_changesets: {e}")))?;
+        row_members.push((row, members));
+    }
+    let all_member_refs: Vec<&DraftInfo> = row_members
+        .iter()
+        .flat_map(|(_, members)| members.iter())
+        .collect();
+    let mut vis = DraftVisibilityContext::prepare(indexer, &caller, &all_member_refs, None).await?;
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for (row, members) in row_members {
         // Scoped the same way the draft queue is, and for the same reason:
         // one tenant holds several people. A changeset is visible when its
         // members are — and a caller who may see only SOME of them sees
         // none of it, because a changeset is decided whole and a partial
         // view would invite deciding on a partial reading.
-        let members = indexer
-            .drafts_in_changeset(&row.changeset_id)
-            .await
-            .map_err(|e| JsonRpcError::internal(format!("list_changesets: {e}")))?;
         let mut visible = true;
         for m in &members {
-            if !may_see(indexer, &caller, m).await? {
+            if !vis.may_see(indexer, &caller, m).await? {
                 visible = false;
                 break;
             }
@@ -2488,9 +2654,13 @@ async fn changeset_members(
     if members.is_empty() {
         return Ok(Err(not_found_changeset(changeset_id)));
     }
-    for m in &members {
-        if !may_see(indexer, caller, m).await? {
-            return Ok(Err(not_found_changeset(changeset_id)));
+    if !caller.is_admin {
+        let member_refs: Vec<&DraftInfo> = members.iter().collect();
+        let mut vis = DraftVisibilityContext::prepare(indexer, caller, &member_refs, None).await?;
+        for m in &members {
+            if !vis.may_see(indexer, caller, m).await? {
+                return Ok(Err(not_found_changeset(changeset_id)));
+            }
         }
     }
     // An open store proposal is decided on its own (`promote_draft` /
@@ -3200,5 +3370,557 @@ mod requester_tests {
             assert_eq!(requester_in(&json!({ "captured_by": by })), None, "{by}");
         }
         assert_eq!(requester_in(&json!({})), None);
+    }
+}
+
+#[cfg(test)]
+mod perf_and_acl_parity_tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use escurel_embed::{Embedder, ZeroEmbedder};
+    use escurel_index::drafts::NewDraft;
+    use escurel_index::{AclCaller, EventKind, Indexer, Migrator, NewEvent};
+    use escurel_storage::{FsStore, LaneStore};
+    use serde_json::json;
+
+    use super::{collect_pending_drafts_for_caller, open_draft_count};
+    use crate::mcp::tools_write::acl_filter_events;
+    use crate::server::EventAclMode;
+
+    async fn seed_realistic_workspace() -> (
+        Indexer,
+        Vec<tempfile::TempDir>,
+        Vec<escurel_index::EventInfo>,
+    ) {
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let conn = duckdb::Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
+        Migrator::up(&conn).unwrap();
+        let idx = Indexer::new(store, embedder, conn, "acme").unwrap();
+
+        // Skills: public note, owner-private secret_note, group-restricted eng_note, skill-improvement.
+        for (id, md) in [
+            (
+                "note",
+                "---\nkind: skill\nid: note\nvisibility: public\n---\n# note\nPublic notes.\n",
+            ),
+            (
+                "secret_note",
+                "---\nkind: skill\nid: secret_note\nvisibility: owner\nowner_field: owner\n---\n# secret_note\nPrivate notes.\n",
+            ),
+            (
+                "eng_note",
+                "---\nkind: skill\nid: eng_note\nacl:\n  read: [eng]\n  create: [eng]\n  update: [eng]\n---\n# eng_note\nEng notes.\n",
+            ),
+            (
+                "escurel-skill-improvement",
+                "---\nkind: skill\nid: escurel-skill-improvement\n---\n# improvement\n",
+            ),
+        ] {
+            idx.update_page(&format!("markdown/skills/{id}.md"), md)
+                .await
+                .unwrap();
+        }
+
+        // Seed target pages for events.
+        for i in 0..30 {
+            let pid = format!("markdown/instances/note/pub-{i}.md");
+            let md = format!("---\nkind: instance\nskill: note\nid: pub-{i}\n---\nPublic {i}\n");
+            idx.update_page(&pid, &md).await.unwrap();
+        }
+        for i in 0..25 {
+            let pid = format!("markdown/instances/secret_note/alice-{i}.md");
+            let md = format!(
+                "---\nkind: instance\nskill: secret_note\nid: alice-{i}\nowner: alice\n---\nAlice {i}\n"
+            );
+            idx.update_page(&pid, &md).await.unwrap();
+        }
+        for i in 0..20 {
+            let pid = format!("markdown/instances/secret_note/bob-{i}.md");
+            let md = format!(
+                "---\nkind: instance\nskill: secret_note\nid: bob-{i}\nowner: bob\n---\nBob {i}\n"
+            );
+            idx.update_page(&pid, &md).await.unwrap();
+        }
+
+        // Carol's private skill-improvement request + 2-hop child event.
+        idx.capture_event(NewEvent {
+            event_id: Some("imp-req-carol".to_owned()),
+            source: "mcp".to_owned(),
+            mime: "text/plain".to_owned(),
+            label_skill: "escurel-skill-improvement".to_owned(),
+            instance_page_id: Some("markdown/skills/note.md".to_owned()),
+            title: "Improve note".to_owned(),
+            body: "carol private improvement request".to_owned(),
+            provenance: Some(json!({ "captured_by": "carol" })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        idx.capture_event(NewEvent {
+            event_id: Some("imp-child-carol".to_owned()),
+            source: "escurel-runner".to_owned(),
+            mime: "application/json".to_owned(),
+            label_skill: "escurel:run".to_owned(),
+            instance_page_id: Some("markdown/skills/note.md".to_owned()),
+            title: "run-started".to_owned(),
+            body: "{}".to_owned(),
+            kind: EventKind::System,
+            root_event_id: Some("imp-req-carol".to_owned()),
+            run_id: Some("imp-run-1".to_owned()),
+            provenance: Some(json!({ "captured_by": "runner" })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Seed 100 open drafts with realistic event links:
+        //  - 30 public note drafts (linked to ordinary user events)
+        //  - 25 Alice owner-private drafts
+        //  - 20 Bob owner-private drafts
+        //  - 15 eng group-restricted drafts
+        //  - 5 direct skill-improvement drafts (event_id = imp-req-carol)
+        //  - 5 2-hop skill-improvement drafts (event_id = imp-child-carol, root_event_id = None)
+        for i in 0..30 {
+            let ev_id = format!("ev-pub-{i}");
+            idx.capture_event(NewEvent {
+                event_id: Some(ev_id.clone()),
+                source: "mcp".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "note".to_owned(),
+                instance_page_id: Some(format!("markdown/instances/note/pub-{i}.md")),
+                title: format!("Pub {i}"),
+                body: format!("body {i}"),
+                provenance: Some(json!({ "captured_by": "other" })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            idx.create_draft(NewDraft {
+                target_page_id: format!("markdown/instances/note/draft-pub-{i}.md"),
+                content: format!(
+                    "---\nkind: instance\nskill: note\nid: draft-pub-{i}\n---\nPublic draft {i}\n"
+                ),
+                author: "other".to_owned(),
+                event_id: Some(ev_id.clone()),
+                root_event_id: Some(ev_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        for i in 0..25 {
+            let ev_id = format!("ev-alice-{i}");
+            idx.capture_event(NewEvent {
+                event_id: Some(ev_id.clone()),
+                source: "mcp".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "secret_note".to_owned(),
+                instance_page_id: Some(format!("markdown/instances/secret_note/alice-{i}.md")),
+                title: format!("Alice {i}"),
+                body: format!("alice body {i}"),
+                provenance: Some(json!({ "captured_by": "alice" })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            idx.create_draft(NewDraft {
+                target_page_id: format!("markdown/instances/secret_note/draft-alice-{i}.md"),
+                content: format!(
+                    "---\nkind: instance\nskill: secret_note\nid: draft-alice-{i}\nowner: alice\n---\nAlice draft {i}\n"
+                ),
+                author: "agent:writer".to_owned(),
+                event_id: Some(ev_id.clone()),
+                root_event_id: Some(ev_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        for i in 0..20 {
+            let ev_id = format!("ev-bob-{i}");
+            idx.capture_event(NewEvent {
+                event_id: Some(ev_id.clone()),
+                source: "mcp".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "secret_note".to_owned(),
+                instance_page_id: Some(format!("markdown/instances/secret_note/bob-{i}.md")),
+                title: format!("Bob {i}"),
+                body: format!("bob body {i}"),
+                provenance: Some(json!({ "captured_by": "bob" })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            idx.create_draft(NewDraft {
+                target_page_id: format!("markdown/instances/secret_note/draft-bob-{i}.md"),
+                content: format!(
+                    "---\nkind: instance\nskill: secret_note\nid: draft-bob-{i}\nowner: bob\n---\nBob draft {i}\n"
+                ),
+                author: "agent:writer".to_owned(),
+                event_id: Some(ev_id.clone()),
+                root_event_id: Some(ev_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        for i in 0..15 {
+            idx.create_draft(NewDraft {
+                target_page_id: format!("markdown/instances/eng_note/draft-eng-{i}.md"),
+                content: format!(
+                    "---\nkind: instance\nskill: eng_note\nid: draft-eng-{i}\n---\nEng draft {i}\n"
+                ),
+                author: "agent:writer".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        for i in 0..5 {
+            idx.create_draft(NewDraft {
+                target_page_id: format!("markdown/skills/note-imp-a-{i}.md"),
+                content: "---\nkind: skill\nid: note\n---\nImproved direct\n".to_owned(),
+                author: "agent:improver".to_owned(),
+                event_id: Some("imp-req-carol".to_owned()),
+                root_event_id: Some("imp-req-carol".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        for i in 0..5 {
+            idx.create_draft(NewDraft {
+                target_page_id: format!("markdown/skills/note-imp-b-{i}.md"),
+                content: "---\nkind: skill\nid: note\n---\nImproved 2-hop\n".to_owned(),
+                author: "agent:improver".to_owned(),
+                event_id: Some("imp-child-carol".to_owned()),
+                root_event_id: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        // Additional 25 events to total 100 events for acl_filter_events testing:
+        // 10 unassigned inbox events (5 Alice, 5 Bob) + 10 Carol improvement descendants + 5 unassigned Carol.
+        for i in 0..5 {
+            idx.capture_event(NewEvent {
+                event_id: Some(format!("ev-inbox-alice-{i}")),
+                source: "mcp".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "note".to_owned(),
+                title: format!("Inbox Alice {i}"),
+                body: "alice inbox".to_owned(),
+                provenance: Some(json!({ "captured_by": "alice" })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            idx.capture_event(NewEvent {
+                event_id: Some(format!("ev-inbox-bob-{i}")),
+                source: "mcp".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "note".to_owned(),
+                title: format!("Inbox Bob {i}"),
+                body: "bob inbox".to_owned(),
+                provenance: Some(json!({ "captured_by": "bob" })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        for i in 0..10 {
+            idx.capture_event(NewEvent {
+                event_id: Some(format!("ev-imp-desc-{i}")),
+                source: "escurel-runner".to_owned(),
+                mime: "application/json".to_owned(),
+                label_skill: "escurel:run".to_owned(),
+                instance_page_id: Some("markdown/skills/note.md".to_owned()),
+                title: "run-finished".to_owned(),
+                body: "{}".to_owned(),
+                kind: EventKind::System,
+                root_event_id: Some("imp-req-carol".to_owned()),
+                run_id: Some(format!("imp-run-desc-{i}")),
+                provenance: Some(json!({ "captured_by": "runner" })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        for i in 0..5 {
+            idx.capture_event(NewEvent {
+                event_id: Some(format!("ev-inbox-carol-{i}")),
+                source: "mcp".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "note".to_owned(),
+                title: format!("Inbox Carol {i}"),
+                body: "carol inbox".to_owned(),
+                provenance: Some(json!({ "captured_by": "carol" })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        let mut all_events = idx
+            .list_events_filtered_page(
+                &escurel_index::EventListFilter {
+                    include_system: true,
+                    ..Default::default()
+                },
+                false,
+                200,
+                None,
+            )
+            .await
+            .unwrap()
+            .events;
+        // Take deterministic 100 events (we seeded 30+25+20+2+10+10+5 = 102 events).
+        all_events.truncate(100);
+        (idx, vec![store_dir, db_dir], all_events)
+    }
+
+    #[tokio::test]
+    async fn n100_drafts_and_events_avoid_n_plus_1_and_preserve_acl_parity() {
+        let (idx, _dirs, events) = seed_realistic_workspace().await;
+        assert_eq!(events.len(), 100);
+
+        let eng_groups = vec!["eng".to_owned()];
+        let admin = AclCaller {
+            subject: "admin",
+            is_admin: true,
+            ..Default::default()
+        };
+        let alice = AclCaller {
+            subject: "alice",
+            token_groups: &eng_groups,
+            ..Default::default()
+        };
+        let bob = AclCaller {
+            subject: "bob",
+            ..Default::default()
+        };
+        let carol = AclCaller {
+            subject: "carol",
+            ..Default::default()
+        };
+        let runner = AclCaller {
+            subject: "runner",
+            service: Some(escurel_types::service_role::ServiceRole::Runner),
+            ..Default::default()
+        };
+        let improver_agent = AclCaller {
+            subject: "agent:improver",
+            run_id: Some("imp-run-1"),
+            ..Default::default()
+        };
+
+        // 1. Admin: sees all 100 drafts with ZERO ACL context builds and ZERO event lookups.
+        idx.reset_acl_query_metrics();
+        let t0 = Instant::now();
+        let admin_count = open_draft_count(&idx, &admin, None).await;
+        let admin_drafts = collect_pending_drafts_for_caller(&idx, &admin, None)
+            .await
+            .unwrap();
+        let admin_elapsed = t0.elapsed();
+        let admin_m = idx.acl_query_metrics();
+        eprintln!(
+            "ADMIN drafts: count={admin_count} elapsed={admin_elapsed:?} metrics={admin_m:?}"
+        );
+        assert_eq!(admin_count, 100);
+        assert_eq!(admin_drafts.len(), 100);
+        assert_eq!(
+            admin_m.acl_context_builds, 0,
+            "admin must not build AclContext: {admin_m:?}"
+        );
+        assert_eq!(
+            admin_m.event_lookup_queries, 0,
+            "admin must not run request_for_draft queries: {admin_m:?}"
+        );
+
+        // 2. Alice (owner of 25 secret_note + group eng for 15 + 30 public = 70 drafts; must NOT see Bob's 20 or Carol's 10 improvement drafts).
+        idx.reset_acl_query_metrics();
+        let t0 = Instant::now();
+        let alice_count = open_draft_count(&idx, &alice, None).await;
+        let alice_count_elapsed = t0.elapsed();
+        let alice_count_m = idx.acl_query_metrics();
+        eprintln!(
+            "ALICE open_draft_count: count={alice_count} elapsed={alice_count_elapsed:?} metrics={alice_count_m:?}"
+        );
+        assert_eq!(alice_count, 70);
+        assert!(
+            alice_count_m.acl_context_builds <= 1,
+            "open_draft_count rebuilt AclContext {} times: {alice_count_m:?}",
+            alice_count_m.acl_context_builds
+        );
+        assert!(
+            alice_count_m.caller_groups_queries <= 1,
+            "open_draft_count queried caller_groups {} times: {alice_count_m:?}",
+            alice_count_m.caller_groups_queries
+        );
+        assert!(
+            alice_count_m.event_lookup_queries <= 2,
+            "open_draft_count ran {} event lookup queries for N=100 drafts: {alice_count_m:?}",
+            alice_count_m.event_lookup_queries
+        );
+
+        idx.reset_acl_query_metrics();
+        let t0 = Instant::now();
+        let alice_drafts = collect_pending_drafts_for_caller(&idx, &alice, None)
+            .await
+            .unwrap();
+        let alice_list_elapsed = t0.elapsed();
+        let alice_list_m = idx.acl_query_metrics();
+        eprintln!(
+            "ALICE collect_pending_drafts: len={} elapsed={alice_list_elapsed:?} metrics={alice_list_m:?}",
+            alice_drafts.len()
+        );
+        assert_eq!(alice_drafts.len(), 70);
+        assert!(alice_list_m.acl_context_builds <= 1, "{alice_list_m:?}");
+        assert!(alice_list_m.event_lookup_queries <= 2, "{alice_list_m:?}");
+
+        // 3. Bob (owner of 20 secret_note + 30 public = 50 drafts; no eng, no Carol improvement drafts).
+        idx.reset_acl_query_metrics();
+        let bob_drafts = collect_pending_drafts_for_caller(&idx, &bob, None)
+            .await
+            .unwrap();
+        let bob_m = idx.acl_query_metrics();
+        assert_eq!(bob_drafts.len(), 50);
+        assert!(bob_m.acl_context_builds <= 1, "{bob_m:?}");
+        assert!(bob_m.event_lookup_queries <= 2, "{bob_m:?}");
+
+        // 4. Carol (non-admin skill-improvement requester: 30 public + 10 Carol improvement drafts = 40).
+        idx.reset_acl_query_metrics();
+        let carol_drafts = collect_pending_drafts_for_caller(&idx, &carol, None)
+            .await
+            .unwrap();
+        let carol_m = idx.acl_query_metrics();
+        assert_eq!(carol_drafts.len(), 40);
+        assert!(carol_m.acl_context_builds <= 1, "{carol_m:?}");
+        assert!(carol_m.event_lookup_queries <= 2, "{carol_m:?}");
+
+        // 5. Runner (may_keep_books): sees 30 public + 10 improvement drafts = 40 (NOT private Alice/Bob/eng drafts).
+        idx.reset_acl_query_metrics();
+        let runner_drafts = collect_pending_drafts_for_caller(&idx, &runner, None)
+            .await
+            .unwrap();
+        assert_eq!(runner_drafts.len(), 40);
+
+        // 6. Security edge case: `agent:improver` authored the 10 improvement drafts,
+        //    but is NOT Carol and NOT admin/runner — MUST NOT see Carol's improvement drafts!
+        //    Only sees the 30 public drafts.
+        let improver_drafts = collect_pending_drafts_for_caller(&idx, &improver_agent, None)
+            .await
+            .unwrap();
+        assert_eq!(improver_drafts.len(), 30);
+
+        // 7. acl_filter_events on 100 events: O(1) context builds + O(1) event/page lookups!
+        idx.reset_acl_query_metrics();
+        let t0 = Instant::now();
+        let alice_events = acl_filter_events(
+            &idx,
+            &alice,
+            EventAclMode::Enforce,
+            "list_events",
+            events.clone(),
+        )
+        .await
+        .unwrap();
+        let alice_ev_elapsed = t0.elapsed();
+        let alice_ev_m = idx.acl_query_metrics();
+        eprintln!(
+            "ALICE acl_filter_events: len={} elapsed={alice_ev_elapsed:?} metrics={alice_ev_m:?}",
+            alice_events.len()
+        );
+        // Alice sees 30 pub + 25 alice filed + 5 alice inbox = 60 (depends on truncation of last 2, verify exact parity below).
+        let mut expected_alice = 0usize;
+        for ev in &events {
+            if idx.may_read_event(&alice, ev).await.unwrap() {
+                expected_alice += 1;
+            }
+        }
+        assert_eq!(alice_events.len(), expected_alice);
+        assert!(
+            alice_ev_m.acl_context_builds <= 1,
+            "acl_filter_events rebuilt AclContext {} times: {alice_ev_m:?}",
+            alice_ev_m.acl_context_builds
+        );
+        assert!(
+            alice_ev_m.caller_groups_queries <= 1,
+            "acl_filter_events queried caller_groups {} times: {alice_ev_m:?}",
+            alice_ev_m.caller_groups_queries
+        );
+        assert!(
+            alice_ev_m.skill_acl_queries == 0,
+            "acl_filter_events ran {} unhoisted skill_acl queries: {alice_ev_m:?}",
+            alice_ev_m.skill_acl_queries
+        );
+        assert!(
+            alice_ev_m.event_lookup_queries <= 2,
+            "acl_filter_events ran {} event lookup queries: {alice_ev_m:?}",
+            alice_ev_m.event_lookup_queries
+        );
+        assert!(
+            alice_ev_m.page_acl_queries <= 1,
+            "acl_filter_events ran {} page lookup queries: {alice_ev_m:?}",
+            alice_ev_m.page_acl_queries
+        );
+
+        // 8. Admin acl_filter_events: 0 queries!
+        idx.reset_acl_query_metrics();
+        let admin_events = acl_filter_events(
+            &idx,
+            &admin,
+            EventAclMode::Enforce,
+            "list_events",
+            events.clone(),
+        )
+        .await
+        .unwrap();
+        let admin_ev_m = idx.acl_query_metrics();
+        assert_eq!(admin_events.len(), 100);
+        assert_eq!(admin_ev_m.acl_context_builds, 0);
+        assert_eq!(admin_ev_m.event_lookup_queries, 0);
+        assert_eq!(admin_ev_m.page_acl_queries, 0);
+
+        // 9. EventAclMode::Off still hides private improvement events from Alice, shows them to Carol, with O(1) queries!
+        idx.reset_acl_query_metrics();
+        let alice_off = acl_filter_events(
+            &idx,
+            &alice,
+            EventAclMode::Off,
+            "list_events",
+            events.clone(),
+        )
+        .await
+        .unwrap();
+        let alice_off_m = idx.acl_query_metrics();
+        let carol_off = acl_filter_events(
+            &idx,
+            &carol,
+            EventAclMode::Off,
+            "list_events",
+            events.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(carol_off.len(), 100);
+        assert!(
+            alice_off.len() < 100,
+            "private improvement events must stay hidden in Off mode"
+        );
+        assert_eq!(
+            alice_off_m.acl_context_builds, 0,
+            "Off mode must not build full AclContext: {alice_off_m:?}"
+        );
+        assert!(
+            alice_off_m.event_lookup_queries <= 1,
+            "Off mode must batch root lookups: {alice_off_m:?}"
+        );
     }
 }

@@ -35,6 +35,7 @@ pub(super) async fn tool_list_skills(
         .await
         .map_err(|e| JsonRpcError::internal(format!("list_skills: {e}")))?;
     let is_admin = caller.is_admin;
+    let all_for_drafts = (!is_admin).then(|| all.clone());
     let skills = indexer
         .filter_readable_skills(&caller, all)
         .await
@@ -55,7 +56,8 @@ pub(super) async fn tool_list_skills(
     value["evolve_source_revision_binding"] = json!("gateway-owned-v1");
     value["evolve_candidate_revision_binding"] = json!("gateway-owned-v1");
     value["evolve_comparison_revision_binding"] = json!("gateway-owned-v1");
-    let open_draft_count = super::tools_drafts::open_draft_count(indexer, &caller).await;
+    let open_draft_count =
+        super::tools_drafts::open_draft_count(indexer, &caller, all_for_drafts.as_deref()).await;
     if open_draft_count > 0 {
         value["open_draft_count"] = json!(open_draft_count);
     }

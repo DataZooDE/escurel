@@ -4711,10 +4711,18 @@ pub(super) async fn acl_filter_events(
     tool: &str,
     events: Vec<EventInfo>,
 ) -> Result<Vec<EventInfo>, JsonRpcError> {
+    if events.is_empty() || caller.is_admin || caller.may_keep_books() {
+        return Ok(events);
+    }
+    let full_acl = mode != crate::server::EventAclMode::Off;
+    let ctx = indexer
+        .event_acl_context_for_mode(caller, &events, full_acl, None)
+        .await
+        .map_err(|err| JsonRpcError::internal(format!("{tool} acl: {err}")))?;
     let mut out = Vec::with_capacity(events.len());
     for e in events {
         let private = indexer
-            .requires_private_event_acl(&e)
+            .requires_private_event_acl_in(&ctx, &e)
             .await
             .map_err(|err| JsonRpcError::internal(format!("{tool} acl: {err}")))?;
         if mode == crate::server::EventAclMode::Off && !private {
@@ -4722,7 +4730,7 @@ pub(super) async fn acl_filter_events(
             continue;
         }
         let allowed = indexer
-            .may_read_event(caller, &e)
+            .may_read_event_in(&ctx, caller, &e)
             .await
             .map_err(|err| JsonRpcError::internal(format!("{tool} acl: {err}")))?;
         if allowed {

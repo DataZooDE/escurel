@@ -718,7 +718,10 @@ fn from_hex(b: u8) -> Option<u8> {
 }
 
 /// Resolve and validate a `file://` URI against `allowed_file_dirs`.
-fn resolve_allowed_file_path(cfg: &VfsIngestConfig, uri: &str) -> Result<PathBuf, VfsIngestError> {
+async fn resolve_allowed_file_path(
+    cfg: &VfsIngestConfig,
+    uri: &str,
+) -> Result<PathBuf, VfsIngestError> {
     let (_, rest) = uri
         .split_once("://")
         .ok_or_else(|| VfsIngestError::invalid_uri("invalid file:// URI"))?;
@@ -750,17 +753,18 @@ fn resolve_allowed_file_path(cfg: &VfsIngestConfig, uri: &str) -> Result<PathBuf
     #[cfg(not(windows))]
     let candidate = PathBuf::from(&decoded);
 
-    let allowed_canon: Vec<PathBuf> = cfg
-        .allowed_file_dirs
-        .iter()
-        .filter_map(|d| std::fs::canonicalize(d).ok())
-        .collect();
+    let mut allowed_canon = Vec::with_capacity(cfg.allowed_file_dirs.len());
+    for dir in &cfg.allowed_file_dirs {
+        if let Ok(canon) = tokio::fs::canonicalize(dir).await {
+            allowed_canon.push(canon);
+        }
+    }
     if allowed_canon.is_empty() {
         return Err(VfsIngestError::uri_not_allowed(
             "file:// ingestion is disabled (no allowed_file_dirs entry exists)",
         ));
     }
-    let target_canon = std::fs::canonicalize(&candidate).map_err(|e| {
+    let target_canon = tokio::fs::canonicalize(&candidate).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             VfsIngestError::not_found("file not found")
         } else {
@@ -783,8 +787,8 @@ async fn fetch_file(
     uri: &str,
     max_bytes: u64,
 ) -> Result<VfsFetched, VfsIngestError> {
-    let target = resolve_allowed_file_path(cfg, uri)?;
-    let meta = std::fs::metadata(&target).map_err(|e| {
+    let target = resolve_allowed_file_path(cfg, uri).await?;
+    let meta = tokio::fs::metadata(&target).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             VfsIngestError::not_found("file not found")
         } else {
@@ -940,7 +944,7 @@ async fn fetch_onedrive(
              with SharePoint credentials, or configure onedrive_oauth_token_path",
         ));
     };
-    let token_raw = std::fs::read_to_string(token_path).map_err(|_| {
+    let token_raw = tokio::fs::read_to_string(token_path).await.map_err(|_| {
         VfsIngestError::extension_unavailable(
             "onedrive:// OAuth token file could not be read; verify onedrive_oauth_token_path",
         )
@@ -1529,5 +1533,58 @@ mod tests {
         };
         let err = build_vfs_prelude_sql(&VfsScheme::Custom("evil".to_owned()), &cfg).unwrap_err();
         assert_eq!(err.code, "invalid_uri");
+    }
+
+    #[tokio::test]
+    async fn onedrive_token_file_errors_are_handled_asynchronously() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing.tok");
+        let cfg_missing = VfsIngestConfig {
+            allow_cloud_vfs_in_local_mode: true,
+            onedrive_oauth_token_path: Some(missing),
+            ..VfsIngestConfig::default()
+        };
+        let err = fetch_uri(
+            &cfg_missing,
+            &strict_egress(),
+            "onedrive://Docs/a.pdf",
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "extension_unavailable");
+
+        let empty_tok = dir.path().join("empty.tok");
+        tokio::fs::write(&empty_tok, "   \n").await.unwrap();
+        let cfg_empty = VfsIngestConfig {
+            allow_cloud_vfs_in_local_mode: true,
+            onedrive_oauth_token_path: Some(empty_tok),
+            ..VfsIngestConfig::default()
+        };
+        let err = fetch_uri(&cfg_empty, &strict_egress(), "onedrive://Docs/a.pdf", 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "extension_unavailable");
+
+        let valid_tok = dir.path().join("valid.tok");
+        tokio::fs::write(&valid_tok, "secret-token-value\n")
+            .await
+            .unwrap();
+        let cfg_valid = VfsIngestConfig {
+            allow_cloud_vfs_in_local_mode: true,
+            onedrive_oauth_token_path: Some(valid_tok),
+            ..VfsIngestConfig::default()
+        };
+        // Traversal in onedrive path is rejected after async token read without leaking the token.
+        let err = fetch_uri(
+            &cfg_valid,
+            &strict_egress(),
+            "onedrive://Docs/../secret.pdf",
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_uri");
+        assert!(!err.message.contains("secret-token-value"));
     }
 }
